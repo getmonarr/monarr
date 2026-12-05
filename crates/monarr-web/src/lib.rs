@@ -1716,6 +1716,145 @@ pub(crate) fn monarr_err_response(e: &MonarrError) -> Response {
     json_err(err_status(e), e.to_string())
 }
 
+pub(crate) fn torznab_xml_unavailable_response(e: &MonarrError) -> Response {
+    let reason = e
+        .module_unavailable_info()
+        .map(|(_, r)| r)
+        .unwrap_or(monarr_core::ModuleUnavailableReason::Disabled);
+    let state = reason.as_str();
+    let safe_msg = monarr_core::redact_url_secrets(&e.to_string())
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    let body = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<error code=\"203\" description=\"{safe_msg}\"/>"
+    );
+    let mut resp = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+        body,
+    )
+        .into_response();
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-monarr-module-unavailable"),
+        HeaderValue::from_static("1"),
+    );
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-monarr-module-state"),
+        HeaderValue::from_static(state),
+    );
+    resp
+}
+
+fn mcp_unavailable_response(e: &MonarrError, raw_body: &[u8]) -> Response {
+    let (module_opt, reason) = e.module_unavailable_info().unwrap_or((
+        Some(ModuleId::Mcp),
+        monarr_core::ModuleUnavailableReason::Disabled,
+    ));
+    let rpc_code: i64 = match reason {
+        monarr_core::ModuleUnavailableReason::Disabled => -32010,
+        monarr_core::ModuleUnavailableReason::NotCompiled => -32011,
+    };
+    let module_str = module_opt
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_else(|| ModuleId::Mcp.as_str().to_string());
+    let req_id = serde_json::from_slice::<Value>(raw_body)
+        .ok()
+        .and_then(|v| v.get("id").cloned())
+        .unwrap_or(Value::Null);
+    let state = reason.as_str();
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {
+            "code": rpc_code,
+            "message": e.to_string(),
+            "data": {
+                "code": reason.error_code(),
+                "module": module_str,
+                "state": state,
+            }
+        }
+    });
+    let mut resp = (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-monarr-module-unavailable"),
+        HeaderValue::from_static("1"),
+    );
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-monarr-module-state"),
+        HeaderValue::from_static(state),
+    );
+    resp
+}
+
+async fn require_module_middleware(
+    State((control, module_id)): State<(Arc<dyn ControlPlane>, ModuleId)>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    if let Err(e) = control.require_module_enabled(module_id).await {
+        return monarr_err_response(&e);
+    }
+    next.run(req).await
+}
+
+async fn require_any_module_middleware(
+    State((control, modules)): State<(Arc<dyn ControlPlane>, &'static [ModuleId])>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    if let Err(e) = control.require_any_module_enabled(modules).await {
+        return monarr_err_response(&e);
+    }
+    next.run(req).await
+}
+
+async fn prowlarr_gate_middleware(
+    State(gate): State<CompatRouterGateState>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let live_cfg = gate.resolve_web_config().await;
+    let q_apikey = req.uri().query().and_then(|q| {
+        url::form_urlencoded::parse(q.as_bytes())
+            .find(|(k, _)| k == "apikey")
+            .map(|(_, v)| v.into_owned())
+    });
+    let authorized = if check_auth(&live_cfg, req.headers()) {
+        true
+    } else if let Some(expected) = non_empty_secret(&live_cfg.auth_token) {
+        let expected_sec = SecretString::new(expected.to_string());
+        let hdr_ok = req
+            .headers()
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| SecretString::new(v.trim().to_string()) == expected_sec);
+        let q_ok = q_apikey
+            .as_deref()
+            .is_some_and(|v| SecretString::new(v.trim().to_string()) == expected_sec);
+        hdr_ok || q_ok
+    } else {
+        true
+    };
+    if !authorized {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "message": "Unauthorized" })),
+        )
+            .into_response();
+    }
+    if let Err(e) = gate
+        .control
+        .require_module_enabled(ModuleId::Indexers)
+        .await
+    {
+        return monarr_err_response(&e);
+    }
+    next.run(req).await
+}
+
 fn transfer_state_str(s: TransferState) -> &'static str {
     match s {
         TransferState::Queued => "queued",
@@ -1834,6 +1973,13 @@ async fn torznab_gate_middleware(
         )
             .into_response();
     }
+    if let Err(e) = gate
+        .control
+        .require_module_enabled(ModuleId::Indexers)
+        .await
+    {
+        return torznab_xml_unavailable_response(&e);
+    }
     if !check_torznab_cfg_key(&gate.boot_cfg, req.headers(), q_apikey.as_deref()) {
         if let Some(boot_key) = non_empty_secret(&gate.boot_cfg.torznab_api_key)
             .or_else(|| non_empty_secret(&gate.boot_cfg.auth_token))
@@ -1923,6 +2069,7 @@ pub fn build_router_with_live_config(
         extra_media_router,
         web_tel,
         Some(live_web_cfg),
+        None,
     )
 }
 
@@ -1931,7 +2078,7 @@ fn build_router_with_telemetry(
     extra_media_router: Option<Router>,
     web_tel: Arc<WebTelemetryState>,
 ) -> Router {
-    build_router_with_telemetry_and_live_config(state, extra_media_router, web_tel, None)
+    build_router_with_telemetry_and_live_config(state, extra_media_router, web_tel, None, None)
 }
 
 fn build_router_with_telemetry_and_live_config(
@@ -1939,6 +2086,7 @@ fn build_router_with_telemetry_and_live_config(
     extra_media_router: Option<Router>,
     web_tel: Arc<WebTelemetryState>,
     live_web_cfg: Option<Arc<tokio::sync::RwLock<WebConfig>>>,
+    reaper_cancel: Option<CancellationToken>,
 ) -> Router {
     let mut app = Router::new()
         .route("/healthz", get(healthz))
@@ -2461,11 +2609,19 @@ fn build_router_with_telemetry_and_live_config(
     let qbit_bridge = Arc::new(qbit_bridge::ControlPlaneQbitBridge::new(Arc::clone(
         &state.control,
     )));
+    const QBIT_REQUIRED_MODULES: &[ModuleId] = &[ModuleId::BtExternal, ModuleId::BtNative];
     app = app
         .merge(auth::router().with_state(state.clone()))
         .merge(qbit_bridge::router().with_state(state.clone()))
         .merge(prowlarr_routes::indexer_parity_router().with_state(state.clone()))
-        .merge(prowlarr_routes::prowlarr_router().with_state(state.clone()))
+        .merge(
+            prowlarr_routes::prowlarr_router()
+                .with_state(state.clone())
+                .layer(middleware::from_fn_with_state(
+                    compat_gate.clone(),
+                    prowlarr_gate_middleware,
+                )),
+        )
         .merge(parity_routes::router().with_state(state.clone()))
         .merge(
             prowlarr_routes::torznab_router()
@@ -2480,33 +2636,69 @@ fn build_router_with_telemetry_and_live_config(
             qbit_compat::router_with_bridge(Some(qbit_bridge))
                 .with_state(state.clone())
                 .layer(middleware::from_fn_with_state(
+                    (Arc::clone(&state.control), QBIT_REQUIRED_MODULES),
+                    require_any_module_middleware,
+                ))
+                .layer(middleware::from_fn_with_state(
                     compat_gate.clone(),
                     qbit_gate_middleware,
                 )),
         )
         .nest(
             "/sonarr",
-            sonarr_compat::router().with_state(state.clone()).layer(
-                middleware::from_fn_with_state(
+            sonarr_compat::router()
+                .with_state(state.clone())
+                .layer(middleware::from_fn_with_state(
+                    (Arc::clone(&state.control), ModuleId::MediaTv),
+                    require_module_middleware,
+                ))
+                .layer(middleware::from_fn_with_state(
                     (compat_gate.clone(), arr_compat::ArrCompatDomain::Sonarr),
                     arr_compat_gate_middleware,
-                ),
-            ),
+                )),
         )
         .nest(
             "/radarr",
-            radarr_compat::router().with_state(state.clone()).layer(
-                middleware::from_fn_with_state(
+            radarr_compat::router()
+                .with_state(state.clone())
+                .layer(middleware::from_fn_with_state(
+                    (Arc::clone(&state.control), ModuleId::MediaMovies),
+                    require_module_middleware,
+                ))
+                .layer(middleware::from_fn_with_state(
                     (compat_gate, arr_compat::ArrCompatDomain::Radarr),
                     arr_compat_gate_middleware,
-                ),
-            ),
+                )),
         );
 
     let layer_state = state;
 
     if let Some(media_router) = extra_media_router {
-        app = app.nest("/media", media_router);
+        app = app.nest(
+            "/media",
+            media_router
+                .fallback(|| async { StatusCode::NOT_FOUND })
+                .layer(middleware::from_fn_with_state(
+                    (Arc::clone(&layer_state.control), ModuleId::MediaServer),
+                    require_module_middleware,
+                )),
+        );
+    } else {
+        let uncompiled_media = Router::new()
+            .fallback(|State(st): State<WebAppState>| async move {
+                match st
+                    .control
+                    .require_module_enabled(ModuleId::MediaServer)
+                    .await
+                {
+                    Err(e) => monarr_err_response(&e),
+                    Ok(()) => monarr_err_response(&MonarrError::ModuleNotCompiled(
+                        ModuleId::MediaServer,
+                    )),
+                }
+            })
+            .with_state(layer_state.clone());
+        app = app.nest("/media", uncompiled_media);
     }
 
     let read_cache = Arc::new(WebReadCache::new());
@@ -2515,9 +2707,20 @@ fn build_router_with_telemetry_and_live_config(
         handle.spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                interval.tick().await;
-                reaper_cache.prune_expired().await;
+            if let Some(tok) = reaper_cancel {
+                loop {
+                    tokio::select! {
+                        _ = tok.cancelled() => break,
+                        _ = interval.tick() => {
+                            reaper_cache.prune_expired().await;
+                        }
+                    }
+                }
+            } else {
+                loop {
+                    interval.tick().await;
+                    reaper_cache.prune_expired().await;
+                }
             }
         });
     }
@@ -2805,7 +3008,7 @@ async fn api_module_toggle(
     };
     match st.control.toggle_module(id, body.enabled).await {
         Ok(desc) => {
-            cache.invalidate_status().await;
+            cache.invalidate_all().await;
             Json(desc).into_response()
         }
         Err(e) => monarr_err_response(&e),
@@ -2898,9 +3101,14 @@ async fn api_config_patch(
     if let Err(msg) = validate_config_patch_urls(&patch) {
         return json_err(StatusCode::BAD_REQUEST, msg);
     }
+    let has_modules_patch = patch.get("modules").is_some();
     match st.control.patch_config(patch).await {
         Ok(v) => {
-            cache.invalidate_status().await;
+            if has_modules_patch {
+                cache.invalidate_all().await;
+            } else {
+                cache.invalidate_status().await;
+            }
             Json(v).into_response()
         }
         Err(e) => monarr_err_response(&e),
@@ -3545,6 +3753,18 @@ async fn api_library_list(
         Ok(k) => k,
         Err(resp) => return resp,
     };
+    if let Some(k) = kind {
+        let required = match k {
+            MediaKind::Movie => ModuleId::MediaMovies,
+            MediaKind::Subtitle => ModuleId::MediaSubtitles,
+            MediaKind::ChannelFeed => ModuleId::MediaFeeds,
+            MediaKind::LiveChannel => ModuleId::LiveTv,
+            _ => ModuleId::MediaTv,
+        };
+        if let Err(e) = st.control.require_module_enabled(required).await {
+            return monarr_err_response(&e);
+        }
+    }
     let q_needle =
         p.q.as_deref()
             .map(str::trim)
@@ -6881,13 +7101,7 @@ async fn mcp_http_handler(
     if !st.cfg.enable_mcp_http {
         return json_err(StatusCode::NOT_FOUND, "MCP over HTTP is disabled");
     }
-    let Some(ref mcp) = st.mcp else {
-        if !check_auth(&st.cfg, &headers) {
-            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-        }
-        return json_err(StatusCode::SERVICE_UNAVAILABLE, "MCP module not compiled");
-    };
-    if let Some(mcp_tok) = mcp.auth_token() {
+    if let Some(mcp_tok) = st.mcp.as_ref().and_then(|m| m.auth_token()) {
         let bearer = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
@@ -6902,6 +7116,12 @@ async fn mcp_http_handler(
     } else if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    if let Err(e) = st.control.require_module_enabled(ModuleId::Mcp).await {
+        return mcp_unavailable_response(&e, &body);
+    }
+    let Some(ref mcp) = st.mcp else {
+        return mcp_unavailable_response(&MonarrError::ModuleNotCompiled(ModuleId::Mcp), &body);
+    };
     let is_json_ct = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -7515,6 +7735,7 @@ impl Module for WebServerModule {
             self.media_router.clone(),
             web_tel,
             self.live_web_cfg.clone(),
+            Some(cancel.child_token()),
         );
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         info!(bind = %addr, "monarr web server listening");
@@ -7574,6 +7795,24 @@ mod tests {
 
     #[async_trait]
     impl ControlPlane for TestControl {
+        async fn require_module_enabled(&self, id: ModuleId) -> Result<()> {
+            if self.cfg.read().await.modules.is_enabled(id) {
+                Ok(())
+            } else {
+                Err(MonarrError::ModuleDisabled(id))
+            }
+        }
+        async fn require_any_module_enabled(&self, ids: &[ModuleId]) -> Result<()> {
+            if ids.is_empty() {
+                return Ok(());
+            }
+            let cfg = self.cfg.read().await;
+            if ids.iter().any(|&id| cfg.modules.is_enabled(id)) {
+                Ok(())
+            } else {
+                Err(MonarrError::ModuleDisabled(ids[0]))
+            }
+        }
         async fn status_json(&self) -> Result<Value> {
             Ok(json!({ "instance_name": "monarr-test", "running_modules": 3 }))
         }
@@ -10580,6 +10819,12 @@ mod tests {
         }
         #[async_trait]
         impl ControlPlane for AvailMockControl {
+            async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
+                Ok(())
+            }
+            async fn require_any_module_enabled(&self, _ids: &[ModuleId]) -> Result<()> {
+                Ok(())
+            }
             async fn status_json(&self) -> Result<Value> {
                 Ok(json!({ "ok": true }))
             }
@@ -12519,6 +12764,12 @@ mod tests {
         }
         #[async_trait]
         impl ControlPlane for CompactCacheMock {
+            async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
+                Ok(())
+            }
+            async fn require_any_module_enabled(&self, _ids: &[ModuleId]) -> Result<()> {
+                Ok(())
+            }
             async fn status_json(&self) -> Result<Value> {
                 Ok(json!({ "ok": true }))
             }
@@ -12606,6 +12857,12 @@ mod tests {
         }
         #[async_trait]
         impl ControlPlane for PlexWebMockControl {
+            async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
+                Ok(())
+            }
+            async fn require_any_module_enabled(&self, _ids: &[ModuleId]) -> Result<()> {
+                Ok(())
+            }
             async fn status_json(&self) -> Result<Value> {
                 Ok(json!({ "ok": true }))
             }
@@ -13149,6 +13406,12 @@ mod tests {
         }
         #[async_trait]
         impl ControlPlane for CacheProbeControl {
+            async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
+                Ok(())
+            }
+            async fn require_any_module_enabled(&self, _ids: &[ModuleId]) -> Result<()> {
+                Ok(())
+            }
             async fn status_json(&self) -> Result<Value> {
                 let n = self.status_calls.fetch_add(1, Ordering::SeqCst) + 1;
                 Ok(json!({ "ok": true, "call": n }))
@@ -13711,6 +13974,12 @@ mod tests {
         }
         #[async_trait]
         impl ControlPlane for ArrHealthControl {
+            async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
+                Ok(())
+            }
+            async fn require_any_module_enabled(&self, _ids: &[ModuleId]) -> Result<()> {
+                Ok(())
+            }
             async fn status_json(&self) -> Result<Value> {
                 Ok(json!({ "runtime_mutations_locked": true }))
             }
@@ -14090,6 +14359,12 @@ mod tests {
 
         #[async_trait]
         impl ControlPlane for Batch2WebMock {
+            async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
+                Ok(())
+            }
+            async fn require_any_module_enabled(&self, _ids: &[ModuleId]) -> Result<()> {
+                Ok(())
+            }
             async fn status_json(&self) -> Result<Value> {
                 Ok(json!({ "ok": true }))
             }
@@ -15111,6 +15386,12 @@ mod tests {
         }
         #[async_trait]
         impl ControlPlane for QueueProbeControl {
+            async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
+                Ok(())
+            }
+            async fn require_any_module_enabled(&self, _ids: &[ModuleId]) -> Result<()> {
+                Ok(())
+            }
             async fn status_json(&self) -> Result<Value> {
                 Ok(json!({ "ok": true }))
             }
@@ -15743,6 +16024,12 @@ mod tests {
         }
         #[async_trait]
         impl ControlPlane for ArrDiscoveryControl {
+            async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
+                Ok(())
+            }
+            async fn require_any_module_enabled(&self, _ids: &[ModuleId]) -> Result<()> {
+                Ok(())
+            }
             async fn status_json(&self) -> Result<Value> {
                 Ok(json!({
                     "runtime_mutations_locked": self.locked.load(Ordering::SeqCst),
@@ -16946,6 +17233,12 @@ mod tests {
 
         #[async_trait]
         impl ControlPlane for DynamicCompatControl {
+            async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
+                Ok(())
+            }
+            async fn require_any_module_enabled(&self, _ids: &[ModuleId]) -> Result<()> {
+                Ok(())
+            }
             async fn status_json(&self) -> Result<Value> {
                 let w = self.live_cfg.read().await;
                 Ok(json!({

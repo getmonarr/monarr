@@ -232,6 +232,9 @@ async fn torznab_dispatch(
             (status_code, resp_headers, body).into_response()
         }
         Err(e) => {
+            if e.is_module_unavailable() {
+                return crate::torznab_xml_unavailable_response(&e);
+            }
             let status = err_status(&e);
             let safe_msg = redact_url_secrets(&e.to_string()).replace('"', "&quot;");
             let body = format!(

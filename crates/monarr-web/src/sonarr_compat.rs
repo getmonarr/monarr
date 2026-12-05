@@ -2842,6 +2842,12 @@ mod tests {
 
     #[async_trait]
     impl ControlPlane for MockSonarrControl {
+        async fn require_module_enabled(&self, _id: monarr_core::ModuleId) -> Result<()> {
+            Ok(())
+        }
+        async fn require_any_module_enabled(&self, _ids: &[monarr_core::ModuleId]) -> Result<()> {
+            Ok(())
+        }
         async fn status_json(&self) -> Result<Value> {
             Ok(json!({ "ok": true }))
         }

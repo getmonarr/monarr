@@ -28,32 +28,32 @@ pub trait ControlPlane: Send + Sync {
     async fn patch_config(&self, patch: Value) -> Result<Value>;
 
     async fn list_indexers(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("indexers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
     async fn sync_indexers(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("indexers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
     async fn test_indexer(&self, _id: &str) -> Result<String> {
-        Err(MonarrError::ModuleUnavailable("indexers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
     async fn search_indexers(&self, _query: SearchQuery) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("indexers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
     async fn indexer_presets(&self) -> Result<Value> {
-        Ok(serde_json::json!({ "presets": [], "groups": [] }))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
     async fn upsert_native_indexer(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("indexers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
     async fn delete_native_indexer(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("indexers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
 
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn add_transfer(&self, _req: AddTransferRequest) -> Result<TransferInfo> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn control_transfer(
         &self,
@@ -61,17 +61,17 @@ pub trait ControlPlane: Send + Sync {
         _action: TransferAction,
         _delete_policy: DeletePolicy,
     ) -> Result<()> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
 
     async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn add_library_item(&self, _req: Value) -> Result<CatalogItem> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn discover_library(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn storage_stats(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("storage".into()))
@@ -88,18 +88,18 @@ pub trait ControlPlane: Send + Sync {
     }
 
     async fn crossseed_scan(&self, _torrent_bytes: Vec<u8>, _dry_run: bool) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::CrossSeed))
     }
 
     async fn guardian_audit(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("guardian".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
     async fn guardian_prune(
         &self,
         _dry_run: Option<bool>,
         _policy: Option<DeletePolicy>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("guardian".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
     async fn guardian_prune_selected(
         &self,
@@ -110,11 +110,11 @@ pub trait ControlPlane: Send + Sync {
         self.guardian_prune(dry_run, policy).await
     }
     async fn guardian_history(&self, _limit: usize) -> Result<Value> {
-        Ok(serde_json::json!({ "entries": [] }))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
 
     async fn mediaserver_status(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-server".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaServer))
     }
 
     // ---- Full *arr Ecosystem Operations ----
@@ -123,43 +123,43 @@ pub trait ControlPlane: Send + Sync {
         Err(MonarrError::ModuleUnavailable("ecosystem".into()))
     }
     async fn library_item_provenance(&self, _item_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn library_item_search(&self, _item_id: &str, _profile: Option<&str>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn library_item_grab(&self, _item_id: &str, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn library_item_nodes(&self, _item_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn add_library_node(&self, _item_id: &str, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn add_external_id(&self, _item_id: &str, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn blocklist_transfer(&self, _info_hash: &str, _reason: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn run_hunt_cycle(&self, _execute_searches: bool) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("hunter".into()))
     }
     async fn evaluate_queue_hygiene(&self, _dry_run: bool) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("hygiene".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
     async fn scan_subtitles(&self, _dry_run: bool) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaSubtitles))
     }
     async fn plan_transcode(&self, _dry_run: Option<bool>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transcode".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Transcode))
     }
     async fn execute_transcode_job(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transcode".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Transcode))
     }
     async fn run_integrity_check(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("integrity".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Integrity))
     }
     async fn run_integrity_check_with_options(
         &self,
@@ -179,53 +179,53 @@ pub trait ControlPlane: Send + Sync {
             .await
     }
     async fn evaluate_collections(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("collections".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Collections))
     }
     async fn sync_collections_to_plex(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("collections".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Collections))
     }
     async fn list_policy_bundles(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("policy-sync".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::PolicySync))
     }
     async fn sync_policy_bundle(&self, _bundle_id: &str, _dry_run: Option<bool>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("policy-sync".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::PolicySync))
     }
     async fn list_requests(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn submit_request(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn approve_request(&self, _request_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn decline_request(&self, _request_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn delete_request(&self, _request_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn evaluate_retention(
         &self,
         _min_unwatched_days: Option<u32>,
         _dry_run: Option<bool>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("retention".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Retention))
     }
     async fn retention_rules_list(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("retention".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Retention))
     }
     async fn retention_rule_upsert(&self, _rule: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("retention".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Retention))
     }
     async fn retention_rule_delete(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("retention".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Retention))
     }
     async fn retention_queue_list(&self, _status: Option<&str>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("retention".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Retention))
     }
     async fn retention_queue_execute(&self, _dry_run: Option<bool>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("retention".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Retention))
     }
     async fn record_watch_event(&self, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("telemetry".into()))
@@ -234,19 +234,19 @@ pub trait ControlPlane: Send + Sync {
         Err(MonarrError::ModuleUnavailable("telemetry".into()))
     }
     async fn notification_history(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("notifications".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Notifications))
     }
     async fn send_test_notification(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("notifications".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Notifications))
     }
     async fn list_invites(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("invites".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn create_invite(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("invites".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn redeem_invite(&self, _code: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("invites".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn redeem_invite_with_user(
         &self,
@@ -257,19 +257,19 @@ pub trait ControlPlane: Send + Sync {
         self.redeem_invite(code).await
     }
     async fn list_live_channels(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn upsert_live_channel(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_import_m3u(&self, _m3u: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_m3u(&self) -> Result<String> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_xmltv(&self) -> Result<String> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
 
     // -------------------------------------------------------------------------
@@ -277,10 +277,10 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn tv_series_detail(&self, _item_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn tv_apply_monitoring(&self, _item_id: &str, _monitor_type: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn library_node_monitor(
         &self,
@@ -288,10 +288,10 @@ pub trait ControlPlane: Send + Sync {
         _node_id: &str,
         _monitored: bool,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn movie_detail(&self, _item_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn movie_update(
         &self,
@@ -299,38 +299,38 @@ pub trait ControlPlane: Send + Sync {
         _monitored: Option<bool>,
         _quality_profile_id: Option<i64>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn movie_collections_list(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn interactive_search(&self, _item_id: &str, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn wanted_missing(&self, _kind: Option<MediaKind>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn wanted_unreleased(
         &self,
         _kind: Option<MediaKind>,
         _stage: Option<&str>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn wanted_cutoff(&self, _kind: Option<MediaKind>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn activity_queue(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn activity_history(&self, _item_id: Option<&str>, _limit: usize) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn blocklist_list(&self, _item_id: Option<&str>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn blocklist_remove(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn calendar_events(
         &self,
@@ -339,37 +339,43 @@ pub trait ControlPlane: Send + Sync {
         _include_unmonitored: bool,
         _horizon_overlay: Option<&str>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn rename_preview(&self, _item_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn rename_apply(&self, _item_id: &str, _dry_run: bool) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn quality_profiles_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn quality_profile_upsert(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn custom_formats_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn custom_format_upsert(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn delay_profiles_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn release_profiles_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
-    async fn naming_config_get(&self, _kind: MediaKind) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+    async fn naming_config_get(&self, kind: MediaKind) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(match kind {
+            MediaKind::Movie => ModuleId::MediaMovies,
+            _ => ModuleId::MediaTv,
+        }))
     }
-    async fn naming_config_set(&self, _kind: MediaKind, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+    async fn naming_config_set(&self, kind: MediaKind, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(match kind {
+            MediaKind::Movie => ModuleId::MediaMovies,
+            _ => ModuleId::MediaTv,
+        }))
     }
 
     // -------------------------------------------------------------------------
@@ -377,22 +383,22 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn horizon_status(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("horizon".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Horizon))
     }
     async fn horizon_recent(&self, _query: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("horizon".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Horizon))
     }
     async fn horizon_premieres(&self, _query: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("horizon".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Horizon))
     }
     async fn horizon_next(&self, _query: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("horizon".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Horizon))
     }
     async fn horizon_conflicts(&self, _status: Option<&str>, _limit: usize) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("horizon".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Horizon))
     }
     async fn horizon_sync(&self, _sources: Option<Vec<String>>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("horizon".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Horizon))
     }
     async fn horizon_curate(
         &self,
@@ -400,19 +406,19 @@ pub trait ControlPlane: Send + Sync {
         _limit: Option<usize>,
         _backend_override: Option<String>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("horizon".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Horizon))
     }
     async fn horizon_resolve_conflict(&self, _conflict_id: &str, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("horizon".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Horizon))
     }
     async fn horizon_track_title(&self, _title_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("horizon".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Horizon))
     }
     async fn horizon_set_title_state(&self, _title_id: &str, _state: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("horizon".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Horizon))
     }
     async fn horizon_audit(&self, _limit: usize) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("horizon".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Horizon))
     }
 
     // -------------------------------------------------------------------------
@@ -420,13 +426,13 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn inspect_transfer(&self, _info_hash: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn tune_transfer(&self, _info_hash: &str, _patch: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn set_transfer_location(&self, _info_hash: &str, _path: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn set_transfer_file_priority(
         &self,
@@ -434,10 +440,10 @@ pub trait ControlPlane: Send + Sync {
         _file_ids: Vec<usize>,
         _priority: u8,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn bind_transfer_files(&self, _info_hash: &str, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn set_library_node_priority(
         &self,
@@ -445,52 +451,52 @@ pub trait ControlPlane: Send + Sync {
         _node_id: &str,
         _priority: u8,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn edit_transfer_trackers(&self, _info_hash: &str, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn ban_transfer_peers(&self, _peers: Vec<String>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn transfer_global_limits(&self, _update: Option<Value>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn transfer_routing_status(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn update_transfer_route(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn migrate_transfers(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn bt_native_telemetry(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
     async fn bt_native_set_strict_mode(&self, _enabled: bool) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
     async fn bt_native_dials_get(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
     async fn bt_native_dials_patch(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
     async fn bt_native_dials_commit(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
     async fn bt_native_dials_rollback(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
     async fn bt_native_telemetry_windows(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
     async fn bt_native_diagnose(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
     async fn bt_native_rl_control(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
 
     // -------------------------------------------------------------------------
@@ -498,25 +504,25 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn tv_rss_sync(&self, _dry_run: Option<bool>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn tv_refresh_metadata(&self, _item_id: Option<&str>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn sonarr_compat_lookup(&self, _term: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn sonarr_compat_series_list(&self, _tvdb_id: Option<u64>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn sonarr_compat_series_get(&self, _id: u64) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn sonarr_compat_series_add(&self, _body: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn sonarr_compat_series_update(&self, _id: u64, _body: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn sonarr_compat_series_delete(
         &self,
@@ -524,7 +530,7 @@ pub trait ControlPlane: Send + Sync {
         _delete_files: bool,
         _add_import_exclusion: bool,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn sonarr_compat_episodes(
         &self,
@@ -533,32 +539,32 @@ pub trait ControlPlane: Send + Sync {
         _episode_file_id: Option<u64>,
         _include_episode_file: bool,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn sonarr_compat_episode_update(&self, _id: u64, _body: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn sonarr_compat_episode_files(
         &self,
         _series_id: Option<u64>,
         _file_ids: Option<Vec<u64>>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn sonarr_compat_episode_file_delete(&self, _file_id: u64) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn sonarr_compat_root_folders(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn sonarr_compat_quality_profiles(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn sonarr_compat_tags(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn sonarr_compat_tag_create(&self, _label: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn arr_compat_tags(&self, domain: &str) -> Result<Value> {
         let _ = domain;
@@ -570,26 +576,26 @@ pub trait ControlPlane: Send + Sync {
     }
     async fn arr_compat_tag_update(&self, domain: &str, _id: u64, _label: &str) -> Result<Value> {
         let _ = domain;
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn arr_compat_tag_delete(&self, domain: &str, _id: u64) -> Result<Value> {
         let _ = domain;
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn sonarr_compat_command(&self, _body: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn sonarr_compat_release_push(&self, _body: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn sonarr_compat_queue(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn sonarr_compat_history(&self, _page_size: usize) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn sonarr_compat_wanted(&self, _cutoff: bool, _page_size: usize) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
 
     // -------------------------------------------------------------------------
@@ -597,57 +603,57 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn movie_rss_sync(&self, _dry_run: Option<bool>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn movie_refresh_metadata(&self, _item_id: Option<&str>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn movie_collection_update(&self, _id: &str, _monitored: bool) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn movie_collection_delete(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn movie_exclusions_list(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn movie_exclusion_add(&self, _body: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn movie_exclusion_delete(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn quality_definitions_list(&self, _kind: Option<MediaKind>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn quality_definition_upsert(&self, _body: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn manual_import_preview(
         &self,
         _folder: &str,
         _kind: Option<MediaKind>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn manual_import_execute(&self, _body: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
 
     async fn arr_compat_commands_list(&self, _domain: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn arr_compat_command_get(&self, _domain: &str, _id: u64) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn arr_compat_command_execute(&self, _domain: &str, _body: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn arr_compat_quality_definitions(&self, _kind: MediaKind) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn arr_compat_custom_formats(&self, _kind: MediaKind) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
 
     async fn radarr_compat_lookup(
@@ -656,19 +662,19 @@ pub trait ControlPlane: Send + Sync {
         _tmdb_id: Option<u64>,
         _imdb_id: Option<&str>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn radarr_compat_movie_list(&self, _tmdb_id: Option<u64>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn radarr_compat_movie_get(&self, _id: u64) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn radarr_compat_movie_add(&self, _body: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn radarr_compat_movie_update(&self, _id: u64, _body: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn radarr_compat_movie_delete(
         &self,
@@ -676,57 +682,57 @@ pub trait ControlPlane: Send + Sync {
         _delete_files: bool,
         _add_import_exclusion: bool,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn radarr_compat_movie_files(
         &self,
         _movie_id: Option<u64>,
         _file_ids: Option<Vec<u64>>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn radarr_compat_movie_file_delete(&self, _file_id: u64) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn radarr_compat_collections(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn radarr_compat_collection_update(&self, _id: u64, _body: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn radarr_compat_exclusions_list(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn radarr_compat_exclusion_add(&self, _body: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn radarr_compat_exclusion_delete(&self, _id: u64) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn radarr_compat_root_folders(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn radarr_compat_quality_profiles(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn radarr_compat_release_push(&self, _body: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn radarr_compat_queue(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn radarr_compat_history(&self, _page_size: usize) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn radarr_compat_wanted(&self, _cutoff: bool, _page_size: usize) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn radarr_compat_calendar(
         &self,
         _start: Option<String>,
         _end: Option<String>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
 
     // -------------------------------------------------------------------------
@@ -749,28 +755,28 @@ pub trait ControlPlane: Send + Sync {
         Err(MonarrError::ModuleUnavailable("email".into()))
     }
     async fn racer_status(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("racer".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Racer))
     }
     async fn list_racer_filters(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("racer".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Racer))
     }
     async fn upsert_racer_filter(&self, _body: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("racer".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Racer))
     }
     async fn delete_racer_filter(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("racer".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Racer))
     }
     async fn tv_release_metrics(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn onboarding_status(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("onboarding".into()))
     }
     async fn onboarding_configure_irc_bridge(&self, _body: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("onboarding".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Racer))
     }
     async fn onboarding_provision_irc_bridge(&self, _body: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("onboarding".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Racer))
     }
     async fn onboarding_test_summary(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("onboarding".into()))
@@ -781,68 +787,68 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn youtube_status(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_oauth_config_save(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_oauth_device_start(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_oauth_device_poll(&self, _device_code: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_oauth_web_start(&self, _redirect_uri: Option<&str>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_oauth_web_callback(&self, _code: &str, _state: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_oauth_disconnect(&self, _account_id: Option<&str>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_sync_subscriptions(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_import_takeout(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_sync_cookies_subscriptions(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_channels_list(&self, _query: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_channel_add(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_channel_update(&self, _channel_id: &str, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_channels_bulk_select(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_channel_poll(
         &self,
         _channel_id: Option<&str>,
         _backfill_limit: Option<usize>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_channel_delete(&self, _channel_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_videos_list(&self, _query: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_video_grab(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_video_action(&self, _video_id: &str, _action: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_process_queue(&self, _max_items: Option<usize>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn secrets_list(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("secrets".into()))
@@ -863,16 +869,16 @@ pub trait ControlPlane: Send + Sync {
         Err(MonarrError::ModuleUnavailable("secrets".into()))
     }
     async fn guardian_btn_sync(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("guardian".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
     async fn guardian_btn_account(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("guardian".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
     async fn guardian_btn_intel(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("indexers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
     async fn crossseed_btn_hashes(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::CrossSeed))
     }
     async fn globe_snapshot(
         &self,
@@ -924,25 +930,25 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn plex_status(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("plex".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
     }
     async fn plex_sessions(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("plex".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
     }
     async fn plex_drift(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("plex".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
     }
     async fn plex_sync(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("plex".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
     }
     async fn plex_scan(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("plex".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
     }
     async fn plex_test(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("plex".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
     }
     async fn plex_auth_pin_create(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("plex".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
     }
     async fn plex_auth_pin_check(
         &self,
@@ -950,7 +956,7 @@ pub trait ControlPlane: Send + Sync {
         _apply: bool,
         _server_url: Option<String>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("plex".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
     }
     async fn plex_artwork_signed(
         &self,
@@ -958,7 +964,7 @@ pub trait ControlPlane: Send + Sync {
         _exp: i64,
         _sig: &str,
     ) -> Result<(Vec<u8>, String)> {
-        Err(MonarrError::ModuleUnavailable("plex".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
     }
     async fn plex_library_enrichment(&self) -> Result<Value> {
         Ok(serde_json::json!({ "artwork_mode": "off", "items": {} }))
@@ -969,7 +975,7 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn metadata_status(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("metadata".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn metadata_lookup(
         &self,
@@ -977,16 +983,16 @@ pub trait ControlPlane: Send + Sync {
         _query: &str,
         _year: Option<i32>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("metadata".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn metadata_refresh(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("metadata".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn artwork_candidates(&self, _item_id: &str, _kind: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("metadata".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn artwork_pin(&self, _item_id: &str, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("metadata".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn artwork_signed(
         &self,
@@ -1000,7 +1006,7 @@ pub trait ControlPlane: Send + Sync {
         if kind.eq_ignore_ascii_case("poster") && season < 0 {
             return self.plex_artwork_signed(item_id, exp, sig).await;
         }
-        Err(MonarrError::ModuleUnavailable("artwork".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn library_artwork_enrichment(&self) -> Result<Value> {
         self.plex_library_enrichment().await
@@ -1039,17 +1045,20 @@ pub trait ControlPlane: Send + Sync {
     // Parity 01–02: Library, Sonarr v4 & Radarr v5 Operations
     // -------------------------------------------------------------------------
 
-    async fn list_catalog_wall_items(&self, _kind: MediaKind) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+    async fn list_catalog_wall_items(&self, kind: MediaKind) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(match kind {
+            MediaKind::Movie => ModuleId::MediaMovies,
+            _ => ModuleId::MediaTv,
+        }))
     }
     async fn catalog_delete_preview(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn delete_catalog_item(&self, _id: &str, _opts: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn bulk_delete_catalog_items(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn delete_media_file(
         &self,
@@ -1057,16 +1066,16 @@ pub trait ControlPlane: Send + Sync {
         _file_id: &str,
         _opts: Value,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn probe_media_file(&self, _item_id: &str, _file_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn update_tv_series(&self, _id: &str, _patch: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn bulk_edit_tv_series(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn set_tv_season_monitored(
         &self,
@@ -1074,59 +1083,59 @@ pub trait ControlPlane: Send + Sync {
         _season: i32,
         _monitored: bool,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn list_import_lists(&self, _kind: Option<MediaKind>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn upsert_import_list(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn delete_import_list(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn sync_import_list(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn list_import_exclusions(&self, _kind: Option<MediaKind>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn add_import_exclusion(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn delete_import_exclusion(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn upsert_delay_profile(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn delete_delay_profile(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn upsert_release_profile(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn delete_release_profile(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn movie_update_patch(&self, _id: &str, _patch: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn get_movie_collection_detail(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn update_movie_collection(&self, _id: &str, _patch: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn sync_movie_collections(
         &self,
         _collection_id: Option<&str>,
         _force: bool,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
     async fn movie_discover_recommendations(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-movies".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
 
     // -------------------------------------------------------------------------
@@ -1134,27 +1143,27 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn patch_runtime_indexer(&self, _id: &str, _patch: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("indexers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
     async fn reset_indexer_circuit(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("indexers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
     async fn indexer_telemetry_summary(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("indexers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
     async fn torznab_proxy_request(
         &self,
         _indexer_id: Option<&str>,
         _query_params: BTreeMap<String, String>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("indexers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
     async fn torznab_download_request(
         &self,
         _indexer_id: &str,
         _token: &str,
     ) -> Result<(Vec<u8>, String, String)> {
-        Err(MonarrError::ModuleUnavailable("indexers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
 
     // -------------------------------------------------------------------------
@@ -1162,25 +1171,25 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn delete_quality_profile(&self, _id: &str, _reassign_to: Option<&str>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("policy-sync".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::PolicySync))
     }
     async fn delete_custom_format(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("policy-sync".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::PolicySync))
     }
     async fn preview_naming(&self, _kind: MediaKind, _patch: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn list_policy_configs(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("policy-sync".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::PolicySync))
     }
     async fn upsert_policy_config(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("policy-sync".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::PolicySync))
     }
     async fn delete_policy_config(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("policy-sync".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::PolicySync))
     }
     async fn import_recyclarr_yaml(&self, _yaml: &str, _dry_run: bool) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("policy-sync".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::PolicySync))
     }
 
     // -------------------------------------------------------------------------
@@ -1188,19 +1197,19 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn racer_definitions(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("racer".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Racer))
     }
     async fn racer_list_networks(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("racer".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Racer))
     }
     async fn racer_upsert_network(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("racer".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Racer))
     }
     async fn racer_delete_network(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("racer".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Racer))
     }
     async fn racer_reconnect_network(&self, _id: &str, _ack_kill_switch: bool) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("racer".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Racer))
     }
     async fn racer_list_filters(&self) -> Result<Value> {
         self.list_racer_filters().await
@@ -1212,25 +1221,25 @@ pub trait ControlPlane: Send + Sync {
         self.delete_racer_filter(_id).await
     }
     async fn racer_test_filter(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("racer".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Racer))
     }
     async fn racer_list_actions(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("racer".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Racer))
     }
     async fn racer_upsert_action(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("racer".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Racer))
     }
     async fn racer_delete_action(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("racer".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Racer))
     }
     async fn racer_query_announces(&self, _query: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("racer".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Racer))
     }
     async fn racer_replay_announce(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("racer".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Racer))
     }
     async fn racer_set_listen_only(&self, _listen_only: bool) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("racer".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Racer))
     }
 
     // -------------------------------------------------------------------------
@@ -1238,49 +1247,49 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn youtube_list_presets(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_upsert_preset(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_delete_preset(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_preview_preset(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_import_ytdl_sub(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_save_cookies(&self, _raw: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_clear_cookies(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_progress(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn rss_list_feeds(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn rss_add_feed(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn rss_update_feed(&self, _id: &str, _patch: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn rss_delete_feed(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn rss_poll_feed(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn rss_list_items(&self, _feed_id: &str, _status: Option<&str>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn rss_item_action(&self, _id: &str, _action: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-feeds".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
 
     // -------------------------------------------------------------------------
@@ -1288,25 +1297,25 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn crossseed_status(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::CrossSeed))
     }
     async fn crossseed_matches(&self, _filter: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::CrossSeed))
     }
     async fn crossseed_search_scan(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::CrossSeed))
     }
     async fn crossseed_webhook(&self, _payload: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::CrossSeed))
     }
     async fn crossseed_announce(&self, _payload: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::CrossSeed))
     }
     async fn crossseed_plan_season_pack(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::CrossSeed))
     }
     async fn crossseed_diagnose_links(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::CrossSeed))
     }
 
     // -------------------------------------------------------------------------
@@ -1314,38 +1323,38 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn guardian_rules_list(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("guardian".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
     async fn guardian_upsert_rule(&self, _kind: &str, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("guardian".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
     async fn guardian_delete_rule(&self, _kind: &str, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("guardian".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
     async fn guardian_run_automation(&self, _dry_run: Option<bool>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("guardian".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
     async fn guardian_scan_orphans(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("guardian".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
     async fn guardian_stage_orphans(
         &self,
         _ids: Option<Vec<String>>,
         _dry_run: Option<bool>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("guardian".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
     async fn guardian_restore_orphan(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("guardian".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
     async fn guardian_purge_orphans(&self, _dry_run: Option<bool>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("guardian".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
     async fn cleanuperr_execute(&self, _dry_run: Option<bool>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("hygiene".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
     async fn cleanuperr_history(&self, _limit: usize) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("hygiene".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
 
     // -------------------------------------------------------------------------
@@ -1353,46 +1362,46 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn subtitles_list_profiles(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaSubtitles))
     }
     async fn subtitles_upsert_profile(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaSubtitles))
     }
     async fn subtitles_delete_profile(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaSubtitles))
     }
     async fn subtitles_set_item_profile(&self, _item_id: &str, _profile_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaSubtitles))
     }
     async fn subtitles_item_tracks(&self, _item_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaSubtitles))
     }
     async fn subtitles_search_item(&self, _item_id: &str, _file_id: Option<&str>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaSubtitles))
     }
     async fn subtitles_download(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaSubtitles))
     }
     async fn subtitles_sync(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaSubtitles))
     }
     async fn subtitles_blacklist(&self, _item_id: Option<&str>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaSubtitles))
     }
     async fn subtitles_history(&self, _limit: usize) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaSubtitles))
     }
     async fn postprocess_list_jobs(&self, _status: Option<&str>, _limit: usize) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("postprocess".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaSubtitles))
     }
     async fn postprocess_enqueue_job(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("postprocess".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaSubtitles))
     }
     async fn postprocess_retry_job(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("postprocess".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaSubtitles))
     }
     async fn postprocess_cancel_job(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("postprocess".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaSubtitles))
     }
 
     // -------------------------------------------------------------------------
@@ -1400,76 +1409,76 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn seerr_auth_check(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn seerr_authenticate_local(&self, _username: &str, _password: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn seerr_validate_session(&self, _token: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn seerr_logout_session(&self, _token: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn seerr_list_users(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn seerr_create_user(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn seerr_update_user(&self, _id: &str, _patch: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn seerr_delete_user(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn seerr_create_invite(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn seerr_list_invites(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn seerr_delete_invite(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn seerr_redeem_invite(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn seerr_user_quota(&self, _user_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn seerr_submit_rich_request(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn seerr_approve_request_rich(&self, _id: &str, _opts: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn seerr_list_issues(&self, _filter: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn seerr_report_issue(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn seerr_add_issue_comment(&self, _issue_id: &str, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn seerr_resolve_issue(&self, _issue_id: &str, _resolved_by: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("requests".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
     async fn notification_list_channels(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("notifications".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Notifications))
     }
     async fn notification_upsert_channel(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("notifications".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Notifications))
     }
     async fn notification_delete_channel(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("notifications".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Notifications))
     }
     async fn notification_test_channel(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("notifications".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Notifications))
     }
     async fn notification_list_deliveries(&self, _limit: usize) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("notifications".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Notifications))
     }
 
     // -------------------------------------------------------------------------
@@ -1477,10 +1486,10 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn bt_piece_states(&self, _info_hash: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
     async fn bt_list_categories(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
     async fn bt_upsert_category(
         &self,
@@ -1488,22 +1497,22 @@ pub trait ControlPlane: Send + Sync {
         _save_path: &str,
         _download_path: Option<&str>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
     async fn bt_remove_categories(&self, _names: Vec<String>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
     async fn bt_list_tags(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
     async fn bt_create_tags(&self, _tags: Vec<String>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
     async fn bt_delete_tags(&self, _tags: Vec<String>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
     async fn bt_set_queue_priority(&self, _info_hash: &str, _op: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
     async fn bt_rename_file(
         &self,
@@ -1511,7 +1520,7 @@ pub trait ControlPlane: Send + Sync {
         _old_path: &str,
         _new_path: &str,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
     async fn bt_rename_folder(
         &self,
@@ -1519,13 +1528,13 @@ pub trait ControlPlane: Send + Sync {
         _old_path: &str,
         _new_path: &str,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
     async fn bt_reannounce(&self, _info_hash: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn bt_export_torrent(&self, _info_hash: &str) -> Result<Vec<u8>> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn bt_set_share_limits(
         &self,
@@ -1533,7 +1542,7 @@ pub trait ControlPlane: Send + Sync {
         _ratio_limit: Option<f64>,
         _seed_time_mins: Option<i64>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn bt_set_file_priority(
         &self,
@@ -1541,19 +1550,19 @@ pub trait ControlPlane: Send + Sync {
         _file_indices: Vec<usize>,
         _prio: u8,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn bt_toggle_sequential(&self, _info_hash: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn bt_toggle_first_last(&self, _info_hash: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
     async fn bt_queue_prefs_get(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
     async fn bt_queue_prefs_save(&self, _prefs: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("bt-native".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
 
     // -------------------------------------------------------------------------
@@ -1561,34 +1570,34 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn kometa_list_rules(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("collections".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Collections))
     }
     async fn kometa_upsert_rule(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("collections".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Collections))
     }
     async fn kometa_delete_rule(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("collections".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Collections))
     }
     async fn kometa_import_yaml(&self, _yaml: &str, _dry_run: bool) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("collections".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Collections))
     }
     async fn kometa_dry_run(&self, _rule_ids: Option<Vec<String>>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("collections".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Collections))
     }
     async fn kometa_sync_plex(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("collections".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Collections))
     }
     async fn kometa_overlay_status(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("collections".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Collections))
     }
     async fn kometa_overlay_preview(&self, _item_id: &str, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("collections".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Collections))
     }
     async fn kometa_overlay_apply(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("collections".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Collections))
     }
     async fn kometa_overlay_reset(&self, _item_id: Option<&str>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("collections".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Collections))
     }
 
     // -------------------------------------------------------------------------
@@ -1596,163 +1605,163 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn livetv_status(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_list_sources(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_upsert_source(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_delete_source(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_sync_source(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_list_stream_profiles(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_upsert_stream_profile(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_delete_stream_profile(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_list_groups(
         &self,
         _include_adult: bool,
         _include_hidden: bool,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_upsert_group(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_delete_group(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_list_channels_page(&self, _query: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_get_channel(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_upsert_channel(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_delete_channel(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_get_channel_streams(&self, _channel_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_set_channel_streams(&self, _channel_id: &str, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_list_streams_page(&self, _query: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_list_channel_profiles(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_upsert_channel_profile(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_delete_channel_profile(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_set_channel_profile_items(
         &self,
         _profile_id: &str,
         _req: Value,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_list_rules(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_upsert_rule(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_delete_rule(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_rules_preview(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_rules_apply(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_list_epg_sources(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_upsert_epg_source(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_delete_epg_source(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_sync_epg_source(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_epg_guide(&self, _query: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_epg_now(&self, _query: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_epg_automatch_preview(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_epg_automatch_apply(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_list_clients(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_upsert_client(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_rotate_client(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_revoke_client(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_delete_client(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_endpoints_preview(
         &self,
         _client_id: Option<&str>,
         _base_url: Option<&str>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_list_sessions(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_session_kick(&self, _session_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_session_failover(&self, _channel_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_session_reconnect(&self, _channel_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_telemetry_snapshot(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_telemetry_subscribe(&self) -> Result<tokio::sync::broadcast::Receiver<Value>> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_vod_mappings(&self, _query: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_vod_sync(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
 }
 

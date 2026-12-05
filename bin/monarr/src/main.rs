@@ -931,6 +931,7 @@ async fn async_main() -> Result<()> {
             {
                 let mcp_cfg = cfg.mcp.clone();
                 let rt = MonarrRuntime::build(cfg).await?;
+                rt.registry.require_enabled(monarr_core::ModuleId::Mcp)?;
                 let db = rt.db.clone();
                 let server = monarr_mcp::McpServer::with_config_and_db(rt, mcp_cfg, db);
                 server.serve_stdio().await?;

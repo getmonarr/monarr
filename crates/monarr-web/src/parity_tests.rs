@@ -23,6 +23,12 @@ struct ParityMockControl;
 
 #[async_trait]
 impl ControlPlane for ParityMockControl {
+    async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
+        Ok(())
+    }
+    async fn require_any_module_enabled(&self, _ids: &[ModuleId]) -> Result<()> {
+        Ok(())
+    }
     async fn status_json(&self) -> Result<Value> {
         Ok(json!({ "ok": true }))
     }
@@ -2093,6 +2099,12 @@ struct Fix01MockControl;
 
 #[async_trait]
 impl ControlPlane for Fix01MockControl {
+    async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
+        Ok(())
+    }
+    async fn require_any_module_enabled(&self, _ids: &[ModuleId]) -> Result<()> {
+        Ok(())
+    }
     async fn status_json(&self) -> Result<Value> {
         Ok(json!({ "ok": true }))
     }

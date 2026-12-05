@@ -637,6 +637,12 @@ impl WebReadCache {
         self.invalidate_transfers().await;
     }
 
+    pub(crate) async fn invalidate_all(&self) {
+        self.invalidate_status().await;
+        self.invalidate_library_and_wanted().await;
+        self.invalidate_guardian_and_transfers().await;
+    }
+
     async fn invalidate_map<T>(map: &Mutex<HashMap<String, Arc<SingleFlightCache<T>>>>) {
         let slots: Vec<_> = {
             let guard = map.lock().unwrap_or_else(|e| e.into_inner());

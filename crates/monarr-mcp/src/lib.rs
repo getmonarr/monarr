@@ -42,14 +42,32 @@ pub struct McpServer {
     confirm_tokens: Arc<Mutex<HashMap<String, PendingConfirm>>>,
 }
 
-fn map_monarr_err_to_jsonrpc(e: MonarrError) -> (i64, String) {
+fn map_monarr_err_to_jsonrpc(e: MonarrError) -> (i64, String, Option<Value>) {
+    if let Some((module_opt, reason)) = e.module_unavailable_info() {
+        let code = match reason {
+            monarr_core::ModuleUnavailableReason::Disabled => -32010,
+            monarr_core::ModuleUnavailableReason::NotCompiled => -32011,
+        };
+        let module_str = module_opt
+            .map(|m| m.as_str().to_string())
+            .or_else(|| match &e {
+                MonarrError::ModuleUnavailable(raw) => Some(raw.clone()),
+                _ => None,
+            });
+        let data = json!({
+            "code": reason.error_code(),
+            "module": module_str,
+            "state": reason.as_str(),
+        });
+        return (code, e.to_string(), Some(data));
+    }
     let code = match &e {
         MonarrError::Parse(_) | MonarrError::Config(_) => -32602,
         MonarrError::NotFound(_) => -32002,
         MonarrError::Policy(_) => -32003,
         _ => -32603,
     };
-    (code, e.to_string())
+    (code, e.to_string(), None)
 }
 
 impl McpServer {
@@ -128,7 +146,7 @@ impl McpServer {
         }
         let id_val = id.unwrap_or(Value::Null);
 
-        let response: std::result::Result<Value, (i64, String)> = match method {
+        let response: std::result::Result<Value, (i64, String, Option<Value>)> = match method {
             "initialize" => Ok(json!({
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {
@@ -154,7 +172,7 @@ impl McpServer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 match uri_opt {
-                    None => Err((-32602, "invalid params: missing 'uri'".to_string())),
+                    None => Err((-32602, "invalid params: missing 'uri'".to_string(), None)),
                     Some(uri) => resources::read_resource(&self.control, uri)
                         .await
                         .map_err(map_monarr_err_to_jsonrpc),
@@ -168,7 +186,7 @@ impl McpServer {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 match name_opt {
-                    None => Err((-32602, "invalid params: missing 'name'".to_string())),
+                    None => Err((-32602, "invalid params: missing 'name'".to_string(), None)),
                     Some(name) => {
                         let args = match params.get("arguments") {
                             None | Some(Value::Null) => Ok(json!({})),
@@ -176,6 +194,7 @@ impl McpServer {
                             Some(_) => Err((
                                 -32602,
                                 "invalid params: 'arguments' must be an object".to_string(),
+                                None,
                             )),
                         };
                         match args {
@@ -199,10 +218,15 @@ impl McpServer {
                     Some(_) => Err((
                         -32602,
                         "invalid params: 'arguments' must be an object".to_string(),
+                        None,
                     )),
                 };
                 match (name_opt, args_res) {
-                    (None, _) => Err((-32602, "invalid params: missing tool 'name'".to_string())),
+                    (None, _) => Err((
+                        -32602,
+                        "invalid params: missing tool 'name'".to_string(),
+                        None,
+                    )),
                     (Some(_), Err(e)) => Err(e),
                     (Some(name), Ok(args)) => {
                         if !tools::is_tool_allowed_for_sets(name, &self.cfg.toolsets) {
@@ -250,20 +274,45 @@ impl McpServer {
                                 Err(e) => {
                                     let safe_err =
                                         monarr_core::secret::redact_embedded_urls(&e.to_string());
-                                    Ok(json!({
-                                        "content": [{
-                                            "type": "text",
-                                            "text": format!("error: {safe_err}")
-                                        }],
-                                        "isError": true
-                                    }))
+                                    if let Some((module_opt, reason)) = e.module_unavailable_info()
+                                    {
+                                        let module_str = module_opt
+                                            .map(|m| m.as_str().to_string())
+                                            .or_else(|| match &e {
+                                                MonarrError::ModuleUnavailable(raw) => {
+                                                    Some(raw.clone())
+                                                }
+                                                _ => None,
+                                            });
+                                        Ok(json!({
+                                            "content": [{
+                                                "type": "text",
+                                                "text": format!("error: {safe_err}")
+                                            }],
+                                            "structuredContent": {
+                                                "code": reason.error_code(),
+                                                "module": module_str,
+                                                "state": reason.as_str(),
+                                                "error": safe_err
+                                            },
+                                            "isError": true
+                                        }))
+                                    } else {
+                                        Ok(json!({
+                                            "content": [{
+                                                "type": "text",
+                                                "text": format!("error: {safe_err}")
+                                            }],
+                                            "isError": true
+                                        }))
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-            other => Err((-32601, format!("method not found: '{other}'"))),
+            other => Err((-32601, format!("method not found: '{other}'"), None)),
         };
 
         match response {
@@ -272,14 +321,22 @@ impl McpServer {
                 "id": id_val,
                 "result": result
             })),
-            Err((code, message)) => Some(json!({
-                "jsonrpc": "2.0",
-                "id": id_val,
-                "error": {
+            Err((code, message, data)) => {
+                let mut err_obj = json!({
                     "code": code,
                     "message": monarr_core::secret::redact_embedded_urls(&message)
+                });
+                if let Some(d) = data {
+                    if let Some(map) = err_obj.as_object_mut() {
+                        map.insert("data".to_string(), d);
+                    }
                 }
-            })),
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "error": err_obj
+                }))
+            }
         }
     }
 
@@ -2580,5 +2637,114 @@ mod tests {
                 .unwrap();
             assert_eq!(exec["result"]["isError"], false, "{tool} exec: {exec}");
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_maps_module_disabled_and_not_compiled_to_structured_errors() {
+        struct GatedControl;
+        #[async_trait]
+        impl ControlPlane for GatedControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(
+                &self,
+                id: ModuleId,
+                _enabled: bool,
+            ) -> Result<monarr_core::ModuleDescriptor> {
+                Err(MonarrError::ModuleDisabled(id))
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn horizon_status(&self) -> Result<Value> {
+                Err(MonarrError::ModuleDisabled(ModuleId::Horizon))
+            }
+            async fn mediaserver_status(&self) -> Result<Value> {
+                Err(MonarrError::ModuleNotCompiled(ModuleId::MediaServer))
+            }
+        }
+
+        let (code_dis, _, data_dis) =
+            map_monarr_err_to_jsonrpc(MonarrError::ModuleDisabled(ModuleId::Mcp));
+        assert_eq!(code_dis, -32010);
+        assert_eq!(
+            data_dis,
+            Some(json!({
+                "code": "module_disabled",
+                "module": "mcp",
+                "state": "disabled"
+            }))
+        );
+
+        let (code_nc, _, data_nc) =
+            map_monarr_err_to_jsonrpc(MonarrError::ModuleNotCompiled(ModuleId::Mcp));
+        assert_eq!(code_nc, -32011);
+        assert_eq!(
+            data_nc,
+            Some(json!({
+                "code": "module_not_compiled",
+                "module": "mcp",
+                "state": "not_compiled"
+            }))
+        );
+
+        let mcp = McpServer::new(Arc::new(GatedControl));
+
+        let dis = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "monarr_horizon_status", "arguments": {} }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(dis["result"]["isError"], true);
+        assert_eq!(
+            dis["result"]["structuredContent"]["code"],
+            json!("module_disabled")
+        );
+        assert_eq!(
+            dis["result"]["structuredContent"]["module"],
+            json!("horizon")
+        );
+        assert_eq!(
+            dis["result"]["structuredContent"]["state"],
+            json!("disabled")
+        );
+        assert!(dis["result"]["structuredContent"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("horizon"));
+
+        let nc = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "monarr_mediaserver_status", "arguments": {} }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(nc["result"]["isError"], true);
+        assert_eq!(
+            nc["result"]["structuredContent"]["code"],
+            json!("module_not_compiled")
+        );
+        assert_eq!(
+            nc["result"]["structuredContent"]["module"],
+            json!("media-server")
+        );
+        assert_eq!(
+            nc["result"]["structuredContent"]["state"],
+            json!("not_compiled")
+        );
     }
 }

@@ -1040,6 +1040,7 @@ impl MonarrRuntime {
             let notif_sink: Option<Arc<dyn monarr_racer::RacerNotificationSink>> =
                 Some(Arc::new(RuntimeRacerNotificationSink {
                     notifiarr: notifiarr.clone(),
+                    registry: registry.clone(),
                 }));
             #[cfg(not(feature = "notifications"))]
             let notif_sink: Option<Arc<dyn monarr_racer::RacerNotificationSink>> = None;
@@ -1048,6 +1049,7 @@ impl MonarrRuntime {
             let cs_sink: Option<Arc<dyn monarr_racer::RacerCrossSeedSink>> =
                 Some(Arc::new(RuntimeRacerCrossSeedSink {
                     crossseed: crossseed.clone(),
+                    registry: registry.clone(),
                 }));
             #[cfg(not(feature = "crossseed"))]
             let cs_sink: Option<Arc<dyn monarr_racer::RacerCrossSeedSink>> = None;
@@ -2747,6 +2749,75 @@ impl MonarrRuntime {
     }
 }
 
+impl MonarrRuntime {
+    #[inline]
+    fn gate(&self, id: ModuleId) -> Result<()> {
+        self.registry.require_enabled(id)
+    }
+
+    #[inline]
+    fn gate_any(&self, ids: &[ModuleId]) -> Result<()> {
+        self.registry.require_any_enabled(ids)
+    }
+
+    #[inline]
+    fn media_kind_module(kind: MediaKind) -> ModuleId {
+        match kind {
+            MediaKind::Movie => ModuleId::MediaMovies,
+            MediaKind::Subtitle => ModuleId::MediaSubtitles,
+            MediaKind::ChannelFeed => ModuleId::MediaFeeds,
+            MediaKind::LiveChannel => ModuleId::LiveTv,
+            _ => ModuleId::MediaTv,
+        }
+    }
+
+    fn gate_media_kind(&self, kind: Option<MediaKind>) -> Result<()> {
+        match kind {
+            Some(k) => self.gate(Self::media_kind_module(k)),
+            None => self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies]),
+        }
+    }
+
+    async fn gate_catalog_item(&self, item_id: &str) -> Result<()> {
+        if let Ok(Some(item)) = self.db.get_catalog_item(item_id).await {
+            self.gate(Self::media_kind_module(item.kind))
+        } else {
+            self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])
+        }
+    }
+
+    #[allow(dead_code)]
+    fn gate_arr_domain(&self, domain: &str) -> Result<()> {
+        let lower = domain.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "radarr" | "movie" | "movies" => self.gate(ModuleId::MediaMovies),
+            "sonarr" | "tv" | "series" => self.gate(ModuleId::MediaTv),
+            _ => self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies]),
+        }
+    }
+
+    async fn apply_module_toggle(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+        let desc = self.registry.set_enabled(id, enabled).await?;
+        {
+            let mut cfg = self.config.write().await;
+            cfg.modules.set_enabled(id, enabled);
+        }
+        #[cfg(all(feature = "plex", any(feature = "media-tv", feature = "media-movies")))]
+        if id == ModuleId::Plex {
+            self.media.set_plex_handled_externally(enabled);
+        }
+        #[cfg(feature = "racer")]
+        if id == ModuleId::Racer {
+            if enabled {
+                let _ = self.reconcile_racer_networks().await;
+            } else {
+                self.racer_supervisor.stop_all().await;
+            }
+        }
+        Ok(desc)
+    }
+}
+
 #[async_trait]
 impl ControlPlane for MonarrRuntime {
     async fn status_json(&self) -> Result<Value> {
@@ -2833,24 +2904,7 @@ impl ControlPlane for MonarrRuntime {
 
     async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
         self.ensure_mutations_allowed("toggle_module").await?;
-        let desc = self.registry.set_enabled(id, enabled).await?;
-        {
-            let mut cfg = self.config.write().await;
-            cfg.modules.set_enabled(id, enabled);
-        }
-        #[cfg(all(feature = "plex", any(feature = "media-tv", feature = "media-movies")))]
-        if id == ModuleId::Plex {
-            self.media.set_plex_handled_externally(enabled);
-        }
-        #[cfg(feature = "racer")]
-        if id == ModuleId::Racer {
-            if enabled {
-                let _ = self.reconcile_racer_networks().await;
-            } else {
-                self.racer_supervisor.stop_all().await;
-            }
-        }
-        Ok(desc)
+        self.apply_module_toggle(id, enabled).await
     }
 
     async fn get_redacted_config(&self) -> Result<Value> {
@@ -2859,8 +2913,27 @@ impl ControlPlane for MonarrRuntime {
 
     async fn patch_config(&self, patch: Value) -> Result<Value> {
         self.ensure_mutations_allowed("patch_config").await?;
+        if let Some(mods_obj) = patch.get("modules").and_then(Value::as_object) {
+            for (raw_key, raw_val) in mods_obj {
+                let Some(val) = raw_val.as_bool() else {
+                    continue;
+                };
+                if let Some(id) = ModuleId::parse(raw_key) {
+                    if id == ModuleId::Web && !val {
+                        return Err(MonarrError::Policy(
+                            "cannot disable core 'web' module at runtime; stop the daemon or set [modules] web = false before boot".into(),
+                        ));
+                    }
+                    if val && !self.registry.is_compiled_sync(id) {
+                        return Err(MonarrError::ModuleNotCompiled(id));
+                    }
+                }
+            }
+        }
         let (
-            redacted,
+            mut redacted,
+            prev_modules,
+            module_toggles,
             plex_snapshot_opt,
             proxy_cfg_opt,
             torznab_enabled_opt,
@@ -2868,7 +2941,33 @@ impl ControlPlane for MonarrRuntime {
             disable_share_limits_now,
         ) = {
             let mut cfg = self.config.write().await;
+            let prev_modules = cfg.modules.clone();
             cfg.apply_json_patch(&patch)?;
+            let mut module_toggles: Vec<(ModuleId, bool)> = Vec::new();
+            if patch.get("modules").is_some() {
+                for &id in ModuleId::ALL {
+                    let prev_enabled = prev_modules.is_enabled(id);
+                    let next_enabled = cfg.modules.is_enabled(id);
+                    if id == ModuleId::Web && !next_enabled {
+                        cfg.modules = prev_modules;
+                        return Err(MonarrError::Policy(
+                            "cannot disable core 'web' module at runtime; stop the daemon or set [modules] web = false before boot".into(),
+                        ));
+                    }
+                    if !self.registry.is_compiled_sync(id) {
+                        if !prev_enabled && next_enabled {
+                            cfg.modules = prev_modules;
+                            return Err(MonarrError::ModuleNotCompiled(id));
+                        }
+                        continue;
+                    }
+                    if prev_enabled != next_enabled
+                        || self.registry.is_enabled_sync(id) != next_enabled
+                    {
+                        module_toggles.push((id, next_enabled));
+                    }
+                }
+            }
             #[cfg(any(feature = "media-tv", feature = "media-movies"))]
             if patch.get("media").is_some() {
                 self.media.update_media_config(cfg.media.clone());
@@ -2955,6 +3054,8 @@ impl ControlPlane for MonarrRuntime {
             }
             (
                 cfg.to_redacted_json()?,
+                prev_modules,
+                module_toggles,
                 plex_rt,
                 proxy_cfg_opt,
                 torznab_enabled_opt,
@@ -2962,6 +3063,22 @@ impl ControlPlane for MonarrRuntime {
                 disable_share_limits_now,
             )
         };
+        if !module_toggles.is_empty() {
+            let mut applied: Vec<ModuleId> = Vec::new();
+            for (id, next_enabled) in module_toggles {
+                if let Err(err) = self.apply_module_toggle(id, next_enabled).await {
+                    for prev_id in applied.into_iter().rev() {
+                        let _ = self
+                            .apply_module_toggle(prev_id, prev_modules.is_enabled(prev_id))
+                            .await;
+                    }
+                    self.config.write().await.modules = prev_modules;
+                    return Err(err);
+                }
+                applied.push(id);
+            }
+            redacted = self.config.read().await.to_redacted_json()?;
+        }
         #[cfg(feature = "indexers")]
         {
             if let Some(proxy_cfg) = proxy_cfg_opt {
@@ -3019,28 +3136,33 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "indexers")]
     async fn list_indexers(&self) -> Result<Value> {
+        self.gate(ModuleId::Indexers)?;
         Ok(self.indexers.status_report().await)
     }
 
     #[cfg(feature = "indexers")]
     async fn sync_indexers(&self) -> Result<Value> {
+        self.gate(ModuleId::Indexers)?;
         let rep = self.indexers.sync_from_arr().await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "indexers")]
     async fn test_indexer(&self, id: &str) -> Result<String> {
+        self.gate(ModuleId::Indexers)?;
         self.indexers.test_indexer(id).await
     }
 
     #[cfg(feature = "indexers")]
     async fn search_indexers(&self, query: SearchQuery) -> Result<Value> {
+        self.gate(ModuleId::Indexers)?;
         let rep = self.indexers.search(&query).await;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "indexers")]
     async fn indexer_presets(&self) -> Result<Value> {
+        self.gate(ModuleId::Indexers)?;
         let presets = monarr_indexers::presets::all_presets();
         let mut seen_groups = std::collections::HashSet::new();
         let mut groups: Vec<Value> = Vec::new();
@@ -3060,6 +3182,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "indexers")]
     async fn upsert_native_indexer(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Indexers)?;
         self.ensure_mutations_allowed("upsert_native_indexer")
             .await?;
 
@@ -3376,6 +3499,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "indexers")]
     async fn delete_native_indexer(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::Indexers)?;
         self.ensure_mutations_allowed("delete_native_indexer")
             .await?;
         let id = validate_secret_key(id)?;
@@ -3423,6 +3547,7 @@ impl ControlPlane for MonarrRuntime {
         feature = "guardian"
     ))]
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
         self.transfers.list_transfers().await
     }
 
@@ -3434,6 +3559,7 @@ impl ControlPlane for MonarrRuntime {
         feature = "guardian"
     ))]
     async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("add_transfer").await?;
         self.transfers.add_transfer(req).await
     }
@@ -3451,6 +3577,7 @@ impl ControlPlane for MonarrRuntime {
         action: TransferAction,
         delete_policy: DeletePolicy,
     ) -> Result<()> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("control_transfer").await?;
         self.transfers
             .control_transfer(info_hash, action, delete_policy)
@@ -3465,6 +3592,7 @@ impl ControlPlane for MonarrRuntime {
         feature = "guardian"
     ))]
     async fn inspect_transfer(&self, info_hash: &str) -> Result<Value> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
         let detail = self.transfers.inspect_transfer(info_hash).await?;
         #[allow(unused_mut)]
         let mut val =
@@ -3486,6 +3614,7 @@ impl ControlPlane for MonarrRuntime {
         feature = "guardian"
     ))]
     async fn tune_transfer(&self, info_hash: &str, patch: Value) -> Result<Value> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("tune_transfer").await?;
         let parsed: TransferTuningPatch = serde_json::from_value(patch)
             .map_err(|e| MonarrError::Parse(format!("invalid transfer tune patch: {e}")))?;
@@ -3501,6 +3630,7 @@ impl ControlPlane for MonarrRuntime {
         feature = "guardian"
     ))]
     async fn set_transfer_location(&self, info_hash: &str, path: &str) -> Result<Value> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("set_transfer_location")
             .await?;
         let trimmed = path.trim();
@@ -3526,6 +3656,7 @@ impl ControlPlane for MonarrRuntime {
         file_ids: Vec<usize>,
         priority: u8,
     ) -> Result<Value> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("set_transfer_file_priority")
             .await?;
         let prio = TransferFilePriority::from_u8(priority).ok_or_else(|| {
@@ -3549,6 +3680,7 @@ impl ControlPlane for MonarrRuntime {
         feature = "guardian"
     ))]
     async fn edit_transfer_trackers(&self, info_hash: &str, req: Value) -> Result<Value> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("edit_transfer_trackers")
             .await?;
         let add: Vec<String> = req
@@ -3581,6 +3713,7 @@ impl ControlPlane for MonarrRuntime {
         feature = "guardian"
     ))]
     async fn ban_transfer_peers(&self, peers: Vec<String>) -> Result<Value> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("ban_transfer_peers").await?;
         self.transfers.ban_peers(&peers).await?;
         Ok(json!({ "ok": true, "banned_count": peers.len() }))
@@ -3594,6 +3727,7 @@ impl ControlPlane for MonarrRuntime {
         feature = "guardian"
     ))]
     async fn transfer_global_limits(&self, update: Option<Value>) -> Result<Value> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
         let limits = match update {
             None => self.transfers.get_global_limits().await?,
             Some(v) => {
@@ -3616,6 +3750,7 @@ impl ControlPlane for MonarrRuntime {
         feature = "guardian"
     ))]
     async fn transfer_routing_status(&self) -> Result<Value> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
         let (default_backend, tracker_routes) = self.transfers.routing_snapshot();
         let registered = self.transfers.registered_kinds().await;
         let versions = self.transfers.client_versions().await;
@@ -3629,12 +3764,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "bt-native")]
     async fn bt_native_telemetry(&self) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         let snap = self.bt_native.telemetry_snapshot().await;
         serde_json::to_value(snap).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "bt-native")]
     async fn bt_native_set_strict_mode(&self, enabled: bool) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         if !enabled {
             self.ensure_mutations_allowed("bt_native_set_strict_mode")
                 .await?;
@@ -3645,11 +3782,13 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "bt-native")]
     async fn bt_native_dials_get(&self) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         Ok(self.bt_native.dials_status())
     }
 
     #[cfg(feature = "bt-native")]
     async fn bt_native_dials_patch(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         self.ensure_mutations_allowed("bt_native_dials_patch")
             .await?;
         let patch: std::collections::BTreeMap<String, u64> = match req.get("patch") {
@@ -3674,6 +3813,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "bt-native")]
     async fn bt_native_dials_commit(&self) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         self.ensure_mutations_allowed("bt_native_dials_commit")
             .await?;
         self.bt_native.commit_dials_canary()
@@ -3681,6 +3821,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "bt-native")]
     async fn bt_native_dials_rollback(&self) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         self.ensure_mutations_allowed("bt_native_dials_rollback")
             .await?;
         self.bt_native.rollback_dials_canary()
@@ -3688,16 +3829,19 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "bt-native")]
     async fn bt_native_telemetry_windows(&self) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         Ok(self.bt_native.telemetry_windows())
     }
 
     #[cfg(feature = "bt-native")]
     async fn bt_native_diagnose(&self) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         Ok(self.bt_native.diagnose().await)
     }
 
     #[cfg(feature = "bt-native")]
     async fn bt_native_rl_control(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         let action = req
             .get("action")
             .and_then(|v| v.as_str())
@@ -3717,6 +3861,7 @@ impl ControlPlane for MonarrRuntime {
         feature = "guardian"
     ))]
     async fn update_transfer_route(&self, req: Value) -> Result<Value> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("update_transfer_route")
             .await?;
         if let Some(def_val) = req.get("default_backend") {
@@ -3777,6 +3922,7 @@ impl ControlPlane for MonarrRuntime {
         feature = "guardian"
     ))]
     async fn migrate_transfers(&self, req: Value) -> Result<Value> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
         let parsed: TransferMigrationRequest = serde_json::from_value(req)
             .map_err(|e| MonarrError::Parse(format!("invalid migration request: {e}")))?;
         if !parsed.dry_run {
@@ -3803,13 +3949,20 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn list_library(&self, kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
-        self.media.list_items(kind).await
+        self.gate_media_kind(kind)?;
+        let mut items = self.media.list_items(kind).await?;
+        if kind.is_none() {
+            items.retain(|it| self.registry.is_enabled_sync(Self::media_kind_module(it.kind)));
+        }
+        Ok(items)
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn add_library_item(&self, req: Value) -> Result<CatalogItem> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         let parsed: AddCatalogRequest = serde_json::from_value(req.clone())
             .map_err(|e| MonarrError::Parse(format!("invalid library item payload: {e}")))?;
+        self.gate(Self::media_kind_module(parsed.kind))?;
         let hints: AddItemMetadataHints = serde_json::from_value(req).unwrap_or_default();
         self.ensure_mutations_allowed_for_kind(parsed.kind, "add_library_item")
             .await?;
@@ -3818,6 +3971,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn discover_library(&self, req: Value) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         let parsed: DiscoverLibraryRequest = if req.is_null() {
             DiscoverLibraryRequest::default()
         } else {
@@ -4333,6 +4487,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "crossseed")]
     async fn crossseed_scan(&self, torrent_bytes: Vec<u8>, dry_run: bool) -> Result<Value> {
+        self.gate(ModuleId::CrossSeed)?;
         if !dry_run {
             self.ensure_mutations_allowed("crossseed_scan").await?;
         }
@@ -4345,6 +4500,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "crossseed")]
     async fn crossseed_btn_hashes(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::CrossSeed)?;
         let hashes: Vec<String> = req
             .get("hashes")
             .and_then(Value::as_array)
@@ -4378,6 +4534,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "guardian")]
     async fn guardian_audit(&self) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
         if let Some(cached) = self.guardian.last_report().await {
             if (chrono::Utc::now() - cached.generated_at).num_seconds() < 120 {
                 return serde_json::to_value(cached)
@@ -4394,6 +4551,7 @@ impl ControlPlane for MonarrRuntime {
         dry_run: Option<bool>,
         policy: Option<DeletePolicy>,
     ) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
         self.guardian_prune_selected(dry_run, policy, None).await
     }
 
@@ -4404,6 +4562,7 @@ impl ControlPlane for MonarrRuntime {
         policy: Option<DeletePolicy>,
         info_hashes: Option<Vec<String>>,
     ) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
         let cfg_dry_run = self.config.read().await.guardian.dry_run;
         let effective_dry_run = dry_run.unwrap_or(cfg_dry_run);
         if !effective_dry_run {
@@ -4418,18 +4577,21 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "guardian")]
     async fn guardian_history(&self, limit: usize) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
         let entries = self.guardian.recent_audit_log(limit).await?;
         Ok(serde_json::json!({ "entries": entries }))
     }
 
     #[cfg(feature = "guardian")]
     async fn guardian_btn_sync(&self) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
         let rep = self.guardian.sync_btn_account_state().await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "guardian")]
     async fn guardian_btn_account(&self) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
         let configured = self.guardian.has_btn_rpc_client().await;
         let horizon_btn_configured = {
             #[cfg(feature = "horizon")]
@@ -4470,6 +4632,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "indexers")]
     async fn guardian_btn_intel(&self) -> Result<Value> {
+        self.gate(ModuleId::Indexers)?;
         let client = self.btn_rpc.read().await.clone().ok_or_else(|| {
             MonarrError::Config(
                 "BTN JSON-RPC client is not configured (set secret `btn.api_key`)".into(),
@@ -4481,6 +4644,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "mediaserver")]
     async fn mediaserver_status(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaServer)?;
         let st = self.mediaserver.status().await?;
         serde_json::to_value(st).map_err(|e| MonarrError::Internal(e.to_string()))
     }
@@ -4527,6 +4691,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn library_item_provenance(&self, item_id: &str) -> Result<Value> {
+        self.gate_catalog_item(item_id).await?;
         let prov = self.media.provenance_for_item(item_id).await?;
         let mut val =
             serde_json::to_value(prov).map_err(|e| MonarrError::Internal(e.to_string()))?;
@@ -4570,6 +4735,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn bind_transfer_files(&self, info_hash: &str, req: Value) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         let item_id = req
             .get("catalog_item_id")
             .or_else(|| req.get("item_id"))
@@ -4625,6 +4791,7 @@ impl ControlPlane for MonarrRuntime {
         node_id: &str,
         priority: u8,
     ) -> Result<Value> {
+        self.gate_catalog_item(item_id).await?;
         self.ensure_item_mutations_allowed(item_id, "set_library_node_priority")
             .await?;
         let prio = TransferFilePriority::from_u8(priority).ok_or_else(|| {
@@ -4639,6 +4806,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn library_item_search(&self, item_id: &str, profile: Option<&str>) -> Result<Value> {
+        self.gate_catalog_item(item_id).await?;
         let ranked = self
             .media
             .search_and_rank_with_profile(item_id, profile)
@@ -4648,6 +4816,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn library_item_grab(&self, item_id: &str, req: Value) -> Result<Value> {
+        self.gate_catalog_item(item_id).await?;
         self.ensure_item_mutations_allowed(item_id, "library_item_grab")
             .await?;
         let candidate: monarr_core::ReleaseCandidate =
@@ -4694,12 +4863,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn library_item_nodes(&self, item_id: &str) -> Result<Value> {
+        self.gate_catalog_item(item_id).await?;
         let nodes = self.media.list_nodes(item_id).await?;
         serde_json::to_value(nodes).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn add_library_node(&self, item_id: &str, req: Value) -> Result<Value> {
+        self.gate_catalog_item(item_id).await?;
         self.ensure_item_mutations_allowed(item_id, "add_library_node")
             .await?;
         let now = chrono::Utc::now();
@@ -4762,6 +4933,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn add_external_id(&self, item_id: &str, req: Value) -> Result<Value> {
+        self.gate_catalog_item(item_id).await?;
         self.ensure_item_mutations_allowed(item_id, "add_external_id")
             .await?;
         let scheme = req
@@ -4783,6 +4955,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn blocklist_transfer(&self, info_hash: &str, reason: &str) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         let bindings = self
             .db
             .find_transfer_bindings_by_hash(info_hash)
@@ -4804,6 +4977,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "guardian")]
     async fn evaluate_queue_hygiene(&self, dry_run: bool) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
         if !dry_run {
             self.ensure_mutations_allowed("evaluate_queue_hygiene")
                 .await?;
@@ -4814,6 +4988,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-subtitles")]
     async fn scan_subtitles(&self, dry_run: bool) -> Result<Value> {
+        self.gate(ModuleId::MediaSubtitles)?;
         if !dry_run {
             self.ensure_mutations_allowed("scan_subtitles").await?;
         }
@@ -4823,6 +4998,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "transcode")]
     async fn plan_transcode(&self, dry_run: Option<bool>) -> Result<Value> {
+        self.gate(ModuleId::Transcode)?;
         if dry_run == Some(false) {
             self.ensure_mutations_allowed("plan_transcode").await?;
         }
@@ -4844,6 +5020,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "transcode")]
     async fn execute_transcode_job(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Transcode)?;
         let dry_run = req.get("dry_run").and_then(|v| v.as_bool());
         if dry_run == Some(false) {
             self.ensure_mutations_allowed("execute_transcode_job")
@@ -4894,6 +5071,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "integrity")]
     async fn run_integrity_check(&self) -> Result<Value> {
+        self.gate(ModuleId::Integrity)?;
         self.run_integrity_check_with_options(None, None).await
     }
 
@@ -4903,6 +5081,7 @@ impl ControlPlane for MonarrRuntime {
         limit: Option<usize>,
         time_budget_ms: Option<u64>,
     ) -> Result<Value> {
+        self.gate(ModuleId::Integrity)?;
         #[cfg(feature = "plex")]
         if let Some(reason) = self.plex.should_defer_maintenance() {
             return Ok(json!({
@@ -4932,6 +5111,7 @@ impl ControlPlane for MonarrRuntime {
         use_ffprobe: bool,
         include_sha256: bool,
     ) -> Result<Value> {
+        self.gate(ModuleId::Integrity)?;
         #[cfg(feature = "plex")]
         if let Some(reason) = self.plex.should_defer_maintenance() {
             return Ok(json!({
@@ -4960,12 +5140,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "collections")]
     async fn evaluate_collections(&self) -> Result<Value> {
+        self.gate(ModuleId::Collections)?;
         let cols = self.kometa.evaluate_collections(None).await?;
         serde_json::to_value(cols).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "collections")]
     async fn sync_collections_to_plex(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Collections)?;
         let dry_run = req.get("dry_run").and_then(|v| v.as_bool());
         let effective_dry_run = {
             let cfg = self.config.read().await;
@@ -5024,12 +5206,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "policy-sync")]
     async fn list_policy_bundles(&self) -> Result<Value> {
+        self.gate(ModuleId::PolicySync)?;
         let list = self.recyclarr.list_bundles_with_drift().await?;
         serde_json::to_value(list).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "policy-sync")]
     async fn sync_policy_bundle(&self, bundle_id: &str, dry_run: Option<bool>) -> Result<Value> {
+        self.gate(ModuleId::PolicySync)?;
         if dry_run == Some(false) {
             self.ensure_mutations_allowed("sync_policy_bundle").await?;
         }
@@ -5050,12 +5234,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "requests")]
     async fn list_requests(&self) -> Result<Value> {
+        self.gate(ModuleId::Requests)?;
         let list = self.seerr.list_requests().await?;
         serde_json::to_value(list).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "requests")]
     async fn submit_request(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Requests)?;
         if req.get("__discover").is_some()
             || req.get("__action").and_then(Value::as_str) == Some("discover")
         {
@@ -5163,6 +5349,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "requests")]
     async fn approve_request(&self, request_id: &str) -> Result<Value> {
+        self.gate(ModuleId::Requests)?;
         self.ensure_mutations_allowed("approve_request").await?;
         let rec = self.seerr.approve_request(request_id).await?;
         serde_json::to_value(rec).map_err(|e| MonarrError::Internal(e.to_string()))
@@ -5170,6 +5357,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "requests")]
     async fn decline_request(&self, request_id: &str) -> Result<Value> {
+        self.gate(ModuleId::Requests)?;
         self.ensure_mutations_allowed("decline_request").await?;
         let trimmed = request_id.trim();
         let rec = if trimmed.starts_with('{') {
@@ -5193,6 +5381,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "requests")]
     async fn delete_request(&self, request_id: &str) -> Result<Value> {
+        self.gate(ModuleId::Requests)?;
         self.ensure_mutations_allowed("delete_request").await?;
         let deleted = self.seerr.delete_request(request_id).await?;
         Ok(json!({ "deleted": deleted }))
@@ -5204,6 +5393,7 @@ impl ControlPlane for MonarrRuntime {
         min_unwatched_days: Option<u32>,
         dry_run: Option<bool>,
     ) -> Result<Value> {
+        self.gate(ModuleId::Retention)?;
         if dry_run == Some(false) {
             self.ensure_mutations_allowed("evaluate_retention").await?;
         }
@@ -5216,12 +5406,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "retention")]
     async fn retention_rules_list(&self) -> Result<Value> {
+        self.gate(ModuleId::Retention)?;
         let rules = self.maintainerr.list_rules().await?;
         serde_json::to_value(rules).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "retention")]
     async fn retention_rule_upsert(&self, rule: Value) -> Result<Value> {
+        self.gate(ModuleId::Retention)?;
         self.ensure_mutations_allowed("retention_rule_upsert")
             .await?;
         let name = rule
@@ -5272,6 +5464,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "retention")]
     async fn retention_rule_delete(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::Retention)?;
         self.ensure_mutations_allowed("retention_rule_delete")
             .await?;
         let deleted = self.maintainerr.delete_rule(id).await?;
@@ -5280,12 +5473,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "retention")]
     async fn retention_queue_list(&self, status: Option<&str>) -> Result<Value> {
+        self.gate(ModuleId::Retention)?;
         let rows = self.maintainerr.list_queue(status).await?;
         serde_json::to_value(rows).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "retention")]
     async fn retention_queue_execute(&self, dry_run: Option<bool>) -> Result<Value> {
+        self.gate(ModuleId::Retention)?;
         if dry_run == Some(false) {
             self.ensure_mutations_allowed("retention_queue_execute")
                 .await?;
@@ -5370,12 +5565,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "notifications")]
     async fn notification_history(&self) -> Result<Value> {
+        self.gate(ModuleId::Notifications)?;
         let h = self.notifiarr.history().await?;
         serde_json::to_value(h).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "notifications")]
     async fn send_test_notification(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Notifications)?;
         let dry_run = req.get("dry_run").and_then(|v| v.as_bool());
         if dry_run == Some(false) {
             self.ensure_mutations_allowed("send_test_notification")
@@ -5506,12 +5703,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "live-tv")]
     async fn list_live_channels(&self) -> Result<Value> {
+        self.gate(ModuleId::LiveTv)?;
         let list = self.dispatcharr.list_channels().await?;
         serde_json::to_value(list).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "live-tv")]
     async fn upsert_live_channel(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::LiveTv)?;
         self.ensure_mutations_allowed("upsert_live_channel").await?;
         let ch: monarr_core::LiveChannelSpec = serde_json::from_value(req)
             .map_err(|e| MonarrError::Parse(format!("invalid channel payload: {e}")))?;
@@ -5521,6 +5720,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "live-tv")]
     async fn livetv_import_m3u(&self, m3u: &str) -> Result<Value> {
+        self.gate(ModuleId::LiveTv)?;
         self.ensure_mutations_allowed("livetv_import_m3u").await?;
         let parsed = LiveTvEngine::parse_m3u_playlist(m3u);
         let imported_count = parsed.len();
@@ -5555,11 +5755,13 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "live-tv")]
     async fn livetv_m3u(&self) -> Result<String> {
+        self.gate(ModuleId::LiveTv)?;
         self.dispatcharr.generate_m3u().await
     }
 
     #[cfg(feature = "live-tv")]
     async fn livetv_xmltv(&self) -> Result<String> {
+        self.gate(ModuleId::LiveTv)?;
         self.dispatcharr.generate_xmltv().await
     }
 
@@ -5569,15 +5771,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-tv")]
     async fn tv_series_detail(&self, item_id: &str) -> Result<Value> {
-        if !self
-            .config
-            .read()
-            .await
-            .modules
-            .is_enabled(ModuleId::MediaTv)
-        {
-            return Err(MonarrError::ModuleUnavailable("media-tv".into()));
-        }
+        self.gate(ModuleId::MediaTv)?;
         let mut detail = self.media.series_detail(item_id).await?;
         if let Ok(enrich) = self.library_artwork_enrichment().await {
             if let Some(entry) = enrich.get("items").and_then(|m| m.get(item_id)) {
@@ -5589,15 +5783,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-tv")]
     async fn tv_apply_monitoring(&self, item_id: &str, monitor_type: &str) -> Result<Value> {
-        if !self
-            .config
-            .read()
-            .await
-            .modules
-            .is_enabled(ModuleId::MediaTv)
-        {
-            return Err(MonarrError::ModuleUnavailable("media-tv".into()));
-        }
+        self.gate(ModuleId::MediaTv)?;
         self.ensure_tv_mutations_allowed("tv_apply_monitoring")
             .await?;
         self.media
@@ -5612,6 +5798,7 @@ impl ControlPlane for MonarrRuntime {
         node_id: &str,
         monitored: bool,
     ) -> Result<Value> {
+        self.gate_catalog_item(item_id).await?;
         self.ensure_item_mutations_allowed(item_id, "library_node_monitor")
             .await?;
         let node = self
@@ -5623,15 +5810,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn movie_detail(&self, item_id: &str) -> Result<Value> {
-        if !self
-            .config
-            .read()
-            .await
-            .modules
-            .is_enabled(ModuleId::MediaMovies)
-        {
-            return Err(MonarrError::ModuleUnavailable("media-movies".into()));
-        }
+        self.gate(ModuleId::MediaMovies)?;
         let mut detail = self.media.movie_detail(item_id).await?;
         if let Ok(enrich) = self.library_artwork_enrichment().await {
             if let Some(entry) = enrich.get("items").and_then(|m| m.get(item_id)) {
@@ -5648,15 +5827,7 @@ impl ControlPlane for MonarrRuntime {
         monitored: Option<bool>,
         quality_profile_id: Option<i64>,
     ) -> Result<Value> {
-        if !self
-            .config
-            .read()
-            .await
-            .modules
-            .is_enabled(ModuleId::MediaMovies)
-        {
-            return Err(MonarrError::ModuleUnavailable("media-movies".into()));
-        }
+        self.gate(ModuleId::MediaMovies)?;
         self.ensure_movie_mutations_allowed("movie_update").await?;
         let mut detail = self
             .media
@@ -5672,21 +5843,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn movie_collections_list(&self) -> Result<Value> {
-        if !self
-            .config
-            .read()
-            .await
-            .modules
-            .is_enabled(ModuleId::MediaMovies)
-        {
-            return Err(MonarrError::ModuleUnavailable("media-movies".into()));
-        }
+        self.gate(ModuleId::MediaMovies)?;
         let rows = self.db.list_movie_collections().await?;
         serde_json::to_value(rows).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn interactive_search(&self, item_id: &str, req: Value) -> Result<Value> {
+        self.gate_catalog_item(item_id).await?;
         let parsed: monarr_media::sonarr_radarr::InteractiveSearchRequest = if req.is_null() {
             Default::default()
         } else {
@@ -5700,6 +5864,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn wanted_missing(&self, kind: Option<monarr_core::MediaKind>) -> Result<Value> {
+        self.gate_media_kind(kind)?;
         let mut val = self.media.list_wanted_missing(kind).await?;
         deduplicate_wanted_payload(&mut val);
         Ok(val)
@@ -5707,6 +5872,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn wanted_cutoff(&self, kind: Option<monarr_core::MediaKind>) -> Result<Value> {
+        self.gate_media_kind(kind)?;
         let mut val = self.media.list_wanted_cutoff(kind).await?;
         deduplicate_wanted_payload(&mut val);
         Ok(val)
@@ -5718,6 +5884,7 @@ impl ControlPlane for MonarrRuntime {
         kind: Option<monarr_core::MediaKind>,
         stage: Option<&str>,
     ) -> Result<Value> {
+        self.gate_media_kind(kind)?;
         let mut val = self.media.list_wanted_unreleased(kind, stage).await?;
         deduplicate_wanted_payload(&mut val);
         Ok(val)
@@ -5725,10 +5892,16 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn activity_queue(&self) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         self.media.list_activity_queue().await
     }
 
     async fn activity_history(&self, item_id: Option<&str>, limit: usize) -> Result<Value> {
+        if let Some(id) = item_id {
+            self.gate_catalog_item(id).await?;
+        } else {
+            self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
+        }
         let rows = self
             .db
             .list_recent_grab_history(item_id, limit.clamp(1, 500))
@@ -5737,11 +5910,17 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn blocklist_list(&self, item_id: Option<&str>) -> Result<Value> {
+        if let Some(id) = item_id {
+            self.gate_catalog_item(id).await?;
+        } else {
+            self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
+        }
         let rows = self.db.list_blocklist_entries(item_id).await?;
         serde_json::to_value(rows).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     async fn blocklist_remove(&self, id: &str) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         let entry = self.db.get_blocklist_entry(id).await.unwrap_or_default();
         if let Some(item_id) = entry.and_then(|e| e.catalog_item_id) {
             self.ensure_item_mutations_allowed(&item_id, "blocklist_remove")
@@ -5761,6 +5940,7 @@ impl ControlPlane for MonarrRuntime {
         include_unmonitored: bool,
         horizon_overlay: Option<&str>,
     ) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         let parse_dt = |s: &str, end_of_day: bool| -> Result<chrono::DateTime<chrono::Utc>> {
             if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
                 return Ok(dt.with_timezone(&chrono::Utc));
@@ -5795,7 +5975,7 @@ impl ControlPlane for MonarrRuntime {
                 let cfg = self.config.read().await;
                 (
                     cfg.horizon.merge_into_calendar,
-                    cfg.modules.is_enabled(ModuleId::Horizon),
+                    self.registry.is_enabled_sync(ModuleId::Horizon),
                 )
             };
             let overlay_mode = horizon_overlay.map(|s| s.trim().to_ascii_lowercase());
@@ -5939,16 +6119,35 @@ impl ControlPlane for MonarrRuntime {
             }
         }
 
+        if let Some(items) = cal.get_mut("items").and_then(Value::as_array_mut) {
+            items.retain(|it| {
+                match it
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .and_then(MediaKind::parse)
+                {
+                    Some(k) => self.registry.is_enabled_sync(Self::media_kind_module(k)),
+                    None => true,
+                }
+            });
+            let new_len = items.len();
+            if let Some(obj) = cal.as_object_mut() {
+                obj.insert("count".to_string(), Value::from(new_len));
+            }
+        }
+
         Ok(cal)
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn rename_preview(&self, item_id: &str) -> Result<Value> {
+        self.gate_catalog_item(item_id).await?;
         self.media.preview_rename(item_id).await
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn rename_apply(&self, item_id: &str, dry_run: bool) -> Result<Value> {
+        self.gate_catalog_item(item_id).await?;
         if !dry_run {
             self.ensure_item_mutations_allowed(item_id, "rename_apply")
                 .await?;
@@ -5957,11 +6156,13 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn quality_profiles_list(&self, kind: Option<monarr_core::MediaKind>) -> Result<Value> {
+        self.gate_media_kind(kind)?;
         let rows = self.db.list_quality_profiles(kind).await?;
         serde_json::to_value(rows).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     async fn quality_profile_upsert(&self, req: Value) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         let kind_str = req.get("kind").and_then(Value::as_str).unwrap_or("tv");
         let kind = monarr_core::MediaKind::parse(kind_str)
             .ok_or_else(|| MonarrError::Parse(format!("invalid media kind: {kind_str}")))?;
@@ -6057,11 +6258,13 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn custom_formats_list(&self, kind: Option<monarr_core::MediaKind>) -> Result<Value> {
+        self.gate_media_kind(kind)?;
         let rows = self.db.list_custom_formats(kind).await?;
         serde_json::to_value(rows).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     async fn custom_format_upsert(&self, req: Value) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         let kind_str = req.get("kind").and_then(Value::as_str).unwrap_or("tv");
         let kind = monarr_core::MediaKind::parse(kind_str)
             .ok_or_else(|| MonarrError::Parse(format!("invalid media kind: {kind_str}")))?;
@@ -6127,16 +6330,19 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn delay_profiles_list(&self, kind: Option<monarr_core::MediaKind>) -> Result<Value> {
+        self.gate_media_kind(kind)?;
         let rows = self.db.list_delay_profiles(kind).await?;
         serde_json::to_value(rows).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     async fn release_profiles_list(&self, kind: Option<monarr_core::MediaKind>) -> Result<Value> {
+        self.gate_media_kind(kind)?;
         let rows = self.db.list_release_profiles(kind).await?;
         serde_json::to_value(rows).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     async fn naming_config_get(&self, kind: monarr_core::MediaKind) -> Result<Value> {
+        self.gate(Self::media_kind_module(kind))?;
         if let Some(cfg) = self.db.get_naming_config(kind).await? {
             return Ok(cfg);
         }
@@ -6159,6 +6365,7 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn naming_config_set(&self, kind: monarr_core::MediaKind, req: Value) -> Result<Value> {
+        self.gate(Self::media_kind_module(kind))?;
         self.ensure_mutations_allowed_for_kind(kind, "naming_config_set")
             .await?;
         let normalized = match kind {
@@ -6180,12 +6387,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "horizon")]
     async fn horizon_status(&self) -> Result<Value> {
+        self.gate(ModuleId::Horizon)?;
         let st = self.horizon.status().await?;
         serde_json::to_value(st).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "horizon")]
     async fn horizon_next(&self, query: Value) -> Result<Value> {
+        self.gate(ModuleId::Horizon)?;
         let kind = query
             .get("kind")
             .and_then(Value::as_str)
@@ -6228,21 +6437,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "horizon")]
     async fn horizon_conflicts(&self, status: Option<&str>, limit: usize) -> Result<Value> {
+        self.gate(ModuleId::Horizon)?;
         let items = self.horizon.list_conflicts(status, limit).await?;
         Ok(json!({ "count": items.len(), "items": items }))
     }
 
     #[cfg(feature = "horizon")]
     async fn horizon_sync(&self, sources: Option<Vec<String>>) -> Result<Value> {
-        if !self
-            .config
-            .read()
-            .await
-            .modules
-            .is_enabled(ModuleId::Horizon)
-        {
-            return Err(MonarrError::ModuleUnavailable("horizon".into()));
-        }
+        self.gate(ModuleId::Horizon)?;
         let rep = self.horizon.sync_all(sources).await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
@@ -6254,6 +6456,7 @@ impl ControlPlane for MonarrRuntime {
         limit: Option<usize>,
         backend_override: Option<String>,
     ) -> Result<Value> {
+        self.gate(ModuleId::Horizon)?;
         if !dry_run {
             self.ensure_mutations_allowed("horizon_curate").await?;
         }
@@ -6266,6 +6469,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "horizon")]
     async fn horizon_resolve_conflict(&self, conflict_id: &str, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Horizon)?;
         self.ensure_mutations_allowed("horizon_resolve_conflict")
             .await?;
         let parsed: ResolveConflictInput = serde_json::from_value(req)
@@ -6279,12 +6483,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "horizon")]
     async fn horizon_audit(&self, limit: usize) -> Result<Value> {
+        self.gate(ModuleId::Horizon)?;
         let rows = self.horizon.audit_log(limit).await?;
         Ok(json!({ "count": rows.len(), "items": rows }))
     }
 
     #[cfg(feature = "horizon")]
     async fn horizon_recent(&self, query: Value) -> Result<Value> {
+        self.gate(ModuleId::Horizon)?;
         use monarr_db::horizon::HorizonRecentQuery;
         let q_struct = HorizonRecentQuery {
             kind: query
@@ -6342,6 +6548,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "horizon")]
     async fn horizon_premieres(&self, query: Value) -> Result<Value> {
+        self.gate(ModuleId::Horizon)?;
         use chrono::Datelike;
         use monarr_db::horizon::HorizonPremieresQuery;
         let now = chrono::Utc::now();
@@ -6400,6 +6607,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "horizon")]
     async fn horizon_track_title(&self, title_id: &str) -> Result<Value> {
+        self.gate(ModuleId::Horizon)?;
         self.ensure_mutations_allowed("horizon_track_title").await?;
         let t = self.horizon.get_title(title_id).await?.ok_or_else(|| {
             MonarrError::NotFound(format!("horizon title '{title_id}' not found"))
@@ -6441,6 +6649,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "horizon")]
     async fn horizon_set_title_state(&self, title_id: &str, state: &str) -> Result<Value> {
+        self.gate(ModuleId::Horizon)?;
         self.ensure_mutations_allowed("horizon_set_title_state")
             .await?;
         self.horizon
@@ -6451,6 +6660,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-tv")]
     async fn tv_rss_sync(&self, dry_run: Option<bool>) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         let effective_dry = match dry_run {
             Some(v) => v,
             None => self.config.read().await.media.tv_automation_dry_run,
@@ -6464,6 +6674,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-tv")]
     async fn tv_refresh_metadata(&self, item_id: Option<&str>) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.ensure_tv_mutations_allowed("tv_refresh_metadata")
             .await?;
         self.media.refresh_tv_series_metadata(item_id).await
@@ -6471,21 +6682,25 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-tv")]
     async fn sonarr_compat_lookup(&self, term: &str) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.media.sonarr_compat_lookup(term).await
     }
 
     #[cfg(feature = "media-tv")]
     async fn sonarr_compat_series_list(&self, tvdb_id: Option<u64>) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.media.sonarr_compat_series_list(tvdb_id).await
     }
 
     #[cfg(feature = "media-tv")]
     async fn sonarr_compat_series_get(&self, id: u64) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.media.sonarr_compat_series_get(id).await
     }
 
     #[cfg(feature = "media-tv")]
     async fn sonarr_compat_series_add(&self, body: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.ensure_tv_mutations_allowed("sonarr_compat_series_add")
             .await?;
         self.media.sonarr_compat_series_add(body).await
@@ -6493,6 +6708,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-tv")]
     async fn sonarr_compat_series_update(&self, id: u64, body: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.ensure_tv_mutations_allowed("sonarr_compat_series_update")
             .await?;
         self.media.sonarr_compat_series_update(id, body).await
@@ -6505,6 +6721,7 @@ impl ControlPlane for MonarrRuntime {
         delete_files: bool,
         add_import_exclusion: bool,
     ) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.ensure_tv_mutations_allowed("sonarr_compat_series_delete")
             .await?;
         self.media
@@ -6520,6 +6737,7 @@ impl ControlPlane for MonarrRuntime {
         episode_file_id: Option<u64>,
         include_episode_file: bool,
     ) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         let rows = self
             .media
             .sonarr_compat_episodes(
@@ -6534,6 +6752,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-tv")]
     async fn sonarr_compat_episode_update(&self, id: u64, body: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.ensure_tv_mutations_allowed("sonarr_compat_episode_update")
             .await?;
         self.media.sonarr_compat_episode_update(id, body).await
@@ -6545,6 +6764,7 @@ impl ControlPlane for MonarrRuntime {
         series_id: Option<u64>,
         file_ids: Option<Vec<u64>>,
     ) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         let rows = self
             .media
             .sonarr_compat_episode_files(series_id, file_ids)
@@ -6554,6 +6774,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-tv")]
     async fn sonarr_compat_episode_file_delete(&self, file_id: u64) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.ensure_tv_mutations_allowed("sonarr_compat_episode_file_delete")
             .await?;
         self.media.sonarr_compat_episode_file_delete(file_id).await
@@ -6561,21 +6782,25 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-tv")]
     async fn sonarr_compat_root_folders(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.media.sonarr_compat_root_folders().await
     }
 
     #[cfg(feature = "media-tv")]
     async fn sonarr_compat_quality_profiles(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.media.sonarr_compat_quality_profiles().await
     }
 
     #[cfg(feature = "media-tv")]
     async fn sonarr_compat_tags(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.media.sonarr_compat_tags().await
     }
 
     #[cfg(feature = "media-tv")]
     async fn sonarr_compat_tag_create(&self, label: &str) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.ensure_tv_mutations_allowed("sonarr_compat_tag_create")
             .await?;
         self.media.sonarr_compat_tag_create(label).await
@@ -6583,11 +6808,13 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn arr_compat_tags(&self, domain: &str) -> Result<Value> {
+        self.gate_arr_domain(domain)?;
         self.media.arr_compat_tags(domain).await
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn arr_compat_tag_create(&self, domain: &str, label: &str) -> Result<Value> {
+        self.gate_arr_domain(domain)?;
         let kind = arr_domain_kind(domain);
         self.ensure_mutations_allowed_for_kind(kind, "arr_compat_tag_create")
             .await?;
@@ -6596,6 +6823,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn arr_compat_tag_update(&self, domain: &str, id: u64, label: &str) -> Result<Value> {
+        self.gate_arr_domain(domain)?;
         let kind = arr_domain_kind(domain);
         self.ensure_mutations_allowed_for_kind(kind, "arr_compat_tag_update")
             .await?;
@@ -6604,6 +6832,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn arr_compat_tag_delete(&self, domain: &str, id: u64) -> Result<Value> {
+        self.gate_arr_domain(domain)?;
         let kind = arr_domain_kind(domain);
         self.ensure_mutations_allowed_for_kind(kind, "arr_compat_tag_delete")
             .await?;
@@ -6612,6 +6841,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-tv")]
     async fn sonarr_compat_command(&self, body: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.ensure_tv_mutations_allowed("sonarr_compat_command")
             .await?;
         self.media.sonarr_compat_execute_command(&body).await
@@ -6619,6 +6849,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-tv")]
     async fn sonarr_compat_release_push(&self, body: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.ensure_tv_mutations_allowed("sonarr_compat_release_push")
             .await?;
         self.media.sonarr_compat_release_push(body).await
@@ -6626,21 +6857,25 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-tv")]
     async fn sonarr_compat_queue(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.media.sonarr_compat_queue().await
     }
 
     #[cfg(feature = "media-tv")]
     async fn sonarr_compat_history(&self, page_size: usize) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.media.sonarr_compat_history(page_size).await
     }
 
     #[cfg(feature = "media-tv")]
     async fn sonarr_compat_wanted(&self, cutoff: bool, page_size: usize) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.media.sonarr_compat_wanted(cutoff, page_size).await
     }
 
     #[cfg(feature = "media-movies")]
     async fn movie_rss_sync(&self, dry_run: Option<bool>) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         let effective_dry = match dry_run {
             Some(v) => v,
             None => self.config.read().await.media.movie_automation_dry_run,
@@ -6655,6 +6890,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn movie_refresh_metadata(&self, item_id: Option<&str>) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.ensure_movie_mutations_allowed("movie_refresh_metadata")
             .await?;
         self.media.refresh_movie_metadata(item_id).await
@@ -6662,6 +6898,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn movie_collection_update(&self, id: &str, monitored: bool) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.ensure_movie_mutations_allowed("movie_collection_update")
             .await?;
         self.media.update_movie_collection(id, monitored).await
@@ -6669,6 +6906,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn movie_collection_delete(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.ensure_movie_mutations_allowed("movie_collection_delete")
             .await?;
         self.media.delete_movie_collection(id).await
@@ -6676,6 +6914,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn movie_exclusions_list(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         let rows = self.media.list_movie_exclusions().await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
@@ -6692,6 +6931,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn movie_exclusion_add(&self, body: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.ensure_movie_mutations_allowed("movie_exclusion_add")
             .await?;
         let tmdb_id = body
@@ -6716,6 +6956,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn movie_exclusion_delete(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.ensure_movie_mutations_allowed("movie_exclusion_delete")
             .await?;
         let deleted = self.media.delete_movie_exclusion(id).await?;
@@ -6724,12 +6965,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn quality_definitions_list(&self, kind: Option<MediaKind>) -> Result<Value> {
+        self.gate_media_kind(kind)?;
         let target_kind = kind.unwrap_or(MediaKind::Movie);
         self.media.arr_compat_quality_definitions(target_kind).await
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn quality_definition_upsert(&self, body: Value) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         let kind = body
             .get("kind")
             .and_then(Value::as_str)
@@ -6746,6 +6989,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn manual_import_preview(&self, folder: &str, kind: Option<MediaKind>) -> Result<Value> {
+        self.gate_media_kind(kind)?;
         self.media
             .manual_import_preview(std::path::Path::new(folder), kind)
             .await
@@ -6753,6 +6997,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn manual_import_execute(&self, body: Value) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         let items_val = if body.is_array() {
             body
         } else {
@@ -6782,16 +7027,19 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn arr_compat_commands_list(&self, domain: &str) -> Result<Value> {
+        self.gate_arr_domain(domain)?;
         self.media.arr_compat_commands_list(domain).await
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn arr_compat_command_get(&self, domain: &str, id: u64) -> Result<Value> {
+        self.gate_arr_domain(domain)?;
         self.media.arr_compat_command_get(domain, id).await
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn arr_compat_command_execute(&self, domain: &str, body: Value) -> Result<Value> {
+        self.gate_arr_domain(domain)?;
         let kind = if domain == "radarr" {
             MediaKind::Movie
         } else {
@@ -6804,11 +7052,13 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn arr_compat_quality_definitions(&self, kind: MediaKind) -> Result<Value> {
+        self.gate(Self::media_kind_module(kind))?;
         self.media.arr_compat_quality_definitions(kind).await
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn arr_compat_custom_formats(&self, kind: MediaKind) -> Result<Value> {
+        self.gate(Self::media_kind_module(kind))?;
         self.media.arr_compat_custom_formats(kind).await
     }
 
@@ -6819,6 +7069,7 @@ impl ControlPlane for MonarrRuntime {
         tmdb_id: Option<u64>,
         imdb_id: Option<&str>,
     ) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.media
             .radarr_compat_lookup(term, tmdb_id, imdb_id)
             .await
@@ -6826,16 +7077,19 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn radarr_compat_movie_list(&self, tmdb_id: Option<u64>) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.media.radarr_compat_movie_list(tmdb_id).await
     }
 
     #[cfg(feature = "media-movies")]
     async fn radarr_compat_movie_get(&self, id: u64) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.media.radarr_compat_movie_get(id).await
     }
 
     #[cfg(feature = "media-movies")]
     async fn radarr_compat_movie_add(&self, body: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.ensure_movie_mutations_allowed("radarr_compat_movie_add")
             .await?;
         self.media.radarr_compat_movie_add(body).await
@@ -6843,6 +7097,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn radarr_compat_movie_update(&self, id: u64, body: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.ensure_movie_mutations_allowed("radarr_compat_movie_update")
             .await?;
         self.media.radarr_compat_movie_update(id, body).await
@@ -6855,6 +7110,7 @@ impl ControlPlane for MonarrRuntime {
         delete_files: bool,
         add_import_exclusion: bool,
     ) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.ensure_movie_mutations_allowed("radarr_compat_movie_delete")
             .await?;
         self.media
@@ -6868,6 +7124,7 @@ impl ControlPlane for MonarrRuntime {
         movie_id: Option<u64>,
         file_ids: Option<Vec<u64>>,
     ) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.media
             .radarr_compat_movie_files(movie_id, file_ids)
             .await
@@ -6875,6 +7132,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn radarr_compat_movie_file_delete(&self, file_id: u64) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.ensure_movie_mutations_allowed("radarr_compat_movie_file_delete")
             .await?;
         self.media.radarr_compat_movie_file_delete(file_id).await
@@ -6882,11 +7140,13 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn radarr_compat_collections(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.media.radarr_compat_collections().await
     }
 
     #[cfg(feature = "media-movies")]
     async fn radarr_compat_collection_update(&self, id: u64, body: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.ensure_movie_mutations_allowed("radarr_compat_collection_update")
             .await?;
         self.media.radarr_compat_collection_update(id, body).await
@@ -6894,11 +7154,13 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn radarr_compat_exclusions_list(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.media.radarr_compat_exclusions_list().await
     }
 
     #[cfg(feature = "media-movies")]
     async fn radarr_compat_exclusion_add(&self, body: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.ensure_movie_mutations_allowed("radarr_compat_exclusion_add")
             .await?;
         self.media.radarr_compat_exclusion_add(body).await
@@ -6906,6 +7168,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn radarr_compat_exclusion_delete(&self, id: u64) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.ensure_movie_mutations_allowed("radarr_compat_exclusion_delete")
             .await?;
         self.media.radarr_compat_exclusion_delete(id).await
@@ -6913,11 +7176,13 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn radarr_compat_root_folders(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.media.arr_compat_root_folders(MediaKind::Movie).await
     }
 
     #[cfg(feature = "media-movies")]
     async fn radarr_compat_quality_profiles(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.media
             .arr_compat_quality_profiles(MediaKind::Movie)
             .await
@@ -6925,6 +7190,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn radarr_compat_release_push(&self, body: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.ensure_movie_mutations_allowed("radarr_compat_release_push")
             .await?;
         self.media.radarr_compat_release_push(body).await
@@ -6932,11 +7198,13 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn radarr_compat_queue(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.media.radarr_compat_queue().await
     }
 
     #[cfg(feature = "media-movies")]
     async fn radarr_compat_history(&self, page_size: usize) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.media
             .arr_compat_history(MediaKind::Movie, page_size)
             .await
@@ -6944,6 +7212,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn radarr_compat_wanted(&self, cutoff: bool, page_size: usize) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.media.radarr_compat_wanted(cutoff, page_size).await
     }
 
@@ -6953,6 +7222,7 @@ impl ControlPlane for MonarrRuntime {
         start: Option<String>,
         end: Option<String>,
     ) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         let parse_opt = |s: Option<String>| {
             s.as_deref().and_then(|raw| {
                 chrono::DateTime::parse_from_rfc3339(raw)
@@ -7044,6 +7314,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "racer")]
     async fn racer_status(&self) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         let mut st = self.racer.status_snapshot();
         let module_enabled = self.config.read().await.modules.is_enabled(ModuleId::Racer);
         if let Some(obj) = st.as_object_mut() {
@@ -7054,6 +7325,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "racer")]
     async fn list_racer_filters(&self) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         let rows = self.db.list_racer_filters().await?;
         let active = self.racer.current_filters();
         Ok(json!({ "filters": rows, "active_filters": active }))
@@ -7061,6 +7333,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "racer")]
     async fn upsert_racer_filter(&self, body: Value) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         self.ensure_mutations_allowed("upsert_racer_filter").await?;
         let name = body
             .get("name")
@@ -7115,6 +7388,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "racer")]
     async fn delete_racer_filter(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         self.ensure_mutations_allowed("delete_racer_filter").await?;
         let deleted = self.db.delete_racer_filter(id).await?;
         let all_rows = self.db.list_racer_filters().await?;
@@ -7138,6 +7412,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-tv")]
     async fn tv_release_metrics(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.media.tv_release_metrics().await
     }
 
@@ -7508,6 +7783,7 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn onboarding_configure_irc_bridge(&self, body: Value) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         self.ensure_mutations_allowed("onboarding_configure_irc_bridge")
             .await?;
         let next = {
@@ -7529,6 +7805,7 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn onboarding_provision_irc_bridge(&self, mut body: Value) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         self.ensure_mutations_allowed("onboarding_provision_irc_bridge")
             .await?;
         let snapshot = self.config.read().await.clone();
@@ -7677,6 +7954,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_status(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         let mut st = self.youtube.status().await?;
         let module_enabled = self
             .config
@@ -7692,6 +7970,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_oauth_config_save(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed("youtube_oauth_config_save")
             .await?;
         let parsed: monarr_arr::domains::youtube::OAuthConfigSaveReq = serde_json::from_value(req)
@@ -7701,6 +7980,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_oauth_device_start(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed("youtube_oauth_device_start")
             .await?;
         self.youtube.start_device_auth().await
@@ -7708,6 +7988,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_oauth_device_poll(&self, device_code: &str) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed("youtube_oauth_device_poll")
             .await?;
         self.youtube.poll_device_auth(device_code).await
@@ -7715,6 +7996,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_oauth_web_start(&self, redirect_uri: Option<&str>) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed("youtube_oauth_web_start")
             .await?;
         self.youtube.start_web_oauth(redirect_uri).await
@@ -7722,6 +8004,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_oauth_web_callback(&self, code: &str, state: &str) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed("youtube_oauth_web_callback")
             .await?;
         self.youtube.complete_web_oauth(code, state).await
@@ -7729,6 +8012,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_oauth_disconnect(&self, account_id: Option<&str>) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed("youtube_oauth_disconnect")
             .await?;
         self.youtube.disconnect_oauth(account_id).await
@@ -7736,6 +8020,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_sync_subscriptions(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed("youtube_sync_subscriptions")
             .await?;
         self.youtube.sync_oauth_subscriptions().await
@@ -7743,6 +8028,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_import_takeout(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed_for_kind(MediaKind::ChannelFeed, "youtube_import_takeout")
             .await?;
         let parsed: monarr_arr::domains::youtube::TakeoutImportReq = serde_json::from_value(req)
@@ -7752,6 +8038,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_sync_cookies_subscriptions(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed_for_kind(
             MediaKind::ChannelFeed,
             "youtube_sync_cookies_subscriptions",
@@ -7768,6 +8055,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_channels_list(&self, query: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         let q = query.get("q").and_then(Value::as_str);
         let download_enabled = query.get("download_enabled").and_then(Value::as_bool);
         let source = query.get("source").and_then(Value::as_str);
@@ -7788,6 +8076,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_channel_add(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed("youtube_channel_add").await?;
         let parsed: monarr_arr::domains::youtube::AddChannelReq = serde_json::from_value(req)
             .map_err(|e| MonarrError::Parse(format!("invalid add channel payload: {e}")))?;
@@ -7796,6 +8085,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_channel_update(&self, channel_id: &str, req: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed("youtube_channel_update")
             .await?;
         let patch: monarr_db::youtube::YouTubeChannelPatch = serde_json::from_value(req)
@@ -7806,6 +8096,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_channels_bulk_select(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed("youtube_channels_bulk_select")
             .await?;
         let channel_ids: Vec<String> = req
@@ -7837,6 +8128,7 @@ impl ControlPlane for MonarrRuntime {
         channel_id: Option<&str>,
         backfill_limit: Option<usize>,
     ) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed("youtube_channel_poll")
             .await?;
         match channel_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -7847,6 +8139,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_channel_delete(&self, channel_id: &str) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed("youtube_channel_delete")
             .await?;
         self.youtube.delete_channel(channel_id).await
@@ -7854,6 +8147,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_videos_list(&self, query: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         let channel_id = query.get("channel_id").and_then(Value::as_str);
         let status = query.get("status").and_then(Value::as_str);
         let q = query.get("q").and_then(Value::as_str);
@@ -7874,6 +8168,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_video_grab(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed("youtube_video_grab").await?;
         let parsed: monarr_arr::domains::youtube::GrabVideoReq = serde_json::from_value(req)
             .map_err(|e| MonarrError::Parse(format!("invalid grab payload: {e}")))?;
@@ -7882,6 +8177,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_video_action(&self, video_id: &str, action: &str) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed("youtube_video_action")
             .await?;
         self.youtube.video_action(video_id, action).await
@@ -7889,6 +8185,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_process_queue(&self, max_items: Option<usize>) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed("youtube_process_queue")
             .await?;
         self.youtube
@@ -8825,12 +9122,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "plex")]
     async fn plex_status(&self) -> Result<Value> {
+        self.gate(ModuleId::Plex)?;
         let snap = self.plex.status_snapshot().await;
         serde_json::to_value(snap).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "plex")]
     async fn plex_sessions(&self) -> Result<Value> {
+        self.gate(ModuleId::Plex)?;
         let snap = self.plex.status_snapshot().await;
         Ok(json!({
             "count": snap.active_sessions.len(),
@@ -8842,12 +9141,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "plex")]
     async fn plex_drift(&self) -> Result<Value> {
+        self.gate(ModuleId::Plex)?;
         let rep = self.plex.drift_report().await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "plex")]
     async fn plex_sync(&self) -> Result<Value> {
+        self.gate(ModuleId::Plex)?;
         let rep = self.plex.sync_now().await?;
         self.artwork_enrichment_cache.invalidate();
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
@@ -8855,6 +9156,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "plex")]
     async fn plex_scan(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Plex)?;
         let dry_run = req.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
         if !dry_run {
             self.ensure_mutations_allowed("plex_scan").await?;
@@ -8873,6 +9175,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "plex")]
     async fn plex_test(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Plex)?;
         let url = req.get("url").and_then(Value::as_str);
         let token = req.get("token").and_then(Value::as_str);
         let mappings = req.get("path_mappings").and_then(|v| {
@@ -8885,6 +9188,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "plex")]
     async fn plex_auth_pin_create(&self) -> Result<Value> {
+        self.gate(ModuleId::Plex)?;
         let auth = PlexAuthClient::new(None)?;
         let pin = auth.create_pin(self.plex.client_id()).await?;
         serde_json::to_value(pin).map_err(|e| MonarrError::Internal(e.to_string()))
@@ -8897,6 +9201,7 @@ impl ControlPlane for MonarrRuntime {
         apply: bool,
         server_url: Option<String>,
     ) -> Result<Value> {
+        self.gate(ModuleId::Plex)?;
         let auth = PlexAuthClient::new(None)?;
         let check = auth.check_pin(self.plex.client_id(), pin_id).await?;
         let mut applied = false;
@@ -8976,6 +9281,7 @@ impl ControlPlane for MonarrRuntime {
         exp: i64,
         sig: &str,
     ) -> Result<(Vec<u8>, String)> {
+        self.gate(ModuleId::Plex)?;
         if !self.plex.artwork_cache().verify_sig(item_id, exp, sig) {
             return Err(MonarrError::Policy(
                 "invalid or expired artwork signature".into(),
@@ -8986,6 +9292,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "plex")]
     async fn plex_library_enrichment(&self) -> Result<Value> {
+        self.gate(ModuleId::Plex)?;
         let cfg = self.config.read().await.effective_plex_config();
         if cfg.artwork_mode.eq_ignore_ascii_case("off") && !cfg.enabled {
             return Ok(json!({ "artwork_mode": cfg.artwork_mode, "items": {} }));
@@ -9026,6 +9333,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn metadata_status(&self) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         self.media.metadata_status().await
     }
 
@@ -9035,11 +9343,13 @@ impl ControlPlane for MonarrRuntime {
             "movie" | "movies" => MediaKind::Movie,
             _ => MediaKind::Tv,
         };
+        self.gate(Self::media_kind_module(mk))?;
         self.media.metadata_lookup(mk, query, year).await
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn metadata_refresh(&self, req: Value) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         let sidecar_write = {
             let guard = self.config.read().await;
             guard.media.artwork_sidecar_write
@@ -9099,11 +9409,13 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn artwork_candidates(&self, item_id: &str, kind: &str) -> Result<Value> {
+        self.gate_catalog_item(item_id).await?;
         self.media.artwork_candidates(item_id, kind).await
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn artwork_pin(&self, item_id: &str, req: Value) -> Result<Value> {
+        self.gate_catalog_item(item_id).await?;
         self.ensure_mutations_allowed("artwork_pin").await?;
         let kind = req.get("kind").and_then(Value::as_str).unwrap_or("poster");
         let season = req
@@ -9135,6 +9447,7 @@ impl ControlPlane for MonarrRuntime {
         exp: i64,
         sig: &str,
     ) -> Result<(Vec<u8>, String)> {
+        self.gate_catalog_item(item_id).await?;
         if !self
             .artwork_store
             .verify_sig_full(item_id, kind, season, source, exp, sig)
@@ -9163,6 +9476,7 @@ impl ControlPlane for MonarrRuntime {
                     }
                     #[cfg(feature = "plex")]
                     {
+                        self.gate(ModuleId::Plex)?;
                         self.plex
                             .get_signed_artwork_bytes_for(&item_s, &kind_s)
                             .await
@@ -9170,7 +9484,7 @@ impl ControlPlane for MonarrRuntime {
                     #[cfg(not(feature = "plex"))]
                     {
                         let _ = (kind_s, item_s);
-                        Err(MonarrError::ModuleUnavailable("plex".into()))
+                        Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
                     }
                 }
             })
@@ -9223,18 +9537,21 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn list_catalog_wall_items(&self, kind: MediaKind) -> Result<Value> {
+        self.gate(Self::media_kind_module(kind))?;
         let items = self.media.list_catalog_wall_items(kind).await?;
         Ok(json!({ "kind": kind.as_str(), "count": items.len(), "items": items }))
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn catalog_delete_preview(&self, id: &str) -> Result<Value> {
+        self.gate_catalog_item(id).await?;
         let prev = self.media.catalog_delete_preview(id).await?;
         serde_json::to_value(prev).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn delete_catalog_item(&self, id: &str, opts: Value) -> Result<Value> {
+        self.gate_catalog_item(id).await?;
         self.ensure_item_mutations_allowed(id, "delete_catalog_item")
             .await?;
         let parsed: monarr_media::tv_automation::CatalogDeleteOptions =
@@ -9248,6 +9565,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn bulk_delete_catalog_items(&self, req: Value) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         self.ensure_mutations_allowed("bulk_delete_catalog_items")
             .await?;
         let item_ids: Vec<String> = req
@@ -9275,6 +9593,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn delete_media_file(&self, item_id: &str, file_id: &str, opts: Value) -> Result<Value> {
+        self.gate_catalog_item(item_id).await?;
         self.ensure_item_mutations_allowed(item_id, "delete_media_file")
             .await?;
         let parsed: monarr_media::tv_automation::FileDeleteOptions =
@@ -9288,6 +9607,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn probe_media_file(&self, item_id: &str, file_id: &str) -> Result<Value> {
+        self.gate_catalog_item(item_id).await?;
         let item =
             self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
                 MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
@@ -9306,6 +9626,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-tv")]
     async fn update_tv_series(&self, id: &str, patch: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.ensure_tv_mutations_allowed("update_tv_series").await?;
         let parsed: monarr_media::tv_automation::TvSeriesEditPatch = serde_json::from_value(patch)
             .map_err(|e| MonarrError::Parse(format!("invalid tv series patch: {e}")))?;
@@ -9315,6 +9636,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-tv")]
     async fn bulk_edit_tv_series(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.ensure_tv_mutations_allowed("bulk_edit_tv_series")
             .await?;
         let parsed: monarr_media::tv_automation::TvBulkEditRequest = serde_json::from_value(req)
@@ -9330,6 +9652,7 @@ impl ControlPlane for MonarrRuntime {
         season: i32,
         monitored: bool,
     ) -> Result<Value> {
+        self.gate(ModuleId::MediaTv)?;
         self.ensure_tv_mutations_allowed("set_tv_season_monitored")
             .await?;
         self.media
@@ -9339,12 +9662,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn list_import_lists(&self, kind: Option<MediaKind>) -> Result<Value> {
+        self.gate_media_kind(kind)?;
         let lists = self.media.list_import_lists(kind).await?;
         Ok(json!({ "count": lists.len(), "items": lists }))
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn upsert_import_list(&self, req: Value) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         let kind_str = req.get("kind").and_then(Value::as_str).unwrap_or("tv");
         let kind = MediaKind::parse(kind_str).unwrap_or(MediaKind::Tv);
         self.ensure_mutations_allowed_for_kind(kind, "upsert_import_list")
@@ -9358,6 +9683,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn delete_import_list(&self, id: &str) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         self.ensure_mutations_allowed("delete_import_list").await?;
         let deleted = self.media.delete_import_list(id).await?;
         Ok(json!({ "deleted": deleted, "id": id }))
@@ -9365,6 +9691,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn sync_import_list(&self, id: &str) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         self.ensure_mutations_allowed("sync_import_list").await?;
         let rep = self.media.sync_import_list(id, None).await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
@@ -9372,12 +9699,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn list_import_exclusions(&self, kind: Option<MediaKind>) -> Result<Value> {
+        self.gate_media_kind(kind)?;
         let rows = self.media.list_import_exclusions(kind).await?;
         Ok(json!({ "count": rows.len(), "items": rows }))
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn add_import_exclusion(&self, req: Value) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         let kind_str = req.get("kind").and_then(Value::as_str).unwrap_or("tv");
         let kind = MediaKind::parse(kind_str)
             .ok_or_else(|| MonarrError::Parse(format!("invalid media kind '{kind_str}'")))?;
@@ -9418,6 +9747,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn delete_import_exclusion(&self, id: &str) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         self.ensure_mutations_allowed("delete_import_exclusion")
             .await?;
         let deleted = self.media.delete_import_exclusion(id).await?;
@@ -9426,6 +9756,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn upsert_delay_profile(&self, req: Value) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         let kind_str = req.get("kind").and_then(Value::as_str).unwrap_or("tv");
         let kind = MediaKind::parse(kind_str)
             .ok_or_else(|| MonarrError::Parse(format!("invalid media kind '{kind_str}'")))?;
@@ -9467,6 +9798,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn delete_delay_profile(&self, id: &str) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         self.ensure_mutations_allowed("delete_delay_profile")
             .await?;
         let n = self.media.delete_delay_profile_record(id).await?;
@@ -9475,6 +9807,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn upsert_release_profile(&self, req: Value) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         let kind_str = req.get("kind").and_then(Value::as_str).unwrap_or("tv");
         let kind = MediaKind::parse(kind_str)
             .ok_or_else(|| MonarrError::Parse(format!("invalid media kind '{kind_str}'")))?;
@@ -9512,6 +9845,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn delete_release_profile(&self, id: &str) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         self.ensure_mutations_allowed("delete_release_profile")
             .await?;
         let n = self.media.delete_release_profile_record(id).await?;
@@ -9520,6 +9854,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn movie_update_patch(&self, id: &str, patch: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.ensure_movie_mutations_allowed("movie_update_patch")
             .await?;
         let parsed: monarr_media::domain_automation::MovieUpdatePatch =
@@ -9530,11 +9865,13 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn get_movie_collection_detail(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.media.get_movie_collection_detail(id).await
     }
 
     #[cfg(feature = "media-movies")]
     async fn update_movie_collection(&self, id: &str, patch: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.ensure_movie_mutations_allowed("update_movie_collection")
             .await?;
         let parsed: monarr_media::domain_automation::MovieCollectionPatch =
@@ -9549,6 +9886,7 @@ impl ControlPlane for MonarrRuntime {
         collection_id: Option<&str>,
         force: bool,
     ) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.ensure_movie_mutations_allowed("sync_movie_collections")
             .await?;
         let rep = self
@@ -9560,6 +9898,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-movies")]
     async fn movie_discover_recommendations(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaMovies)?;
         self.media.movie_discover_recommendations().await
     }
 
@@ -9569,6 +9908,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "indexers")]
     async fn patch_runtime_indexer(&self, id: &str, patch: Value) -> Result<Value> {
+        self.gate(ModuleId::Indexers)?;
         self.ensure_mutations_allowed("patch_runtime_indexer")
             .await?;
         let parsed: monarr_indexers::RuntimeIndexerPatch = serde_json::from_value(patch)
@@ -9579,6 +9919,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "indexers")]
     async fn reset_indexer_circuit(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::Indexers)?;
         self.ensure_mutations_allowed("reset_indexer_circuit")
             .await?;
         let reset = self.indexers.reset_circuit(id).await?;
@@ -9587,6 +9928,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "indexers")]
     async fn indexer_telemetry_summary(&self) -> Result<Value> {
+        self.gate(ModuleId::Indexers)?;
         let sum = self.indexers.telemetry_summary().await;
         serde_json::to_value(sum).map_err(|e| MonarrError::Internal(e.to_string()))
     }
@@ -9597,6 +9939,7 @@ impl ControlPlane for MonarrRuntime {
         indexer_id: Option<&str>,
         query_params: std::collections::BTreeMap<String, String>,
     ) -> Result<Value> {
+        self.gate(ModuleId::Indexers)?;
         let api_key = query_params.get("apikey").cloned();
         let req = monarr_indexers::torznab::TorznabApiRequest {
             t: query_params.get("t").cloned(),
@@ -9638,6 +9981,7 @@ impl ControlPlane for MonarrRuntime {
         indexer_id: &str,
         token: &str,
     ) -> Result<(Vec<u8>, String, String)> {
+        self.gate(ModuleId::Indexers)?;
         let payload = self
             .indexers
             .torznab_service()
@@ -9659,6 +10003,7 @@ impl ControlPlane for MonarrRuntime {
     // -------------------------------------------------------------------------
 
     async fn delete_quality_profile(&self, id: &str, reassign_to: Option<&str>) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         self.ensure_mutations_allowed("delete_quality_profile")
             .await?;
         let res = monarr_scoring::delete_quality_profile_tx(&self.db, id, reassign_to).await?;
@@ -9666,6 +10011,7 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn delete_custom_format(&self, id: &str) -> Result<Value> {
+        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         self.ensure_mutations_allowed("delete_custom_format")
             .await?;
         let res = monarr_scoring::delete_custom_format_tx(&self.db, id).await?;
@@ -9673,6 +10019,7 @@ impl ControlPlane for MonarrRuntime {
     }
 
     async fn preview_naming(&self, kind: MediaKind, patch: Value) -> Result<Value> {
+        self.gate(Self::media_kind_module(kind))?;
         let mut base = self
             .db
             .get_naming_config(kind)
@@ -9793,6 +10140,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "policy-sync")]
     async fn list_policy_configs(&self) -> Result<Value> {
+        self.gate(ModuleId::PolicySync)?;
         let rows = self.recyclarr.list_policy_configs_with_state().await?;
         let items: Vec<Value> = rows
             .into_iter()
@@ -9803,6 +10151,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "policy-sync")]
     async fn upsert_policy_config(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::PolicySync)?;
         self.ensure_mutations_allowed("upsert_policy_config")
             .await?;
         let kind_str = req.get("kind").and_then(Value::as_str).unwrap_or("tv");
@@ -9873,6 +10222,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "policy-sync")]
     async fn delete_policy_config(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::PolicySync)?;
         self.ensure_mutations_allowed("delete_policy_config")
             .await?;
         let deleted = self.recyclarr.delete_policy_config(id).await?;
@@ -9881,6 +10231,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "policy-sync")]
     async fn import_recyclarr_yaml(&self, yaml: &str, dry_run: bool) -> Result<Value> {
+        self.gate(ModuleId::PolicySync)?;
         if !dry_run {
             self.ensure_mutations_allowed("import_recyclarr_yaml")
                 .await?;
@@ -9895,18 +10246,21 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "racer")]
     async fn racer_definitions(&self) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         let defs = monarr_racer::shared_definitions().list_summaries();
         Ok(json!({ "count": defs.len(), "definitions": defs }))
     }
 
     #[cfg(feature = "racer")]
     async fn racer_list_networks(&self) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         let nets = self.racer_store.list_networks().await?;
         Ok(json!({ "count": nets.len(), "networks": nets }))
     }
 
     #[cfg(feature = "racer")]
     async fn racer_upsert_network(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         self.ensure_mutations_allowed("racer_upsert_network")
             .await?;
         let parsed: monarr_racer::RacerNetworkUpsert = serde_json::from_value(req)
@@ -9920,6 +10274,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "racer")]
     async fn racer_delete_network(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         self.ensure_mutations_allowed("racer_delete_network")
             .await?;
         let deleted = self.racer_store.delete_network(id).await?;
@@ -9931,6 +10286,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "racer")]
     async fn racer_reconnect_network(&self, id: &str, ack_kill_switch: bool) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         self.ensure_mutations_allowed("racer_reconnect_network")
             .await?;
         self.racer_supervisor
@@ -9942,12 +10298,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "racer")]
     async fn racer_list_filters(&self) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         let rows = self.racer_store.list_filters().await?;
         Ok(json!({ "count": rows.len(), "filters": rows }))
     }
 
     #[cfg(feature = "racer")]
     async fn racer_upsert_filter(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         self.ensure_mutations_allowed("racer_upsert_filter").await?;
         let mut fc: monarr_racer::AutobrrFilterConfig =
             serde_json::from_value(req.get("filter").cloned().unwrap_or_else(|| req.clone()))
@@ -9998,6 +10356,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "racer")]
     async fn racer_delete_filter(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         self.ensure_mutations_allowed("racer_delete_filter").await?;
         let deleted = self.racer_store.delete_filter(id).await?;
         self.racer.reload_from_store().await?;
@@ -10006,6 +10365,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "racer")]
     async fn racer_test_filter(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         if let Some(action_id) = req
             .get("__probe_action_id")
             .and_then(Value::as_str)
@@ -10041,12 +10401,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "racer")]
     async fn racer_list_actions(&self) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         let actions = self.racer_store.list_actions(None).await?;
         Ok(json!({ "count": actions.len(), "actions": actions }))
     }
 
     #[cfg(feature = "racer")]
     async fn racer_upsert_action(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         self.ensure_mutations_allowed("racer_upsert_action").await?;
         let parsed: monarr_racer::RacerActionUpsert = serde_json::from_value(req)
             .map_err(|e| MonarrError::Parse(format!("invalid racer action payload: {e}")))?;
@@ -10057,6 +10419,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "racer")]
     async fn racer_delete_action(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         self.ensure_mutations_allowed("racer_delete_action").await?;
         let deleted = self.racer_store.delete_action(id).await?;
         self.racer.reload_from_store().await?;
@@ -10065,6 +10428,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "racer")]
     async fn racer_query_announces(&self, query: Value) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         let q: monarr_racer::RacerAnnounceQuery = serde_json::from_value(query).unwrap_or_default();
         let rows = self.racer_store.query_announces(&q).await?;
         let stats = self.racer_store.announce_stats().await?;
@@ -10073,6 +10437,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "racer")]
     async fn racer_replay_announce(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         self.ensure_mutations_allowed("racer_replay_announce")
             .await?;
         let row = self
@@ -10106,6 +10471,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "racer")]
     async fn racer_set_listen_only(&self, listen_only: bool) -> Result<Value> {
+        self.gate(ModuleId::Racer)?;
         self.ensure_mutations_allowed("racer_set_listen_only")
             .await?;
         self.racer_store.set_listen_only(listen_only).await?;
@@ -10119,11 +10485,13 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_list_presets(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.youtube.list_presets_with_resolved().await
     }
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_upsert_preset(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed_for_kind(MediaKind::ChannelFeed, "youtube_upsert_preset")
             .await?;
         let input: monarr_db::youtube::YouTubePresetInput = serde_json::from_value(req)
@@ -10133,6 +10501,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_delete_preset(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed_for_kind(MediaKind::ChannelFeed, "youtube_delete_preset")
             .await?;
         self.youtube.delete_preset(id).await
@@ -10140,6 +10509,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_preview_preset(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         let preset_id = req.get("preset_id").and_then(Value::as_str);
         let sample_channel = req.get("sample_channel").and_then(Value::as_str);
         let sample_title = req.get("sample_title").and_then(Value::as_str);
@@ -10151,6 +10521,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_import_ytdl_sub(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         let parsed: monarr_arr::domains::youtube::ytdl_sub_import::YtdlSubImportRequest =
             serde_json::from_value(req)
                 .map_err(|e| MonarrError::Parse(format!("invalid ytdl-sub import payload: {e}")))?;
@@ -10167,6 +10538,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_save_cookies(&self, raw: &str) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed_for_kind(MediaKind::ChannelFeed, "youtube_save_cookies")
             .await?;
         self.youtube.save_cookies_txt(raw).await
@@ -10174,6 +10546,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_clear_cookies(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed_for_kind(MediaKind::ChannelFeed, "youtube_clear_cookies")
             .await?;
         self.youtube.clear_cookies_txt().await
@@ -10181,17 +10554,20 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn youtube_progress(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         let snaps = self.youtube.active_progress_snapshot();
         Ok(json!({ "count": snaps.len(), "active": snaps }))
     }
 
     #[cfg(feature = "media-feeds")]
     async fn rss_list_feeds(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.rss_feeds.list_feeds(None, 200, 0).await
     }
 
     #[cfg(feature = "media-feeds")]
     async fn rss_add_feed(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed_for_kind(MediaKind::ChannelFeed, "rss_add_feed")
             .await?;
         let parsed: monarr_arr::domains::feeds::AddRssFeedReq = serde_json::from_value(req)
@@ -10201,6 +10577,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn rss_update_feed(&self, id: &str, patch: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed_for_kind(MediaKind::ChannelFeed, "rss_update_feed")
             .await?;
         let parsed: monarr_db::youtube::RssFeedPatch = serde_json::from_value(patch)
@@ -10211,6 +10588,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn rss_delete_feed(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed_for_kind(MediaKind::ChannelFeed, "rss_delete_feed")
             .await?;
         self.rss_feeds.delete_feed(id).await
@@ -10218,11 +10596,13 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn rss_poll_feed(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.rss_feeds.poll_feed(id, false).await
     }
 
     #[cfg(feature = "media-feeds")]
     async fn rss_list_items(&self, feed_id: &str, status: Option<&str>) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.rss_feeds
             .list_items(Some(feed_id), status, 200, 0)
             .await
@@ -10230,6 +10610,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-feeds")]
     async fn rss_item_action(&self, id: &str, action: &str) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
         self.ensure_mutations_allowed_for_kind(MediaKind::ChannelFeed, "rss_item_action")
             .await?;
         self.rss_feeds.item_action(id, action).await
@@ -10241,6 +10622,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "crossseed")]
     async fn crossseed_status(&self) -> Result<Value> {
+        self.gate(ModuleId::CrossSeed)?;
         let rt = self.crossseed.runtime_status().await;
         let counts = monarr_crossseed::get_crossseed_summary_counts(&self.db).await?;
         let cursor = monarr_crossseed::get_search_cursor_stats(&self.db).await?;
@@ -10253,6 +10635,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "crossseed")]
     async fn crossseed_matches(&self, filter: Value) -> Result<Value> {
+        self.gate(ModuleId::CrossSeed)?;
         let status_filter = filter
             .get("status")
             .and_then(Value::as_str)
@@ -10320,6 +10703,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "crossseed")]
     async fn crossseed_search_scan(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::CrossSeed)?;
         let parsed: monarr_crossseed::CrossSeedSearchRequest =
             serde_json::from_value(req).unwrap_or_default();
         if parsed.dry_run == Some(false) {
@@ -10337,6 +10721,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "crossseed")]
     async fn crossseed_webhook(&self, payload: Value) -> Result<Value> {
+        self.gate(ModuleId::CrossSeed)?;
         let inner = if payload.get("_auth_token").is_some() || payload.get("payload").is_some() {
             let (cs_secret, web_secret) = {
                 let cfg = self.config.read().await;
@@ -10386,6 +10771,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "crossseed")]
     async fn crossseed_announce(&self, payload: Value) -> Result<Value> {
+        self.gate(ModuleId::CrossSeed)?;
         let parsed: monarr_crossseed::CrossSeedAnnouncePayload = serde_json::from_value(payload)
             .map_err(|e| MonarrError::Parse(format!("invalid crossseed announce payload: {e}")))?;
         if parsed.dry_run == Some(false) {
@@ -10397,6 +10783,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "crossseed")]
     async fn crossseed_plan_season_pack(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::CrossSeed)?;
         let dry_run = req.get("dry_run").and_then(Value::as_bool);
         if dry_run == Some(false) {
             self.ensure_mutations_allowed("crossseed_plan_season_pack")
@@ -10437,6 +10824,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "crossseed")]
     async fn crossseed_diagnose_links(&self) -> Result<Value> {
+        self.gate(ModuleId::CrossSeed)?;
         let roots = self.configured_scan_roots().await;
         let diag = self.crossseed.diagnose_link_safety(&roots).await;
         serde_json::to_value(diag).map_err(|e| MonarrError::Internal(e.to_string()))
@@ -10448,12 +10836,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "guardian")]
     async fn guardian_rules_list(&self) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
         let rules = self.guardian.reload_rules_from_db().await?;
         serde_json::to_value(rules).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "guardian")]
     async fn guardian_upsert_rule(&self, kind: &str, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
         self.ensure_mutations_allowed("guardian_upsert_rule")
             .await?;
         let store = self.guardian.store();
@@ -10506,6 +10896,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "guardian")]
     async fn guardian_delete_rule(&self, kind: &str, id: &str) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
         self.ensure_mutations_allowed("guardian_delete_rule")
             .await?;
         let store = self.guardian.store();
@@ -10525,6 +10916,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "guardian")]
     async fn guardian_run_automation(&self, dry_run: Option<bool>) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
         if dry_run == Some(false) {
             self.ensure_mutations_allowed("guardian_run_automation")
                 .await?;
@@ -10535,6 +10927,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "guardian")]
     async fn guardian_scan_orphans(&self) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
         let roots = self.configured_scan_roots().await;
         let rep = self.guardian.scan_orphans_full(&roots).await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
@@ -10546,6 +10939,7 @@ impl ControlPlane for MonarrRuntime {
         ids: Option<Vec<String>>,
         dry_run: Option<bool>,
     ) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
         if dry_run == Some(false) {
             self.ensure_mutations_allowed("guardian_stage_orphans")
                 .await?;
@@ -10556,6 +10950,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "guardian")]
     async fn guardian_restore_orphan(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
         self.ensure_mutations_allowed("guardian_restore_orphan")
             .await?;
         let rec = self.guardian.restore_orphan(id).await?;
@@ -10564,6 +10959,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "guardian")]
     async fn guardian_purge_orphans(&self, dry_run: Option<bool>) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
         if dry_run == Some(false) {
             self.ensure_mutations_allowed("guardian_purge_orphans")
                 .await?;
@@ -10574,6 +10970,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "guardian")]
     async fn cleanuperr_execute(&self, dry_run: Option<bool>) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
         if dry_run == Some(false) {
             self.ensure_mutations_allowed("cleanuperr_execute").await?;
         }
@@ -10583,6 +10980,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "guardian")]
     async fn cleanuperr_history(&self, limit: usize) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
         let rows = self
             .guardian
             .store()
@@ -10598,6 +10996,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-subtitles")]
     async fn subtitles_list_profiles(&self) -> Result<Value> {
+        self.gate(ModuleId::MediaSubtitles)?;
         let profiles =
             monarr_postprocess::providers::list_subtitle_language_profiles(&self.db).await?;
         Ok(json!({ "count": profiles.len(), "profiles": profiles }))
@@ -10605,6 +11004,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-subtitles")]
     async fn subtitles_upsert_profile(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaSubtitles)?;
         self.ensure_mutations_allowed("subtitles_upsert_profile")
             .await?;
         let mut profile: monarr_postprocess::SubtitleLanguageProfile = serde_json::from_value(req)
@@ -10619,6 +11019,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-subtitles")]
     async fn subtitles_delete_profile(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::MediaSubtitles)?;
         self.ensure_mutations_allowed("subtitles_delete_profile")
             .await?;
         let deleted =
@@ -10628,6 +11029,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-subtitles")]
     async fn subtitles_set_item_profile(&self, item_id: &str, profile_id: &str) -> Result<Value> {
+        self.gate(ModuleId::MediaSubtitles)?;
         self.ensure_item_mutations_allowed(item_id, "subtitles_set_item_profile")
             .await?;
         let trimmed = profile_id.trim();
@@ -10679,6 +11081,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-subtitles")]
     async fn subtitles_item_tracks(&self, item_id: &str) -> Result<Value> {
+        self.gate(ModuleId::MediaSubtitles)?;
         if item_id.starts_with("__wanted__") {
             return self.compute_wanted_subtitle_slots(item_id).await;
         }
@@ -10762,6 +11165,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-subtitles")]
     async fn subtitles_search_item(&self, item_id: &str, file_id: Option<&str>) -> Result<Value> {
+        self.gate(ModuleId::MediaSubtitles)?;
         let mut item_opt = if item_id.trim().is_empty() || file_id.is_some_and(|fid| fid == item_id)
         {
             None
@@ -10935,6 +11339,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-subtitles")]
     async fn subtitles_download(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaSubtitles)?;
         let action = req
             .get("action")
             .and_then(Value::as_str)
@@ -10986,6 +11391,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-subtitles")]
     async fn subtitles_sync(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaSubtitles)?;
         self.ensure_mutations_allowed("subtitles_sync").await?;
         let video_path = req
             .get("video_path")
@@ -11013,6 +11419,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-subtitles")]
     async fn subtitles_blacklist(&self, item_id: Option<&str>) -> Result<Value> {
+        self.gate(ModuleId::MediaSubtitles)?;
         let rows = if let Some(cid) = item_id {
             let files = self.db.list_media_files(Some(cid.to_string())).await?;
             let mut all = Vec::new();
@@ -11066,6 +11473,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "media-subtitles")]
     async fn subtitles_history(&self, limit: usize) -> Result<Value> {
+        self.gate(ModuleId::MediaSubtitles)?;
         let rows =
             monarr_postprocess::providers::list_subtitle_history(&self.db, None, limit, 0).await?;
         Ok(json!({ "count": rows.len(), "items": rows }))
@@ -11078,6 +11486,7 @@ impl ControlPlane for MonarrRuntime {
         feature = "collections"
     ))]
     async fn postprocess_list_jobs(&self, status: Option<&str>, limit: usize) -> Result<Value> {
+        self.gate_any(monarr_core::POSTPROCESS_CAPABLE_MODULES)?;
         let jobs = monarr_postprocess::list_postprocess_jobs_filtered(
             &self.db,
             None,
@@ -11097,6 +11506,7 @@ impl ControlPlane for MonarrRuntime {
         feature = "collections"
     ))]
     async fn postprocess_enqueue_job(&self, req: Value) -> Result<Value> {
+        self.gate_any(monarr_core::POSTPROCESS_CAPABLE_MODULES)?;
         let dry_run = req.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
         if !dry_run {
             self.ensure_mutations_allowed("postprocess_enqueue_job")
@@ -11144,6 +11554,7 @@ impl ControlPlane for MonarrRuntime {
         feature = "collections"
     ))]
     async fn postprocess_retry_job(&self, id: &str) -> Result<Value> {
+        self.gate_any(monarr_core::POSTPROCESS_CAPABLE_MODULES)?;
         self.ensure_mutations_allowed("postprocess_retry_job")
             .await?;
         let job = monarr_postprocess::retry_postprocess_job_manual(&self.db, id).await?;
@@ -11158,6 +11569,7 @@ impl ControlPlane for MonarrRuntime {
         feature = "collections"
     ))]
     async fn postprocess_cancel_job(&self, id: &str) -> Result<Value> {
+        self.gate_any(monarr_core::POSTPROCESS_CAPABLE_MODULES)?;
         self.ensure_mutations_allowed("postprocess_cancel_job")
             .await?;
         let job = monarr_postprocess::cancel_postprocess_job(&self.db, id).await?;
@@ -11377,6 +11789,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "requests")]
     async fn seerr_user_quota(&self, user_id: &str) -> Result<Value> {
+        self.gate(ModuleId::Requests)?;
         let user = self
             .auth_service
             .get_user_by_id(user_id)
@@ -11388,6 +11801,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "requests")]
     async fn seerr_submit_rich_request(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Requests)?;
         self.ensure_mutations_allowed("seerr_submit_rich_request")
             .await?;
         let user_id = req
@@ -11407,6 +11821,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "requests")]
     async fn seerr_approve_request_rich(&self, id: &str, opts: Value) -> Result<Value> {
+        self.gate(ModuleId::Requests)?;
         self.ensure_mutations_allowed("seerr_approve_request_rich")
             .await?;
         let parsed: monarr_arr::ops::seerr::ApproveRequestOptions =
@@ -11417,6 +11832,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "requests")]
     async fn seerr_list_issues(&self, filter: Value) -> Result<Value> {
+        self.gate(ModuleId::Requests)?;
         let parsed: monarr_arr::ops::seerr::issues::IssueListFilter =
             serde_json::from_value(filter).unwrap_or_default();
         let rows = self.seerr.issues().list_issues(parsed).await?;
@@ -11425,6 +11841,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "requests")]
     async fn seerr_report_issue(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Requests)?;
         self.ensure_mutations_allowed("seerr_report_issue").await?;
         let input: monarr_arr::ops::seerr::issues::ReportIssueInput =
             serde_json::from_value(req)
@@ -11435,6 +11852,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "requests")]
     async fn seerr_add_issue_comment(&self, issue_id: &str, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Requests)?;
         self.ensure_mutations_allowed("seerr_add_issue_comment")
             .await?;
         let author_name = req
@@ -11466,6 +11884,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "requests")]
     async fn seerr_resolve_issue(&self, issue_id: &str, resolved_by: &str) -> Result<Value> {
+        self.gate(ModuleId::Requests)?;
         self.ensure_mutations_allowed("seerr_resolve_issue").await?;
         let rec = self
             .seerr
@@ -11477,12 +11896,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "notifications")]
     async fn notification_list_channels(&self) -> Result<Value> {
+        self.gate(ModuleId::Notifications)?;
         let channels = self.notifiarr.list_db_channels().await?;
         Ok(json!({ "count": channels.len(), "channels": channels }))
     }
 
     #[cfg(feature = "notifications")]
     async fn notification_upsert_channel(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Notifications)?;
         self.ensure_mutations_allowed("notification_upsert_channel")
             .await?;
         let input: monarr_arr::ops::notifiarr::UpsertNotificationChannelInput =
@@ -11495,6 +11916,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "notifications")]
     async fn notification_delete_channel(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::Notifications)?;
         self.ensure_mutations_allowed("notification_delete_channel")
             .await?;
         let deleted = self.notifiarr.delete_db_channel(id).await?;
@@ -11503,12 +11925,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "notifications")]
     async fn notification_test_channel(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::Notifications)?;
         let rec = self.notifiarr.test_db_channel(id).await?;
         serde_json::to_value(rec).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "notifications")]
     async fn notification_list_deliveries(&self, limit: usize) -> Result<Value> {
+        self.gate(ModuleId::Notifications)?;
         let rows = self
             .notifiarr
             .list_deliveries(None, limit.clamp(1, 500))
@@ -11522,12 +11946,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "bt-native")]
     async fn bt_piece_states(&self, info_hash: &str) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         let pieces = self.bt_native.piece_states(info_hash).await?;
         Ok(json!({ "info_hash": info_hash, "pieces": pieces }))
     }
 
     #[cfg(feature = "bt-native")]
     async fn bt_list_categories(&self) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         let cats = self.bt_native.list_categories().await?;
         Ok(json!({ "count": cats.len(), "categories": cats }))
     }
@@ -11539,6 +11965,7 @@ impl ControlPlane for MonarrRuntime {
         save_path: &str,
         download_path: Option<&str>,
     ) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         self.ensure_mutations_allowed("bt_upsert_category").await?;
         let rec = self
             .bt_native
@@ -11549,6 +11976,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "bt-native")]
     async fn bt_remove_categories(&self, names: Vec<String>) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         self.ensure_mutations_allowed("bt_remove_categories")
             .await?;
         let removed = self.bt_native.remove_categories(&names).await?;
@@ -11557,12 +11985,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "bt-native")]
     async fn bt_list_tags(&self) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         let tags = self.bt_native.list_tags().await?;
         Ok(json!({ "count": tags.len(), "tags": tags }))
     }
 
     #[cfg(feature = "bt-native")]
     async fn bt_create_tags(&self, tags: Vec<String>) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         self.ensure_mutations_allowed("bt_create_tags").await?;
         self.bt_native.create_tags(&tags).await?;
         Ok(json!({ "ok": true, "tags": tags }))
@@ -11570,6 +12000,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "bt-native")]
     async fn bt_delete_tags(&self, tags: Vec<String>) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         self.ensure_mutations_allowed("bt_delete_tags").await?;
         let deleted = self.bt_native.delete_tags(&tags).await?;
         Ok(json!({ "deleted": deleted }))
@@ -11577,6 +12008,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "bt-native")]
     async fn bt_set_queue_priority(&self, info_hash: &str, op: &str) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         self.ensure_mutations_allowed("bt_set_queue_priority")
             .await?;
         let parsed = match op.trim().to_ascii_lowercase().as_str() {
@@ -11601,6 +12033,7 @@ impl ControlPlane for MonarrRuntime {
         old_path: &str,
         new_path: &str,
     ) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         self.ensure_mutations_allowed("bt_rename_file").await?;
         self.bt_native
             .rename_file(info_hash, old_path, new_path)
@@ -11617,6 +12050,7 @@ impl ControlPlane for MonarrRuntime {
         old_path: &str,
         new_path: &str,
     ) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         self.ensure_mutations_allowed("bt_rename_folder").await?;
         self.bt_native
             .rename_folder(info_hash, old_path, new_path)
@@ -11634,6 +12068,7 @@ impl ControlPlane for MonarrRuntime {
         feature = "guardian"
     ))]
     async fn bt_reannounce(&self, info_hash: &str) -> Result<Value> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
         self.transfers.reannounce_transfer(info_hash).await?;
         Ok(json!({ "ok": true, "info_hash": info_hash }))
     }
@@ -11646,6 +12081,7 @@ impl ControlPlane for MonarrRuntime {
         feature = "guardian"
     ))]
     async fn bt_export_torrent(&self, info_hash: &str) -> Result<Vec<u8>> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
         self.transfers.export_torrent(info_hash).await
     }
 
@@ -11662,6 +12098,7 @@ impl ControlPlane for MonarrRuntime {
         ratio_limit: Option<f64>,
         seed_time_mins: Option<i64>,
     ) -> Result<Value> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("bt_set_share_limits").await?;
         let patch = TransferTuningPatch {
             ratio_limit,
@@ -11685,6 +12122,7 @@ impl ControlPlane for MonarrRuntime {
         file_indices: Vec<usize>,
         prio: u8,
     ) -> Result<Value> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("bt_set_file_priority")
             .await?;
         let mapped = match prio {
@@ -11709,6 +12147,7 @@ impl ControlPlane for MonarrRuntime {
         feature = "guardian"
     ))]
     async fn bt_toggle_sequential(&self, info_hash: &str) -> Result<Value> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("bt_toggle_sequential")
             .await?;
         let detail = self.transfers.inspect_transfer(info_hash).await?;
@@ -11729,6 +12168,7 @@ impl ControlPlane for MonarrRuntime {
         feature = "guardian"
     ))]
     async fn bt_toggle_first_last(&self, info_hash: &str) -> Result<Value> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::BtNative, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("bt_toggle_first_last")
             .await?;
         let detail = self.transfers.inspect_transfer(info_hash).await?;
@@ -11743,12 +12183,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "bt-native")]
     async fn bt_queue_prefs_get(&self) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         let prefs = self.bt_native.get_queue_prefs().await?;
         serde_json::to_value(prefs).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "bt-native")]
     async fn bt_queue_prefs_save(&self, prefs: Value) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
         self.ensure_mutations_allowed("bt_queue_prefs_save").await?;
         let parsed: monarr_bt::queue::BtQueueConfig = serde_json::from_value(prefs)
             .map_err(|e| MonarrError::Parse(format!("invalid queue prefs payload: {e}")))?;
@@ -11762,6 +12204,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "collections")]
     async fn kometa_list_rules(&self) -> Result<Value> {
+        self.gate(ModuleId::Collections)?;
         let rules =
             monarr_arr::postops::kometa::db::list_kometa_rules(&self.db, None, false).await?;
         Ok(json!({ "count": rules.len(), "rules": rules }))
@@ -11769,6 +12212,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "collections")]
     async fn kometa_upsert_rule(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Collections)?;
         self.ensure_mutations_allowed("kometa_upsert_rule").await?;
         let mut rule: monarr_arr::postops::kometa::db::KometaRuleRow = serde_json::from_value(req)
             .map_err(|e| MonarrError::Parse(format!("invalid kometa rule payload: {e}")))?;
@@ -11782,6 +12226,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "collections")]
     async fn kometa_delete_rule(&self, id: &str) -> Result<Value> {
+        self.gate(ModuleId::Collections)?;
         self.ensure_mutations_allowed("kometa_delete_rule").await?;
         let deleted = monarr_arr::postops::kometa::db::delete_kometa_rule(&self.db, id).await?;
         Ok(json!({ "deleted": deleted, "id": id }))
@@ -11789,6 +12234,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "collections")]
     async fn kometa_import_yaml(&self, yaml: &str, dry_run: bool) -> Result<Value> {
+        self.gate(ModuleId::Collections)?;
         if !dry_run {
             self.ensure_mutations_allowed("kometa_import_yaml").await?;
         }
@@ -11809,6 +12255,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(all(feature = "collections", feature = "plex"))]
     async fn kometa_dry_run(&self, rule_ids: Option<Vec<String>>) -> Result<Value> {
+        self.gate(ModuleId::Collections)?;
         let tx = RuntimePlexCollectionTransport {
             plex: self.plex.clone(),
         };
@@ -11821,6 +12268,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(all(feature = "collections", feature = "plex"))]
     async fn kometa_sync_plex(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Collections)?;
         let dry_run = req.get("dry_run").and_then(Value::as_bool);
         if dry_run == Some(false) {
             self.ensure_mutations_allowed("kometa_sync_plex").await?;
@@ -11849,6 +12297,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "collections")]
     async fn kometa_overlay_status(&self) -> Result<Value> {
+        self.gate(ModuleId::Collections)?;
         let states =
             monarr_arr::postops::kometa::db::list_kometa_overlay_states(&self.db, None).await?;
         let applied_count = states.iter().filter(|s| s.applied_hash.is_some()).count();
@@ -11863,6 +12312,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(all(feature = "collections", feature = "plex"))]
     async fn kometa_overlay_preview(&self, item_id: &str, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Collections)?;
         if req.get("__fetch_original").and_then(Value::as_bool) == Some(true) {
             use base64::Engine;
             let pitem =
@@ -11978,6 +12428,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(all(feature = "collections", feature = "plex"))]
     async fn kometa_overlay_apply(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Collections)?;
         let dry_run = req
             .get("dry_run")
             .and_then(Value::as_bool)
@@ -12048,6 +12499,7 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(all(feature = "collections", feature = "plex"))]
     async fn kometa_overlay_reset(&self, item_id: Option<&str>) -> Result<Value> {
+        self.gate(ModuleId::Collections)?;
         self.ensure_mutations_allowed("kometa_overlay_reset")
             .await?;
         let tx = RuntimePlexCollectionTransport {
@@ -12099,7 +12551,11 @@ fn futures_config_os_key(cfg: &Arc<RwLock<MonarrConfig>>) -> Option<String> {
 impl MonarrRuntime {
     async fn build_library_artwork_enrichment(&self) -> Result<Value> {
         let plex_cfg = self.config.read().await.effective_plex_config();
-        let plex_mode = plex_cfg.artwork_mode.to_ascii_lowercase();
+        let plex_mode = if self.registry.is_enabled_sync(ModuleId::Plex) {
+            plex_cfg.artwork_mode.to_ascii_lowercase()
+        } else {
+            "off".to_string()
+        };
         let catalog_items = {
             #[cfg(any(feature = "media-tv", feature = "media-movies"))]
             {
@@ -13326,12 +13782,14 @@ impl monarr_core::AnnounceDownloadResolver for CompositeAnnounceResolver {
 #[cfg(all(feature = "racer", feature = "notifications"))]
 struct RuntimeRacerNotificationSink {
     notifiarr: NotificationsEngine,
+    registry: ModuleRegistry,
 }
 
 #[cfg(all(feature = "racer", feature = "notifications"))]
 #[async_trait]
 impl monarr_racer::RacerNotificationSink for RuntimeRacerNotificationSink {
     async fn dispatch_webhook(&self, req: monarr_racer::RacerWebhookDispatch) -> Result<()> {
+        self.registry.require_enabled(ModuleId::Notifications)?;
         let severity = match req.severity.trim().to_ascii_lowercase().as_str() {
             "warning" | "warn" => monarr_core::NotificationSeverity::Warning,
             "error" | "critical" => monarr_core::NotificationSeverity::Error,
@@ -13356,12 +13814,14 @@ impl monarr_racer::RacerNotificationSink for RuntimeRacerNotificationSink {
 #[cfg(all(feature = "racer", feature = "crossseed"))]
 struct RuntimeRacerCrossSeedSink {
     crossseed: CrossSeedEngine,
+    registry: ModuleRegistry,
 }
 
 #[cfg(all(feature = "racer", feature = "crossseed"))]
 #[async_trait]
 impl monarr_racer::RacerCrossSeedSink for RuntimeRacerCrossSeedSink {
     async fn trigger_cross_seed(&self, req: monarr_racer::RacerCrossSeedRequest) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::CrossSeed)?;
         let rep = self
             .crossseed
             .handle_announce_url(&req.download_url, req.dry_run)
@@ -17302,6 +17762,9 @@ mod tests {
     async fn parity_fixes_scoring_btn_torznab_and_recyclarr_config_sync() {
         let tmp = TempDirGuard::new("monarr-parity-a");
         let rt = build_test_runtime(&tmp.0).await;
+        rt.toggle_module(ModuleId::PolicySync, true)
+            .await
+            .expect("enable policy-sync");
 
         // A#1: sync_policy_bundle resolves policy_sync_configs row before builtin bundle fallback.
         let cfg_id = "custom-sonarr-hd-cfg";
@@ -17428,6 +17891,11 @@ mod tests {
     async fn parity_fixes_racer_probe_feeds_worker_and_crossseed_auth() {
         let tmp = TempDirGuard::new("monarr-parity-b");
         let rt = build_test_runtime(&tmp.0).await;
+        for id in [ModuleId::Racer, ModuleId::MediaFeeds, ModuleId::CrossSeed] {
+            rt.toggle_module(id, true)
+                .await
+                .unwrap_or_else(|e| panic!("enable {} failed: {e}", id.as_str()));
+        }
 
         // B#05 #3: racer_test_filter __probe_action_id enforces SSRF and probes local mock when allowed.
         let flt = rt
@@ -17528,6 +17996,16 @@ mod tests {
     async fn parity_fixes_bazarr_seerr_and_kometa_originals() {
         let tmp = TempDirGuard::new("monarr-parity-c");
         let rt = build_test_runtime(&tmp.0).await;
+        for id in [
+            ModuleId::MediaSubtitles,
+            ModuleId::Requests,
+            ModuleId::Collections,
+            ModuleId::Plex,
+        ] {
+            rt.toggle_module(id, true)
+                .await
+                .unwrap_or_else(|e| panic!("enable {} failed: {e}", id.as_str()));
+        }
 
         // C#09: Bazarr item profile null/empty clear, manual upload, blacklist, delete, wanted.
         let movie_dir = tmp.0.join("movies").join("Test Movie (2024)");
@@ -17956,5 +18434,596 @@ mod tests {
             cancel.cancel();
             let _ = srv.await;
         }
+    }
+
+    #[cfg(all(feature = "web", feature = "mcp"))]
+    #[tokio::test]
+    async fn toggle_off_rejects_api_compat_and_mcp_with_structured_503_and_toggle_on_resumes() {
+        let tmp = TempDirGuard::new("monarr-p4a-gating");
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.0.clone();
+        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        cfg.web.auth_token = Some(monarr_core::SecretString::new("p4a-secret-token"));
+        cfg.web.enable_mcp_http = true;
+        cfg.web.enable_sonarr_compat = true;
+        cfg.web.enable_radarr_compat = true;
+        cfg.web.enable_qbit_compat = true;
+        cfg.web.enable_torznab_proxy = true;
+        let rt = MonarrRuntime::build(cfg.clone())
+            .await
+            .expect("build runtime");
+
+        let free_port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free port");
+            probe.local_addr().unwrap().port()
+        };
+        let mut web_cfg = cfg.web.clone();
+        web_cfg.bind_addr = format!("127.0.0.1:{free_port}");
+
+        #[cfg(feature = "mediaserver")]
+        let media_router = Some(rt.mediaserver.clone().router());
+        #[cfg(not(feature = "mediaserver"))]
+        let media_router = None;
+
+        let mcp_bridge: Arc<dyn monarr_kernel::McpHttpBridge> = Arc::new(
+            McpServer::with_config_and_db(rt.clone(), cfg.mcp.clone(), rt.db.clone()),
+        );
+        let web_mod = WebServerModule::with_live_config(
+            WebAppState {
+                cfg: web_cfg,
+                control: rt.clone(),
+                mcp: Some(mcp_bridge),
+                events: rt.events.clone(),
+            },
+            media_router,
+            Arc::clone(&rt.live_web_cfg),
+        );
+        let cancel = CancellationToken::new();
+        let cancel_srv = cancel.clone();
+        let srv = tokio::spawn(async move {
+            let _ = monarr_core::Module::run(&web_mod, cancel_srv).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("reqwest client");
+        let base = format!("http://127.0.0.1:{free_port}");
+        let auth = "Bearer p4a-secret-token";
+
+        let mut ready = false;
+        for _ in 0..40 {
+            if let Ok(r) = client.get(format!("{base}/healthz")).send().await {
+                if r.status().is_success() {
+                    ready = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(ready, "test web server did not become ready on {base}");
+
+        // Helper to assert structured 503 JSON contract.
+        let assert_503_json = |resp_status: u16,
+                               hdr_unavail: Option<String>,
+                               hdr_state: Option<String>,
+                               body: &Value,
+                               expected_state: &str,
+                               expected_code: &str,
+                               expected_module: &str,
+                               label: &str| {
+            assert_eq!(resp_status, 503, "{label}: expected 503, body={body}");
+            assert_eq!(
+                hdr_unavail.as_deref(),
+                Some("1"),
+                "{label}: missing x-monarr-module-unavailable: 1"
+            );
+            assert_eq!(
+                hdr_state.as_deref(),
+                Some(expected_state),
+                "{label}: wrong x-monarr-module-state"
+            );
+            assert_eq!(
+                body.get("code").and_then(Value::as_str),
+                Some(expected_code),
+                "{label}: wrong json code, body={body}"
+            );
+            assert_eq!(
+                body.get("state").and_then(Value::as_str),
+                Some(expected_state),
+                "{label}: wrong json state, body={body}"
+            );
+            assert_eq!(
+                body.get("module").and_then(Value::as_str),
+                Some(expected_module),
+                "{label}: wrong json module, body={body}"
+            );
+        };
+
+        // 1. Self-kill guards: web=false rejected with 403 via both toggle and patch_config.
+        let web_toggle = client
+            .post(format!("{base}/api/v1/modules/web/toggle"))
+            .header("Authorization", auth)
+            .json(&json!({ "enabled": false }))
+            .send()
+            .await
+            .expect("toggle web off");
+        assert_eq!(web_toggle.status().as_u16(), 403);
+
+        let web_patch = client
+            .patch(format!("{base}/api/v1/config"))
+            .header("Authorization", auth)
+            .json(&json!({ "modules": { "web": false } }))
+            .send()
+            .await
+            .expect("patch web off");
+        assert_eq!(web_patch.status().as_u16(), 403);
+        assert!(rt.registry.is_enabled_sync(ModuleId::Web));
+
+        // 2. Toggle off compiled domain modules and verify structured 503 across REST, *arr, Torznab, /media, and /mcp.
+        let mut to_disable = vec![
+            ModuleId::Horizon,
+            ModuleId::Guardian,
+            ModuleId::Indexers,
+            ModuleId::MediaTv,
+            ModuleId::MediaMovies,
+            ModuleId::Racer,
+            ModuleId::Retention,
+            ModuleId::CrossSeed,
+            ModuleId::Requests,
+            ModuleId::BtExternal,
+            ModuleId::Mcp,
+        ];
+        if rt.registry.is_compiled_sync(ModuleId::BtNative) {
+            to_disable.push(ModuleId::BtNative);
+        }
+        if rt.registry.is_compiled_sync(ModuleId::Usenet) {
+            to_disable.push(ModuleId::Usenet);
+        }
+        if rt.registry.is_compiled_sync(ModuleId::MediaServer) {
+            to_disable.push(ModuleId::MediaServer);
+        }
+
+        for id in &to_disable {
+            let r = client
+                .post(format!("{base}/api/v1/modules/{}/toggle", id.as_str()))
+                .header("Authorization", auth)
+                .json(&json!({ "enabled": false }))
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("toggle {} off failed: {e}", id.as_str()));
+            assert_eq!(
+                r.status().as_u16(),
+                200,
+                "toggle {} off should succeed",
+                id.as_str()
+            );
+        }
+
+        // REST API + *arr compat + /qbit routes -> 503 disabled
+        let disabled_json_checks: &[(&str, &str)] = &[
+            ("/api/v1/horizon/status", "horizon"),
+            ("/api/v1/guardian/audit", "guardian"),
+            ("/api/v1/indexers", "indexers"),
+            ("/api/v1/racer/status", "racer"),
+            ("/api/v1/retention/rules", "retention"),
+            ("/api/v1/crossseed/status", "cross-seed"),
+            ("/api/v1/requests", "requests"),
+            ("/api/v1/library?kind=tv", "media-tv"),
+            ("/api/v1/library?kind=movie", "media-movies"),
+            ("/prowlarr/api/v1/indexer", "indexers"),
+            ("/sonarr/api/v3/series", "media-tv"),
+            ("/radarr/api/v3/movie", "media-movies"),
+            ("/qbit/api/v2/app/version", "bt-external"),
+        ];
+        for (path, expected_mod) in disabled_json_checks {
+            let r = client
+                .get(format!("{base}{path}"))
+                .header("Authorization", auth)
+                .header("X-Api-Key", "p4a-secret-token")
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("GET {path} failed: {e}"));
+            let status = r.status().as_u16();
+            let h_unavail = r
+                .headers()
+                .get("x-monarr-module-unavailable")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let h_state = r
+                .headers()
+                .get("x-monarr-module-state")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let body: Value = r.json().await.expect("json body");
+            assert_503_json(
+                status,
+                h_unavail,
+                h_state,
+                &body,
+                "disabled",
+                "module_disabled",
+                expected_mod,
+                path,
+            );
+        }
+
+        // Torznab XML 503 <error code="203" .../>
+        let tz = client
+            .get(format!(
+                "{base}/torznab/all/api?t=caps&apikey=p4a-secret-token"
+            ))
+            .send()
+            .await
+            .expect("GET /torznab/all/api");
+        assert_eq!(tz.status().as_u16(), 503);
+        assert_eq!(
+            tz.headers()
+                .get("x-monarr-module-unavailable")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(
+            tz.headers()
+                .get("x-monarr-module-state")
+                .and_then(|v| v.to_str().ok()),
+            Some("disabled")
+        );
+        assert!(tz
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("application/xml"));
+        let tz_xml = tz.text().await.expect("torznab xml body");
+        assert!(
+            tz_xml.contains("<error code=\"203\""),
+            "expected Torznab XML error code 203, got: {tz_xml}"
+        );
+
+        // /media/* -> 503 disabled (full) or not_compiled (nas-mediacenter)
+        let media_resp = client
+            .get(format!("{base}/media/System/Info/Public"))
+            .header("Authorization", auth)
+            .send()
+            .await
+            .expect("GET /media/System/Info/Public");
+        let media_status = media_resp.status().as_u16();
+        let media_h_unavail = media_resp
+            .headers()
+            .get("x-monarr-module-unavailable")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let media_h_state = media_resp
+            .headers()
+            .get("x-monarr-module-state")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let media_body: Value = media_resp.json().await.expect("media json body");
+        if rt.registry.is_compiled_sync(ModuleId::MediaServer) {
+            assert_503_json(
+                media_status,
+                media_h_unavail,
+                media_h_state,
+                &media_body,
+                "disabled",
+                "module_disabled",
+                "media-server",
+                "/media/System/Info/Public",
+            );
+        } else {
+            assert_503_json(
+                media_status,
+                media_h_unavail,
+                media_h_state,
+                &media_body,
+                "not_compiled",
+                "module_not_compiled",
+                "media-server",
+                "/media/System/Info/Public",
+            );
+        }
+
+        // POST /mcp: unauth still 401; authed while MCP disabled -> 503 + JSON-RPC -32010
+        let mcp_unauth = client
+            .post(format!("{base}/mcp"))
+            .header("Content-Type", "application/json")
+            .body(r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#)
+            .send()
+            .await
+            .expect("unauth POST /mcp");
+        assert_eq!(mcp_unauth.status().as_u16(), 401);
+
+        let mcp_dis = client
+            .post(format!("{base}/mcp"))
+            .header("Authorization", auth)
+            .header("Content-Type", "application/json")
+            .body(r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#)
+            .send()
+            .await
+            .expect("disabled POST /mcp");
+        assert_eq!(mcp_dis.status().as_u16(), 503);
+        assert_eq!(
+            mcp_dis
+                .headers()
+                .get("x-monarr-module-unavailable")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(
+            mcp_dis
+                .headers()
+                .get("x-monarr-module-state")
+                .and_then(|v| v.to_str().ok()),
+            Some("disabled")
+        );
+        let mcp_dis_body: Value = mcp_dis.json().await.expect("mcp disabled json");
+        assert_eq!(mcp_dis_body["id"], json!(7));
+        assert_eq!(mcp_dis_body["error"]["code"], json!(-32010));
+        assert_eq!(
+            mcp_dis_body["error"]["data"]["code"],
+            json!("module_disabled")
+        );
+        assert_eq!(mcp_dis_body["error"]["data"]["module"], json!("mcp"));
+        assert_eq!(mcp_dis_body["error"]["data"]["state"], json!("disabled"));
+
+        // Re-enable MCP while horizon is still disabled -> MCP tools/call returns structuredContent
+        let mcp_on = client
+            .post(format!("{base}/api/v1/modules/mcp/toggle"))
+            .header("Authorization", auth)
+            .json(&json!({ "enabled": true }))
+            .send()
+            .await
+            .expect("toggle mcp on");
+        assert_eq!(mcp_on.status().as_u16(), 200);
+
+        let mcp_tool_dis = client
+            .post(format!("{base}/mcp"))
+            .header("Authorization", auth)
+            .header("Content-Type", "application/json")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": { "name": "monarr_horizon_status", "arguments": {} }
+            }))
+            .send()
+            .await
+            .expect("POST /mcp tools/call horizon");
+        assert_eq!(mcp_tool_dis.status().as_u16(), 200);
+        let mcp_tool_body: Value = mcp_tool_dis.json().await.expect("mcp tool json");
+        assert_eq!(mcp_tool_body["result"]["isError"], json!(true));
+        assert_eq!(
+            mcp_tool_body["result"]["structuredContent"]["code"],
+            json!("module_disabled")
+        );
+        assert_eq!(
+            mcp_tool_body["result"]["structuredContent"]["module"],
+            json!("horizon")
+        );
+        assert_eq!(
+            mcp_tool_body["result"]["structuredContent"]["state"],
+            json!("disabled")
+        );
+
+        // 3. nas-mediacenter not_compiled checks (REST, MCP tool, and patch_config rejection)
+        #[cfg(all(feature = "nas-mediacenter", not(feature = "full")))]
+        {
+            let bt_nc = client
+                .get(format!("{base}/api/v1/transfers/bt-telemetry"))
+                .header("Authorization", auth)
+                .send()
+                .await
+                .expect("GET /api/v1/transfers/bt-telemetry");
+            let status = bt_nc.status().as_u16();
+            let h_unavail = bt_nc
+                .headers()
+                .get("x-monarr-module-unavailable")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let h_state = bt_nc
+                .headers()
+                .get("x-monarr-module-state")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let body: Value = bt_nc.json().await.expect("bt telemetry json");
+            assert_503_json(
+                status,
+                h_unavail,
+                h_state,
+                &body,
+                "not_compiled",
+                "module_not_compiled",
+                "bt-native",
+                "/api/v1/transfers/bt-telemetry",
+            );
+
+            let mcp_nc = client
+                .post(format!("{base}/mcp"))
+                .header("Authorization", auth)
+                .header("Content-Type", "application/json")
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": { "name": "monarr_mediaserver_status", "arguments": {} }
+                }))
+                .send()
+                .await
+                .expect("POST /mcp tools/call mediaserver");
+            let mcp_nc_body: Value = mcp_nc.json().await.expect("mcp nc json");
+            assert_eq!(mcp_nc_body["result"]["isError"], json!(true));
+            assert_eq!(
+                mcp_nc_body["result"]["structuredContent"]["code"],
+                json!("module_not_compiled")
+            );
+            assert_eq!(
+                mcp_nc_body["result"]["structuredContent"]["module"],
+                json!("media-server")
+            );
+            assert_eq!(
+                mcp_nc_body["result"]["structuredContent"]["state"],
+                json!("not_compiled")
+            );
+
+            // Attempting to enable an uncompiled module via patch_config fails with 503.
+            let patch_nc = client
+                .patch(format!("{base}/api/v1/config"))
+                .header("Authorization", auth)
+                .json(&json!({ "modules": { "bt-native": true } }))
+                .send()
+                .await
+                .expect("patch uncompiled module");
+            assert_eq!(patch_nc.status().as_u16(), 503);
+            assert!(!rt.registry.is_enabled_sync(ModuleId::BtNative));
+        }
+
+        // 4. Intentionally Open endpoints stay 200 while optional modules (incl. requests) are disabled,
+        // and web_telemetry_middleware recorded 0 site errors from all 503 module-unavailable responses.
+        for open_path in [
+            "/healthz",
+            "/api/v1/status",
+            "/api/v1/modules",
+            "/api/v1/auth/me",
+            "/api/v1/invites",
+            "/api/v1/secrets",
+            "/api/v1/telemetry",
+            "/api/v1/email/status",
+            "/api/v1/globe/status",
+        ] {
+            let r = client
+                .get(format!("{base}{open_path}"))
+                .header("Authorization", auth)
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("GET {open_path} failed: {e}"));
+            assert_eq!(
+                r.status().as_u16(),
+                200,
+                "open endpoint {open_path} must remain 200 while optional modules are disabled"
+            );
+        }
+
+        let web_tel: Value = client
+            .get(format!("{base}/api/v1/web/telemetry"))
+            .header("Authorization", auth)
+            .send()
+            .await
+            .expect("GET /api/v1/web/telemetry")
+            .json()
+            .await
+            .expect("web telemetry json");
+        let server_5xx = web_tel
+            .get("http_5xx_total")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let active_errors = web_tel
+            .get("active_errors")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        assert_eq!(
+            server_5xx, 0,
+            "module-unavailable 503s must not trip http_5xx_total: {web_tel}"
+        );
+        assert_eq!(
+            active_errors, 0,
+            "module-unavailable 503s must not record auto-triage site errors: {web_tel}"
+        );
+
+        // 5. patch_config syncs module toggles (including kebab-case aliases like "cross-seed") into registry.
+        let patch_re = client
+            .patch(format!("{base}/api/v1/config"))
+            .header("Authorization", auth)
+            .json(&json!({ "modules": { "horizon": true, "cross-seed": true } }))
+            .send()
+            .await
+            .expect("patch re-enable horizon & cross-seed");
+        assert_eq!(patch_re.status().as_u16(), 200);
+        assert!(rt.registry.is_enabled_sync(ModuleId::Horizon));
+        assert!(rt.registry.is_enabled_sync(ModuleId::CrossSeed));
+
+        // 6. Toggle remaining modules back on and verify REST, *arr, Torznab, and MCP resume cleanly.
+        for id in &to_disable {
+            if matches!(id, ModuleId::Horizon | ModuleId::CrossSeed | ModuleId::Mcp) {
+                continue;
+            }
+            let r = client
+                .post(format!("{base}/api/v1/modules/{}/toggle", id.as_str()))
+                .header("Authorization", auth)
+                .json(&json!({ "enabled": true }))
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("toggle {} on failed: {e}", id.as_str()));
+            assert_eq!(r.status().as_u16(), 200);
+        }
+
+        for resumed_path in [
+            "/api/v1/horizon/status",
+            "/api/v1/crossseed/status",
+            "/api/v1/guardian/audit",
+            "/api/v1/indexers",
+            "/api/v1/racer/status",
+            "/api/v1/retention/rules",
+            "/api/v1/requests",
+            "/prowlarr/api/v1/indexer",
+            "/sonarr/api/v3/series",
+            "/radarr/api/v3/movie",
+            "/qbit/api/v2/app/version",
+            "/torznab/all/api?t=caps&apikey=p4a-secret-token",
+        ] {
+            let r = client
+                .get(format!("{base}{resumed_path}"))
+                .header("Authorization", auth)
+                .header("X-Api-Key", "p4a-secret-token")
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("resumed GET {resumed_path} failed: {e}"));
+            assert_eq!(
+                r.status().as_u16(),
+                200,
+                "resumed endpoint {resumed_path} must return 200 after toggle-on"
+            );
+        }
+
+        if rt.registry.is_compiled_sync(ModuleId::MediaServer) {
+            let media_ok = client
+                .get(format!("{base}/media/System/Info/Public"))
+                .header("Authorization", auth)
+                .send()
+                .await
+                .expect("resumed GET /media/System/Info/Public");
+            assert_eq!(media_ok.status().as_u16(), 200);
+        }
+
+        let mcp_ok = client
+            .post(format!("{base}/mcp"))
+            .header("Authorization", auth)
+            .header("Content-Type", "application/json")
+            .json(&json!({ "jsonrpc": "2.0", "id": 10, "method": "ping" }))
+            .send()
+            .await
+            .expect("resumed POST /mcp");
+        assert_eq!(mcp_ok.status().as_u16(), 200);
+
+        let mcp_hor_ok = client
+            .post(format!("{base}/mcp"))
+            .header("Authorization", auth)
+            .header("Content-Type", "application/json")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": { "name": "monarr_horizon_status", "arguments": {} }
+            }))
+            .send()
+            .await
+            .expect("resumed POST /mcp horizon tool");
+        assert_eq!(mcp_hor_ok.status().as_u16(), 200);
+        let mcp_hor_body: Value = mcp_hor_ok.json().await.expect("mcp hor ok json");
+        assert_eq!(mcp_hor_body["result"]["isError"], json!(false));
+
+        cancel.cancel();
+        let _ = srv.await;
     }
 }
