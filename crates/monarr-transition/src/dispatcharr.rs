@@ -1050,13 +1050,19 @@ pub async fn rollback_dispatcharr_import(
 
 /// Helper to construct a baseline `DiscoveredApp` for a manual Dispatcharr `:9191` target.
 pub fn new_dispatcharr_discovered_app(id: &str, base_url: &str) -> DiscoveredApp {
+    let normalized_url = base_url.trim_end_matches('/').to_string();
     DiscoveredApp {
         id: id.to_string(),
         kind: UpstreamAppKind::Dispatcharr,
         name: "Dispatcharr".to_string(),
         family: UpstreamAppKind::Dispatcharr.family(),
         sources: vec![crate::types::DiscoverySource::ManualRemote],
-        url: Some(base_url.trim_end_matches('/').to_string()),
+        url: Some(normalized_url.clone()),
+        candidate_urls: if normalized_url.is_empty() {
+            Vec::new()
+        } else {
+            vec![normalized_url]
+        },
         url_base: None,
         port: Url::parse(base_url).ok().and_then(|u| u.port()),
         reachable: false,

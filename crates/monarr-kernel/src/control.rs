@@ -257,19 +257,19 @@ pub trait ControlPlane: Send + Sync {
         self.redeem_invite(code).await
     }
     async fn list_live_channels(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn upsert_live_channel(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_import_m3u(&self, _m3u: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_m3u(&self) -> Result<String> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_xmltv(&self) -> Result<String> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
 
     // -------------------------------------------------------------------------
@@ -1596,162 +1596,162 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn livetv_status(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_list_sources(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_upsert_source(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_delete_source(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_sync_source(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_list_stream_profiles(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_upsert_stream_profile(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_delete_stream_profile(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_list_groups(
         &self,
         _include_adult: bool,
         _include_hidden: bool,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_upsert_group(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_delete_group(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_list_channels_page(&self, _query: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_get_channel(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_upsert_channel(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_delete_channel(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_get_channel_streams(&self, _channel_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_set_channel_streams(&self, _channel_id: &str, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_list_streams_page(&self, _query: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_list_channel_profiles(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_upsert_channel_profile(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_delete_channel_profile(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_set_channel_profile_items(
         &self,
         _profile_id: &str,
         _req: Value,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_list_rules(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_upsert_rule(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_delete_rule(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_rules_preview(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_rules_apply(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_list_epg_sources(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_upsert_epg_source(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_delete_epg_source(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_sync_epg_source(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_epg_guide(&self, _query: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_epg_now(&self, _query: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_epg_automatch_preview(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_epg_automatch_apply(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_list_clients(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_upsert_client(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_rotate_client(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_revoke_client(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_delete_client(&self, _id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_endpoints_preview(
         &self,
         _client_id: Option<&str>,
         _base_url: Option<&str>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_list_sessions(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_session_kick(&self, _session_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_session_failover(&self, _channel_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_session_reconnect(&self, _channel_id: &str) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_telemetry_snapshot(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_telemetry_subscribe(&self) -> Result<tokio::sync::broadcast::Receiver<Value>> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_vod_mappings(&self, _query: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
     async fn livetv_vod_sync(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
 }

@@ -45,8 +45,6 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-#[cfg(feature = "live-tv")]
-use monarr_arr::ops::dispatcharr::LiveTvEngine;
 #[cfg(feature = "retention")]
 use monarr_arr::ops::maintainerr::RetentionEngine;
 #[cfg(feature = "notifications")]
@@ -97,6 +95,8 @@ use monarr_guardian::{CleanuperrRunner, GuardianEngine};
 use monarr_horizon::{HorizonEngine, ResolveConflictInput};
 #[cfg(feature = "indexers")]
 use monarr_indexers::IndexerHub;
+#[cfg(feature = "live-tv")]
+use monarr_livetv::LiveTvEngine;
 #[cfg(feature = "maker")]
 use monarr_maker::MakerEngine;
 #[cfg(any(feature = "mcp", feature = "web"))]
@@ -271,7 +271,7 @@ pub struct MonarrRuntime {
     // Retired in Phase 2; invite ControlPlane routes now delegate to auth_service.
     pub wizarr: InvitesEngine,
     #[cfg(feature = "live-tv")]
-    pub dispatcharr: LiveTvEngine,
+    pub livetv: LiveTvEngine,
     #[cfg(feature = "horizon")]
     pub horizon: Arc<HorizonEngine>,
     #[cfg(feature = "racer")]
@@ -1149,11 +1149,38 @@ impl MonarrRuntime {
             .await;
 
         #[cfg(feature = "live-tv")]
-        let dispatcharr = LiveTvEngine::new(cfg.arr.live_tv.clone(), db.clone());
+        let livetv = {
+            let memory_monitor = Arc::new(monarr_kernel::MemoryPressureMonitor::new(
+                memory_budget.clone(),
+            ));
+            let engine = LiveTvEngine::new(
+                cfg.arr.live_tv.clone(),
+                cfg.general.data_dir.clone(),
+                db.clone(),
+                vault.clone(),
+                http_pool.clone(),
+                admission.clone(),
+                memory_monitor,
+                events.clone(),
+            );
+            match engine.migrate_legacy_kv_channels().await {
+                Ok(migrated) if migrated > 0 => {
+                    tracing::info!(
+                        migrated,
+                        "migrated legacy kv_settings Live TV channels into normalized 0031 tables"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(error = %err, "failed migrating legacy Live TV channels at boot");
+                }
+            }
+            engine
+        };
         #[cfg(feature = "live-tv")]
         registry
             .register(
-                Arc::new(dispatcharr.clone()),
+                Arc::new(livetv.clone()),
                 cfg.modules.is_enabled(ModuleId::LiveTv),
             )
             .await;
@@ -1446,7 +1473,7 @@ impl MonarrRuntime {
             #[cfg(feature = "invites")]
             wizarr,
             #[cfg(feature = "live-tv")]
-            dispatcharr,
+            livetv,
             #[cfg(feature = "horizon")]
             horizon,
             #[cfg(feature = "racer")]
@@ -1640,12 +1667,70 @@ impl MonarrRuntime {
             )
             .await;
 
+        #[cfg(all(feature = "live-tv", feature = "plex"))]
+        {
+            let mut epg_rx = runtime.events.subscribe();
+            let epg_cancel = runtime.root_cancel.child_token();
+            let epg_cfg = Arc::clone(&runtime.config);
+            let epg_plex = runtime.plex.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = epg_cancel.cancelled() => break,
+                        ev = epg_rx.recv() => {
+                            match ev {
+                                Ok(monarr_core::MonarrEvent::LiveTvEpgSynced {
+                                    epg_source_id,
+                                    ..
+                                }) => {
+                                    let should_reload = {
+                                        let guard = epg_cfg.read().await;
+                                        guard.modules.is_enabled(ModuleId::Plex)
+                                            && guard.arr.live_tv.plex_dvr_reload_on_epg_sync
+                                    };
+                                    if should_reload {
+                                        match epg_plex.reload_dvr_guide().await {
+                                            Ok(reloaded) => tracing::info!(
+                                                epg_source_id = %epg_source_id,
+                                                dvrs_reloaded = reloaded,
+                                                "reloaded Plex DVR guide after Live TV EPG sync"
+                                            ),
+                                            Err(err) => warn!(
+                                                epg_source_id = %epg_source_id,
+                                                error = %err,
+                                                "failed reloading Plex DVR guide after Live TV EPG sync"
+                                            ),
+                                        }
+                                    }
+                                }
+                                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         #[cfg(feature = "web")]
         {
-            #[cfg(feature = "mediaserver")]
+            #[cfg(all(feature = "mediaserver", feature = "live-tv"))]
+            let media_router = Some(
+                runtime
+                    .mediaserver
+                    .clone()
+                    .router()
+                    .merge(runtime.livetv.jellyfin_livetv_router()),
+            );
+            #[cfg(all(feature = "mediaserver", not(feature = "live-tv")))]
             let media_router = Some(runtime.mediaserver.clone().router());
             #[cfg(not(feature = "mediaserver"))]
             let media_router = None;
+
+            #[cfg(feature = "live-tv")]
+            let livetv_router = Some(runtime.livetv.protocol_router());
+            #[cfg(not(feature = "live-tv"))]
+            let livetv_router = None;
 
             #[cfg(feature = "mcp")]
             let mcp_opt = Some(mcp_server);
@@ -1665,7 +1750,8 @@ impl MonarrRuntime {
                 },
                 media_router,
                 Arc::clone(&runtime.live_web_cfg),
-            );
+            )
+            .with_livetv_router(livetv_router);
             registry
                 .register(Arc::new(web_mod), cfg.modules.is_enabled(ModuleId::Web))
                 .await;
@@ -4764,8 +4850,7 @@ impl ControlPlane for MonarrRuntime {
             feature = "retention",
             feature = "telemetry",
             feature = "notifications",
-            feature = "invites",
-            feature = "live-tv"
+            feature = "invites"
         ))]
         {
             Ok(monarr_arr::ArrEcosystemRegistry::ecosystem_json(&live))
@@ -4786,8 +4871,7 @@ impl ControlPlane for MonarrRuntime {
             feature = "retention",
             feature = "telemetry",
             feature = "notifications",
-            feature = "invites",
-            feature = "live-tv"
+            feature = "invites"
         )))]
         {
             Ok(json!({
@@ -5865,61 +5949,392 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "live-tv")]
     async fn list_live_channels(&self) -> Result<Value> {
-        let list = self.dispatcharr.list_channels().await?;
-        serde_json::to_value(list).map_err(|e| MonarrError::Internal(e.to_string()))
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.list_live_channels().await
     }
 
     #[cfg(feature = "live-tv")]
     async fn upsert_live_channel(&self, req: Value) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
         self.ensure_mutations_allowed("upsert_live_channel").await?;
-        let ch: monarr_core::LiveChannelSpec = serde_json::from_value(req)
-            .map_err(|e| MonarrError::Parse(format!("invalid channel payload: {e}")))?;
-        let list = self.dispatcharr.upsert_channel(ch).await?;
-        serde_json::to_value(list).map_err(|e| MonarrError::Internal(e.to_string()))
+        self.livetv.upsert_live_channel(req).await
     }
 
     #[cfg(feature = "live-tv")]
     async fn livetv_import_m3u(&self, m3u: &str) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
         self.ensure_mutations_allowed("livetv_import_m3u").await?;
-        let parsed = LiveTvEngine::parse_m3u_playlist(m3u);
-        let imported_count = parsed.len();
-        let existing = self.dispatcharr.list_channels().await?;
-        let mut next_number = existing.iter().map(|c| c.number).max().unwrap_or(0) + 1;
-        let mut channels = existing;
-        for (idx, entry) in parsed.into_iter().enumerate() {
-            let number = entry.tvg_chno.unwrap_or_else(|| {
-                let n = next_number;
-                next_number += 1;
-                n
-            });
-            let id = entry
-                .tvg_id
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("m3u-ch-{}-{}", number, idx + 1));
-            let spec = monarr_core::LiveChannelSpec {
-                id,
-                number,
-                name: entry.display_name,
-                source_url: entry.stream_url,
-                epg_id: entry.tvg_id,
-            };
-            channels = self.dispatcharr.upsert_channel(spec).await?;
-        }
-        Ok(json!({
-            "imported_count": imported_count,
-            "channels": channels,
-        }))
+        self.livetv.livetv_import_m3u(m3u).await
     }
 
     #[cfg(feature = "live-tv")]
     async fn livetv_m3u(&self) -> Result<String> {
-        self.dispatcharr.generate_m3u().await
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_m3u().await
     }
 
     #[cfg(feature = "live-tv")]
     async fn livetv_xmltv(&self) -> Result<String> {
-        self.dispatcharr.generate_xmltv().await
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_xmltv().await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_status(&self) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_status().await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_list_sources(&self) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_list_sources().await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_upsert_source(&self, req: Value) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_upsert_source")
+            .await?;
+        self.livetv.livetv_upsert_source(req).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_delete_source(&self, id: &str) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_delete_source")
+            .await?;
+        self.livetv.livetv_delete_source(id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_sync_source(&self, id: &str) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_sync_source").await?;
+        self.livetv.livetv_sync_source(id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_list_stream_profiles(&self) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_list_stream_profiles().await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_upsert_stream_profile(&self, req: Value) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_upsert_stream_profile")
+            .await?;
+        self.livetv.livetv_upsert_stream_profile(req).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_delete_stream_profile(&self, id: &str) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_delete_stream_profile")
+            .await?;
+        self.livetv.livetv_delete_stream_profile(id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_list_groups(&self, include_adult: bool, include_hidden: bool) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv
+            .livetv_list_groups(include_adult, include_hidden)
+            .await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_upsert_group(&self, req: Value) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_upsert_group").await?;
+        self.livetv.livetv_upsert_group(req).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_delete_group(&self, id: &str) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_delete_group").await?;
+        self.livetv.livetv_delete_group(id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_list_channels_page(&self, query: Value) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_list_channels_page(query).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_get_channel(&self, id: &str) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_get_channel(id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_upsert_channel(&self, req: Value) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_upsert_channel")
+            .await?;
+        self.livetv.livetv_upsert_channel(req).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_delete_channel(&self, id: &str) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_delete_channel")
+            .await?;
+        self.livetv.livetv_delete_channel(id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_get_channel_streams(&self, channel_id: &str) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_get_channel_streams(channel_id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_set_channel_streams(&self, channel_id: &str, req: Value) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_set_channel_streams")
+            .await?;
+        self.livetv
+            .livetv_set_channel_streams(channel_id, req)
+            .await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_list_streams_page(&self, query: Value) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_list_streams_page(query).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_list_channel_profiles(&self) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_list_channel_profiles().await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_upsert_channel_profile(&self, req: Value) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_upsert_channel_profile")
+            .await?;
+        self.livetv.livetv_upsert_channel_profile(req).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_delete_channel_profile(&self, id: &str) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_delete_channel_profile")
+            .await?;
+        self.livetv.livetv_delete_channel_profile(id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_set_channel_profile_items(
+        &self,
+        profile_id: &str,
+        req: Value,
+    ) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_set_channel_profile_items")
+            .await?;
+        self.livetv
+            .livetv_set_channel_profile_items(profile_id, req)
+            .await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_list_rules(&self) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_list_rules().await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_upsert_rule(&self, req: Value) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_upsert_rule").await?;
+        self.livetv.livetv_upsert_rule(req).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_delete_rule(&self, id: &str) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_delete_rule").await?;
+        self.livetv.livetv_delete_rule(id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_rules_preview(&self, req: Value) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_rules_preview(req).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_rules_apply(&self, req: Value) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_rules_apply").await?;
+        self.livetv.livetv_rules_apply(req).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_list_epg_sources(&self) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_list_epg_sources().await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_upsert_epg_source(&self, req: Value) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_upsert_epg_source")
+            .await?;
+        self.livetv.livetv_upsert_epg_source(req).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_delete_epg_source(&self, id: &str) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_delete_epg_source")
+            .await?;
+        self.livetv.livetv_delete_epg_source(id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_sync_epg_source(&self, id: &str) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_sync_epg_source")
+            .await?;
+        self.livetv.livetv_sync_epg_source(id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_epg_guide(&self, query: Value) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_epg_guide(query).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_epg_now(&self, query: Value) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_epg_now(query).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_epg_automatch_preview(&self, req: Value) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_epg_automatch_preview(req).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_epg_automatch_apply(&self, req: Value) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_epg_automatch_apply")
+            .await?;
+        self.livetv.livetv_epg_automatch_apply(req).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_list_clients(&self) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_list_clients().await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_upsert_client(&self, req: Value) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_upsert_client")
+            .await?;
+        self.livetv.livetv_upsert_client(req).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_rotate_client(&self, id: &str) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_rotate_client")
+            .await?;
+        self.livetv.livetv_rotate_client(id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_revoke_client(&self, id: &str) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_revoke_client")
+            .await?;
+        self.livetv.livetv_revoke_client(id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_delete_client(&self, id: &str) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_delete_client")
+            .await?;
+        self.livetv.livetv_delete_client(id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_endpoints_preview(
+        &self,
+        client_id: Option<&str>,
+        base_url: Option<&str>,
+    ) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv
+            .livetv_endpoints_preview(client_id, base_url)
+            .await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_list_sessions(&self) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_list_sessions().await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_session_kick(&self, session_id: &str) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_session_kick").await?;
+        self.livetv.livetv_session_kick(session_id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_session_failover(&self, channel_id: &str) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_session_failover")
+            .await?;
+        self.livetv.livetv_session_failover(channel_id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_session_reconnect(&self, channel_id: &str) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_session_reconnect")
+            .await?;
+        self.livetv.livetv_session_reconnect(channel_id).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_telemetry_snapshot(&self) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_telemetry_snapshot().await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_telemetry_subscribe(&self) -> Result<tokio::sync::broadcast::Receiver<Value>> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_telemetry_subscribe().await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_vod_mappings(&self, query: Value) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.livetv.livetv_vod_mappings(query).await
+    }
+
+    #[cfg(feature = "live-tv")]
+    async fn livetv_vod_sync(&self, req: Value) -> Result<Value> {
+        self.registry.require_enabled(ModuleId::LiveTv)?;
+        self.ensure_mutations_allowed("livetv_vod_sync").await?;
+        self.livetv.livetv_vod_sync(req).await
     }
 
     // -------------------------------------------------------------------------

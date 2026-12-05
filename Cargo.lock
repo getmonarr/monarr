@@ -1308,6 +1308,7 @@ dependencies = [
  "monarr-horizon",
  "monarr-indexers",
  "monarr-kernel",
+ "monarr-livetv",
  "monarr-maker",
  "monarr-mcp",
  "monarr-media",

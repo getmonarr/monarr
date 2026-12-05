@@ -7,8 +7,8 @@
 //! bounds SSE live telemetry streams with a 16-slot `Semaphore`.
 
 use crate::{
-    check_auth, err_status, json_control_result, json_err, parse_optional_json_body, WebAppState,
-    WebReadCache,
+    check_auth, json_control_result, json_err, monarr_err_response, parse_optional_json_body,
+    WebAppState, WebReadCache,
 };
 use axum::body::Bytes;
 use axum::extract::{Extension, Path as AxumPath, Query, State};
@@ -1013,7 +1013,7 @@ async fn api_livetv_telemetry_stream(
     };
     let rx = match st.control.livetv_telemetry_subscribe().await {
         Ok(rx) => rx,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let initial = st.control.livetv_telemetry_snapshot().await.ok();
 

@@ -3045,11 +3045,8 @@ mod tests {
         h1.await.unwrap().unwrap();
 
         // While stopped, enqueue a second notification; then restart (Run #2).
-        let mut n2 = OutboundNotification::simple(
-            "file_imported",
-            "Run2-Alert",
-            "second run after restart",
-        );
+        let mut n2 =
+            OutboundNotification::simple("file_imported", "Run2-Alert", "second run after restart");
         n2.dedup_key = Some("run2-key".into());
         engine.enqueue_structured(n2);
         let c2 = CancellationToken::new();

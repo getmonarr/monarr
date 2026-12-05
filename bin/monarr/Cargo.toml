@@ -112,7 +112,7 @@ retention = ["dep:monarr-arr", "monarr-arr/maintainerr"]
 telemetry = ["dep:monarr-arr", "monarr-arr/tautulli"]
 notifications = ["dep:monarr-arr", "monarr-arr/notifiarr"]
 invites = ["dep:monarr-arr", "monarr-arr/wizarr"]
-live-tv = ["dep:monarr-arr", "monarr-arr/dispatcharr"]
+live-tv = ["dep:monarr-livetv"]
 mediaserver = ["dep:monarr-mediaserver"]
 plex = ["dep:monarr-plex"]
 horizon = ["dep:monarr-horizon"]
@@ -154,6 +154,7 @@ monarr-crossseed = { workspace = true, optional = true }
 monarr-horizon = { workspace = true, optional = true }
 monarr-guardian = { workspace = true, optional = true }
 monarr-indexers = { workspace = true, optional = true }
+monarr-livetv = { workspace = true, optional = true }
 monarr-maker = { workspace = true, optional = true }
 monarr-mcp = { workspace = true, optional = true }
 monarr-media = { workspace = true, optional = true, default-features = false }
