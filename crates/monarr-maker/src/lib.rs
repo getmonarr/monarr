@@ -1,6 +1,6 @@
 use chrono::Utc;
-use monarr_bt::bencode::BencodeValue;
-use monarr_bt::metainfo::TorrentMetainfo;
+use monarr_metainfo::bencode::BencodeValue;
+use monarr_metainfo::metainfo::TorrentMetainfo;
 use monarr_core::config::MakerConfig;
 use monarr_core::{MonarrError, Result};
 use rand::Rng;
@@ -570,7 +570,7 @@ mod tests {
             b1.metainfo.info_hash_v1_hex, b2.metainfo.info_hash_v1_hex,
             "BTN preset must inject distinct random info.entropy"
         );
-        let root = monarr_bt::bencode::decode(&b1.bytes).unwrap();
+        let root = monarr_metainfo::bencode::decode(&b1.bytes).unwrap();
         let info = root
             .as_dict()
             .unwrap()

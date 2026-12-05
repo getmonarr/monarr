@@ -13,10 +13,10 @@ async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
 futures.workspace = true
-monarr-bt.workspace = true
 monarr-core.workspace = true
 monarr-db.workspace = true
 monarr-kernel.workspace = true
+monarr-metainfo.workspace = true
 monarr-storage.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -28,6 +28,7 @@ url.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+monarr-bt.workspace = true
 monarr-db.workspace = true
 monarr-storage.workspace = true
 sha1.workspace = true

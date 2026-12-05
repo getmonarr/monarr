@@ -1,7 +1,9 @@
-use crate::wire::BLOCK_SIZE;
 use sha2::{Digest, Sha256};
 
-const LEAF_SIZE: usize = BLOCK_SIZE as usize;
+/// BEP-52 Merkle tree leaf block size (16 KiB).
+pub const MERKLE_BLOCK_SIZE: u32 = 16 * 1024;
+
+const LEAF_SIZE: usize = MERKLE_BLOCK_SIZE as usize;
 
 /// Compute the BEP-52 zero-hash at `layer` (layer 0 = 16 KiB block = `[0u8; 32]`).
 pub fn zero_hash_at_layer(layer: usize) -> [u8; 32] {

@@ -1,9 +1,7 @@
 pub mod bandit;
-pub mod bencode;
 pub mod controller;
 pub mod dials;
-pub mod merkle;
-pub mod metainfo;
+pub use monarr_metainfo::{bencode, merkle, metainfo};
 pub mod mse;
 pub mod net_guard;
 pub mod partfile;

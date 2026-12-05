@@ -1380,6 +1380,7 @@ dependencies = [
  "monarr-core",
  "monarr-db",
  "monarr-kernel",
+ "monarr-metainfo",
  "monarr-storage",
  "percent-encoding",
  "rand 0.8.8",
@@ -1412,6 +1413,7 @@ dependencies = [
  "monarr-core",
  "monarr-db",
  "monarr-kernel",
+ "monarr-metainfo",
  "monarr-storage",
  "reqwest",
  "serde",
@@ -1460,6 +1462,7 @@ dependencies = [
  "monarr-db",
  "monarr-indexers",
  "monarr-kernel",
+ "monarr-metainfo",
  "monarr-scoring",
  "monarr-storage",
  "reqwest",
@@ -1612,8 +1615,8 @@ name = "monarr-maker"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "monarr-bt",
  "monarr-core",
+ "monarr-metainfo",
  "rand 0.8.8",
  "serde",
  "sha1",
@@ -1694,6 +1697,18 @@ dependencies = [
  "tower",
  "tracing",
  "zip",
+]
+
+[[package]]
+name = "monarr-metainfo"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "monarr-core",
+ "serde",
+ "sha1",
+ "sha2",
+ "url",
 ]
 
 [[package]]

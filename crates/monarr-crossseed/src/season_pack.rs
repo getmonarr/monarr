@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use monarr_bt::metainfo::TorrentMetainfo;
+use monarr_metainfo::metainfo::TorrentMetainfo;
 use monarr_clients::TransferRouter;
 use monarr_core::config::CrossSeedConfig;
 use monarr_core::{

@@ -1,5 +1,5 @@
 use crate::TransferRouter;
-use monarr_bt::metainfo::TorrentMetainfo;
+use monarr_metainfo::metainfo::TorrentMetainfo;
 use monarr_core::{
     AddTransferRequest, DeletePolicy, MigratedSeedStats, MonarrError, Result, TransferAction,
     TransferBackend, TransferBackendKind, TransferInfo, TransferMigrationItem,

@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt};
-use monarr_bt::metainfo::TorrentMetainfo;
+use monarr_metainfo::metainfo::TorrentMetainfo;
 use monarr_core::config::{ExternalClientsConfig, QbittorrentConfig, TransmissionConfig};
 use monarr_core::{
     AddTransferRequest, ClientVersionInfo, DeletePolicy, EventBus, GlobalSpeedLimits, Module,
@@ -3116,7 +3116,7 @@ mod tests {
     }
 
     fn build_valid_torrent(announce: &str, name: &str, payload: &[u8]) -> (Vec<u8>, String) {
-        use monarr_bt::bencode::BencodeValue;
+        use monarr_metainfo::bencode::BencodeValue;
         use sha1::{Digest, Sha1};
 
         let piece_hash = Sha1::digest(payload);

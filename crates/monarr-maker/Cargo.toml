@@ -10,8 +10,8 @@ workspace = true
 
 [dependencies]
 chrono.workspace = true
-monarr-bt.workspace = true
 monarr-core.workspace = true
+monarr-metainfo.workspace = true
 rand.workspace = true
 serde.workspace = true
 sha1.workspace = true

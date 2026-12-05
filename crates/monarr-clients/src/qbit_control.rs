@@ -1,7 +1,7 @@
 use crate::qbit_sync::parse_qbit_tracker_rows;
 use crate::{QbitFileJson, QbitTorrentJson, QbitTrackerJson, QbittorrentBackend};
 use futures::stream::{self, StreamExt};
-use monarr_bt::metainfo::TorrentMetainfo;
+use monarr_metainfo::metainfo::TorrentMetainfo;
 use monarr_core::{
     GlobalSpeedLimits, MonarrError, Result, TorrentPeerBatch, TransferBackendKind,
     TransferDetailView, TransferFile, TransferFilePriority, TransferPeerInfo, TransferTuningPatch,

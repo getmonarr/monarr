@@ -4,7 +4,7 @@ use sha1::{Digest, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTOCOL_STR: &[u8; 19] = b"BitTorrent protocol";
-pub const BLOCK_SIZE: u32 = 16 * 1024;
+pub const BLOCK_SIZE: u32 = monarr_metainfo::merkle::MERKLE_BLOCK_SIZE;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handshake {

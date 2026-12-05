@@ -77,7 +77,7 @@ fn has_windows_drive_prefix(seg: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-pub(crate) fn validate_path_component(seg: &str, field: &str) -> Result<()> {
+pub fn validate_path_component(seg: &str, field: &str) -> Result<()> {
     if seg.is_empty()
         || seg == "."
         || seg == ".."

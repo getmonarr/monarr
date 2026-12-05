@@ -1,5 +1,5 @@
 use crate::store;
-use monarr_bt::metainfo::TorrentMetainfo;
+use monarr_metainfo::metainfo::TorrentMetainfo;
 use monarr_clients::{is_strict_whitelist_tracker_domain, TransferRouter};
 use monarr_core::config::CrossSeedConfig;
 use monarr_core::{
