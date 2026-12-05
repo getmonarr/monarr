@@ -19,6 +19,7 @@ members = [
     "crates/monarr-unpack",
     "crates/monarr-maker",
     "crates/monarr-mediaserver",
+    "crates/monarr-livetv",
     "crates/monarr-plex",
     "crates/monarr-transition",
     "crates/monarr-web",
@@ -61,6 +62,7 @@ monarr-racer = { path = "crates/monarr-racer" }
 monarr-unpack = { path = "crates/monarr-unpack" }
 monarr-maker = { path = "crates/monarr-maker" }
 monarr-mediaserver = { path = "crates/monarr-mediaserver" }
+monarr-livetv = { path = "crates/monarr-livetv" }
 monarr-plex = { path = "crates/monarr-plex" }
 monarr-transition = { path = "crates/monarr-transition" }
 monarr-web = { path = "crates/monarr-web" }

@@ -14,10 +14,11 @@ pub mod vault;
 pub use arr::*;
 pub use config::{
     CleanuperrConfig, CollectionsModuleConfig, CrossSeedConfig, DomainAutomationConfig,
-    EncryptionMode, FeedsDomainConfig, GlobeConfig, GuardianConfig, IndexersProxyConfig,
-    MonarrConfig, MutationPolicy, NotificationsModuleConfig, PlexConfig, PlexPathMapping,
-    PolicySyncModuleConfig, PostProcessWorkerConfig, RequestsModuleConfig, RetentionModuleConfig,
-    SubtitleProviderConfig, SubtitlesModuleConfig,
+    EncryptionMode, FeedsDomainConfig, GlobeConfig, GuardianConfig, HwAccelMode,
+    IndexersProxyConfig, LiveTvModuleConfig, MonarrConfig, MutationPolicy,
+    NotificationsModuleConfig, PlexConfig, PlexPathMapping, PolicySyncModuleConfig,
+    PostProcessWorkerConfig, RequestsModuleConfig, RetentionModuleConfig, SubtitleProviderConfig,
+    SubtitlesModuleConfig,
 };
 pub use error::{MonarrError, Result};
 pub use events::{EventBus, MonarrEvent};

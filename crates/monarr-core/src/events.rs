@@ -332,6 +332,53 @@ pub enum MonarrEvent {
         dry_run: bool,
         at: DateTime<Utc>,
     },
+    LiveTvStreamFailover {
+        channel_id: String,
+        channel_name: String,
+        from_stream_id: String,
+        to_stream_id: String,
+        reason: String,
+        at: DateTime<Utc>,
+    },
+    LiveTvChannelUnavailable {
+        channel_id: String,
+        channel_name: String,
+        attempted_streams: usize,
+        reason: String,
+        at: DateTime<Utc>,
+    },
+    LiveTvSourceAlert {
+        source_id: String,
+        source_name: String,
+        alert_kind: String,
+        detail: String,
+        #[serde(default)]
+        expires_at: Option<DateTime<Utc>>,
+        at: DateTime<Utc>,
+    },
+    LiveTvEpgSynced {
+        epg_source_id: String,
+        source_name: String,
+        channels_seen: usize,
+        programmes_upserted: usize,
+        pruned: usize,
+        duration_ms: u64,
+        at: DateTime<Utc>,
+    },
+    LiveTvSessionChanged {
+        channel_id: String,
+        channel_name: String,
+        client_session_id: String,
+        action: String,
+        client_count: usize,
+        at: DateTime<Utc>,
+    },
+    LiveTvTelemetryTick {
+        active_channels: usize,
+        active_clients: usize,
+        total_bitrate_bps: u64,
+        at: DateTime<Utc>,
+    },
 }
 
 pub const RECENT_HISTORY_CAP: usize = 64;
@@ -355,9 +402,12 @@ impl EventBus {
         if let MonarrEvent::ReleaseAnnounced { download_url, .. } = &mut event {
             *download_url = crate::secret::redact_url_secrets(download_url);
         }
-        // High-frequency download progress ticks stream live over broadcast without evicting
+        // High-frequency progress/telemetry ticks stream live over broadcast without evicting
         // operational history from the bounded 64-slot ring.
-        if !matches!(event, MonarrEvent::FeedDownloadProgress { .. }) {
+        if !matches!(
+            event,
+            MonarrEvent::FeedDownloadProgress { .. } | MonarrEvent::LiveTvTelemetryTick { .. }
+        ) {
             if let Ok(mut buf) = self.recent.write() {
                 while buf.len() >= RECENT_HISTORY_CAP {
                     buf.pop_front();
@@ -476,6 +526,27 @@ mod tests {
             at: Utc::now(),
         });
         assert!(rx.try_recv().is_ok());
+        assert!(bus.recent(10).is_empty());
+    }
+
+    #[test]
+    fn livetv_telemetry_tick_is_not_stored_in_recent_ring() {
+        let bus = EventBus::default();
+        let mut rx = bus.subscribe();
+        bus.publish(MonarrEvent::LiveTvTelemetryTick {
+            active_channels: 2,
+            active_clients: 5,
+            total_bitrate_bps: 12_500_000,
+            at: Utc::now(),
+        });
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            MonarrEvent::LiveTvTelemetryTick {
+                active_channels: 2,
+                active_clients: 5,
+                ..
+            }
+        ));
         assert!(bus.recent(10).is_empty());
     }
 }

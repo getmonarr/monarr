@@ -390,6 +390,14 @@ impl SecretVault {
 
     /// Encrypt `plaintext` with AES-256-GCM binding AAD to `monarr-secret-v1:<key_name>`.
     pub fn seal(&self, key_name: &str, plaintext: &str) -> Result<(Vec<u8>, [u8; NONCE_LEN])> {
+        let mut aad_bytes = Vec::with_capacity(AAD_PREFIX.len() + key_name.len());
+        aad_bytes.extend_from_slice(AAD_PREFIX);
+        aad_bytes.extend_from_slice(key_name.as_bytes());
+        self.seal_with_aad(&aad_bytes, plaintext)
+    }
+
+    /// Encrypt `plaintext` with AES-256-GCM using an explicit caller-supplied AAD.
+    pub fn seal_with_aad(&self, aad: &[u8], plaintext: &str) -> Result<(Vec<u8>, [u8; NONCE_LEN])> {
         let mut nonce_bytes = [0u8; NONCE_LEN];
         self.rng
             .fill(&mut nonce_bytes)
@@ -399,15 +407,11 @@ impl SecretVault {
             .map_err(|_| MonarrError::Internal("invalid AES-256-GCM master key".into()))?;
         let aead_key = LessSafeKey::new(unbound);
 
-        let mut aad_bytes = Vec::with_capacity(AAD_PREFIX.len() + key_name.len());
-        aad_bytes.extend_from_slice(AAD_PREFIX);
-        aad_bytes.extend_from_slice(key_name.as_bytes());
-
         let mut in_out = plaintext.as_bytes().to_vec();
         aead_key
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce_bytes),
-                Aad::from(&aad_bytes),
+                Aad::from(aad),
                 &mut in_out,
             )
             .map_err(|_| MonarrError::Internal("AES-256-GCM seal failed".into()))?;
@@ -417,6 +421,24 @@ impl SecretVault {
 
     /// Decrypt `ciphertext` (with appended GCM tag) under AES-256-GCM verifying AAD for `key_name`.
     pub fn open(&self, key_name: &str, ciphertext: &[u8], nonce: &[u8]) -> Result<SecretString> {
+        let mut aad_bytes = Vec::with_capacity(AAD_PREFIX.len() + key_name.len());
+        aad_bytes.extend_from_slice(AAD_PREFIX);
+        aad_bytes.extend_from_slice(key_name.as_bytes());
+        self.open_with_aad(&aad_bytes, ciphertext, nonce)
+            .map_err(|_| {
+                MonarrError::Policy(format!(
+                    "failed decrypting secret '{key_name}': invalid vault key, wrong key name, or tampered ciphertext"
+                ))
+            })
+    }
+
+    /// Decrypt `ciphertext` (with appended GCM tag) under AES-256-GCM verifying an explicit AAD.
+    pub fn open_with_aad(
+        &self,
+        aad: &[u8],
+        ciphertext: &[u8],
+        nonce: &[u8],
+    ) -> Result<SecretString> {
         if nonce.len() != NONCE_LEN {
             return Err(MonarrError::Parse(format!(
                 "invalid secret nonce length {} (expected {NONCE_LEN})",
@@ -430,26 +452,43 @@ impl SecretVault {
             .map_err(|_| MonarrError::Internal("invalid AES-256-GCM master key".into()))?;
         let aead_key = LessSafeKey::new(unbound);
 
-        let mut aad_bytes = Vec::with_capacity(AAD_PREFIX.len() + key_name.len());
-        aad_bytes.extend_from_slice(AAD_PREFIX);
-        aad_bytes.extend_from_slice(key_name.as_bytes());
-
         let mut buf = Zeroizing::new(ciphertext.to_vec());
         let plain_slice = aead_key
             .open_in_place(
                 Nonce::assume_unique_for_key(nonce_arr),
-                Aad::from(&aad_bytes),
+                Aad::from(aad),
                 &mut buf,
             )
             .map_err(|_| {
-                MonarrError::Policy(format!(
-                    "failed decrypting secret '{key_name}': invalid vault key, wrong key name, or tampered ciphertext"
-                ))
+                MonarrError::Policy(
+                    "failed decrypting sealed payload: invalid vault key, wrong AAD, or tampered ciphertext".into(),
+                )
             })?;
         let s = std::str::from_utf8(plain_slice).map_err(|_| {
-            MonarrError::Parse(format!("decrypted secret '{key_name}' is not valid UTF-8"))
+            MonarrError::Parse("decrypted secret payload is not valid UTF-8".into())
         })?;
         Ok(SecretString::new(s.to_string()))
+    }
+
+    /// Deterministically derive a domain-separated 32-byte subkey from the vault master key
+    /// via `HKDF-SHA256` with the supplied `info` label.
+    pub fn derive_subkey(&self, info: &[u8]) -> [u8; 32] {
+        struct Len32;
+        impl ring::hkdf::KeyType for Len32 {
+            fn len(&self) -> usize {
+                32
+            }
+        }
+        let salt = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, b"");
+        let prk = salt.extract(self.master_key.as_ref());
+        let info_slices = [info];
+        let okm = prk
+            .expand(&info_slices, Len32)
+            .expect("HKDF-SHA256 expand for 32 bytes is infallible");
+        let mut out = [0u8; 32];
+        okm.fill(&mut out)
+            .expect("HKDF-SHA256 fill for 32 bytes is infallible");
+        out
     }
 }
 
@@ -602,5 +641,33 @@ mod tests {
                 "load_from_key_file must preserve 0400 read-only permissions"
             );
         }
+    }
+
+    #[test]
+    fn vault_seal_with_aad_and_derive_subkey_are_domain_separated() {
+        let v1 = SecretVault::from_raw_key([0x11; 32]);
+        let v2 = SecretVault::from_raw_key([0x22; 32]);
+
+        let (ct, nonce) = v1
+            .seal_with_aad(
+                b"monarr-livetv-url-v1:stream-1",
+                "https://u:p@iptv.example/1.ts",
+            )
+            .unwrap();
+        let opened = v1
+            .open_with_aad(b"monarr-livetv-url-v1:stream-1", &ct, &nonce)
+            .unwrap();
+        assert_eq!(opened.expose_secret(), "https://u:p@iptv.example/1.ts");
+        assert!(v1
+            .open_with_aad(b"monarr-livetv-url-v1:stream-2", &ct, &nonce)
+            .is_err());
+
+        let p1 = v1.derive_subkey(b"monarr-livetv-pepper-v1");
+        let p1_again = v1.derive_subkey(b"monarr-livetv-pepper-v1");
+        let p1_other = v1.derive_subkey(b"monarr-other-v1");
+        let p2 = v2.derive_subkey(b"monarr-livetv-pepper-v1");
+        assert_eq!(p1, p1_again);
+        assert_ne!(p1, p1_other);
+        assert_ne!(p1, p2);
     }
 }

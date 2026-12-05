@@ -23,6 +23,7 @@ pub enum AdmissionKind {
     PolicySync,
     InodeWalk,
     DbMaintenance,
+    LiveTvEpgImport,
 }
 
 impl AdmissionKind {
@@ -36,7 +37,8 @@ impl AdmissionKind {
             | Self::Argon2Kdf
             | Self::PolicySync
             | Self::InodeWalk
-            | Self::DbMaintenance => AdmissionTier::Medium,
+            | Self::DbMaintenance
+            | Self::LiveTvEpgImport => AdmissionTier::Medium,
         }
     }
 }
@@ -53,6 +55,7 @@ pub struct AdmissionSnapshot {
     pub disk_probe_available: usize,
     pub inode_walk_available: usize,
     pub db_maintenance_available: usize,
+    pub livetv_epg_import_available: usize,
 }
 
 #[derive(Debug)]
@@ -80,6 +83,7 @@ struct SharedAdmissionInner {
     disk_probe: Arc<Semaphore>,
     inode_walk: Arc<Semaphore>,
     db_maintenance: Arc<Semaphore>,
+    livetv_epg_import: Arc<Semaphore>,
 }
 
 impl SharedAdmissionController {
@@ -98,6 +102,7 @@ impl SharedAdmissionController {
                 disk_probe: Arc::new(Semaphore::new(2)),
                 inode_walk: Arc::new(Semaphore::new(1)),
                 db_maintenance: Arc::new(Semaphore::new(1)),
+                livetv_epg_import: Arc::new(Semaphore::new(1)),
             }),
         }
     }
@@ -199,6 +204,10 @@ impl SharedAdmissionController {
         self.acquire(AdmissionKind::DiskProbe).await
     }
 
+    pub async fn acquire_livetv_epg_import(&self) -> Result<AdmissionPermit> {
+        self.acquire(AdmissionKind::LiveTvEpgImport).await
+    }
+
     pub fn snapshot(&self) -> AdmissionSnapshot {
         AdmissionSnapshot {
             heavy_available: self.inner.heavy.available_permits(),
@@ -211,6 +220,7 @@ impl SharedAdmissionController {
             disk_probe_available: self.inner.disk_probe.available_permits(),
             inode_walk_available: self.inner.inode_walk.available_permits(),
             db_maintenance_available: self.inner.db_maintenance.available_permits(),
+            livetv_epg_import_available: self.inner.livetv_epg_import.available_permits(),
         }
     }
 
@@ -226,6 +236,7 @@ impl SharedAdmissionController {
             AdmissionKind::DiskProbe => Some(Arc::clone(&self.inner.disk_probe)),
             AdmissionKind::InodeWalk => Some(Arc::clone(&self.inner.inode_walk)),
             AdmissionKind::DbMaintenance => Some(Arc::clone(&self.inner.db_maintenance)),
+            AdmissionKind::LiveTvEpgImport => Some(Arc::clone(&self.inner.livetv_epg_import)),
             AdmissionKind::Ytdlp | AdmissionKind::Argon2Kdf | AdmissionKind::PolicySync => None,
         }
     }
@@ -260,5 +271,12 @@ mod tests {
         drop(p_heavy);
         drop(p_med);
         assert!(ctrl.try_acquire(AdmissionKind::TorrentVerify).is_some());
+
+        // LiveTvEpgImport uses MediumSlot and is mutually exclusive with Argon2Kdf & OverlayRender.
+        let p_epg = ctrl.try_acquire(AdmissionKind::LiveTvEpgImport).unwrap();
+        assert!(ctrl.try_acquire(AdmissionKind::Argon2Kdf).is_none());
+        assert!(ctrl.try_acquire(AdmissionKind::OverlayRender).is_none());
+        drop(p_epg);
+        assert!(ctrl.try_acquire(AdmissionKind::Argon2Kdf).is_some());
     }
 }

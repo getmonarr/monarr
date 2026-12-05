@@ -1,5 +1,6 @@
 pub mod admission;
 pub mod control;
+pub mod ffmpeg;
 pub mod http;
 pub mod memory;
 pub mod scheduler;
@@ -8,9 +9,15 @@ pub use admission::{
     AdmissionKind, AdmissionPermit, AdmissionSnapshot, AdmissionTier, SharedAdmissionController,
 };
 pub use control::ControlPlane;
+pub use ffmpeg::{
+    build_live_remux_args, build_live_transcode_hls_args, build_live_transcode_ts_args,
+    hwaccel_h264_encoder, hwaccel_input_args, is_valid_hls_segment_name, normalize_audio_codec,
+    parse_hwaccel_override, redact_ffmpeg_argv, validate_hls_segment_name,
+};
 pub use http::{
-    redact_error, redact_url, retry_with_backoff, validate_http_url, HostRateLimiter,
-    HttpClientPool, SharedHttpPool,
+    is_restricted_ip, redact_error, redact_url, retry_with_backoff, send_with_ssrf_redirects,
+    validate_http_url, HostRateLimiter, HttpClientPool, SharedHttpPool, SsrfValidatingResolver,
+    MAX_SSRF_REDIRECT_HOPS,
 };
 pub use memory::{
     BoundedRing, ContainerMemoryBudget, LruCache, MemoryBudget, MemoryPressureLevel,

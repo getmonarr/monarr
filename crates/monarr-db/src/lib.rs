@@ -1,5 +1,6 @@
 pub mod globe;
 pub mod horizon;
+pub mod livetv;
 pub mod metadata;
 pub mod plex;
 pub mod telemetry_db;
@@ -53,6 +54,7 @@ const MIGRATION_0027: &str = include_str!("../migrations/0027_kometa_collections
 const MIGRATION_0028: &str = include_str!("../migrations/0028_bt_native_ops.sql");
 const MIGRATION_0029: &str = include_str!("../migrations/0029_indexer_telemetry.sql");
 const MIGRATION_0030: &str = include_str!("../migrations/0030_transition_service.sql");
+const MIGRATION_0031: &str = include_str!("../migrations/0031_livetv_dispatcharr.sql");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuardianAuditLogEntry {
@@ -1545,6 +1547,12 @@ impl Database {
             conn.execute_batch(MIGRATION_0030)
                 .map_err(|e| MonarrError::Database(format!("migration 0030 failed: {e}")))?;
             mark_migration_applied(conn, 30)?;
+        }
+
+        if !migration_applied(conn, 31)? {
+            conn.execute_batch(MIGRATION_0031)
+                .map_err(|e| MonarrError::Database(format!("migration 0031 failed: {e}")))?;
+            mark_migration_applied(conn, 31)?;
         }
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS mcp_audit_log (

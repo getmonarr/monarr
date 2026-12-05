@@ -133,25 +133,30 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
         "pid",
         "auth",
     ];
+    let has_password_param = parsed
+        .query_pairs()
+        .any(|(k, _)| k.eq_ignore_ascii_case("password"));
     let pairs: Vec<(String, String)> = parsed
         .query_pairs()
         .map(|(k, v)| {
             let kl = k.to_ascii_lowercase();
-            if sensitive_keys.iter().any(|s| {
-                kl == *s
-                    || kl.contains("passkey")
-                    || kl.contains("token")
-                    || kl.contains("irckey")
-                    || kl.contains("authkey")
-                    || kl.contains("torrent_pass")
-                    || kl.contains("rsskey")
-                    || kl.contains("rss_key")
-                    || kl.contains("apikey")
-                    || kl.contains("api_key")
-                    || kl.contains("apiuser")
-                    || kl.contains("api_user")
-                    || kl.contains("client_secret")
-            }) {
+            if (has_password_param && kl == "username")
+                || sensitive_keys.iter().any(|s| {
+                    kl == *s
+                        || kl.contains("passkey")
+                        || kl.contains("token")
+                        || kl.contains("irckey")
+                        || kl.contains("authkey")
+                        || kl.contains("torrent_pass")
+                        || kl.contains("rsskey")
+                        || kl.contains("rss_key")
+                        || kl.contains("apikey")
+                        || kl.contains("api_key")
+                        || kl.contains("apiuser")
+                        || kl.contains("api_user")
+                        || kl.contains("client_secret")
+                })
+            {
                 (k.into_owned(), "REDACTED".to_string())
             } else {
                 (k.into_owned(), v.into_owned())
@@ -166,28 +171,86 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
         }
     }
 
-    // Redact long hex/alnum/token passkey path segments common in private tracker announce URLs:
-    // e.g. https://tracker.example/announce/<20+ token chars> or /<20+ token chars>/announce
+    // Redact long hex/alnum/token passkey path segments common in private tracker announce URLs,
+    // plus Live TV / Xtream Codes / HDHomeRun credential-bearing paths:
+    //   - `/(live|movie|series|timeshift)/<user>/<pass>/...` -> `REDACTED/REDACTED`
+    //   - `/livetv/(m3u|epg|stream)/<token>[/...]` -> `REDACTED`
+    //   - `/livetv/logo/<sig>/<logo_id>` -> `REDACTED`
+    //   - `/hdhr/<token>/...` -> `REDACTED` (preserving unauthed LAN filenames)
     // Exempt secret-free internal `irc://` locators (`irc://staged/<announce_id>`,
     // `irc://<tracker>/torrent/<id>`, `irc://<tracker>/hash/<ih>`) so >=20-char IDs/hashes pass cleanly.
     if !parsed.scheme().eq_ignore_ascii_case("irc") {
-        let redacted_segments: Vec<String> = parsed
+        let mut redacted_segments: Vec<String> = parsed
             .path_segments()
-            .map(|segs| {
-                segs.map(|seg| {
-                    if seg.len() >= 20
-                        && seg
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                    {
-                        "REDACTED_KEY".to_string()
-                    } else {
-                        seg.to_string()
-                    }
-                })
-                .collect()
-            })
+            .map(|segs| segs.map(str::to_string).collect())
             .unwrap_or_default();
+
+        // 1. Structured Live TV / Xtream / HDHR path redaction (before length heuristics).
+        let mut idx = 0;
+        while idx < redacted_segments.len() {
+            let seg_lower = redacted_segments[idx].to_ascii_lowercase();
+            if matches!(
+                seg_lower.as_str(),
+                "live" | "movie" | "series" | "timeshift"
+            ) && idx + 2 < redacted_segments.len()
+            {
+                redacted_segments[idx + 1] = "REDACTED".to_string();
+                redacted_segments[idx + 2] = "REDACTED".to_string();
+                idx += 3;
+                continue;
+            }
+            if seg_lower == "livetv" && idx + 2 < redacted_segments.len() {
+                let kind_lower = redacted_segments[idx + 1].to_ascii_lowercase();
+                if matches!(kind_lower.as_str(), "m3u" | "epg" | "stream" | "logo") {
+                    let tok_seg = &redacted_segments[idx + 2];
+                    redacted_segments[idx + 2] = if kind_lower == "epg" {
+                        if tok_seg.ends_with(".xml.gz") {
+                            "REDACTED.xml.gz".to_string()
+                        } else if tok_seg.ends_with(".xml") {
+                            "REDACTED.xml".to_string()
+                        } else {
+                            "REDACTED".to_string()
+                        }
+                    } else {
+                        "REDACTED".to_string()
+                    };
+                    idx += 3;
+                    continue;
+                }
+            }
+            if seg_lower == "hdhr" && idx + 1 < redacted_segments.len() {
+                let next_lower = redacted_segments[idx + 1].to_ascii_lowercase();
+                let is_unauthed_hdhr_endpoint = matches!(
+                    next_lower.as_str(),
+                    "discover.json"
+                        | "lineup.json"
+                        | "lineup_status.json"
+                        | "lineup.post"
+                        | "device.xml"
+                        | "auto"
+                );
+                if !is_unauthed_hdhr_endpoint && !redacted_segments[idx + 1].is_empty() {
+                    redacted_segments[idx + 1] = "REDACTED".to_string();
+                    idx += 2;
+                    continue;
+                }
+            }
+            idx += 1;
+        }
+
+        // 2. Generic >=20-char token path segment redaction.
+        for seg in &mut redacted_segments {
+            if seg != "REDACTED"
+                && !seg.starts_with("REDACTED.")
+                && seg.len() >= 20
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                *seg = "REDACTED_KEY".to_string();
+            }
+        }
+
         if !redacted_segments.is_empty() {
             parsed.set_path(&format!("/{}", redacted_segments.join("/")));
         }
@@ -434,5 +497,61 @@ mod tests {
         assert!(!leaky.contains("s3cr3t"));
         assert!(!leaky.contains("pk999"));
         assert!(leaky.contains("passkey=REDACTED"));
+    }
+
+    #[test]
+    fn url_redaction_scrubs_xtream_livetv_and_hdhr_credentials() {
+        let xc_live = redact_url_secrets("https://iptv.example/live/alice/s3cr3tpass/12345.ts");
+        assert_eq!(
+            xc_live,
+            "https://iptv.example/live/REDACTED/REDACTED/12345.ts"
+        );
+
+        let xc_prefixed =
+            redact_url_secrets("https://monarr.local/xc/series/bob/my_pw_99/9876.mkv");
+        assert_eq!(
+            xc_prefixed,
+            "https://monarr.local/xc/series/REDACTED/REDACTED/9876.mkv"
+        );
+
+        let xc_timeshift = redact_url_secrets(
+            "https://iptv.example/timeshift/carol/pw123/60/2026-12-05:10-00/42.ts",
+        );
+        assert!(!xc_timeshift.contains("carol"));
+        assert!(!xc_timeshift.contains("pw123"));
+        assert!(xc_timeshift.contains("/timeshift/REDACTED/REDACTED/60/"));
+
+        let xc_query = redact_url_secrets(
+            "https://iptv.example/player_api.php?username=alice&password=secret_pw&action=get_live_streams",
+        );
+        assert!(!xc_query.contains("alice"));
+        assert!(!xc_query.contains("secret_pw"));
+        assert!(xc_query.contains("username=REDACTED"));
+        assert!(xc_query.contains("password=REDACTED"));
+        assert!(xc_query.contains("action=get_live_streams"));
+
+        // Non-password username query param stays intact when password is not present.
+        let non_pw_query = redact_url_secrets("https://api.example/users?username=publicuser");
+        assert!(non_pw_query.contains("username=publicuser"));
+
+        let m3u = redact_url_secrets("http://192.168.1.5:8787/livetv/m3u/ltv_abc1234567890");
+        assert_eq!(m3u, "http://192.168.1.5:8787/livetv/m3u/REDACTED");
+
+        let epg = redact_url_secrets("http://192.168.1.5:8787/livetv/epg/ltv_abc123.xml.gz");
+        assert_eq!(epg, "http://192.168.1.5:8787/livetv/epg/REDACTED.xml.gz");
+
+        let stream =
+            redact_url_secrets("http://192.168.1.5:8787/livetv/stream/ltv_secret_tok/ch-101");
+        assert_eq!(
+            stream,
+            "http://192.168.1.5:8787/livetv/stream/REDACTED/ch-101"
+        );
+
+        let hdhr = redact_url_secrets("http://192.168.1.5:8787/hdhr/ltv_tok999/auto/v101");
+        assert_eq!(hdhr, "http://192.168.1.5:8787/hdhr/REDACTED/auto/v101");
+
+        // Unauthed LAN HDHR endpoints are not mangled.
+        let hdhr_lan = redact_url_secrets("http://192.168.1.5:8787/hdhr/discover.json");
+        assert_eq!(hdhr_lan, "http://192.168.1.5:8787/hdhr/discover.json");
     }
 }

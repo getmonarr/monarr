@@ -1871,9 +1871,10 @@ impl Default for MakerConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HwAccelMode {
+    #[default]
     None,
     Vaapi,
     Qsv,
@@ -2266,10 +2267,125 @@ impl Default for InvitesModuleConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LiveTvModuleConfig {
+    /// Default EPG refresh interval in seconds (used when a source does not override).
+    #[serde(default = "default_livetv_epg_refresh_secs")]
     pub epg_refresh_secs: u64,
+    /// Default M3U/Xtream source sync interval in seconds.
+    #[serde(default = "default_livetv_source_refresh_secs")]
+    pub source_refresh_secs: u64,
+    /// Enable HDHomeRun tuner emulation endpoints (`/hdhr/{token}/*`).
+    #[serde(default = "default_true")]
+    pub hdhr_enabled: bool,
+    /// Optional explicit IPv4 `BaseURL` override advertised in HDHR `discover.json` / `lineup.json`.
+    #[serde(default)]
+    pub hdhr_base_url: Option<String>,
+    /// Fail-closed default (`false`): when `true`, permits unauthenticated `/hdhr/*` strictly
+    /// from direct RFC1918/loopback LAN peers without proxy forwarding headers.
+    #[serde(default)]
+    pub hdhr_allow_lan_unauthenticated: bool,
+    /// Opt-in pure-Rust UDP SSDP responder (`239.255.255.250:1900`, default `false`).
+    #[serde(default)]
+    pub hdhr_ssdp_enabled: bool,
+    /// Enable Xtream Codes server compatibility endpoints (`/xc/*`).
+    #[serde(default = "default_true")]
+    pub xc_enabled: bool,
+    /// Maximum concurrent active upstream channels (`256 MiB` container-safe default: `4`).
+    #[serde(default = "default_livetv_max_active_channels")]
+    pub max_active_channels: usize,
+    /// Maximum total concurrent downstream streaming clients across all channels (`256 MiB` safe default: `16`).
+    #[serde(default = "default_livetv_max_total_clients")]
+    pub max_total_clients: usize,
+    /// Bounded broadcast ring buffer capacity in `32 KiB` chunks per active channel (`64` = `<=2 MiB`).
+    #[serde(default = "default_livetv_ring_buffer_chunks")]
+    pub ring_buffer_chunks: usize,
+    /// Grace period in seconds before tearing down an upstream channel after the last client disconnects.
+    #[serde(default = "default_livetv_drain_grace_secs")]
+    pub drain_grace_secs: u64,
+    /// Maximum disk quota in MiB for the `ArtworkStore`-backed channel logo cache.
+    #[serde(default = "default_livetv_logo_cache_max_mb")]
+    pub logo_cache_max_mb: u64,
+    /// Default EPG future retention window in hours (`168` = 7 days).
+    #[serde(default = "default_livetv_retention_future_hours")]
+    pub default_retention_future_hours: u32,
+    /// Default EPG past retention window in hours (`4` hours).
+    #[serde(default = "default_livetv_retention_past_hours")]
+    pub default_retention_past_hours: u32,
+    /// Path or binary name for `ffmpeg` used by `ffmpeg_remux` and `ffmpeg_transcode` profiles.
+    #[serde(default = "default_livetv_ffmpeg_bin")]
+    pub ffmpeg_bin: String,
+    /// Default hardware acceleration backend for `ffmpeg_transcode` live profiles.
+    #[serde(default)]
+    pub hw_accel: HwAccelMode,
+    /// Automatically trigger Plex DVR guide reload after an EPG sync completes.
+    #[serde(default)]
+    pub plex_dvr_reload_on_epg_sync: bool,
+}
+
+fn default_livetv_epg_refresh_secs() -> u64 {
+    21_600
+}
+
+fn default_livetv_source_refresh_secs() -> u64 {
+    43_200
+}
+
+fn default_livetv_max_active_channels() -> usize {
+    4
+}
+
+fn default_livetv_max_total_clients() -> usize {
+    16
+}
+
+fn default_livetv_ring_buffer_chunks() -> usize {
+    64
+}
+
+fn default_livetv_drain_grace_secs() -> u64 {
+    5
+}
+
+fn default_livetv_logo_cache_max_mb() -> u64 {
+    32
+}
+
+fn default_livetv_retention_future_hours() -> u32 {
+    168
+}
+
+fn default_livetv_retention_past_hours() -> u32 {
+    4
+}
+
+fn default_livetv_ffmpeg_bin() -> String {
+    "ffmpeg".to_string()
+}
+
+impl Default for LiveTvModuleConfig {
+    fn default() -> Self {
+        Self {
+            epg_refresh_secs: default_livetv_epg_refresh_secs(),
+            source_refresh_secs: default_livetv_source_refresh_secs(),
+            hdhr_enabled: true,
+            hdhr_base_url: None,
+            hdhr_allow_lan_unauthenticated: false,
+            hdhr_ssdp_enabled: false,
+            xc_enabled: true,
+            max_active_channels: default_livetv_max_active_channels(),
+            max_total_clients: default_livetv_max_total_clients(),
+            ring_buffer_chunks: default_livetv_ring_buffer_chunks(),
+            drain_grace_secs: default_livetv_drain_grace_secs(),
+            logo_cache_max_mb: default_livetv_logo_cache_max_mb(),
+            default_retention_future_hours: default_livetv_retention_future_hours(),
+            default_retention_past_hours: default_livetv_retention_past_hours(),
+            ffmpeg_bin: default_livetv_ffmpeg_bin(),
+            hw_accel: HwAccelMode::None,
+            plex_dvr_reload_on_epg_sync: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
