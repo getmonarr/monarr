@@ -135,15 +135,17 @@ fn TransfersWorkspace() -> impl IntoView {
                         <Icon kind=IconKind::Plus size=14 />
                         <span>"Add Magnet"</span>
                     </button>
-                    <button
-                        class=move || if show_bt_dials.get() { "btn sm primary" } else { "btn sm" }
-                        type="button"
-                        on:click=move |_| {
-                            let next = !show_bt_dials.get_untracked();
-                            show_bt_dials.set(next);
-                            if next { load_bt_panel(); }
-                        }
-                    >"Native BT Engine & Dials"</button>
+                    <Show when=move || app.is_module_running("bt-native")>
+                        <button
+                            class=move || if show_bt_dials.get() { "btn sm primary" } else { "btn sm" }
+                            type="button"
+                            on:click=move |_| {
+                                let next = !show_bt_dials.get_untracked();
+                                show_bt_dials.set(next);
+                                if next { load_bt_panel(); }
+                            }
+                        >"Native BT Engine & Dials"</button>
+                    </Show>
                     <button class="btn sm" type="button" on:click=move |_| app.navigate(Route::Globe)>
                         <Icon kind=IconKind::Globe size=14 />
                         <span>"Swarm Globe"</span>

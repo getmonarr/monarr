@@ -435,4 +435,17 @@ impl AppState {
     pub fn trigger_refresh(&self) {
         self.refresh_tick.update(|n| *n += 1);
     }
+
+    pub fn is_module_running(&self, id: &str) -> bool {
+        self.modules.get().iter().any(|m| {
+            let mid = crate::api::s_field(m, &["id", "name"]);
+            if mid != id {
+                return false;
+            }
+            let compiled = m.get("compiled").and_then(|v| v.as_bool()).unwrap_or(true);
+            let running = crate::api::b_field(m, &["running", "enabled"])
+                || crate::api::s_field(m, &["state"]).eq_ignore_ascii_case("running");
+            compiled && running
+        })
+    }
 }

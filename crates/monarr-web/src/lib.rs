@@ -1011,7 +1011,10 @@ async fn web_telemetry_middleware(
     let duration_ms = started.elapsed().as_millis() as u64;
     tel.record_http(&method, &path, status, duration_ms);
     let slow_threshold_ms = slow_threshold_ms_for_path(&norm_path).max(1_000);
+    let is_module_unavailable =
+        status == 503 && resp.headers().contains_key("x-monarr-module-unavailable");
     if !matches!(status, 401 | 403 | 404)
+        && !is_module_unavailable
         && (is_authenticated || is_internal_ui)
         && (status >= 500 || duration_ms >= slow_threshold_ms)
     {
@@ -2270,7 +2273,20 @@ async fn asset_monarr_boot_js(headers: HeaderMap) -> Response {
 }
 
 pub(crate) fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
-    (status, Json(json!({ "error": msg.into() }))).into_response()
+    let msg = msg.into();
+    let lower = msg.to_ascii_lowercase();
+    let is_module_disabled = status == StatusCode::SERVICE_UNAVAILABLE
+        && (lower.contains("disabled or unavailable")
+            || lower.contains("not compiled")
+            || lower.contains("module unavailable"));
+    let mut resp = (status, Json(json!({ "error": msg }))).into_response();
+    if is_module_disabled {
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("x-monarr-module-unavailable"),
+            HeaderValue::from_static("1"),
+        );
+    }
+    resp
 }
 
 async fn api_status(
@@ -14915,6 +14931,57 @@ mod tests {
         assert!(!should_capture_http_site_error("/api/v1/library", 404));
         assert!(!should_capture_http_site_error("/api/v1/status", 401));
         assert!(!should_capture_http_site_error("/api/v1/status", 403));
+
+        // Disabled optional modules return 503 with x-monarr-module-unavailable and do NOT trigger auto-triage site errors.
+        let mod_err = json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "module 'notifications' is disabled or unavailable",
+        );
+        assert_eq!(mod_err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            mod_err
+                .headers()
+                .get("x-monarr-module-unavailable")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let notif_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/notifications/channels")
+                    .header(header::AUTHORIZATION, "Bearer sec-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(notif_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            notif_resp
+                .headers()
+                .get("x-monarr-module-unavailable")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let errs_after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/web/errors")
+                    .header(header::AUTHORIZATION, "Bearer sec-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let errs_after_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(errs_after.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(errs_after_json["total_count"], 0);
 
         // Outbound assistant diagnose & auto-remediate payloads redact secret keys and URLs.
         let diag = app

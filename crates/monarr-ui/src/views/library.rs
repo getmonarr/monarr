@@ -78,15 +78,7 @@ fn CatalogWorkspace(kind: &'static str) -> impl IntoView {
         let _tick = app.refresh_tick.get();
         loading.set(true);
         spawn_local(async move {
-            let endpoint = match kind {
-                "tv" => "/api/v1/tv/series",
-                "movie" => "/api/v1/movies",
-                _ => "/api/v1/library",
-            };
-            let res = match api_get(endpoint).await {
-                Ok(v) => Ok(v),
-                Err(_) => api_get("/api/v1/library").await,
-            };
+            let res = api_get("/api/v1/library").await;
             loading.set(false);
             if let Ok(v) = res {
                 let list = if let Some(a) = v.as_array() {

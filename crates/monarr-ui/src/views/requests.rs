@@ -48,9 +48,22 @@ pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
                 if let Ok(v) = api_get("/api/v1/auth/users").await {
                     users.set(arr_field(&v, &["users", "items"]).to_vec());
                 }
+            }
+        });
+    });
+
+    Effect::new(move |_| {
+        let _tick = app.refresh_tick.get();
+        let admin = app.auth.get().is_admin;
+        let inv_ok = app.is_module_running("invites");
+        let notif_ok = app.is_module_running("notifications");
+        spawn_local(async move {
+            if admin && inv_ok {
                 if let Ok(v) = api_get("/api/v1/auth/invites").await {
                     invites.set(arr_field(&v, &["invites", "items"]).to_vec());
                 }
+            }
+            if admin && notif_ok {
                 if let Ok(v) = api_get("/api/v1/notifications/channels").await {
                     notifs.set(arr_field(&v, &["channels", "items"]).to_vec());
                 }
@@ -266,19 +279,30 @@ pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
                         <div class="card">
                             <div class="card-head">
                                 <div class="card-title">"Invite Links"</div>
-                                <button class="btn sm primary" type="button" on:click=move |_| { spawn_local(async move { let _ = api_post("/api/v1/invites", json!({ "role": "requester", "max_uses": 5 })).await; app.toast("ok", "Created invite"); app.trigger_refresh(); }); }>"+ Create Invite"</button>
+                                <button
+                                    class="btn sm primary"
+                                    type="button"
+                                    disabled=move || !app.is_module_running("invites")
+                                    title=move || if app.is_module_running("invites") { "Create invite link" } else { "Disabled: invites module not active in this build" }
+                                    on:click=move |_| { spawn_local(async move { let _ = api_post("/api/v1/invites", json!({ "role": "requester", "max_uses": 5 })).await; app.toast("ok", "Created invite"); app.trigger_refresh(); }); }
+                                >"+ Create Invite"</button>
                             </div>
-                            {move || invites.get().into_iter().map(|inv| {
-                                let code = s_field(&inv, &["code", "token"]).to_string();
-                                let id = s_field(&inv, &["id"]).to_string();
-                                let id_d = id.clone();
-                                view! {
-                                    <div class="subbox row">
-                                        <span class="mono sensitive-text">{code}</span>
-                                        <button class="btn xs danger" type="button" on:click=move |_| { let i = id_d.clone(); spawn_local(async move { let _ = api_delete(&format!("/api/v1/auth/invites/{}", url_encode(&i))).await; app.trigger_refresh(); }); }>"Revoke"</button>
-                                    </div>
+                            {move || {
+                                if !app.is_module_running("invites") {
+                                    return view! { <EmptyState title="Invites module disabled in this build".to_string() /> }.into_any();
                                 }
-                            }).collect_view()}
+                                invites.get().into_iter().map(|inv| {
+                                    let code = s_field(&inv, &["code", "token"]).to_string();
+                                    let id = s_field(&inv, &["id"]).to_string();
+                                    let id_d = id.clone();
+                                    view! {
+                                        <div class="subbox row">
+                                            <span class="mono sensitive-text">{code}</span>
+                                            <button class="btn xs danger" type="button" on:click=move |_| { let i = id_d.clone(); spawn_local(async move { let _ = api_delete(&format!("/api/v1/auth/invites/{}", url_encode(&i))).await; app.trigger_refresh(); }); }>"Revoke"</button>
+                                        </div>
+                                    }
+                                }).collect_view().into_any()
+                            }}
                         </div>
                     </div>
                 </Show>
@@ -286,9 +310,23 @@ pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
                 <Show when=move || tab.get() == RequestsTab::Notifications && is_admin()>
                     <div class="card">
                         <div class="card-title">"Request Notification Channels"</div>
-                        {move || notifs.get().into_iter().map(|n| {
-                            view! { <div class="subbox row"><strong>{s_field(&n, &["name", "kind"]).to_string()}</strong><span class="badge">{s_field(&n, &["provider", "channel"]).to_string()}</span></div> }
-                        }).collect_view()}
+                        {move || {
+                            if !app.is_module_running("notifications") {
+                                return view! {
+                                    <EmptyState
+                                        title="Notifications module disabled in this build".to_string()
+                                        detail="Enable notifications in monarr.toml or build features to configure channels.".to_string()
+                                    />
+                                }.into_any();
+                            }
+                            let list = notifs.get();
+                            if list.is_empty() {
+                                return view! { <EmptyState title="No notification channels configured".to_string() /> }.into_any();
+                            }
+                            list.into_iter().map(|n| {
+                                view! { <div class="subbox row"><strong>{s_field(&n, &["name", "kind"]).to_string()}</strong><span class="badge">{s_field(&n, &["provider", "channel"]).to_string()}</span></div> }
+                            }).collect_view().into_any()
+                        }}
                     </div>
                 </Show>
             </div>

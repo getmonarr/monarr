@@ -343,8 +343,17 @@ fn AutomationWorkspace() -> impl IntoView {
             if let Ok(v) = api_get("/api/v1/policy/bundles").await {
                 bundles.set(arr_field(&v, &["bundles", "items"]).to_vec());
             }
-            if let Ok(v) = api_get("/api/v1/notifications").await {
-                notifs.set(arr_field(&v, &["channels", "notifications", "items"]).to_vec());
+        });
+    });
+
+    Effect::new(move |_| {
+        let _tick = app.refresh_tick.get();
+        let notif_ok = app.is_module_running("notifications");
+        spawn_local(async move {
+            if notif_ok {
+                if let Ok(v) = api_get("/api/v1/notifications").await {
+                    notifs.set(arr_field(&v, &["channels", "notifications", "items"]).to_vec());
+                }
             }
         });
     });
@@ -365,11 +374,29 @@ fn AutomationWorkspace() -> impl IntoView {
         <div class="page-wrap">
             <div class="toolbar">
                 <div class="toolbar-group">
-                    <button class="btn sm" type="button" on:click=move |_| run_dry("/api/v1/hunt/run", json!({ "dry_run": true }), "Backlog Hunt")>"Backlog Hunt"</button>
+                    <button
+                        class="btn sm"
+                        type="button"
+                        disabled=move || !app.is_module_running("hunter")
+                        title=move || if app.is_module_running("hunter") { "Run backlog hunt" } else { "Disabled: hunter module not active in this build" }
+                        on:click=move |_| run_dry("/api/v1/hunt/run", json!({ "dry_run": true }), "Backlog Hunt")
+                    >"Backlog Hunt"</button>
                     <button class="btn sm" type="button" on:click=move |_| run_dry("/api/v1/hygiene/evaluate", json!({ "dry_run": true }), "Queue Hygiene")>"Queue Hygiene"</button>
                     <button class="btn sm" type="button" on:click=move |_| run_dry("/api/v1/subtitles/scan", json!({ "dry_run": true }), "Subtitle Scan")>"Subtitle Scan"</button>
-                    <button class="btn sm" type="button" on:click=move |_| run_dry("/api/v1/transcode/plan", json!({ "dry_run": true }), "Transcode Plan")>"Transcode Plan"</button>
-                    <button class="btn sm" type="button" on:click=move |_| run_dry("/api/v1/integrity/scan", json!({}), "Integrity Scan")>"Integrity Scan"</button>
+                    <button
+                        class="btn sm"
+                        type="button"
+                        disabled=move || !app.is_module_running("transcode")
+                        title=move || if app.is_module_running("transcode") { "Plan transcodes" } else { "Disabled: transcode module not active in this build" }
+                        on:click=move |_| run_dry("/api/v1/transcode/plan", json!({ "dry_run": true }), "Transcode Plan")
+                    >"Transcode Plan"</button>
+                    <button
+                        class="btn sm"
+                        type="button"
+                        disabled=move || !app.is_module_running("integrity")
+                        title=move || if app.is_module_running("integrity") { "Run integrity scan" } else { "Disabled: integrity module not active in this build" }
+                        on:click=move |_| run_dry("/api/v1/integrity/scan", json!({}), "Integrity Scan")
+                    >"Integrity Scan"</button>
                     <button class="btn sm danger" type="button" on:click=move |_| {
                         app.danger_confirm.set(Some(DangerConfirmReq {
                             title: "Execute Retention Queue (Live)".to_string(),
