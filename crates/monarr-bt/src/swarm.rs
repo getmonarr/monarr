@@ -2,25 +2,39 @@ use crate::bencode::decode_with_raw_info;
 use crate::dials::BtTuningDials;
 #[cfg(feature = "bt-public-discovery")]
 use crate::metadata_exchange::{
-    build_torrent_bytes_from_raw_info, build_ut_metadata_response, encode_ut_metadata,
-    parse_ut_metadata, MetadataAssembler, UtMetadataMessage, MAX_METADATA_SIZE,
-    OUR_UT_METADATA_ID,
+    build_ut_metadata_response, encode_ut_metadata, parse_ut_metadata, MetadataAssembler,
+    UtMetadataMessage, OUR_UT_METADATA_ID,
 };
-use crate::metainfo::{TorrentMetainfo, TorrentVersion};
-use crate::mse::{accept_inbound as mse_accept_inbound, compute_req2, connect_outbound as mse_connect_outbound};
+#[cfg(feature = "bt-public-discovery")]
+use crate::metainfo::build_torrent_bytes_from_raw_info;
+use crate::metainfo::{TorrentMetainfo, TorrentVersion, MAX_METADATA_SIZE};
+use crate::mse::{
+    accept_inbound as mse_accept_inbound, compute_req2, connect_outbound as mse_connect_outbound,
+};
 use crate::partfile::PartfileStore;
 #[cfg(feature = "bt-public-discovery")]
 use crate::pex::{
     encode_ext_handshake_with_caps, encode_ut_pex, parse_ext_handshake, parse_ut_pex,
     MAX_PEX_PEERS_PER_MSG, OUR_UT_PEX_ID,
 };
-use crate::piece_picker::{compute_piece_priorities, BlockOutcome, PiecePicker};
-use crate::policy::{check_public_discovery_quarantine, check_strict_whitelist_interlock, SwarmPolicy};
-use crate::resume::{save_compact_state, save_torrent_bytes, CompactTorrentState};
-use crate::storage_io::{Bitfield, DiskIoEngine, PieceBufferPool, PieceMap};
+#[cfg(feature = "bt-public-discovery")]
+use crate::piece_picker::compute_piece_priorities;
+use crate::piece_picker::{BlockOutcome, PiecePicker};
+#[cfg(feature = "bt-public-discovery")]
+use crate::policy::check_strict_whitelist_interlock;
+use crate::policy::{check_public_discovery_quarantine, SwarmPolicy};
+#[cfg(feature = "bt-public-discovery")]
+use crate::resume::save_torrent_bytes;
+use crate::resume::{save_compact_state, CompactTorrentState};
+use crate::storage_io::{
+    classify_disk_fault, is_hash_mismatch_error, is_malformed_torrent_error, Bitfield,
+    DiskFaultKind, DiskIoEngine, PieceBufferPool, PieceMap,
+};
 use crate::telemetry::BtTelemetryCounters;
 use crate::tracker::{
-    announce_with_guard, redact_error_urls, AnnounceEvent, AnnounceParams, TrackerSession,
+    announce_outcome_with_guard, redact_error_urls, tracker_identity, AnnounceEvent,
+    AnnounceOutcome, AnnounceParams, ParkedStop, PreparedAnnounce, TrackerHostHealth,
+    TrackerRetryDirective, TrackerSession, PARKED_STOP_MAX_ATTEMPTS, SWITCH_MIN_FAILED_ROUNDS,
 };
 use crate::transport::{PeerStream, RawPeerStream};
 use crate::utp::UtpMux;
@@ -32,6 +46,7 @@ use monarr_core::{
     EventBus, MonarrEvent, Result, TransferBackendKind, TransferContentLayout,
     TransferFilePriority, TransferPeerInfo, TransferState,
 };
+#[cfg(feature = "bt-public-discovery")]
 use rand::seq::SliceRandom;
 use reqwest::Client;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -47,15 +62,40 @@ use tokio::sync::{broadcast, mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+#[cfg(feature = "bt-public-discovery")]
 const MIN_PIPELINE_DEPTH: usize = 48;
 const MAX_PIPELINE_DEPTH: usize = 1024;
 const STRIKES_BEFORE_BAN: u32 = 3;
 const MAX_INBOUND_CONNS_PER_IP: usize = 4;
 
+/// Consecutive transient write failures tolerated before a torrent is stopped. Each one costs
+/// a re-download of a piece, so the bound is what keeps a sick disk from burning the swarm's
+/// upload indefinitely.
+const MAX_TRANSIENT_DISK_FAULTS: u32 = 3;
+
+/// First delay of the storage recovery probe; doubles up to `DISK_FAULT_PROBE_MAX`.
+#[cfg(not(test))]
+const DISK_FAULT_PROBE_BASE: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const DISK_FAULT_PROBE_BASE: Duration = Duration::from_millis(50);
+const DISK_FAULT_PROBE_MAX: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Default)]
+pub(crate) struct DiskFaultState {
+    /// Write failures since the last successful piece write.
+    pub consecutive: u32,
+    /// Set while the torrent is stopped on a storage fault and a recovery probe owns it.
+    pub stopped_on: Option<DiskFaultKind>,
+    /// Fault stops since the last successful piece write. A disk that fails again right after
+    /// a recovery is probed more slowly each time, bounding `stopped`/`started` churn.
+    pub recurrences: u32,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum CandidateInsertMode {
     Back,
     Front,
+    #[cfg_attr(not(feature = "bt-public-discovery"), allow(dead_code))]
     DhtInterleave(usize),
 }
 
@@ -325,8 +365,11 @@ pub(crate) struct PeerHandle {
     pub uploaded_to_peer: u64,
     pub dl_meter: Arc<RateMeter>,
     pub ul_meter: Arc<RateMeter>,
+    #[cfg_attr(not(feature = "bt-public-discovery"), allow(dead_code))]
     pub peer_reqq: Arc<AtomicU32>,
+    #[cfg_attr(not(feature = "bt-public-discovery"), allow(dead_code))]
     pub peer_ut_pex_id: Arc<AtomicU8>,
+    #[cfg_attr(not(feature = "bt-public-discovery"), allow(dead_code))]
     pub peer_ut_metadata_id: Arc<AtomicU8>,
     pub last_block_rx_ms: Arc<AtomicU64>,
     pub connected_at_ms: u64,
@@ -355,6 +398,8 @@ pub struct TorrentRuntimeEntry {
     pub completed_at: Mutex<Option<DateTime<Utc>>>,
     pub picker: Mutex<PiecePicker>,
     pub tracker: Mutex<TrackerSession>,
+    /// Local storage fault bookkeeping (see `SwarmCoordinator::on_piece_write_failed`).
+    pub(crate) disk_fault: Mutex<DiskFaultState>,
     pub(crate) peers: Mutex<HashMap<u64, PeerHandle>>,
     pub peer_candidates: Mutex<VecDeque<SocketAddr>>,
     pub known_peers: Mutex<HashMap<SocketAddr, (Option<Instant>, u32)>>,
@@ -441,6 +486,7 @@ impl TorrentRuntimeEntry {
             completed_at: Mutex::new(completed_at),
             picker: Mutex::new(picker),
             tracker: Mutex::new(TrackerSession::new(completed_sent)),
+            disk_fault: Mutex::new(DiskFaultState::default()),
             peers: Mutex::new(HashMap::new()),
             peer_candidates: Mutex::new(VecDeque::new()),
             known_peers: Mutex::new(HashMap::new()),
@@ -991,7 +1037,11 @@ impl SwarmCoordinator {
             .ok()
             .and_then(|g| g.as_ref().map(|m| m.dht_crosstalk_blocked_count()))
             .unwrap_or(0);
-        mux_count.saturating_add(self.telemetry.utp_dht_crosstalk_blocked.load(Ordering::Relaxed))
+        mux_count.saturating_add(
+            self.telemetry
+                .utp_dht_crosstalk_blocked
+                .load(Ordering::Relaxed),
+        )
     }
 
     pub fn detached_stop_inflight_count(&self) -> usize {
@@ -1115,7 +1165,7 @@ impl SwarmCoordinator {
                 }
             }
             let tok = CancellationToken::new();
-            match crate::lsd::spawn_lsd_loop(
+            match crate::public_discovery::lsd::spawn_lsd_loop(
                 tok.clone(),
                 Arc::clone(&self.strict_private_mode),
                 Arc::clone(&self.entries),
@@ -1156,7 +1206,7 @@ impl SwarmCoordinator {
                 }
             }
             let tok = CancellationToken::new();
-            match crate::dht::spawn_dht_loop(
+            match crate::public_discovery::dht::spawn_dht_loop(
                 tok.clone(),
                 Arc::clone(&self.strict_private_mode),
                 Arc::clone(&self.dht_socket_running),
@@ -1166,7 +1216,7 @@ impl SwarmCoordinator {
                 self.cfg.dht_upload_rate_limit_bps,
                 Arc::clone(&self.dht_notify),
                 Arc::clone(&self.dials),
-                crate::dht::DhtOptions {
+                crate::public_discovery::dht::DhtOptions {
                     ssrf_mitigation: self.cfg.ssrf_mitigation,
                     enable_bep42: self.cfg.enable_bep42_dht,
                     bind_interface: self.cfg.bind_interface.clone(),
@@ -1272,8 +1322,7 @@ impl SwarmCoordinator {
         if self.cfg.enable_utp
             && crate::net_guard::non_empty_opt(self.cfg.proxy_url.as_deref()).is_none()
         {
-            let max_global =
-                (self.dials.max_global_peers.load(Ordering::Relaxed) as usize).max(32);
+            let max_global = (self.dials.max_global_peers.load(Ordering::Relaxed) as usize).max(32);
             if let Ok((mux, mut accept_rx, _udp_addr)) = UtpMux::bind_with_interface(
                 local,
                 max_global,
@@ -1430,7 +1479,7 @@ impl SwarmCoordinator {
                     .fetch_add(1, Ordering::Relaxed);
                 return;
             };
-            let mut wrapped = PeerStream::Mse(mse_stream);
+            let mut wrapped = PeerStream::Mse(Box::new(mse_stream));
             let Ok(Ok(hs)) =
                 tokio::time::timeout(Duration::from_secs(5), Handshake::read_from(&mut wrapped))
                     .await
@@ -1610,6 +1659,12 @@ impl SwarmCoordinator {
         }
 
         let meta = entry.metainfo_arc();
+        if let Err(e) = check_public_discovery_quarantine(&meta) {
+            self.telemetry
+                .strict_whitelist_blocks
+                .fetch_add(1, Ordering::Relaxed);
+            return Some(format!("error: {e}"));
+        }
         let policy = entry.policy();
         let urls = meta.all_announce_urls();
         if urls.is_empty() {
@@ -1620,25 +1675,46 @@ impl SwarmCoordinator {
             .saturating_sub(entry.downloaded_bytes.load(Ordering::Relaxed));
         let is_seeding = entry.current_state() == TransferState::Seeding || left == 0;
 
-        let prepared = {
+        let (prepared, start_tier, prev_active_url, prev_started, prev_failed_rounds, live_urls) = {
             let Ok(tr) = entry.tracker.lock() else {
                 return None;
             };
-            tr.plan_announce(
+            let live: Vec<(usize, String)> = urls
+                .iter()
+                .enumerate()
+                .filter(|(_, u)| !tr.dead_urls.contains(u.as_str()))
+                .map(|(i, u)| (i, u.clone()))
+                .collect();
+            if live.is_empty() {
+                drop(tr);
+                self.telemetry
+                    .announces_suppressed_permanent
+                    .fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            let Some(prep) = tr.plan_announce(
                 event,
                 left,
                 is_seeding,
                 Instant::now(),
                 force_ignore_min_interval,
+            ) else {
+                drop(tr);
+                if event == AnnounceEvent::None {
+                    self.telemetry
+                        .announces_suppressed_min_interval
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                return None;
+            };
+            (
+                prep,
+                tr.tier_index,
+                tr.active_tracker_url.clone(),
+                tr.session_started,
+                tr.active_failed_rounds,
+                live,
             )
-        };
-        let Some(prepared) = prepared else {
-            if event == AnnounceEvent::None {
-                self.telemetry
-                    .announces_suppressed_min_interval
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            return None;
         };
 
         let timeout = if event == AnnounceEvent::Stopped {
@@ -1647,12 +1723,62 @@ impl SwarmCoordinator {
             Duration::from_secs(self.cfg.announce_timeout_secs.max(3))
         };
         let port = self.effective_listen_port();
-        let start_tier = entry.tracker.lock().map(|t| t.tier_index).unwrap_or(0);
+
+        let rotate_from_tier = |list: &[(usize, String)]| -> Vec<(usize, String)> {
+            if list.is_empty() {
+                return Vec::new();
+            }
+            let start_pos = list.iter().position(|(i, _)| *i >= start_tier).unwrap_or(0);
+            (0..list.len())
+                .map(|off| list[(start_pos + off) % list.len()].clone())
+                .collect()
+        };
+        // BEP-27: a private torrent uses one tracker at a time. URLs sharing the active
+        // tracker's identity are that same tracker and are tried freely; a different tracker
+        // is considered only once the active one has failed `SWITCH_MIN_FAILED_ROUNDS` rounds
+        // in a row (or has no usable URL left).
+        let ordered_urls: Vec<(usize, String)> =
+            match prev_active_url.as_deref().filter(|_| policy.is_private) {
+                Some(act) => {
+                    let act_id = tracker_identity(act);
+                    let (mut aliases, others): (Vec<_>, Vec<_>) = live_urls
+                        .iter()
+                        .cloned()
+                        .partition(|(_, u)| tracker_identity(u) == act_id);
+                    if let Some(pos) = aliases.iter().position(|(_, u)| u == act) {
+                        aliases.rotate_left(pos);
+                    }
+                    let may_switch = prepared.event != AnnounceEvent::Stopped
+                        && (aliases.is_empty()
+                            || prev_failed_rounds.saturating_add(1) >= SWITCH_MIN_FAILED_ROUNDS);
+                    if may_switch {
+                        aliases.extend(rotate_from_tier(&others));
+                    }
+                    if aliases.is_empty() {
+                        // `stopped` with the active tracker gone: nothing to tell anyone else.
+                        if let Ok(mut tr) = entry.tracker.lock() {
+                            tr.abandon_session();
+                        }
+                        return None;
+                    }
+                    aliases
+                }
+                // No tracker holds a session of ours: a private `stopped` goes to one tracker
+                // only, anything else may walk the tiers.
+                None if policy.is_private && prepared.event == AnnounceEvent::Stopped => {
+                    rotate_from_tier(&live_urls).into_iter().take(1).collect()
+                }
+                None => rotate_from_tier(&live_urls),
+            };
 
         let mut last_err = None;
-        let mut last_url = urls[0].clone();
+        let mut last_directive = TrackerRetryDirective::Backoff;
+        let mut last_outage_suspected = false;
+        let mut last_url = ordered_urls[0].1.clone();
+        let mut cur_prepared = prepared.clone();
+        let mut switched_from_active = false;
         let t_start = Instant::now();
-        for offset in 0..urls.len() {
+        for (idx, url) in ordered_urls {
             if let Some(tok) = cancel_tok {
                 if tok.is_cancelled() {
                     return None;
@@ -1663,8 +1789,82 @@ impl SwarmCoordinator {
                     return None;
                 }
             }
-            let idx = (start_tier + offset) % urls.len();
-            let url = urls[idx].clone();
+
+            // BEP-27 strict multi-tracker switch: never mix peers across private trackers
+            // and never carry tracker A's byte counters/tracker_id onto tracker B.
+            if policy.is_private
+                && cur_prepared.event != AnnounceEvent::Stopped
+                && !switched_from_active
+            {
+                if let Some(ref old_url) = prev_active_url {
+                    if tracker_identity(&url) != tracker_identity(old_url) {
+                        switched_from_active = true;
+                        let stop_timeout = Duration::from_secs(
+                            self.cfg.shutdown_announce_timeout_secs.clamp(1, 3),
+                        );
+                        if prev_started {
+                            // The old tracker is owed a `stopped` carrying everything it has
+                            // not acknowledged. If it cannot take it now, park it: those bytes
+                            // were really transferred and must not be silently dropped.
+                            let mut owed = ParkedStop {
+                                announce_url: old_url.clone(),
+                                uploaded: prepared.uploaded,
+                                downloaded: prepared.downloaded,
+                                corrupt: prepared.corrupt,
+                                left: prepared.left,
+                                key: prepared.key.clone(),
+                                tracker_id: prepared.tracker_id.clone(),
+                                attempts: 0,
+                            };
+                            if !self
+                                .send_parked_stop(&meta, port, &mut owed, stop_timeout)
+                                .await
+                            {
+                                if let Ok(mut tr) = entry.tracker.lock() {
+                                    tr.parked_stops.push(owed);
+                                }
+                            }
+                        }
+                        // Returning to a tracker that is still owed a `stopped` from an
+                        // earlier session: close that session before opening a new one.
+                        let new_id = tracker_identity(&url);
+                        let earlier: Vec<ParkedStop> = entry
+                            .tracker
+                            .lock()
+                            .map(|mut tr| {
+                                let (same, rest) = std::mem::take(&mut tr.parked_stops)
+                                    .into_iter()
+                                    .partition(|p| tracker_identity(&p.announce_url) == new_id);
+                                tr.parked_stops = rest;
+                                same
+                            })
+                            .unwrap_or_default();
+                        for mut owed in earlier {
+                            let _ = self
+                                .send_parked_stop(&meta, port, &mut owed, stop_timeout)
+                                .await;
+                        }
+                        self.disconnect_all_peers_and_clear_candidates(entry);
+                        if let Ok(mut tr) = entry.tracker.lock() {
+                            tr.reset_for_tracker_switch(
+                                &url,
+                                prepared.event == AnnounceEvent::Completed,
+                            );
+                        }
+                        cur_prepared = PreparedAnnounce {
+                            uploaded: 0,
+                            downloaded: 0,
+                            corrupt: 0,
+                            left,
+                            event: AnnounceEvent::Started,
+                            numwant: if is_seeding { 0 } else { 50 },
+                            key: prepared.key.clone(),
+                            tracker_id: None,
+                        };
+                    }
+                }
+            }
+
             last_url = url.clone();
             self.telemetry
                 .announces_total
@@ -1674,21 +1874,29 @@ impl SwarmCoordinator {
                 info_hash: meta.info_hash_v1,
                 peer_id: self.peer_id,
                 port,
-                uploaded: prepared.uploaded,
-                downloaded: prepared.downloaded,
-                left: prepared.left,
-                event: prepared.event,
-                numwant: if prepared.numwant > 0 && !policy.is_private {
+                uploaded: cur_prepared.uploaded,
+                downloaded: cur_prepared.downloaded,
+                left: cur_prepared.left,
+                event: cur_prepared.event,
+                numwant: if cur_prepared.numwant > 0 && !policy.is_private {
                     200
                 } else {
-                    prepared.numwant
+                    cur_prepared.numwant
                 },
-                key: Some(prepared.key.clone()),
+                key: Some(cur_prepared.key.clone()),
+                is_private: policy.is_private,
+                corrupt: cur_prepared.corrupt,
+                tracker_id: cur_prepared.tracker_id.clone(),
+                encryption_mode: self.cfg.encryption_mode,
+                announce_dual_stack_ip: self.cfg.announce_dual_stack_ip,
+                listen_addr: self.cfg.listen_addr.clone(),
+                announce_ipv4: self.cfg.announce_ipv4,
+                announce_ipv6: self.cfg.announce_ipv6,
             };
             let ann_res = if let Some(tok) = cancel_tok {
                 tokio::select! {
                     _ = tok.cancelled() => return None,
-                    r = announce_with_guard(
+                    r = announce_outcome_with_guard(
                         &self.http,
                         &params,
                         timeout,
@@ -1699,7 +1907,7 @@ impl SwarmCoordinator {
                     ) => r,
                 }
             } else {
-                announce_with_guard(
+                announce_outcome_with_guard(
                     &self.http,
                     &params,
                     timeout,
@@ -1711,9 +1919,9 @@ impl SwarmCoordinator {
                 .await
             };
             match ann_res {
-                Ok(resp) => {
+                Ok(AnnounceOutcome::Ok(resp)) => {
                     let latency_ms = t_start.elapsed().as_millis() as u64;
-                    let stale_stopped = prepared.event == AnnounceEvent::Stopped
+                    let stale_stopped = cur_prepared.event == AnnounceEvent::Stopped
                         && (expected_epoch.is_some_and(|exp| {
                             entry.lifecycle_epoch.load(Ordering::Acquire) != exp
                         }) || entry
@@ -1727,7 +1935,7 @@ impl SwarmCoordinator {
                             tr.tier_index = idx;
                             tr.commit_announce_success(
                                 &url,
-                                &prepared,
+                                &cur_prepared,
                                 &resp,
                                 latency_ms,
                                 Instant::now(),
@@ -1735,7 +1943,7 @@ impl SwarmCoordinator {
                         }
                     }
                     self.telemetry.announces_ok.fetch_add(1, Ordering::Relaxed);
-                    match prepared.event {
+                    match cur_prepared.event {
                         AnnounceEvent::Started => {
                             self.telemetry
                                 .events_started_sent
@@ -1768,17 +1976,76 @@ impl SwarmCoordinator {
                             *st = Some(msg.clone());
                         }
                     }
+                    self.deliver_parked_stops(entry, &meta, port).await;
                     return Some(msg);
+                }
+                Ok(AnnounceOutcome::Failure(fail)) => {
+                    last_err = Some(redact_error_urls(&fail.reason));
+                    last_directive = fail.retry;
+                    // "Not registered" is what a tracker outage looks like from the outside, so
+                    // judge it against how this host is treating the rest of the fleet.
+                    let host_health = self.tracker_host_health(entry, &url);
+                    let mut first_dormant = false;
+                    if let Ok(mut tr) = entry.tracker.lock() {
+                        last_directive =
+                            tr.effective_retry_directive(&fail, Instant::now(), host_health);
+                        first_dormant = last_directive == TrackerRetryDirective::Dormant
+                            && tr.dormant_failures == 0;
+                        if last_directive == TrackerRetryDirective::Never {
+                            tr.dead_urls.insert(url.clone());
+                        }
+                    }
+                    if last_directive == TrackerRetryDirective::Dormant {
+                        last_outage_suspected = host_health.outage_suspected();
+                        if first_dormant {
+                            let (event, detail) = if last_outage_suspected {
+                                (
+                                    "tracker_outage_suspected",
+                                    "most torrents on this tracker report unregistered; keeping sessions alive",
+                                )
+                            } else {
+                                (
+                                    "tracker_unregistered_dormant",
+                                    "tracker reports unregistered; retrying at tracker interval",
+                                )
+                            };
+                            self.telemetry.record_security_event(
+                                event,
+                                "warn",
+                                None,
+                                Some(meta.info_hash_v1_hex.as_str()),
+                                detail,
+                            );
+                        }
+                        // The tracker answered authoritatively: failing over to another
+                        // tracker (and dropping the swarm, BEP-27) would not help.
+                        last_url = url.clone();
+                        break;
+                    }
                 }
                 Err(e) => {
                     last_err = Some(redact_error_urls(&e.to_string()));
+                    last_directive = TrackerRetryDirective::Backoff;
                 }
             }
         }
 
+        // Every URL we were allowed to try failed. For a private torrent with an active
+        // tracker that is one more failed round toward permitting a switch; a dormant
+        // ("unregistered") answer is the tracker speaking, not the tracker failing.
+        if policy.is_private
+            && prev_active_url.is_some()
+            && !switched_from_active
+            && cur_prepared.event != AnnounceEvent::Stopped
+            && last_directive != TrackerRetryDirective::Dormant
+        {
+            if let Ok(mut tr) = entry.tracker.lock() {
+                tr.active_failed_rounds = tr.active_failed_rounds.saturating_add(1);
+            }
+        }
         let err_str = last_err.unwrap_or_else(|| "unknown".into());
         let latency_ms = t_start.elapsed().as_millis() as u64;
-        let stale_stopped = prepared.event == AnnounceEvent::Stopped
+        let stale_stopped = cur_prepared.event == AnnounceEvent::Stopped
             && (expected_epoch
                 .is_some_and(|exp| entry.lifecycle_epoch.load(Ordering::Acquire) != exp)
                 || entry
@@ -1786,27 +2053,177 @@ impl SwarmCoordinator {
                     .lock()
                     .map(|g| g.is_some())
                     .unwrap_or(false));
+        let mut all_dead_now = false;
         if !stale_stopped {
             if let Ok(mut tr) = entry.tracker.lock() {
-                tr.commit_announce_failure(
+                tr.commit_announce_failure_with_directive(
                     &last_url,
-                    &prepared,
+                    &cur_prepared,
                     &err_str,
+                    last_directive,
+                    &urls,
                     latency_ms,
                     Instant::now(),
                 );
+                all_dead_now = !urls.is_empty() && urls.iter().all(|u| tr.dead_urls.contains(u));
             }
         }
         self.telemetry
             .announces_failed
             .fetch_add(1, Ordering::Relaxed);
-        let err_msg = format!("error: {err_str}");
+        if last_directive == TrackerRetryDirective::Never && all_dead_now {
+            self.telemetry
+                .announces_suppressed_permanent
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if last_directive == TrackerRetryDirective::Dormant {
+            self.telemetry
+                .announces_dormant
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        let err_msg = if last_directive == TrackerRetryDirective::Never && all_dead_now {
+            format!("stopped (permanent): {err_str}")
+        } else if last_directive == TrackerRetryDirective::Dormant && last_outage_suspected {
+            format!("dormant (tracker outage suspected, retrying): {err_str}")
+        } else if last_directive == TrackerRetryDirective::Dormant {
+            format!("dormant (retrying): {err_str}")
+        } else {
+            format!("error: {err_str}")
+        };
         if !stale_stopped {
             if let Ok(mut st) = entry.tracker_status.lock() {
                 *st = Some(err_msg.clone());
             }
         }
         Some(err_msg)
+    }
+
+    /// Send one owed `stopped`. Returns `true` when the tracker acknowledged it.
+    async fn send_parked_stop(
+        &self,
+        meta: &TorrentMetainfo,
+        port: u16,
+        owed: &mut ParkedStop,
+        timeout: Duration,
+    ) -> bool {
+        owed.attempts = owed.attempts.saturating_add(1);
+        let params = AnnounceParams {
+            announce_url: owed.announce_url.clone(),
+            info_hash: meta.info_hash_v1,
+            peer_id: self.peer_id,
+            port,
+            uploaded: owed.uploaded,
+            downloaded: owed.downloaded,
+            left: owed.left,
+            event: AnnounceEvent::Stopped,
+            numwant: 0,
+            key: Some(owed.key.clone()),
+            is_private: true,
+            corrupt: owed.corrupt,
+            tracker_id: owed.tracker_id.clone(),
+            encryption_mode: self.cfg.encryption_mode,
+            announce_dual_stack_ip: self.cfg.announce_dual_stack_ip,
+            listen_addr: self.cfg.listen_addr.clone(),
+            announce_ipv4: self.cfg.announce_ipv4,
+            announce_ipv6: self.cfg.announce_ipv6,
+        };
+        let acked = matches!(
+            announce_outcome_with_guard(
+                &self.http,
+                &params,
+                timeout,
+                self.cfg.ssrf_mitigation,
+                self.cfg.bind_interface.as_deref(),
+                self.cfg.proxy_url.as_deref(),
+                &self.cfg.user_agent,
+            )
+            .await,
+            Ok(AnnounceOutcome::Ok(_))
+        );
+        if acked {
+            self.telemetry
+                .parked_stops_delivered
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        acked
+    }
+
+    /// After a successful announce, retry each owed `stopped` once. This runs at most once per
+    /// announce interval and gives up after `PARKED_STOP_MAX_ATTEMPTS`, so an old tracker that
+    /// never returns is not polled forever.
+    async fn deliver_parked_stops(
+        &self,
+        entry: &Arc<TorrentRuntimeEntry>,
+        meta: &TorrentMetainfo,
+        port: u16,
+    ) {
+        let owed: Vec<ParkedStop> = entry
+            .tracker
+            .lock()
+            .map(|mut tr| std::mem::take(&mut tr.parked_stops))
+            .unwrap_or_default();
+        if owed.is_empty() {
+            return;
+        }
+        let timeout = Duration::from_secs(self.cfg.shutdown_announce_timeout_secs.clamp(1, 3));
+        let mut keep = Vec::new();
+        for mut p in owed {
+            if self.send_parked_stop(meta, port, &mut p, timeout).await {
+                continue;
+            }
+            if p.attempts < PARKED_STOP_MAX_ATTEMPTS {
+                keep.push(p);
+            } else {
+                self.telemetry
+                    .parked_stops_abandoned
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if !keep.is_empty() {
+            if let Ok(mut tr) = entry.tracker.lock() {
+                keep.append(&mut tr.parked_stops);
+                tr.parked_stops = keep;
+            }
+        }
+    }
+
+    /// How the other torrents announcing to `url`'s host are doing right now. Returns an
+    /// empty (inconclusive) snapshot when the torrent table is momentarily write-locked, which
+    /// errs toward keeping a session alive.
+    fn tracker_host_health(
+        &self,
+        entry: &Arc<TorrentRuntimeEntry>,
+        url: &str,
+    ) -> TrackerHostHealth {
+        let mut health = TrackerHostHealth::default();
+        let Some(host) = url::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        else {
+            return health;
+        };
+        let Ok(entries) = self.entries.try_read() else {
+            return health;
+        };
+        // This torrent is about to be counted as failing.
+        health.registration_failing = 1;
+        for other in entries.values() {
+            if Arc::ptr_eq(other, entry) {
+                continue;
+            }
+            let Ok(tr) = other.tracker.lock() else {
+                continue;
+            };
+            if tr.last_announce_host() != Some(host.as_str()) {
+                continue;
+            }
+            if tr.last_announce_ok() {
+                health.healthy += 1;
+            } else if tr.registration_failing {
+                health.registration_failing += 1;
+            }
+        }
+        health
     }
 
     pub async fn start_swarm(&self, entry: Arc<TorrentRuntimeEntry>) {
@@ -1861,6 +2278,7 @@ impl SwarmCoordinator {
                 let _ = init_tx.send(());
             });
 
+            #[cfg(feature = "bt-public-discovery")]
             if entry.policy().webseed_enabled
                 && !entry.policy().is_private
                 && !coord.is_strict_private_mode()
@@ -1870,7 +2288,10 @@ impl SwarmCoordinator {
                 let ws_entry = Arc::clone(&entry);
                 let ws_tok = token.clone();
                 tokio::spawn(async move {
-                    crate::webseed::run_webseed_worker(ws_coord, ws_entry, ws_tok).await;
+                    crate::public_discovery::webseed::run_webseed_worker(
+                        ws_coord, ws_entry, ws_tok,
+                    )
+                    .await;
                 });
             }
 
@@ -2002,6 +2423,38 @@ impl SwarmCoordinator {
                 let _ = tokio::time::timeout(Duration::from_millis(init_wait_ms), init_rx).await;
             }
         }
+    }
+
+    /// BEP-27 strict tracker-switch isolation: drop every active peer, clear all
+    /// queued/known peer candidates, and return in-flight blocks to the picker.
+    pub fn disconnect_all_peers_and_clear_candidates(&self, entry: &Arc<TorrentRuntimeEntry>) {
+        let drained: Vec<(u64, Bitfield)> = if let Ok(mut peers) = entry.peers.lock() {
+            peers
+                .drain()
+                .map(|(k, p)| {
+                    p.cancel.cancel();
+                    (k, p.peer_bf)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !drained.is_empty() {
+            if let Ok(mut picker) = entry.picker.lock() {
+                for (peer_key, bf) in drained {
+                    picker.on_peer_disconnected(peer_key, &bf);
+                }
+            }
+        }
+        if let Ok(mut q) = entry.peer_candidates.lock() {
+            q.clear();
+        }
+        if let Ok(mut known) = entry.known_peers.lock() {
+            known.clear();
+        }
+        self.telemetry
+            .bep27_tracker_switches
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     fn cancel_swarm_and_peers(entry: &Arc<TorrentRuntimeEntry>) {
@@ -2580,7 +3033,7 @@ impl SwarmCoordinator {
                 )
                 .await
                 {
-                    Ok(Ok(s)) => PeerStream::Mse(s),
+                    Ok(Ok(s)) => PeerStream::Mse(Box::new(s)),
                     _ => {
                         record_dial_failure(addr, 2);
                         self.telemetry
@@ -2590,9 +3043,9 @@ impl SwarmCoordinator {
                     }
                 }
             }
-            EncryptionMode::Prefer
-            | EncryptionMode::Allow
-            | EncryptionMode::Disabled => PeerStream::Plain(raw_stream),
+            EncryptionMode::Prefer | EncryptionMode::Allow | EncryptionMode::Disabled => {
+                PeerStream::Plain(raw_stream)
+            }
         };
 
         let hs_write_timeout = Duration::from_secs(if cold_start { 2 } else { 3 });
@@ -2629,75 +3082,73 @@ impl SwarmCoordinator {
         }
         let _ = stream.flush().await;
 
-        let remote_hs = match tokio::time::timeout(
-            hs_read_timeout,
-            Handshake::read_from(&mut stream),
-        )
-        .await
-        {
-            Ok(Ok(r)) => r,
-            _ if self.cfg.encryption_mode == EncryptionMode::Prefer && !is_utp => {
-                // If peer closed plaintext connection immediately because it requires MSE, retry with MSE.
-                let Ok(s2) =
-                    crate::net_guard::connect_tcp_stream(addr, &self.cfg, connect_timeout).await
-                else {
-                    record_dial_failure(addr, 1);
-                    self.telemetry
-                        .handshake_failures
-                        .fetch_add(1, Ordering::Relaxed);
-                    return;
-                };
-                let _ = s2.set_nodelay(true);
-                let Ok(Ok(mse)) = tokio::time::timeout(
-                    connect_timeout,
-                    mse_connect_outbound(
-                        RawPeerStream::Tcp(s2),
-                        meta.info_hash_v1,
-                        EncryptionMode::Require,
-                    ),
-                )
-                .await
-                else {
-                    record_dial_failure(addr, 1);
-                    self.telemetry
-                        .handshake_failures
-                        .fetch_add(1, Ordering::Relaxed);
-                    return;
-                };
-                stream = PeerStream::Mse(mse);
-                if tokio::time::timeout(hs_write_timeout, stream.write_all(&hs.encode()))
+        let remote_hs =
+            match tokio::time::timeout(hs_read_timeout, Handshake::read_from(&mut stream)).await {
+                Ok(Ok(r)) => r,
+                _ if self.cfg.encryption_mode == EncryptionMode::Prefer && !is_utp => {
+                    // If peer closed plaintext connection immediately because it requires MSE, retry with MSE.
+                    let Ok(s2) =
+                        crate::net_guard::connect_tcp_stream(addr, &self.cfg, connect_timeout)
+                            .await
+                    else {
+                        record_dial_failure(addr, 1);
+                        self.telemetry
+                            .handshake_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        return;
+                    };
+                    let _ = s2.set_nodelay(true);
+                    let Ok(Ok(mse)) = tokio::time::timeout(
+                        connect_timeout,
+                        mse_connect_outbound(
+                            RawPeerStream::Tcp(s2),
+                            meta.info_hash_v1,
+                            EncryptionMode::Require,
+                        ),
+                    )
                     .await
-                    .is_err()
-                {
+                    else {
+                        record_dial_failure(addr, 1);
+                        self.telemetry
+                            .handshake_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        return;
+                    };
+                    stream = PeerStream::Mse(Box::new(mse));
+                    if tokio::time::timeout(hs_write_timeout, stream.write_all(&hs.encode()))
+                        .await
+                        .is_err()
+                    {
+                        record_dial_failure(addr, 1);
+                        self.telemetry
+                            .handshake_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                    let Ok(Ok(r)) =
+                        tokio::time::timeout(hs_read_timeout, Handshake::read_from(&mut stream))
+                            .await
+                    else {
+                        record_dial_failure(addr, 1);
+                        self.telemetry
+                            .handshake_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        return;
+                    };
+                    r
+                }
+                _ => {
                     record_dial_failure(addr, 1);
+                    self.telemetry
+                        .handshake_timeouts
+                        .fetch_add(1, Ordering::Relaxed);
                     self.telemetry
                         .handshake_failures
                         .fetch_add(1, Ordering::Relaxed);
                     return;
                 }
-                let _ = stream.flush().await;
-                let Ok(Ok(r)) =
-                    tokio::time::timeout(hs_read_timeout, Handshake::read_from(&mut stream)).await
-                else {
-                    record_dial_failure(addr, 1);
-                    self.telemetry
-                        .handshake_failures
-                        .fetch_add(1, Ordering::Relaxed);
-                    return;
-                };
-                r
-            }
-            _ => {
-                record_dial_failure(addr, 1);
-                self.telemetry
-                    .handshake_timeouts
-                    .fetch_add(1, Ordering::Relaxed);
-                self.telemetry
-                    .handshake_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-        };
+            };
         if remote_hs.info_hash != meta.info_hash_v1 || remote_hs.peer_id == self.peer_id {
             record_dial_failure(addr, 1);
             self.telemetry
@@ -2710,12 +3161,10 @@ impl SwarmCoordinator {
                 slot.1 = 0;
             }
         }
-        let Some(global_guard) =
-            self.try_acquire_global_peer_slot(matches!(
-                entry.current_state(),
-                TransferState::Downloading | TransferState::FetchingMetadata
-            ))
-        else {
+        let Some(global_guard) = self.try_acquire_global_peer_slot(matches!(
+            entry.current_state(),
+            TransferState::Downloading | TransferState::FetchingMetadata
+        )) else {
             return;
         };
         self.telemetry
@@ -2863,6 +3312,7 @@ impl SwarmCoordinator {
         }
     }
 
+    #[cfg(feature = "bt-public-discovery")]
     fn pump_metadata_requests(&self, entry: &Arc<TorrentRuntimeEntry>) {
         let policy = entry.policy();
         if policy.is_private
@@ -3066,6 +3516,7 @@ impl SwarmCoordinator {
         }
 
         let strict_now = self.strict_private_mode.load(Ordering::Relaxed);
+        #[cfg(feature = "bt-public-discovery")]
         if remote_hs.supports_extensions() && policy.bep10_enabled && !strict_now {
             let allow_pex = policy.pex_enabled && !strict_now;
             let raw_info_size = if !policy.is_private {
@@ -3077,8 +3528,9 @@ impl SwarmCoordinator {
             } else {
                 None
             };
-            let allow_metadata =
-                (raw_info_size.is_some() || waiting_for_metadata) && policy.metadata_exchange_enabled && !strict_now;
+            let allow_metadata = (raw_info_size.is_some() || waiting_for_metadata)
+                && policy.metadata_exchange_enabled
+                && !strict_now;
             let max_depth = self
                 .dials
                 .max_pipeline_depth
@@ -3094,6 +3546,8 @@ impl SwarmCoordinator {
                 ),
             }));
         }
+        #[cfg(not(feature = "bt-public-discovery"))]
+        let _ = (strict_now, &policy);
 
         let (read_half, write_half) = stream.into_split();
         let writer_cancel = peer_cancel.clone();
@@ -3308,38 +3762,41 @@ impl SwarmCoordinator {
                         }
                     }
                 }
-                _ = pex_tick.tick() => {
-                    let cur_policy = entry.policy();
-                    if cur_policy.bep10_enabled
-                        && cur_policy.pex_enabled
-                        && !self.strict_private_mode.load(Ordering::Relaxed)
+                _ = pex_tick.tick(), if crate::PUBLIC_DISCOVERY_COMPILED => {
+                    #[cfg(feature = "bt-public-discovery")]
                     {
-                        let pex_payload = entry.peers.lock().ok().and_then(|peers| {
-                            let remote_id = peers.get(&peer_key)?.peer_ut_pex_id.load(Ordering::Relaxed);
-                            if remote_id == 0 {
-                                return None;
-                            }
-                            let addrs: Vec<SocketAddr> = peers
-                                .values()
-                                .filter(|p| p.key != peer_key)
-                                .take(MAX_PEX_PEERS_PER_MSG)
-                                .map(|p| p.addr)
-                                .collect();
-                            if addrs.is_empty() {
-                                None
-                            } else {
-                                Some((remote_id, encode_ut_pex(&addrs)))
-                            }
-                        });
-                        if let Some((remote_id, payload)) = pex_payload {
-                            if tx
-                                .try_send(OutboundWireItem::control(PeerMessage::Extended {
-                                    ext_id: remote_id,
-                                    payload,
-                                }))
-                                .is_ok()
-                            {
-                                self.telemetry.pex_messages_tx.fetch_add(1, Ordering::Relaxed);
+                        let cur_policy = entry.policy();
+                        if cur_policy.bep10_enabled
+                            && cur_policy.pex_enabled
+                            && !self.strict_private_mode.load(Ordering::Relaxed)
+                        {
+                            let pex_payload = entry.peers.lock().ok().and_then(|peers| {
+                                let remote_id = peers.get(&peer_key)?.peer_ut_pex_id.load(Ordering::Relaxed);
+                                if remote_id == 0 {
+                                    return None;
+                                }
+                                let addrs: Vec<SocketAddr> = peers
+                                    .values()
+                                    .filter(|p| p.key != peer_key)
+                                    .take(MAX_PEX_PEERS_PER_MSG)
+                                    .map(|p| p.addr)
+                                    .collect();
+                                if addrs.is_empty() {
+                                    None
+                                } else {
+                                    Some((remote_id, encode_ut_pex(&addrs)))
+                                }
+                            });
+                            if let Some((remote_id, payload)) = pex_payload {
+                                if tx
+                                    .try_send(OutboundWireItem::control(PeerMessage::Extended {
+                                        ext_id: remote_id,
+                                        payload,
+                                    }))
+                                    .is_ok()
+                                {
+                                    self.telemetry.pex_messages_tx.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                         }
                     }
@@ -3488,8 +3945,12 @@ impl SwarmCoordinator {
             | PeerMessage::SuggestPiece(_)
             | PeerMessage::AllowedFast(_) => {}
             PeerMessage::Extended { ext_id, payload } => {
-                // Layer 1-3 BTN guard: strictly drop all BEP-10 frames when disabled or in strict mode.
-                if !policy.bep10_enabled || self.strict_private_mode.load(Ordering::Relaxed) {
+                // Layer 1-3 BTN guard: strictly drop all BEP-10 frames when disabled, not compiled, or in strict mode.
+                if !crate::PUBLIC_DISCOVERY_COMPILED
+                    || !policy.bep10_enabled
+                    || self.strict_private_mode.load(Ordering::Relaxed)
+                {
+                    let _ = (ext_id, payload, last_pex_rx);
                     self.telemetry
                         .bep10_private_drops
                         .fetch_add(1, Ordering::Relaxed);
@@ -3503,6 +3964,7 @@ impl SwarmCoordinator {
                     debug!(peer = %addr, "ignoring BEP-10 extended message on strict/private torrent");
                     return true;
                 }
+                #[cfg(feature = "bt-public-discovery")]
                 if ext_id == 0 {
                     if let Ok(hs) = parse_ext_handshake(&payload) {
                         let got_reqq = hs.reqq.is_some();
@@ -3663,6 +4125,8 @@ impl SwarmCoordinator {
                         }
                     }
                 }
+                #[cfg(not(feature = "bt-public-discovery"))]
+                let _ = piece_count;
             }
             PeerMessage::Bitfield(raw) => {
                 if piece_count == 0 {
@@ -3951,12 +4415,13 @@ impl SwarmCoordinator {
                             .total_disk_read_errors
                             .fetch_add(1, Ordering::Relaxed);
                         if peer_supports_fast && !req_cancel.is_cancelled() {
-                            let _ = ptx
-                                .try_send(OutboundWireItem::control(PeerMessage::RejectRequest {
+                            let _ = ptx.try_send(OutboundWireItem::control(
+                                PeerMessage::RejectRequest {
                                     index,
                                     begin,
                                     length,
-                                }));
+                                },
+                            ));
                         }
                     }
                     if let Ok(mut pending) = pending_uploads.lock() {
@@ -4109,6 +4574,7 @@ impl SwarmCoordinator {
         true
     }
 
+    #[cfg(feature = "bt-public-discovery")]
     pub(crate) async fn handle_ut_metadata_data(
         &self,
         entry: &Arc<TorrentRuntimeEntry>,
@@ -4178,9 +4644,9 @@ impl SwarmCoordinator {
 
         let strict_now = self.strict_private_mode.load(Ordering::Relaxed);
         let whitelist_err =
-            check_strict_whitelist_interlock(&new_meta, &self.cfg.approved_private_trackers)
-                .err();
-        if whitelist_err.is_some() || new_meta.is_private {
+            check_strict_whitelist_interlock(&new_meta, &self.cfg.approved_private_trackers).err();
+        let quarantine_err = check_public_discovery_quarantine(&new_meta).err();
+        if whitelist_err.is_some() || quarantine_err.is_some() || new_meta.is_private {
             if let Ok(mut mf_g) = entry.metadata_fetch.lock() {
                 *mf_g = None;
             }
@@ -4190,7 +4656,9 @@ impl SwarmCoordinator {
             let reason_msg = whitelist_err
                 .as_ref()
                 .map(ToString::to_string)
-                .unwrap_or_else(|| "BEP-9 magnet resolved to private=1 torrent (BEP-27 blocked)".to_string());
+                .unwrap_or_else(|| {
+                    "BEP-9 magnet resolved to private=1 torrent (BEP-27 blocked)".to_string()
+                });
             if let Ok(mut ts) = entry.tracker_status.lock() {
                 *ts = Some(format!("error: {reason_msg}"));
             }
@@ -4225,11 +4693,16 @@ impl SwarmCoordinator {
         let resume_dir = self.cfg.resume_dir.clone();
         let hash_hex = new_meta.info_hash_v1_hex.clone();
         let raw_clone = raw_torrent.clone();
-        let _ = tokio::task::spawn_blocking(move || save_torrent_bytes(&resume_dir, &hash_hex, &raw_clone)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            save_torrent_bytes(&resume_dir, &hash_hex, &raw_clone)
+        })
+        .await;
 
         let save_path = entry.save_path_buf();
         let layout = entry.content_layout_val();
-        let new_map = Arc::new(PieceMap::from_metainfo_with_layout(&new_meta, &save_path, layout));
+        let new_map = Arc::new(PieceMap::from_metainfo_with_layout(
+            &new_meta, &save_path, layout,
+        ));
         let mut prios = vec![TransferFilePriority::Normal; new_meta.files.len()];
         if let Ok(init_g) = entry.initial_file_priorities.lock() {
             if let Some(init_map) = init_g.as_ref() {
@@ -4259,7 +4732,8 @@ impl SwarmCoordinator {
                 );
                 new_pk.set_active_downloading_swarms(Arc::clone(&self.active_downloading_swarms));
                 new_pk.set_sequential(entry.sequential_download.load(Ordering::Relaxed));
-                new_pk.set_first_last_piece_prio(entry.first_last_piece_prio.load(Ordering::Relaxed));
+                new_pk
+                    .set_first_last_piece_prio(entry.first_last_piece_prio.load(Ordering::Relaxed));
                 new_pk.set_piece_priorities(piece_prios);
                 *pk = new_pk;
             }
@@ -4294,9 +4768,12 @@ impl SwarmCoordinator {
         }
         let snapshot = entry.to_compact_state();
         let resume_dir = self.cfg.resume_dir.clone();
-        let _ = tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot)).await;
+        let _ =
+            tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot)).await;
         entry.metadata_ready_notify.notify_waiters();
-        let _ = self.announce_event(entry, AnnounceEvent::Started, true).await;
+        let _ = self
+            .announce_event(entry, AnnounceEvent::Started, true)
+            .await;
     }
 
     pub(crate) async fn finish_piece_write(
@@ -4333,6 +4810,10 @@ impl SwarmCoordinator {
                     pk.is_wanted_complete()
                 };
                 entry.touch_activity();
+                if let Ok(mut df) = entry.disk_fault.lock() {
+                    df.consecutive = 0;
+                    df.recurrences = 0;
+                }
                 if let Ok(mut tr) = entry.tracker.lock() {
                     tr.record_downloaded(piece_bytes);
                 }
@@ -4378,32 +4859,224 @@ impl SwarmCoordinator {
                 }
             }
             Err(e) => {
-                warn!(piece = p_idx, error = %e, "piece SHA-1 verification / disk write failed");
-                self.telemetry
-                    .total_corrupt_pieces
-                    .fetch_add(1, Ordering::Relaxed);
-                self.telemetry
-                    .total_corrupt_bytes
-                    .fetch_add(piece_bytes, Ordering::Relaxed);
-                if let Ok(mut pk) = entry.picker.lock() {
-                    pk.fail_piece(p_idx);
-                }
-                entry.piece_slot_notify.notify_waiters();
-                let mut to_ban_addrs = Vec::new();
-                if let Ok(peers) = entry.peers.lock() {
-                    for c_key in contributors {
-                        if let Some(p) = peers.get(&c_key) {
-                            to_ban_addrs.push((p.addr.ip(), p.cancel.clone()));
+                if is_hash_mismatch_error(&e) {
+                    warn!(piece = p_idx, error = %e, "piece hash verification failed");
+                    self.telemetry
+                        .total_corrupt_pieces
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.telemetry
+                        .total_corrupt_bytes
+                        .fetch_add(piece_bytes, Ordering::Relaxed);
+                    if let Ok(mut tr) = entry.tracker.lock() {
+                        tr.record_corrupt(piece_bytes);
+                    }
+                    if let Ok(mut pk) = entry.picker.lock() {
+                        pk.fail_piece(p_idx);
+                    }
+                    entry.piece_slot_notify.notify_waiters();
+                    let mut to_ban_addrs = Vec::new();
+                    if let Ok(peers) = entry.peers.lock() {
+                        for c_key in contributors {
+                            if let Some(p) = peers.get(&c_key) {
+                                to_ban_addrs.push((p.addr.ip(), p.cancel.clone()));
+                            }
                         }
                     }
-                }
-                for (ip, tok) in to_ban_addrs {
-                    if self.record_corrupt_strike(ip) {
-                        tok.cancel();
+                    for (ip, tok) in to_ban_addrs {
+                        if self.record_corrupt_strike(ip) {
+                            tok.cancel();
+                        }
                     }
+                } else if is_malformed_torrent_error(&e) {
+                    // The piece passed hash verification, so its senders are honest and the
+                    // bytes are not corrupt. The torrent itself cannot be stored or served
+                    // faithfully; no retry can change that.
+                    warn!(piece = p_idx, error = %e, "torrent is malformed; stopping it");
+                    self.telemetry
+                        .malformed_torrent_stops
+                        .fetch_add(1, Ordering::Relaxed);
+                    if let Ok(mut pk) = entry.picker.lock() {
+                        pk.fail_piece(p_idx);
+                    }
+                    self.stop_on_local_fault(
+                        entry,
+                        "malformed_torrent_stop",
+                        format!("error: {}", redact_error_urls(&e.to_string())),
+                    );
+                } else {
+                    warn!(piece = p_idx, error = %e, "piece disk write failed");
+                    self.telemetry
+                        .total_disk_write_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    if let Ok(mut pk) = entry.picker.lock() {
+                        pk.fail_piece(p_idx);
+                    }
+                    self.on_piece_write_failed(entry, &e);
+                    entry.piece_slot_notify.notify_waiters();
                 }
             }
         }
+    }
+
+    /// Move a downloading torrent to `Error`, tear down its swarm and tell the tracker
+    /// `stopped`. Returns `false` when the torrent was not downloading (nothing done).
+    fn stop_on_local_fault(
+        &self,
+        entry: &Arc<TorrentRuntimeEntry>,
+        event: &str,
+        status: String,
+    ) -> bool {
+        {
+            let Ok(mut st) = entry.state.lock() else {
+                return false;
+            };
+            if *st != TransferState::Downloading {
+                return false;
+            }
+            *st = TransferState::Error;
+            entry.advance_lifecycle_epoch();
+        }
+        if let Ok(mut ts) = entry.tracker_status.lock() {
+            *ts = Some(status.clone());
+        }
+        let meta = entry.metainfo_arc();
+        self.telemetry.record_security_event(
+            event,
+            "warn",
+            None,
+            Some(meta.info_hash_v1_hex.as_str()),
+            status,
+        );
+        self.stop_swarm_detached(entry, true);
+        true
+    }
+
+    /// A verified piece could not be written. Nothing was counted as downloaded, so tracker
+    /// stats stay honest, but every retry re-downloads a piece from the swarm. A hard fault
+    /// (full, denied, missing) or `MAX_TRANSIENT_DISK_FAULTS` failures in a row therefore stop
+    /// the torrent and hand it to a recovery probe that resumes it once storage works again.
+    fn on_piece_write_failed(
+        &self,
+        entry: &Arc<TorrentRuntimeEntry>,
+        err: &monarr_core::MonarrError,
+    ) {
+        let kind = classify_disk_fault(err);
+        {
+            let Ok(mut df) = entry.disk_fault.lock() else {
+                return;
+            };
+            df.consecutive = df.consecutive.saturating_add(1);
+            if !kind.is_hard() && df.consecutive < MAX_TRANSIENT_DISK_FAULTS {
+                return;
+            }
+            if df.stopped_on.is_some() {
+                return;
+            }
+            df.stopped_on = Some(kind);
+            df.recurrences = df.recurrences.saturating_add(1);
+        }
+        let status = format!(
+            "error: {} ({}); will resume automatically when storage recovers",
+            kind.as_str(),
+            redact_error_urls(&err.to_string())
+        );
+        if !self.stop_on_local_fault(entry, "disk_fault_auto_stop", status) {
+            if let Ok(mut df) = entry.disk_fault.lock() {
+                df.stopped_on = None;
+            }
+            return;
+        }
+        self.telemetry
+            .disk_fault_stops
+            .fetch_add(1, Ordering::Relaxed);
+        self.spawn_disk_fault_recovery(entry);
+    }
+
+    /// Probe storage with backoff while the torrent sits in `Error` on a disk fault and resume
+    /// it when writes work again. Gives up silently if anything else changes the torrent's
+    /// lifecycle (user pause/remove/resume), so it never fights an operator decision.
+    fn spawn_disk_fault_recovery(&self, entry: &Arc<TorrentRuntimeEntry>) {
+        let coord = self.clone();
+        let entry = Arc::clone(entry);
+        let fault_epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
+        tokio::spawn(async move {
+            let recurrences = entry.disk_fault.lock().map_or(1, |df| df.recurrences);
+            let mut delay = DISK_FAULT_PROBE_BASE
+                .saturating_mul(1u32 << recurrences.saturating_sub(1).min(8))
+                .min(DISK_FAULT_PROBE_MAX);
+            loop {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(DISK_FAULT_PROBE_MAX);
+                let still_ours = entry.lifecycle_epoch.load(Ordering::Acquire) == fault_epoch
+                    && entry.current_state() == TransferState::Error
+                    && entry
+                        .disk_fault
+                        .lock()
+                        .is_ok_and(|df| df.stopped_on.is_some());
+                if !still_ours {
+                    if let Ok(mut df) = entry.disk_fault.lock() {
+                        *df = DiskFaultState::default();
+                    }
+                    return;
+                }
+                if entry.files_deleted.read().is_ok_and(|g| *g) {
+                    return;
+                }
+                let save_path = entry.save_path_buf();
+                let meta = entry.metainfo_arc();
+                let reserve = {
+                    let gib = coord.cfg.min_free_disk_gib;
+                    if gib.is_finite() && gib > 0.0 {
+                        (gib * 1024.0 * 1024.0 * 1024.0) as u64
+                    } else {
+                        0
+                    }
+                };
+                let need = reserve.saturating_add(meta.piece_length.saturating_mul(2));
+                let probe = tokio::task::spawn_blocking(move || {
+                    crate::storage_io::probe_storage_writable(&save_path, need)
+                })
+                .await;
+                if !matches!(probe, Ok(Ok(()))) {
+                    continue;
+                }
+                // Re-check under the state lock: an operator may have acted during the probe.
+                let resumed = entry.state.lock().is_ok_and(|mut st| {
+                    if *st == TransferState::Error
+                        && entry.lifecycle_epoch.load(Ordering::Acquire) == fault_epoch
+                    {
+                        *st = TransferState::Downloading;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if let Ok(mut df) = entry.disk_fault.lock() {
+                    df.consecutive = 0;
+                    df.stopped_on = None;
+                }
+                if !resumed {
+                    return;
+                }
+                info!(
+                    info_hash = %meta.info_hash_v1_hex,
+                    "storage recovered; resuming torrent stopped on disk fault"
+                );
+                coord
+                    .telemetry
+                    .disk_fault_recoveries
+                    .fetch_add(1, Ordering::Relaxed);
+                coord.telemetry.record_security_event(
+                    "disk_fault_recovered",
+                    "info",
+                    None,
+                    Some(meta.info_hash_v1_hex.as_str()),
+                    "storage writable again; torrent resumed",
+                );
+                coord.start_swarm(Arc::clone(&entry)).await;
+                return;
+            }
+        });
     }
 
     fn send_cancels_simple(
@@ -4698,16 +5371,16 @@ impl SwarmCoordinator {
             "native_bt transfer completed and verified"
         );
         let layout = entry.content_layout_val();
-        let completed_save_path = if meta.is_single_file && layout != TransferContentLayout::Subfolder
-        {
-            meta.resolved_file_paths_with_layout(&save_path, layout)
-                .into_iter()
-                .next()
-                .map(|(p, _)| p)
-                .unwrap_or_else(|| save_path.join(&meta.name))
-        } else {
-            save_path.join(&meta.name)
-        };
+        let completed_save_path =
+            if meta.is_single_file && layout != TransferContentLayout::Subfolder {
+                meta.resolved_file_paths_with_layout(&save_path, layout)
+                    .into_iter()
+                    .next()
+                    .map(|(p, _)| p)
+                    .unwrap_or_else(|| save_path.join(&meta.name))
+            } else {
+                save_path.join(&meta.name)
+            };
         self.events.publish(MonarrEvent::TransferCompleted {
             info_hash: meta.info_hash_v1_hex.clone(),
             name: meta.name.clone(),
@@ -4775,13 +5448,8 @@ impl SwarmCoordinator {
         if let Ok(mut ts) = entry.tracker_status.lock() {
             *ts = Some(msg.clone());
         }
-        self.telemetry.record_security_event(
-            "low_disk_space_auto_pause",
-            "warn",
-            None,
-            None,
-            msg,
-        );
+        self.telemetry
+            .record_security_event("low_disk_space_auto_pause", "warn", None, None, msg);
         let meta = entry.metainfo_arc();
         warn!(
             info_hash = %meta.info_hash_v1_hex,
@@ -4878,7 +5546,7 @@ mod tests {
     #[test]
     fn merge_peer_candidates_front_prioritizes_ipv4_ahead_of_ipv6() {
         let dir = tempfile::tempdir().unwrap();
-        let entry = dummy_runtime_entry(dir.path());
+        let entry = Arc::new(dummy_runtime_entry(dir.path()));
         let v4_1: SocketAddr = "1.1.1.1:6881".parse().unwrap();
         let v4_2: SocketAddr = "2.2.2.2:6882".parse().unwrap();
         let v6_1: SocketAddr = "[2001:db8::1]:6881".parse().unwrap();
@@ -4894,10 +5562,11 @@ mod tests {
         assert_eq!(queued, vec![v4_1, v4_2, v6_1, v6_2]);
     }
 
+    #[cfg(feature = "bt-public-discovery")]
     #[test]
     fn merge_dht_candidates_interleaves_behind_priority_front() {
         let dir = tempfile::tempdir().unwrap();
-        let entry = dummy_runtime_entry(dir.path());
+        let entry = Arc::new(dummy_runtime_entry(dir.path()));
         let trk: SocketAddr = "10.0.0.1:6881".parse().unwrap();
         let pex: SocketAddr = "10.0.0.2:6881".parse().unwrap();
         let mut stale_dht = Vec::new();
@@ -5362,9 +6031,253 @@ mod tests {
 
         coord.on_download_completed(&entry, epoch).await;
         assert_eq!(entry.current_state(), TransferState::Seeding);
-        assert!(seed_cancel.is_cancelled(), "seed-to-seed peer must be disconnected");
-        assert!(!leech_cancel.is_cancelled(), "interested leecher must remain connected");
+        assert!(
+            seed_cancel.is_cancelled(),
+            "seed-to-seed peer must be disconnected"
+        );
+        assert!(
+            !leech_cancel.is_cancelled(),
+            "interested leecher must remain connected"
+        );
         assert_eq!(entry.candidate_peers_count(), 0);
         assert!(entry.peer_candidates.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn finish_piece_write_distinguishes_hash_mismatch_from_disk_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = Arc::new(dummy_runtime_entry(dir.path()));
+        let epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
+        let cfg = BtNativeConfig {
+            resume_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let coord = SwarmCoordinator::new(
+            cfg,
+            [0u8; 20],
+            Client::new(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // Local disk I/O error (e.g. ENOSPC) must NOT inflate &corrupt= or strike peers.
+        coord
+            .finish_piece_write(
+                &entry,
+                0,
+                16_384,
+                vec![],
+                epoch,
+                Err(monarr_core::MonarrError::Storage("ENOSPC".into())),
+            )
+            .await;
+        assert_eq!(
+            coord
+                .telemetry
+                .total_disk_write_errors
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            coord.telemetry.total_corrupt_pieces.load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(entry.tracker.lock().unwrap().session_corrupt, 0);
+
+        // Hash mismatch MUST increment total_corrupt_pieces, total_corrupt_bytes, and session_corrupt.
+        coord
+            .finish_piece_write(
+                &entry,
+                0,
+                16_384,
+                vec![],
+                epoch,
+                Err(monarr_core::MonarrError::Transfer {
+                    backend: "native_bt".into(),
+                    message: "SHA-1 mismatch on piece 0".into(),
+                }),
+            )
+            .await;
+        assert_eq!(
+            coord.telemetry.total_corrupt_pieces.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            coord.telemetry.total_corrupt_bytes.load(Ordering::Relaxed),
+            16_384
+        );
+        assert_eq!(entry.tracker.lock().unwrap().session_corrupt, 16_384);
+    }
+    fn fault_test_coordinator(dir: &std::path::Path) -> SwarmCoordinator {
+        SwarmCoordinator::new(
+            BtNativeConfig {
+                resume_dir: dir.join("resume"),
+                min_free_disk_gib: 0.0,
+                ..Default::default()
+            },
+            [0u8; 20],
+            Client::new(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    #[tokio::test]
+    async fn malformed_torrent_stops_without_corrupt_bytes_or_peer_strikes() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = Arc::new(dummy_runtime_entry(dir.path()));
+        let epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
+        let coord = fault_test_coordinator(dir.path());
+        let honest: IpAddr = "203.0.113.7".parse().unwrap();
+
+        coord
+            .finish_piece_write(
+                &entry,
+                0,
+                16_384,
+                vec![],
+                epoch,
+                Err(monarr_core::MonarrError::Transfer {
+                    backend: "native_bt".into(),
+                    message: "malformed torrent: BEP-47 padding in piece 0 is not zero-filled"
+                        .into(),
+                }),
+            )
+            .await;
+
+        assert_eq!(entry.current_state(), TransferState::Error);
+        let tel = &coord.telemetry;
+        assert_eq!(tel.malformed_torrent_stops.load(Ordering::Relaxed), 1);
+        assert_eq!(tel.total_corrupt_pieces.load(Ordering::Relaxed), 0);
+        assert_eq!(tel.total_corrupt_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(tel.total_disk_write_errors.load(Ordering::Relaxed), 0);
+        assert_eq!(entry.tracker.lock().unwrap().session_corrupt, 0);
+        assert!(!coord.is_ip_banned(honest));
+        let status = entry.tracker_status.lock().unwrap().clone().unwrap();
+        assert!(status.contains("malformed torrent"), "status: {status}");
+        // No recovery probe: a malformed torrent never heals.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(entry.current_state(), TransferState::Error);
+        coord.drain_detached_stops(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn transient_disk_errors_are_bounded_then_stop_the_torrent() {
+        let dir = tempfile::tempdir().unwrap();
+        // Save path beneath a regular file: the recovery probe can never succeed.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let entry = Arc::new(dummy_runtime_entry(&blocker.join("dl")));
+        let epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
+        let coord = fault_test_coordinator(dir.path());
+        let eio = || {
+            Err(monarr_core::MonarrError::Io(std::io::Error::other(
+                "simulated EIO",
+            )))
+        };
+
+        for _ in 0..(MAX_TRANSIENT_DISK_FAULTS - 1) {
+            coord
+                .finish_piece_write(&entry, 0, 16_384, vec![], epoch, eio())
+                .await;
+            assert_eq!(entry.current_state(), TransferState::Downloading);
+        }
+        coord
+            .finish_piece_write(&entry, 0, 16_384, vec![], epoch, eio())
+            .await;
+        assert_eq!(entry.current_state(), TransferState::Error);
+        let tel = &coord.telemetry;
+        assert_eq!(tel.disk_fault_stops.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            tel.total_disk_write_errors.load(Ordering::Relaxed),
+            u64::from(MAX_TRANSIENT_DISK_FAULTS)
+        );
+        assert_eq!(tel.total_corrupt_pieces.load(Ordering::Relaxed), 0);
+        assert_eq!(entry.tracker.lock().unwrap().session_corrupt, 0);
+
+        // Late write results for the stopped torrent neither restart it nor stop it twice.
+        coord
+            .finish_piece_write(&entry, 0, 16_384, vec![], epoch, eio())
+            .await;
+        assert_eq!(tel.disk_fault_stops.load(Ordering::Relaxed), 1);
+
+        // Storage stays broken: probes keep failing, torrent stays stopped.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(entry.current_state(), TransferState::Error);
+        assert_eq!(tel.disk_fault_recoveries.load(Ordering::Relaxed), 0);
+        coord.drain_detached_stops(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn hard_disk_fault_stops_at_once_and_resumes_when_storage_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("mount");
+        std::fs::write(&blocker, b"x").unwrap();
+        let entry = Arc::new(dummy_runtime_entry(&blocker.join("dl")));
+        let epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
+        let coord = fault_test_coordinator(dir.path());
+
+        coord
+            .finish_piece_write(
+                &entry,
+                0,
+                16_384,
+                vec![],
+                epoch,
+                Err(monarr_core::MonarrError::Io(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "simulated ENOSPC",
+                ))),
+            )
+            .await;
+        assert_eq!(entry.current_state(), TransferState::Error);
+        let status = entry.tracker_status.lock().unwrap().clone().unwrap();
+        assert!(status.contains("disk full"), "status: {status}");
+        assert_eq!(coord.telemetry.disk_fault_stops.load(Ordering::Relaxed), 1);
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(entry.current_state(), TransferState::Error);
+
+        // "Remount": the save location becomes a writable directory again.
+        std::fs::remove_file(&blocker).unwrap();
+        let mut resumed = false;
+        for _ in 0..100 {
+            if entry.current_state() == TransferState::Downloading {
+                resumed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(resumed, "torrent did not resume after storage recovered");
+        assert_eq!(
+            coord
+                .telemetry
+                .disk_fault_recoveries
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert!(entry.disk_fault.lock().unwrap().stopped_on.is_none());
+        assert!(coord
+            .telemetry
+            .recent_security_events_snapshot()
+            .iter()
+            .any(|ev| ev.event == "disk_fault_recovered"));
+
+        // An operator pause during a fault is never overridden by the probe.
+        std::fs::write(&blocker, b"x").unwrap_or(());
+        SwarmCoordinator::cancel_swarm_and_peers(&entry);
+        coord.drain_detached_stops(Duration::from_secs(2)).await;
     }
 }

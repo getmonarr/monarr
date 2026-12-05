@@ -246,7 +246,11 @@ mod tests {
 
     #[test]
     fn enforces_max_bencode_depth_across_lists_and_dicts() {
-        let ok_lists = format!("{}i42e{}", "l".repeat(MAX_BENCODE_DEPTH), "e".repeat(MAX_BENCODE_DEPTH));
+        let ok_lists = format!(
+            "{}i42e{}",
+            "l".repeat(MAX_BENCODE_DEPTH),
+            "e".repeat(MAX_BENCODE_DEPTH)
+        );
         assert!(decode(ok_lists.as_bytes()).is_ok());
 
         let deep_lists = format!(
@@ -263,9 +267,7 @@ mod tests {
             deep_dicts.extend_from_slice(b"d1:a");
         }
         deep_dicts.extend_from_slice(b"i1e");
-        for _ in 0..=MAX_BENCODE_DEPTH {
-            deep_dicts.push(b'e');
-        }
+        deep_dicts.extend(std::iter::repeat_n(b'e', MAX_BENCODE_DEPTH + 1));
         assert!(decode(&deep_dicts).is_err());
         assert!(decode_with_raw_info(&deep_dicts).is_err());
     }

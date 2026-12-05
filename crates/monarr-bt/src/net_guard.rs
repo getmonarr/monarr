@@ -5,7 +5,7 @@ use reqwest::redirect::Policy as RedirectPolicy;
 use reqwest::{Client, Proxy};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,13 +23,99 @@ pub fn is_blocked_public_ip(ip: IpAddr) -> bool {
             let seg = v6.segments();
             let is_unique_local = (seg[0] & 0xfe00) == 0xfc00;
             let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+            let is_site_local = (seg[0] & 0xffc0) == 0xfec0;
             let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8;
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || is_unique_local
                 || is_link_local
+                || is_site_local
                 || is_doc
+        }
+    }
+}
+
+/// Returns `true` iff `ip` is a globally routable unicast IPv4 address.
+pub fn is_globally_routable_v4(ip: Ipv4Addr) -> bool {
+    !is_blocked_v4(ip)
+}
+
+/// Returns `true` iff `ip` is a globally routable unicast IPv6 address (excluding mapped v4, ULA, link/site-local, doc, loopback, multicast).
+pub fn is_globally_routable_v6(ip: Ipv6Addr) -> bool {
+    ip.to_ipv4_mapped().is_none() && !is_blocked_public_ip(IpAddr::V6(ip))
+}
+
+/// Returns `true` when `listen_addr` accepts inbound IPv4 peer connections.
+pub fn listener_accepts_v4(listen_addr: &str) -> bool {
+    match listen_addr.trim().parse::<SocketAddr>() {
+        Ok(SocketAddr::V4(_)) => true,
+        Ok(SocketAddr::V6(v6)) => v6.ip().is_unspecified(),
+        Err(_) => false,
+    }
+}
+
+/// Returns `true` when `listen_addr` accepts inbound IPv6 peer connections.
+pub fn listener_accepts_v6(listen_addr: &str) -> bool {
+    matches!(
+        listen_addr.trim().parse::<SocketAddr>(),
+        Ok(SocketAddr::V6(_))
+    )
+}
+
+/// Probe a complementary global unicast IP (`IPv6` when connected over `IPv4`, or `IPv4` when connected over `IPv6`)
+/// for optional BEP-7 `&ipv6=` / `&ipv4=` hints. Always returns `None` when a proxy is configured or the listener
+/// does not accept the complementary family. Uses a kernel-routing-table `connect()` only (zero packets emitted).
+pub fn probe_complementary_global_ip(
+    connected_is_v6: bool,
+    listen_addr: &str,
+    bind_interface: Option<&str>,
+    proxy_url: Option<&str>,
+    override_v4: Option<Ipv4Addr>,
+    override_v6: Option<Ipv6Addr>,
+) -> Option<IpAddr> {
+    if non_empty_opt(proxy_url).is_some() {
+        return None;
+    }
+    if connected_is_v6 {
+        if !listener_accepts_v4(listen_addr) {
+            return None;
+        }
+        if let Some(v4) = override_v4 {
+            return is_globally_routable_v4(v4).then_some(IpAddr::V4(v4));
+        }
+        let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+        if let Some(iface) = non_empty_opt(bind_interface) {
+            bind_socket_to_interface(&sock, Domain::IPV4, iface).ok()?;
+        }
+        let bind_zero: SocketAddr = "0.0.0.0:0".parse().ok()?;
+        sock.bind(&SockAddr::from(bind_zero)).ok()?;
+        let probe: SocketAddr = "1.1.1.1:80".parse().ok()?;
+        sock.connect(&SockAddr::from(probe)).ok()?;
+        let local = sock.local_addr().ok()?.as_socket()?;
+        match local {
+            SocketAddr::V4(v4) if is_globally_routable_v4(*v4.ip()) => Some(IpAddr::V4(*v4.ip())),
+            _ => None,
+        }
+    } else {
+        if !listener_accepts_v6(listen_addr) {
+            return None;
+        }
+        if let Some(v6) = override_v6 {
+            return is_globally_routable_v6(v6).then_some(IpAddr::V6(v6));
+        }
+        let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+        if let Some(iface) = non_empty_opt(bind_interface) {
+            bind_socket_to_interface(&sock, Domain::IPV6, iface).ok()?;
+        }
+        let bind_zero: SocketAddr = "[::]:0".parse().ok()?;
+        sock.bind(&SockAddr::from(bind_zero)).ok()?;
+        let probe: SocketAddr = "[2001:4860:4860::8888]:80".parse().ok()?;
+        sock.connect(&SockAddr::from(probe)).ok()?;
+        let local = sock.local_addr().ok()?.as_socket()?;
+        match local {
+            SocketAddr::V6(v6) if is_globally_routable_v6(*v6.ip()) => Some(IpAddr::V6(*v6.ip())),
+            _ => None,
         }
     }
 }
@@ -90,7 +176,8 @@ pub fn validate_peer_addr(addr: SocketAddr, ssrf_mitigation: bool) -> Result<()>
 
 /// Validate an HTTP(S)/UDP tracker or WebSeed URL before contacting it.
 pub fn validate_tracker_url(raw_url: &str, ssrf_mitigation: bool) -> Result<Url> {
-    let parsed = Url::parse(raw_url).map_err(|e| MonarrError::Parse(format!("invalid URL: {e}")))?;
+    let parsed =
+        Url::parse(raw_url).map_err(|e| MonarrError::Parse(format!("invalid URL: {e}")))?;
     match parsed.scheme() {
         "http" | "https" | "udp" => {}
         other => {
@@ -197,11 +284,7 @@ impl Resolve for SecureTrackerResolver {
 /// without `unsafe` code (`fail-closed`: missing or down interfaces return an error).
 pub fn resolve_interface_index(iface: &str) -> Result<NonZeroU32> {
     let trimmed = iface.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('\0')
-        || trimmed.len() > 64
-    {
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\0') || trimmed.len() > 64 {
         return Err(MonarrError::Policy(format!(
             "invalid network interface name '{iface}'"
         )));
@@ -216,9 +299,7 @@ pub fn resolve_interface_index(iface: &str) -> Result<NonZeroU32> {
             ))
         })?;
         let idx: u32 = raw.trim().parse().map_err(|e| {
-            MonarrError::Network(format!(
-                "VPN kill-switch: invalid ifindex in '{path}': {e}"
-            ))
+            MonarrError::Network(format!("VPN kill-switch: invalid ifindex in '{path}': {e}"))
         })?;
         NonZeroU32::new(idx).ok_or_else(|| {
             MonarrError::Network(format!(
@@ -502,7 +583,13 @@ pub async fn connect_socks5_tcp(
     bind_interface: Option<&str>,
     timeout: Duration,
 ) -> Result<TcpStream> {
-    connect_socks5_target(proxy_url, SocksTarget::Socket(target), bind_interface, timeout).await
+    connect_socks5_target(
+        proxy_url,
+        SocksTarget::Socket(target),
+        bind_interface,
+        timeout,
+    )
+    .await
 }
 
 async fn connect_socks5_target(
@@ -531,7 +618,9 @@ async fn connect_socks5_target(
         None => Vec::new(),
     };
     let proxy_addr = *proxy_addrs.first().ok_or_else(|| {
-        MonarrError::Network(format!("SOCKS5 proxy '{proxy_host}' resolved to no addresses"))
+        MonarrError::Network(format!(
+            "SOCKS5 proxy '{proxy_host}' resolved to no addresses"
+        ))
     })?;
 
     let user = if parsed.username().is_empty() {
@@ -567,7 +656,9 @@ async fn connect_socks5_target(
         let mut choice = [0u8; 2];
         stream.read_exact(&mut choice).await?;
         if choice[0] != 0x05 {
-            return Err(MonarrError::Network("invalid SOCKS5 greeting version".into()));
+            return Err(MonarrError::Network(
+                "invalid SOCKS5 greeting version".into(),
+            ));
         }
         match choice[1] {
             0x00 => {}
@@ -576,7 +667,9 @@ async fn connect_socks5_target(
                     MonarrError::Policy("SOCKS5 proxy requested username/password auth".into())
                 })?;
                 if u.len() > 255 || pass.len() > 255 {
-                    return Err(MonarrError::Policy("SOCKS5 credentials exceed 255 bytes".into()));
+                    return Err(MonarrError::Policy(
+                        "SOCKS5 credentials exceed 255 bytes".into(),
+                    ));
                 }
                 let mut auth = Vec::with_capacity(3 + u.len() + pass.len());
                 auth.push(0x01);
@@ -588,7 +681,9 @@ async fn connect_socks5_target(
                 let mut auth_resp = [0u8; 2];
                 stream.read_exact(&mut auth_resp).await?;
                 if auth_resp[1] != 0x00 {
-                    return Err(MonarrError::Network("SOCKS5 authentication rejected".into()));
+                    return Err(MonarrError::Network(
+                        "SOCKS5 authentication rejected".into(),
+                    ));
                 }
             }
             other => {
@@ -613,7 +708,9 @@ async fn connect_socks5_target(
             }
             SocksTarget::Domain(dom, port) => {
                 if dom.len() > 255 {
-                    return Err(MonarrError::Policy("SOCKS5 target domain exceeds 255 bytes".into()));
+                    return Err(MonarrError::Policy(
+                        "SOCKS5 target domain exceeds 255 bytes".into(),
+                    ));
                 }
                 req.push(0x03);
                 req.push(dom.len() as u8);
@@ -830,12 +927,22 @@ mod tests {
 
     #[test]
     fn ssrf_blocks_private_loopback_cgnat_mapped_and_ports() {
-        assert!(is_blocked_public_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        assert!(is_blocked_public_ip(IpAddr::V4(Ipv4Addr::new(
+            127, 0, 0, 1
+        ))));
         assert!(is_blocked_public_ip(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))));
-        assert!(is_blocked_public_ip(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1))));
-        assert!(is_blocked_public_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 10, 249))));
-        assert!(is_blocked_public_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
-        assert!(is_blocked_public_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+        assert!(is_blocked_public_ip(IpAddr::V4(Ipv4Addr::new(
+            172, 16, 0, 1
+        ))));
+        assert!(is_blocked_public_ip(IpAddr::V4(Ipv4Addr::new(
+            192, 168, 10, 249
+        ))));
+        assert!(is_blocked_public_ip(IpAddr::V4(Ipv4Addr::new(
+            169, 254, 169, 254
+        ))));
+        assert!(is_blocked_public_ip(IpAddr::V4(Ipv4Addr::new(
+            100, 64, 0, 1
+        ))));
         assert!(is_blocked_public_ip(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0))));
         assert!(is_blocked_public_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
         assert!(is_blocked_public_ip(IpAddr::V6(
@@ -848,7 +955,9 @@ mod tests {
         assert!(is_blocked_public_ip(IpAddr::V6("fe80::1".parse().unwrap())));
 
         assert!(!is_blocked_public_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
-        assert!(!is_blocked_public_ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))));
+        assert!(!is_blocked_public_ip(IpAddr::V4(Ipv4Addr::new(
+            93, 184, 216, 34
+        ))));
         assert!(!is_blocked_public_ip(IpAddr::V6(
             "2606:4700:4700::1111".parse().unwrap()
         )));
@@ -874,8 +983,10 @@ mod tests {
     #[test]
     fn missing_bind_interface_fails_closed() {
         assert!(resolve_interface_index("nonexistent_wg99_test").is_err());
-        let mut cfg = BtNativeConfig::default();
-        cfg.bind_interface = Some("nonexistent_wg99_test".to_string());
+        let cfg = BtNativeConfig {
+            bind_interface: Some("nonexistent_wg99_test".to_string()),
+            ..Default::default()
+        };
         assert!(build_tracker_http_client(&cfg).is_err());
     }
 
@@ -925,5 +1036,61 @@ mod tests {
 
         let _ = target_task.await;
         socks_task.abort();
+    }
+
+    #[test]
+    fn bep7_dual_stack_global_ip_validation_and_proxy_suppression() {
+        assert!(BtNativeConfig::default().announce_dual_stack_ip);
+
+        assert!(is_globally_routable_v4("8.8.8.8".parse().unwrap()));
+        assert!(!is_globally_routable_v4("127.0.0.1".parse().unwrap()));
+        assert!(!is_globally_routable_v4("10.0.0.5".parse().unwrap()));
+        assert!(!is_globally_routable_v4("100.64.0.1".parse().unwrap()));
+        assert!(!is_globally_routable_v4("169.254.1.1".parse().unwrap()));
+
+        assert!(is_globally_routable_v6(
+            "2606:4700:4700::1111".parse().unwrap()
+        ));
+        assert!(!is_globally_routable_v6("::1".parse().unwrap()));
+        assert!(!is_globally_routable_v6("fe80::1".parse().unwrap()));
+        assert!(!is_globally_routable_v6("fd00::1".parse().unwrap()));
+        assert!(!is_globally_routable_v6("2001:db8::1".parse().unwrap()));
+        assert!(!is_globally_routable_v6("::ffff:8.8.8.8".parse().unwrap()));
+
+        let global_v6: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+        // Proxy configured -> always suppressed.
+        assert_eq!(
+            probe_complementary_global_ip(
+                false,
+                "[::]:6881",
+                None,
+                Some("socks5h://127.0.0.1:1080"),
+                None,
+                Some(global_v6),
+            ),
+            None
+        );
+        // IPv4-only listener -> never advertise IPv6.
+        assert_eq!(
+            probe_complementary_global_ip(false, "0.0.0.0:6881", None, None, None, Some(global_v6)),
+            None
+        );
+        // Non-routable ULA override -> rejected.
+        assert_eq!(
+            probe_complementary_global_ip(
+                false,
+                "[::]:6881",
+                None,
+                None,
+                None,
+                Some("fd12:3456:789a::1".parse().unwrap()),
+            ),
+            None
+        );
+        // Dual-stack listener + global IPv6 override + no proxy -> returned.
+        assert_eq!(
+            probe_complementary_global_ip(false, "[::]:6881", None, None, None, Some(global_v6)),
+            Some(IpAddr::V6(global_v6))
+        );
     }
 }

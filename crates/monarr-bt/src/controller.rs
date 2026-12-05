@@ -240,7 +240,8 @@ impl BtTuningController {
 
         // Priority 0: Dynamic Host Memory Pressure Guard (backs off budgets on host/process swap
         // or low MemAvailable even when external workloads like ZFS/Docker pressure the machine).
-        if let Some(decision) = self.handle_host_memory_pressure(&mut g, pressure_level, snap, now) {
+        if let Some(decision) = self.handle_host_memory_pressure(&mut g, pressure_level, snap, now)
+        {
             return Some(decision);
         }
         if pressure_level != MemoryPressureLevel::Normal {
@@ -813,7 +814,8 @@ impl BtTuningController {
             return None;
         }
         if g.last_pressure_tune_at.is_some_and(|t| {
-            now.saturating_duration_since(t) < Duration::from_secs(HOST_PRESSURE_RECOVERY_COOLDOWN_SECS)
+            now.saturating_duration_since(t)
+                < Duration::from_secs(HOST_PRESSURE_RECOVERY_COOLDOWN_SECS)
         }) {
             return None;
         }
@@ -1329,6 +1331,9 @@ mod tests {
             total_pieces_served: 0,
             total_disk_read_errors: 0,
             total_disk_write_errors: 0,
+            disk_fault_stops: 0,
+            disk_fault_recoveries: 0,
+            malformed_torrent_stops: 0,
             inbound_connections_accepted: 0,
             inbound_connections_rejected_banned: 0,
             inbound_connections_rejected_unknown: 0,
@@ -1345,8 +1350,11 @@ mod tests {
             announces_failed: 0,
             announces_suppressed_min_interval: 0,
             announces_suppressed_permanent: 0,
+            announces_dormant: 0,
             announces_retried_backoff: 0,
             bep27_tracker_switches: 0,
+            parked_stops_delivered: 0,
+            parked_stops_abandoned: 0,
             events_started_sent: 0,
             events_completed_sent: 0,
             events_stopped_sent: 0,
@@ -1666,7 +1674,12 @@ mod tests {
         assert_eq!(dials.in_flight_mem_budget_mib.load(Ordering::Relaxed), 16);
         assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 48);
         assert_eq!(dials.write_queue_max_mib.load(Ordering::Relaxed), 8);
-        assert_eq!(dials.disk_backpressure_threshold_mib.load(Ordering::Relaxed), 8);
+        assert_eq!(
+            dials
+                .disk_backpressure_threshold_mib
+                .load(Ordering::Relaxed),
+            8
+        );
 
         // High in-flight cap hits must NOT cause cap-raise while pressure persists.
         let mut s2 = dummy_snap(dials.epoch(), 0.40, 100_000_000, 100_000_000, 5_000);
@@ -1700,6 +1713,11 @@ mod tests {
         assert_eq!(dials.in_flight_mem_budget_mib.load(Ordering::Relaxed), 128);
         assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 384);
         assert_eq!(dials.write_queue_max_mib.load(Ordering::Relaxed), 48);
-        assert_eq!(dials.disk_backpressure_threshold_mib.load(Ordering::Relaxed), 32);
+        assert_eq!(
+            dials
+                .disk_backpressure_threshold_mib
+                .load(Ordering::Relaxed),
+            32
+        );
     }
 }

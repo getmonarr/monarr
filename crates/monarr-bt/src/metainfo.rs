@@ -10,6 +10,67 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 const MAX_FILE_TREE_DEPTH: usize = 32;
+pub const MAX_METADATA_SIZE: usize = 4 * 1024 * 1024;
+
+fn append_bencode_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(bytes.len().to_string().as_bytes());
+    out.push(b':');
+    out.extend_from_slice(bytes);
+}
+
+/// Build a full `.torrent` file byte payload from exact `raw_info` bytes and tracker lists.
+pub fn build_torrent_bytes_from_raw_info(
+    raw_info: &[u8],
+    announce: Option<&str>,
+    announce_list: &[Vec<String>],
+) -> Vec<u8> {
+    let mut torrent_bytes = Vec::with_capacity(raw_info.len() + 256);
+    torrent_bytes.push(b'd');
+
+    let primary = announce
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            announce_list
+                .iter()
+                .flat_map(|t| t.iter())
+                .map(String::as_str)
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+        });
+    if let Some(p) = primary {
+        append_bencode_bytes(&mut torrent_bytes, b"announce");
+        append_bencode_bytes(&mut torrent_bytes, p.as_bytes());
+    }
+    let filtered_tiers: Vec<Vec<&str>> = announce_list
+        .iter()
+        .map(|tier| {
+            tier.iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    if !filtered_tiers.is_empty() {
+        append_bencode_bytes(&mut torrent_bytes, b"announce-list");
+        torrent_bytes.push(b'l');
+        for tier in filtered_tiers {
+            torrent_bytes.push(b'l');
+            for tr in tier {
+                append_bencode_bytes(&mut torrent_bytes, tr.as_bytes());
+            }
+            torrent_bytes.push(b'e');
+        }
+        torrent_bytes.push(b'e');
+    }
+
+    append_bencode_bytes(&mut torrent_bytes, b"info");
+    torrent_bytes.extend_from_slice(raw_info);
+    torrent_bytes.push(b'e');
+    torrent_bytes
+}
 
 fn has_windows_drive_prefix(seg: &str) -> bool {
     let bytes = seg.as_bytes();
@@ -120,7 +181,9 @@ fn parse_v2_file_tree(
         ));
     }
     let BencodeValue::Dict(map) = node else {
-        return Err(MonarrError::Parse("BEP-52 file tree node is not a dict".into()));
+        return Err(MonarrError::Parse(
+            "BEP-52 file tree node is not a dict".into(),
+        ));
     };
     for (k_bytes, val) in map {
         if k_bytes.is_empty() {
@@ -534,28 +597,53 @@ impl TorrentMetainfo {
         }
     }
 
-    /// Verify all v1 SHA-1 (or v2 SHA-256 Merkle) pieces against an ordered list of physical files on disk.
+    /// Verify all v1 SHA-1 (or v2 SHA-256 Merkle) pieces against physical content files on disk.
+    /// Accepts either one path per `self.files` entry or one path per non-padding (`!is_padding`)
+    /// content file; BEP-47 padding files are always hashed as virtual zeros without disk I/O.
     /// Returns `(verified_pieces, total_pieces)`.
     pub fn verify_pieces_against_paths(
         &self,
         physical_paths: &[PathBuf],
     ) -> Result<(usize, usize)> {
-        if physical_paths.len() != self.files.len() {
+        let content_count = self.files.iter().filter(|f| !f.is_padding).count();
+        let content_only = if physical_paths.len() == self.files.len() {
+            false
+        } else if physical_paths.len() == content_count {
+            true
+        } else {
             return Err(MonarrError::Storage(format!(
-                "file count mismatch: expected {}, got {}",
+                "file count mismatch: expected {} (or {} content files), got {}",
                 self.files.len(),
+                content_count,
                 physical_paths.len()
             )));
-        }
+        };
+
+        let next_path = |file_idx: usize, content_cursor: &mut usize| -> Option<&PathBuf> {
+            if self.files[file_idx].is_padding {
+                None
+            } else if content_only {
+                let p = physical_paths.get(*content_cursor);
+                *content_cursor += 1;
+                p
+            } else {
+                physical_paths.get(file_idx)
+            }
+        };
+
         if self.pieces_v1.is_empty() && self.protocol_version == TorrentVersion::V2 {
             let piece_len = self.piece_length as usize;
             let mut verified = 0usize;
             let mut total = 0usize;
-            for (idx, path) in physical_paths.iter().enumerate() {
-                let f = &self.files[idx];
+            let mut content_cursor = 0usize;
+            for (idx, f) in self.files.iter().enumerate() {
+                let path_opt = next_path(idx, &mut content_cursor);
                 if f.is_padding || f.length == 0 {
                     continue;
                 }
+                let path = path_opt.ok_or_else(|| {
+                    MonarrError::Storage(format!("missing path entry for file index {idx}"))
+                })?;
                 let meta = std::fs::metadata(path).map_err(|e| {
                     MonarrError::Storage(format!("missing file '{}': {e}", path.display()))
                 })?;
@@ -599,9 +687,38 @@ impl TorrentMetainfo {
         let mut hasher = Sha1::new();
         let mut in_piece = 0usize;
         let mut buf = vec![0u8; 64 * 1024];
+        static ZERO_BUF: [u8; 64 * 1024] = [0u8; 64 * 1024];
+        let mut content_cursor = 0usize;
 
-        for (idx, path) in physical_paths.iter().enumerate() {
-            let expected_len = self.files[idx].length;
+        for (idx, f) in self.files.iter().enumerate() {
+            let expected_len = f.length;
+            let path_opt = next_path(idx, &mut content_cursor);
+            if f.is_padding {
+                let mut remaining = expected_len;
+                while remaining > 0 {
+                    let to_feed = ZERO_BUF
+                        .len()
+                        .min(remaining as usize)
+                        .min(piece_len - in_piece);
+                    hasher.update(&ZERO_BUF[..to_feed]);
+                    in_piece += to_feed;
+                    remaining -= to_feed as u64;
+
+                    if in_piece == piece_len {
+                        let digest = hasher.finalize_reset();
+                        if piece_idx < total && digest.as_slice() == self.pieces_v1[piece_idx] {
+                            verified += 1;
+                        }
+                        piece_idx += 1;
+                        in_piece = 0;
+                    }
+                }
+                continue;
+            }
+
+            let path = path_opt.ok_or_else(|| {
+                MonarrError::Storage(format!("missing path entry for file index {idx}"))
+            })?;
             let meta = std::fs::metadata(path).map_err(|e| {
                 MonarrError::Storage(format!("missing file '{}': {e}", path.display()))
             })?;
@@ -719,8 +836,7 @@ mod tests {
             let raw = encode_multi_file_torrent(b"Valid.Release", bad_parts.clone());
             assert!(
                 TorrentMetainfo::from_bytes(&raw).is_err(),
-                "expected rejection for multi-file path {:?}",
-                bad_parts
+                "expected rejection for multi-file path {bad_parts:?}"
             );
         }
 
@@ -855,7 +971,10 @@ mod tests {
         let mut info = BTreeMap::new();
         info.insert(b"file tree".to_vec(), BencodeValue::Dict(tree));
         info.insert(b"meta version".to_vec(), BencodeValue::Int(2));
-        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"v2test.bin".to_vec()));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"v2test.bin".to_vec()),
+        );
         info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
 
         let mut layer_bytes = Vec::with_capacity(64);

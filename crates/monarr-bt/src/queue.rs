@@ -130,8 +130,9 @@ pub struct BtOpsStore;
 impl BtOpsStore {
     pub async fn list_categories(db: &Database) -> Result<Vec<BtCategoryRecord>> {
         db.with_conn(|conn| {
-            let dl_paths = load_kv_json::<BTreeMap<String, String>>(conn, KV_CAT_DOWNLOAD_PATHS_KEY)?
-                .unwrap_or_default();
+            let dl_paths =
+                load_kv_json::<BTreeMap<String, String>>(conn, KV_CAT_DOWNLOAD_PATHS_KEY)?
+                    .unwrap_or_default();
             let mut stmt = conn
                 .prepare("SELECT name, save_path, updated_at FROM bt_categories ORDER BY name ASC")
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -164,8 +165,9 @@ impl BtOpsStore {
             return Ok(None);
         }
         db.with_conn(move |conn| {
-            let dl_paths = load_kv_json::<BTreeMap<String, String>>(conn, KV_CAT_DOWNLOAD_PATHS_KEY)?
-                .unwrap_or_default();
+            let dl_paths =
+                load_kv_json::<BTreeMap<String, String>>(conn, KV_CAT_DOWNLOAD_PATHS_KEY)?
+                    .unwrap_or_default();
             conn.query_row(
                 "SELECT name, save_path, updated_at FROM bt_categories WHERE name = ?1",
                 params![name_owned],
@@ -356,8 +358,8 @@ impl BtOpsStore {
         info_hash_v2: Option<&str>,
     ) -> Result<()> {
         let info_hash = info.info_hash.to_ascii_lowercase();
-        let tags_json = serde_json::to_string(&info.tags)
-            .map_err(|e| MonarrError::Internal(e.to_string()))?;
+        let tags_json =
+            serde_json::to_string(&info.tags).map_err(|e| MonarrError::Internal(e.to_string()))?;
         let v2_owned = info_hash_v2.map(str::to_string);
         let client_state = info.client_state.clone();
         let qpos = queue_position.map(i64::from);
@@ -603,9 +605,11 @@ mod tests {
         assert_eq!(tags.len(), 1);
         assert_eq!(tags[0].tag, "noHL");
 
-        let mut prefs = BtQueueConfig::default();
-        prefs.max_active_downloads = 3;
-        prefs.default_share_limits_enabled = false;
+        let prefs = BtQueueConfig {
+            max_active_downloads: 3,
+            default_share_limits_enabled: false,
+            ..Default::default()
+        };
         BtOpsStore::save_queue_prefs(&db, &prefs).await.unwrap();
         let loaded = BtOpsStore::load_queue_prefs(&db).await.unwrap();
         assert_eq!(loaded.max_active_downloads, 3);

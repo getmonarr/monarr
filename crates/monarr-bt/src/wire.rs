@@ -417,9 +417,7 @@ impl PeerMessage {
                         base_layer: u32::from_be_bytes(body[32..36].try_into().unwrap_or([0; 4])),
                         index: u32::from_be_bytes(body[36..40].try_into().unwrap_or([0; 4])),
                         length: u32::from_be_bytes(body[40..44].try_into().unwrap_or([0; 4])),
-                        proof_layers: u32::from_be_bytes(
-                            body[44..48].try_into().unwrap_or([0; 4]),
-                        ),
+                        proof_layers: u32::from_be_bytes(body[44..48].try_into().unwrap_or([0; 4])),
                     })
                 }
                 22 if body.len() >= 48 && (body.len() - 48) % 32 == 0 => {
@@ -436,9 +434,7 @@ impl PeerMessage {
                         base_layer: u32::from_be_bytes(body[32..36].try_into().unwrap_or([0; 4])),
                         index: u32::from_be_bytes(body[36..40].try_into().unwrap_or([0; 4])),
                         length: u32::from_be_bytes(body[40..44].try_into().unwrap_or([0; 4])),
-                        proof_layers: u32::from_be_bytes(
-                            body[44..48].try_into().unwrap_or([0; 4]),
-                        ),
+                        proof_layers: u32::from_be_bytes(body[44..48].try_into().unwrap_or([0; 4])),
                         hashes,
                     })
                 }
@@ -450,9 +446,7 @@ impl PeerMessage {
                         base_layer: u32::from_be_bytes(body[32..36].try_into().unwrap_or([0; 4])),
                         index: u32::from_be_bytes(body[36..40].try_into().unwrap_or([0; 4])),
                         length: u32::from_be_bytes(body[40..44].try_into().unwrap_or([0; 4])),
-                        proof_layers: u32::from_be_bytes(
-                            body[44..48].try_into().unwrap_or([0; 4]),
-                        ),
+                        proof_layers: u32::from_be_bytes(body[44..48].try_into().unwrap_or([0; 4])),
                     })
                 }
                 other => Err(MonarrError::Parse(format!(

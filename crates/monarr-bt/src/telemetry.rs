@@ -39,6 +39,9 @@ pub struct BtTelemetryCounters {
     pub total_pieces_served: AtomicU64,
     pub total_disk_read_errors: AtomicU64,
     pub total_disk_write_errors: AtomicU64,
+    pub disk_fault_stops: AtomicU64,
+    pub disk_fault_recoveries: AtomicU64,
+    pub malformed_torrent_stops: AtomicU64,
 
     pub inbound_connections_accepted: AtomicU64,
     pub inbound_connections_rejected_banned: AtomicU64,
@@ -57,8 +60,11 @@ pub struct BtTelemetryCounters {
     pub announces_failed: AtomicU64,
     pub announces_suppressed_min_interval: AtomicU64,
     pub announces_suppressed_permanent: AtomicU64,
+    pub announces_dormant: AtomicU64,
     pub announces_retried_backoff: AtomicU64,
     pub bep27_tracker_switches: AtomicU64,
+    pub parked_stops_delivered: AtomicU64,
+    pub parked_stops_abandoned: AtomicU64,
     pub events_started_sent: AtomicU64,
     pub events_completed_sent: AtomicU64,
     pub events_stopped_sent: AtomicU64,
@@ -169,6 +175,9 @@ impl BtTelemetryCounters {
             total_pieces_served: self.total_pieces_served.load(Ordering::Relaxed),
             total_disk_read_errors: self.total_disk_read_errors.load(Ordering::Relaxed),
             total_disk_write_errors: self.total_disk_write_errors.load(Ordering::Relaxed),
+            disk_fault_stops: self.disk_fault_stops.load(Ordering::Relaxed),
+            disk_fault_recoveries: self.disk_fault_recoveries.load(Ordering::Relaxed),
+            malformed_torrent_stops: self.malformed_torrent_stops.load(Ordering::Relaxed),
             inbound_connections_accepted: self.inbound_connections_accepted.load(Ordering::Relaxed),
             inbound_connections_rejected_banned: self
                 .inbound_connections_rejected_banned
@@ -197,8 +206,11 @@ impl BtTelemetryCounters {
             announces_suppressed_permanent: self
                 .announces_suppressed_permanent
                 .load(Ordering::Relaxed),
+            announces_dormant: self.announces_dormant.load(Ordering::Relaxed),
             announces_retried_backoff: self.announces_retried_backoff.load(Ordering::Relaxed),
             bep27_tracker_switches: self.bep27_tracker_switches.load(Ordering::Relaxed),
+            parked_stops_delivered: self.parked_stops_delivered.load(Ordering::Relaxed),
+            parked_stops_abandoned: self.parked_stops_abandoned.load(Ordering::Relaxed),
             events_started_sent: self.events_started_sent.load(Ordering::Relaxed),
             events_completed_sent: self.events_completed_sent.load(Ordering::Relaxed),
             events_stopped_sent: self.events_stopped_sent.load(Ordering::Relaxed),
@@ -263,6 +275,12 @@ pub struct BtGlobalCountersSnapshot {
     pub total_pieces_served: u64,
     pub total_disk_read_errors: u64,
     pub total_disk_write_errors: u64,
+    #[serde(default)]
+    pub disk_fault_stops: u64,
+    #[serde(default)]
+    pub disk_fault_recoveries: u64,
+    #[serde(default)]
+    pub malformed_torrent_stops: u64,
     pub inbound_connections_accepted: u64,
     pub inbound_connections_rejected_banned: u64,
     pub inbound_connections_rejected_unknown: u64,
@@ -282,9 +300,15 @@ pub struct BtGlobalCountersSnapshot {
     pub announces_suppressed_min_interval: u64,
     #[serde(default)]
     pub announces_suppressed_permanent: u64,
+    #[serde(default)]
+    pub announces_dormant: u64,
     pub announces_retried_backoff: u64,
     #[serde(default)]
     pub bep27_tracker_switches: u64,
+    #[serde(default)]
+    pub parked_stops_delivered: u64,
+    #[serde(default)]
+    pub parked_stops_abandoned: u64,
     pub events_started_sent: u64,
     pub events_completed_sent: u64,
     pub events_stopped_sent: u64,
@@ -534,7 +558,10 @@ impl Default for HostMemorySnapshot {
 fn parse_proc_kb_field(line: &str, key: &str) -> Option<u64> {
     let rest = line.strip_prefix(key)?;
     let num_str = rest.split_whitespace().next()?;
-    num_str.parse::<u64>().ok().map(|kb| kb.saturating_mul(1024))
+    num_str
+        .parse::<u64>()
+        .ok()
+        .map(|kb| kb.saturating_mul(1024))
 }
 
 pub fn parse_proc_status_rss_and_swap(content: &str) -> (Option<u64>, Option<u64>) {
@@ -935,7 +962,8 @@ mod tests {
 
     #[test]
     fn parses_proc_memory_files_and_classifies_pressure_tiers() {
-        let status_raw = "Name:\tmonarr-bench\nVmHWM:\t318200 kB\nVmRSS:\t14004 kB\nVmSwap:\t107928 kB\n";
+        let status_raw =
+            "Name:\tmonarr-bench\nVmHWM:\t318200 kB\nVmRSS:\t14004 kB\nVmSwap:\t107928 kB\n";
         let (rss, pswap) = parse_proc_status_rss_and_swap(status_raw);
         assert_eq!(rss, Some(14_004 * 1024));
         assert_eq!(pswap, Some(107_928 * 1024));

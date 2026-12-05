@@ -400,4 +400,39 @@ mod tests {
         let btn_pol = SwarmPolicy::derive_with_strict(&btn_meta, &always_strict_cfg, false);
         assert!(btn_pol.is_private && !btn_pol.dht_enabled && !btn_pol.bep10_enabled);
     }
+
+    #[test]
+    fn public_discovery_quarantine_and_passkey_url_detection() {
+        assert!(looks_like_private_tracker_url(
+            "https://tracker.example/0123456789abcdef0123456789abcdef/announce"
+        ));
+        assert!(looks_like_private_tracker_url(
+            "https://tracker.example/announce.php?passkey=abc123"
+        ));
+        assert!(looks_like_private_tracker_url("https://landof.tv/announce"));
+        assert!(!looks_like_private_tracker_url(
+            "https://tracker.opentrackr.org:1337/announce"
+        ));
+        assert!(!looks_like_private_tracker_url(
+            "http://127.0.0.1:8080/announce"
+        ));
+
+        let mut priv_meta = sample_torrent(1);
+        priv_meta.announce = Some("http://127.0.0.1:8080/announce".into());
+        let mut passkey_meta = sample_torrent(0);
+        passkey_meta.is_private = false;
+        passkey_meta.announce = Some("https://tracker.example/announce?passkey=secret123".into());
+        let mut pub_meta = sample_torrent(0);
+        pub_meta.is_private = false;
+        pub_meta.announce = Some("https://tracker.opentrackr.org:1337/announce".into());
+
+        if crate::PUBLIC_DISCOVERY_COMPILED {
+            assert!(check_public_discovery_quarantine(&priv_meta).is_err());
+            assert!(check_public_discovery_quarantine(&passkey_meta).is_err());
+            assert!(check_public_discovery_quarantine(&pub_meta).is_ok());
+        } else {
+            assert!(check_public_discovery_quarantine(&priv_meta).is_ok());
+            assert!(check_public_discovery_quarantine(&passkey_meta).is_ok());
+        }
+    }
 }

@@ -64,7 +64,7 @@ impl AsyncWrite for RawPeerStream {
 
 pub enum PeerStream {
     Plain(RawPeerStream),
-    Mse(MseStream<RawPeerStream>),
+    Mse(Box<MseStream<RawPeerStream>>),
 }
 
 impl PeerStream {

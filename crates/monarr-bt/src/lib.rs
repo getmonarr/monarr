@@ -31,8 +31,8 @@ pub const PUBLIC_DISCOVERY_COMPILED: bool = cfg!(feature = "bt-public-discovery"
 use async_trait::async_trait;
 use chrono::Utc;
 #[cfg(feature = "bt-public-discovery")]
-use metadata_exchange::{build_torrent_bytes_from_raw_info, MetadataAssembler};
-use metainfo::TorrentMetainfo;
+use metadata_exchange::MetadataAssembler;
+use metainfo::{build_torrent_bytes_from_raw_info, TorrentMetainfo};
 use monarr_core::config::{BtNativeConfig, PrivateTrackerMode};
 use monarr_core::{
     AddTransferRequest, ClientVersionInfo, DeletePolicy, EventBus, GlobalSpeedLimits,
@@ -360,9 +360,10 @@ impl NativeBtEngine {
                 }
                 entry.auto_tmm.store(st.auto_tmm, Ordering::Relaxed);
                 entry.force_start.store(st.force_start, Ordering::Relaxed);
-                entry
-                    .sequential_download
-                    .store(st.sequential_download && !policy.is_private, Ordering::Relaxed);
+                entry.sequential_download.store(
+                    st.sequential_download && !policy.is_private,
+                    Ordering::Relaxed,
+                );
                 entry
                     .first_last_piece_prio
                     .store(st.first_last_piece_prio, Ordering::Relaxed);
@@ -408,11 +409,8 @@ impl NativeBtEngine {
                 if let Ok(mut g) = entry.file_priorities.lock() {
                     *g = prios.clone();
                 }
-                let piece_prios = compute_piece_priorities(
-                    &new_map,
-                    &prios,
-                    st.first_last_piece_prio,
-                );
+                let piece_prios =
+                    compute_piece_priorities(&new_map, &prios, st.first_last_piece_prio);
                 if let Ok(mut pk) = entry.picker.lock() {
                     pk.set_runtime_hooks(
                         Arc::clone(&self.dials),
@@ -624,8 +622,10 @@ impl NativeBtEngine {
         let mut persistent_session_key_verified = true;
         let (file_permissions_0600, partfile_permissions_0600) = tokio::join!(
             self.resume_perms_cache.check(self.cfg.resume_dir.clone()),
-            self.partfile_perms_cache
-                .check_with(self.cfg.resume_dir.clone(), verify_partfile_permissions_0600),
+            self.partfile_perms_cache.check_with(
+                self.cfg.resume_dir.clone(),
+                verify_partfile_permissions_0600
+            ),
         );
         let zero_utp_dht_crosstalk_when_strict =
             !strict_active || self.coordinator.utp_dht_crosstalk_blocked_count() == 0;
@@ -742,8 +742,7 @@ impl NativeBtEngine {
             connected_peers_total = connected_peers_total.saturating_add(connected_peers);
             let candidate_peers = entry.peer_candidates.lock().map(|g| g.len()).unwrap_or(0);
 
-            if check_strict_whitelist_interlock(&meta, &self.cfg.approved_private_trackers)
-                .is_err()
+            if check_strict_whitelist_interlock(&meta, &self.cfg.approved_private_trackers).is_err()
             {
                 strict_whitelist_interlock_active = false;
                 violations.push(format!(
@@ -1108,7 +1107,10 @@ impl NativeBtEngine {
         let category_record = if let Some(ref cat) = req.category {
             let trimmed = cat.trim();
             if !trimmed.is_empty() {
-                BtOpsStore::get_category(&self.db, trimmed).await.ok().flatten()
+                BtOpsStore::get_category(&self.db, trimmed)
+                    .await
+                    .ok()
+                    .flatten()
             } else {
                 None
             }
@@ -1134,7 +1136,9 @@ impl NativeBtEngine {
             .await
             .map_err(|e| MonarrError::Internal(e.to_string()))??;
 
-        let layout = req.content_layout.unwrap_or(TransferContentLayout::Original);
+        let layout = req
+            .content_layout
+            .unwrap_or(TransferContentLayout::Original);
         let file_paths_for_space = meta.resolved_file_paths_with_layout(&save_path, layout);
         let min_free_gib = self.cfg.min_free_disk_gib;
         if min_free_gib.is_finite()
@@ -1174,7 +1178,9 @@ impl NativeBtEngine {
             .map_err(|e| MonarrError::Internal(e.to_string()))?;
             space_check?;
         }
-        let piece_map = Arc::new(PieceMap::from_metainfo_with_layout(&meta, &save_path, layout));
+        let piece_map = Arc::new(PieceMap::from_metainfo_with_layout(
+            &meta, &save_path, layout,
+        ));
         let mut file_prios = vec![TransferFilePriority::Normal; meta.files.len()];
         if let Some(ref init_map) = req.initial_file_priorities {
             for (&idx, &prio) in init_map {
@@ -1187,8 +1193,12 @@ impl NativeBtEngine {
         const ASYNC_VERIFY_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 
         let file_paths = meta.resolved_file_paths_with_layout(&save_path, layout);
-        let paths_to_check: Vec<std::path::PathBuf> =
-            file_paths.iter().map(|(p, _)| p.clone()).collect();
+        let paths_to_check: Vec<std::path::PathBuf> = file_paths
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !meta.files.get(*idx).is_some_and(|f| f.is_padding))
+            .map(|(_, (p, _))| p.clone())
+            .collect();
         let (any_file_exists, all_files_exist, existing_bytes) =
             tokio::task::spawn_blocking(move || {
                 let mut any = false;
@@ -1226,8 +1236,10 @@ impl NativeBtEngine {
         }
 
         let piece_count = meta.total_piece_count();
-        let needs_verify =
-            !is_magnet_pending && any_file_exists && !(req.skip_hash_check && all_files_exist) && piece_count > 0;
+        let needs_verify = !is_magnet_pending
+            && any_file_exists
+            && !(req.skip_hash_check && all_files_exist)
+            && piece_count > 0;
         let defer_verify =
             needs_verify && seed_stats.is_none() && existing_bytes > ASYNC_VERIFY_THRESHOLD_BYTES;
 
@@ -1247,8 +1259,11 @@ impl NativeBtEngine {
                 )
                 .await?
         };
-        let pre_verified =
-            !is_magnet_pending && !defer_verify && meta.total_size > 0 && bitfield.is_complete() && piece_count > 0;
+        let pre_verified = !is_magnet_pending
+            && !defer_verify
+            && meta.total_size > 0
+            && bitfield.is_complete()
+            && piece_count > 0;
         let verified_bytes = if defer_verify || is_magnet_pending {
             0
         } else {
@@ -1302,7 +1317,7 @@ impl NativeBtEngine {
                 .map_err(|e| MonarrError::Internal(e.to_string()))??;
         }
 
-        let info_hash_v1 = meta.info_hash_v1;
+        let _info_hash_v1 = meta.info_hash_v1;
         let info_hash_v2_hex = meta.info_hash_v2_hex.clone();
         let meta_trackers = meta.all_announce_urls();
         let meta_for_idx = meta.clone();
@@ -1365,7 +1380,7 @@ impl NativeBtEngine {
                 .ok();
             if let Ok(mut mf_g) = entry.metadata_fetch.lock() {
                 *mf_g = Some(MetadataFetchState {
-                    assembler: MetadataAssembler::new(info_hash_v1),
+                    assembler: MetadataAssembler::new(_info_hash_v1),
                     trackers: meta_trackers,
                     in_flight: HashMap::new(),
                     rejected_by: HashMap::new(),
@@ -1401,8 +1416,7 @@ impl NativeBtEngine {
             entry.queue_position.store(next_qpos, Ordering::Relaxed);
             guard.insert(hash.clone(), Arc::clone(&entry));
         }
-        self.coordinator
-            .register_torrent_index(&meta_for_idx);
+        self.coordinator.register_torrent_index(&meta_for_idx);
 
         let resume_dir = self.cfg.resume_dir.clone();
         let snapshot = entry.to_compact_state();
@@ -1474,9 +1488,8 @@ impl NativeBtEngine {
                     return;
                 }
                 let verified_bytes = bg_map.verified_bytes(&bf);
-                let complete = bg_meta.total_size > 0
-                    && bf.is_complete()
-                    && bg_meta.total_piece_count() > 0;
+                let complete =
+                    bg_meta.total_size > 0 && bf.is_complete() && bg_meta.total_piece_count() > 0;
                 if let Ok(mut pk) = entry_bg.picker.lock() {
                     let mut new_pk = piece_picker::PiecePicker::new(bf, &bg_map);
                     new_pk.set_sequential(entry_bg.sequential_download.load(Ordering::Relaxed));
@@ -1520,10 +1533,9 @@ impl NativeBtEngine {
                     coordinator.start_swarm(Arc::clone(&entry_bg)).await;
                 }
                 let snapshot = entry_bg.to_compact_state();
-                let _ = tokio::task::spawn_blocking(move || {
-                    save_compact_state(&resume_dir, &snapshot)
-                })
-                .await;
+                let _ =
+                    tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot))
+                        .await;
                 let info_bg = Self::to_transfer_info(&entry_bg);
                 let _ = db.upsert_transfer(&info_bg).await;
             });
@@ -1898,7 +1910,7 @@ impl TransferBackend for NativeBtEngine {
 
         let pairs: Vec<(PathBuf, PathBuf)> = old_files
             .into_iter()
-            .zip(new_files.into_iter())
+            .zip(new_files)
             .map(|((src, _), (dst, _))| (src, dst))
             .collect();
         let new_root = new_save_path.clone();
@@ -1912,13 +1924,15 @@ impl TransferBackend for NativeBtEngine {
                     std::fs::create_dir_all(parent)?;
                 }
                 let same_dev = StorageEngine::inspect_file(src).ok().zip(
-                    dst.parent().and_then(|p| StorageEngine::inspect_file(p).ok()),
+                    dst.parent()
+                        .and_then(|p| StorageEngine::inspect_file(p).ok()),
                 );
                 let try_rename = std::fs::rename(src, dst);
                 match try_rename {
                     Ok(()) => {}
-                    Err(err) if same_dev.is_none_or(|(a, b)| a.dev != b.dev)
-                        || err.raw_os_error() == Some(18) =>
+                    Err(err)
+                        if same_dev.is_none_or(|(a, b)| a.dev != b.dev)
+                            || err.raw_os_error() == Some(18) =>
                     {
                         let tmp = dst.with_extension("monarr-move-tmp");
                         {
@@ -2016,15 +2030,16 @@ impl TransferBackend for NativeBtEngine {
                 .enumerate()
                 .filter(|(idx, f)| {
                     !f.is_padding
-                        && updated.get(*idx).copied().unwrap_or(TransferFilePriority::Normal)
+                        && updated
+                            .get(*idx)
+                            .copied()
+                            .unwrap_or(TransferFilePriority::Normal)
                             != TransferFilePriority::DoNotDownload
                 })
                 .map(|(_, f)| f.length)
                 .sum();
             let ratio_pct = (wanted_bytes.saturating_mul(100)) / meta.total_size.max(1);
-            let any_skipped = updated
-                .iter()
-                .any(|&p| p == TransferFilePriority::DoNotDownload);
+            let any_skipped = updated.contains(&TransferFilePriority::DoNotDownload);
             if any_skipped && wanted_bytes < meta.total_size && (10..100).contains(&ratio_pct) {
                 return Err(MonarrError::Policy(
                     "BTN partial-pack rule forbids downloading 10%..99% of a private torrent"
@@ -2047,7 +2062,9 @@ impl TransferBackend for NativeBtEngine {
             pk.set_piece_priorities(piece_prios);
             pk.is_wanted_complete()
         };
-        if priority != TransferFilePriority::DoNotDownload && entry.current_state() != TransferState::Paused {
+        if priority != TransferFilePriority::DoNotDownload
+            && entry.current_state() != TransferState::Paused
+        {
             let _ = self
                 .disk
                 .preallocate_files_filtered(Arc::clone(&map), updated)
@@ -2132,16 +2149,15 @@ impl TransferBackend for NativeBtEngine {
         let announce = meta.announce.clone();
         let announce_list = meta.announce_list.clone();
         if let Some(raw_info) = entry.raw_info_bytes.lock().ok().and_then(|g| g.clone()) {
-            let raw_torrent = build_torrent_bytes_from_raw_info(
-                &raw_info,
-                announce.as_deref(),
-                &announce_list,
-            );
+            let raw_torrent =
+                build_torrent_bytes_from_raw_info(&raw_info, announce.as_deref(), &announce_list);
             let resume_dir = self.cfg.resume_dir.clone();
             let hash_c = key.clone();
-            tokio::task::spawn_blocking(move || save_torrent_bytes(&resume_dir, &hash_c, &raw_torrent))
-                .await
-                .map_err(|e| MonarrError::Internal(e.to_string()))??;
+            tokio::task::spawn_blocking(move || {
+                save_torrent_bytes(&resume_dir, &hash_c, &raw_torrent)
+            })
+            .await
+            .map_err(|e| MonarrError::Internal(e.to_string()))??;
         }
         if let Ok(mut g) = entry.metainfo.write() {
             *g = Arc::new(meta);
@@ -2231,10 +2247,28 @@ impl TransferBackend for NativeBtEngine {
                 .cloned()
                 .ok_or_else(|| MonarrError::NotFound(format!("torrent '{info_hash}' not found")))?
         };
-        let _ = self
-            .coordinator
-            .announce_event(&entry, AnnounceEvent::None, false)
-            .await;
+        let session_started = entry.tracker.lock().is_ok_and(|mut tr| {
+            tr.clear_dead_urls();
+            tr.session_started
+        });
+        // A session the tracker never acknowledged (e.g. stopped on "unregistered torrent")
+        // must open with `event=started`; an inactive torrent must not announce itself at all.
+        let event = if session_started {
+            Some(AnnounceEvent::None)
+        } else if matches!(
+            entry.current_state(),
+            TransferState::Downloading | TransferState::Seeding | TransferState::FetchingMetadata
+        ) {
+            Some(AnnounceEvent::Started)
+        } else {
+            None
+        };
+        if let Some(event) = event {
+            let _ = self
+                .coordinator
+                .announce_event(&entry, event, event == AnnounceEvent::Started)
+                .await;
+        }
         let resume_dir = self.cfg.resume_dir.clone();
         let snapshot = entry.to_compact_state();
         tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot))
@@ -2298,8 +2332,7 @@ impl TransferBackend for NativeBtEngine {
                 entry.advance_lifecycle_epoch();
                 entry.cancel_pending_stop();
                 let meta = entry.metainfo_arc();
-                let is_magnet_pending =
-                    meta.pieces_v1.is_empty() && meta.piece_layers.is_empty();
+                let is_magnet_pending = meta.pieces_v1.is_empty() && meta.piece_layers.is_empty();
                 let is_complete = !is_magnet_pending
                     && (entry
                         .picker
@@ -2367,7 +2400,10 @@ impl TransferBackend for NativeBtEngine {
                         .verify_bitfield_with_partfile(
                             Arc::clone(&map),
                             Some(prios.clone()),
-                            Some((Arc::clone(&coordinator.partfile), meta.info_hash_v1_hex.clone())),
+                            Some((
+                                Arc::clone(&coordinator.partfile),
+                                meta.info_hash_v1_hex.clone(),
+                            )),
                         )
                         .await
                     else {
@@ -2694,7 +2730,11 @@ impl NativeBtEngine {
             let dl = entry.downloaded_bytes.load(Ordering::Relaxed);
             let ul = entry.uploaded_bytes.load(Ordering::Relaxed);
             let ratio = if dl == 0 {
-                if ul > 0 { 1.0 } else { 0.0 }
+                if ul > 0 {
+                    1.0
+                } else {
+                    0.0
+                }
             } else {
                 ul as f64 / dl as f64
             };
@@ -2758,8 +2798,9 @@ impl NativeBtEngine {
                 self.coordinator.stop_swarm_detached(&entry, true);
                 let resume_dir = self.cfg.resume_dir.clone();
                 let snapshot = entry.to_compact_state();
-                let _ = tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot))
-                    .await;
+                let _ =
+                    tokio::task::spawn_blocking(move || save_compact_state(&resume_dir, &snapshot))
+                        .await;
                 let info = Self::to_transfer_info(&entry);
                 let _ = self.db.upsert_transfer(&info).await;
                 self.events.publish(MonarrEvent::TransferShareLimitReached {
@@ -2828,7 +2869,10 @@ impl NativeBtEngine {
                         *st = TransferState::Queued;
                     }
                     self.coordinator.stop_swarm_detached(entry, false);
-                    let _ = self.db.upsert_transfer(&Self::to_transfer_info(entry)).await;
+                    let _ = self
+                        .db
+                        .upsert_transfer(&Self::to_transfer_info(entry))
+                        .await;
                 }
             }
         }
@@ -2844,7 +2888,10 @@ impl NativeBtEngine {
                         *st = next_st;
                     }
                     self.coordinator.start_swarm(Arc::clone(entry)).await;
-                    let _ = self.db.upsert_transfer(&Self::to_transfer_info(entry)).await;
+                    let _ = self
+                        .db
+                        .upsert_transfer(&Self::to_transfer_info(entry))
+                        .await;
                 }
             }
         }
@@ -2860,7 +2907,13 @@ impl NativeBtEngine {
         }
         let mut ordered: Vec<(String, u32, Arc<TorrentRuntimeEntry>)> = guard
             .iter()
-            .map(|(h, e)| (h.clone(), e.queue_position.load(Ordering::Relaxed), Arc::clone(e)))
+            .map(|(h, e)| {
+                (
+                    h.clone(),
+                    e.queue_position.load(Ordering::Relaxed),
+                    Arc::clone(e),
+                )
+            })
             .collect();
         ordered.sort_by_key(|(h, pos, _)| (*pos, h.clone()));
         let idx = ordered
@@ -2923,12 +2976,7 @@ impl NativeBtEngine {
         Ok(pk.piece_states())
     }
 
-    pub async fn rename_file(
-        &self,
-        info_hash: &str,
-        old_path: &str,
-        new_path: &str,
-    ) -> Result<()> {
+    pub async fn rename_file(&self, info_hash: &str, old_path: &str, new_path: &str) -> Result<()> {
         let new_rel = sanitize_relative_path_str(new_path)?;
         let old_rel = PathBuf::from(old_path.trim());
         let key = info_hash.to_ascii_lowercase();
@@ -2952,7 +3000,10 @@ impl NativeBtEngine {
         } else {
             meta.files
                 .iter()
-                .position(|f| f.relative_path == old_rel || Path::new(&meta.name).join(&f.relative_path) == old_rel)
+                .position(|f| {
+                    f.relative_path == old_rel
+                        || Path::new(&meta.name).join(&f.relative_path) == old_rel
+                })
                 .ok_or_else(|| MonarrError::NotFound(format!("file '{old_path}' not found")))?
         };
         let src = old_resolved[file_idx].0.clone();
@@ -2967,7 +3018,8 @@ impl NativeBtEngine {
         let new_resolved = meta.resolved_file_paths_with_layout(&save_path, layout);
         let dst = new_resolved[file_idx].0.clone();
 
-        self.disk.invalidate_torrent(&meta.info_hash_v1, &[src.clone(), dst.clone()]);
+        self.disk
+            .invalidate_torrent(&meta.info_hash_v1, &[src.clone(), dst.clone()]);
         tokio::task::spawn_blocking(move || -> Result<()> {
             if src.exists() {
                 if let Some(parent) = dst.parent() {
@@ -2980,7 +3032,9 @@ impl NativeBtEngine {
         .await
         .map_err(|e| MonarrError::Internal(e.to_string()))??;
 
-        let new_map = Arc::new(PieceMap::from_metainfo_with_layout(&meta, &save_path, layout));
+        let new_map = Arc::new(PieceMap::from_metainfo_with_layout(
+            &meta, &save_path, layout,
+        ));
         if let Ok(mut g) = entry.metainfo.write() {
             *g = Arc::new(meta);
         }
@@ -3057,7 +3111,9 @@ impl NativeBtEngine {
         .await
         .map_err(|e| MonarrError::Internal(e.to_string()))??;
 
-        let new_map = Arc::new(PieceMap::from_metainfo_with_layout(&meta, &save_path, layout));
+        let new_map = Arc::new(PieceMap::from_metainfo_with_layout(
+            &meta, &save_path, layout,
+        ));
         if let Ok(mut g) = entry.metainfo.write() {
             *g = Arc::new(meta);
         }
@@ -3090,7 +3146,8 @@ impl NativeBtEngine {
                 .iter()
                 .filter_map(|(h, e)| {
                     if e.auto_tmm.load(Ordering::Relaxed)
-                        && e.category.lock().ok().and_then(|g| g.clone()).as_deref() == Some(&rec.name)
+                        && e.category.lock().ok().and_then(|g| g.clone()).as_deref()
+                            == Some(&rec.name)
                         && e.save_path_buf() != new_path
                     {
                         Some(h.clone())
@@ -3125,7 +3182,10 @@ impl NativeBtEngine {
                 false
             };
             if cleared {
-                let _ = self.db.upsert_transfer(&Self::to_transfer_info(&entry)).await;
+                let _ = self
+                    .db
+                    .upsert_transfer(&Self::to_transfer_info(&entry))
+                    .await;
             }
         }
         Ok(removed)
@@ -3227,7 +3287,9 @@ fn decode_base32_20(input: &str) -> Result<[u8; 20]> {
         }
     }
     if out.len() != 20 {
-        return Err(MonarrError::Parse("magnet base32 btih must decode to 20 bytes".into()));
+        return Err(MonarrError::Parse(
+            "magnet base32 btih must decode to 20 bytes".into(),
+        ));
     }
     let mut hash = [0u8; 20];
     hash.copy_from_slice(&out);
@@ -3251,8 +3313,9 @@ pub fn parse_magnet_uri(uri: &str) -> Result<(TorrentMetainfo, Vec<SocketAddr>)>
                 if let Some(h) = v.strip_prefix("urn:btih:") {
                     let trimmed = h.trim();
                     if trimmed.len() == 40 {
-                        let bytes = hex::decode(trimmed)
-                            .map_err(|_| MonarrError::Parse("magnet btih must be 40-char hex".into()))?;
+                        let bytes = hex::decode(trimmed).map_err(|_| {
+                            MonarrError::Parse("magnet btih must be 40-char hex".into())
+                        })?;
                         let mut arr = [0u8; 20];
                         arr.copy_from_slice(&bytes);
                         info_hash_v1 = Some(arr);
@@ -3265,8 +3328,9 @@ pub fn parse_magnet_uri(uri: &str) -> Result<(TorrentMetainfo, Vec<SocketAddr>)>
                     }
                 } else if let Some(h) = v.strip_prefix("urn:btmh:1220") {
                     let trimmed = h.trim();
-                    let bytes = hex::decode(trimmed)
-                        .map_err(|_| MonarrError::Parse("magnet btmh must be 64-char hex".into()))?;
+                    let bytes = hex::decode(trimmed).map_err(|_| {
+                        MonarrError::Parse("magnet btmh must be 64-char hex".into())
+                    })?;
                     if bytes.len() != 32 {
                         return Err(MonarrError::Parse("magnet btmh must be 32 bytes".into()));
                     }
@@ -3342,9 +3406,11 @@ mod tests {
     use super::*;
     use crate::bencode::BencodeValue;
     use crate::wire::{fetch_verified_piece, Handshake, PeerMessage};
+    #[cfg(not(feature = "bt-public-discovery"))]
     use axum::{extract::RawQuery, routing::get, Router};
     use sha1::{Digest, Sha1};
     use std::collections::BTreeMap;
+    #[cfg(not(feature = "bt-public-discovery"))]
     use std::sync::Mutex;
     use tempfile::tempdir;
     use tokio::io::AsyncWriteExt;
@@ -3372,6 +3438,7 @@ mod tests {
         BencodeValue::Dict(root).encode()
     }
 
+    #[cfg(not(feature = "bt-public-discovery"))]
     #[tokio::test]
     async fn private_torrent_flushes_started_and_stopped_announces_on_shutdown() {
         let seen_events = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -3529,6 +3596,7 @@ mod tests {
         assert_eq!(fetched, payload);
     }
 
+    #[cfg(not(feature = "bt-public-discovery"))]
     #[tokio::test]
     async fn pause_and_recheck_control_return_under_latency_budget_and_cancel_stale_stopped() {
         let seen_events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -3536,29 +3604,27 @@ mod tests {
 
         let app = axum::Router::new().route(
             "/announce",
-            axum::routing::get(
-                move |RawQuery(raw_q): RawQuery| {
-                    let seen_srv = Arc::clone(&seen_srv);
-                    async move {
-                        let ev = raw_q
-                            .as_deref()
-                            .and_then(|q| {
-                                q.split('&').find_map(|pair| {
-                                    pair.split_once('=')
-                                        .filter(|(k, _)| *k == "event")
-                                        .map(|(_, v)| v.to_string())
-                                })
+            axum::routing::get(move |RawQuery(raw_q): RawQuery| {
+                let seen_srv = Arc::clone(&seen_srv);
+                async move {
+                    let ev = raw_q
+                        .as_deref()
+                        .and_then(|q| {
+                            q.split('&').find_map(|pair| {
+                                pair.split_once('=')
+                                    .filter(|(k, _)| *k == "event")
+                                    .map(|(_, v)| v.to_string())
                             })
-                            .unwrap_or_else(|| "periodic".into());
-                        if ev == "stopped" {
-                            // Simulate a sluggish 2.5s tracker response on stopped announce
-                            tokio::time::sleep(Duration::from_millis(2500)).await;
-                        }
-                        seen_srv.lock().unwrap().push(ev);
-                        b"d8:completei1e10:incompletei0e8:intervali1800e5:peers0:e".to_vec()
+                        })
+                        .unwrap_or_else(|| "periodic".into());
+                    if ev == "stopped" {
+                        // Simulate a sluggish 2.5s tracker response on stopped announce
+                        tokio::time::sleep(Duration::from_millis(2500)).await;
                     }
-                },
-            ),
+                    seen_srv.lock().unwrap().push(ev);
+                    b"d8:completei1e10:incompletei0e8:intervali1800e5:peers0:e".to_vec()
+                }
+            }),
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3696,7 +3762,10 @@ mod tests {
             b"length".to_vec(),
             BencodeValue::Int((num_pieces * piece_len) as i64),
         );
-        info.insert(b"piece length".to_vec(), BencodeValue::Int(piece_len as i64));
+        info.insert(
+            b"piece length".to_vec(),
+            BencodeValue::Int(piece_len as i64),
+        );
         info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces_blob));
         let mut root = BTreeMap::new();
         root.insert(b"info".to_vec(), BencodeValue::Dict(info));
@@ -3796,7 +3865,10 @@ mod tests {
             b"name".to_vec(),
             BencodeValue::Bytes(name.as_bytes().to_vec()),
         );
-        info.insert(b"piece length".to_vec(), BencodeValue::Int(piece_len as i64));
+        info.insert(
+            b"piece length".to_vec(),
+            BencodeValue::Int(piece_len as i64),
+        );
         info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces_blob));
         if private {
             info.insert(b"private".to_vec(), BencodeValue::Int(1));
@@ -3820,7 +3892,10 @@ mod tests {
         assert_eq!(meta_b32.info_hash_v1.as_slice(), raw_hash.as_slice());
         assert_eq!(meta_b32.info_hash_v1_hex, hex_hash);
         assert_eq!(meta_b32.name, "SamplePack");
-        assert_eq!(meta_b32.announce.as_deref(), Some("http://127.0.0.1:9999/announce"));
+        assert_eq!(
+            meta_b32.announce.as_deref(),
+            Some("http://127.0.0.1:9999/announce")
+        );
         assert_eq!(peers, vec!["127.0.0.1:6881".parse().unwrap()]);
 
         let v2_hex = "ab".repeat(32);
@@ -3871,7 +3946,13 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(sync_err, MonarrError::Policy(_)));
-        assert!(engine.telemetry.strict_whitelist_blocks.load(Ordering::Relaxed) >= 1);
+        assert!(
+            engine
+                .telemetry
+                .strict_whitelist_blocks
+                .load(Ordering::Relaxed)
+                >= 1
+        );
 
         // 2) Add a magnet without private/tracker hints and verify BEP-9 refuses when resolved info dict has private=1.
         let priv_torrent = build_test_torrent(
@@ -3887,7 +3968,10 @@ mod tests {
             .unwrap()
             .to_vec();
 
-        let magnet = format!("magnet:?xt=urn:btih:{}&dn=btn-secret", priv_meta.info_hash_v1_hex);
+        let magnet = format!(
+            "magnet:?xt=urn:btih:{}&dn=btn-secret",
+            priv_meta.info_hash_v1_hex
+        );
         let added = engine
             .add_transfer(AddTransferRequest {
                 source: TransferSource::Magnet(magnet),
@@ -3953,8 +4037,13 @@ mod tests {
             ("ep01.mkv", vec![0x11u8; 32 * 1024]),
             ("ep02.mkv", vec![0x22u8; 32 * 1024]),
         ];
-        let pub_torrent =
-            build_multi_file_test_torrent("http://127.0.0.1:9999/announce", "Pack", &files, 16_384, false);
+        let pub_torrent = build_multi_file_test_torrent(
+            "http://127.0.0.1:9999/announce",
+            "Pack",
+            &files,
+            16_384,
+            false,
+        );
         let mut init_prios = BTreeMap::new();
         init_prios.insert(1usize, TransferFilePriority::DoNotDownload);
         let added = engine
@@ -3976,41 +4065,60 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(dl_dir.join("Pack/ep01.mkv").exists(), "wanted file must exist");
+        assert!(
+            dl_dir.join("Pack/ep01.mkv").exists(),
+            "wanted file must exist"
+        );
         assert!(
             !dl_dir.join("Pack/ep02.mkv").exists(),
             "DoNotDownload file must NOT be preallocated"
         );
-        let info = engine.get_transfer(&added.info_hash).await.unwrap().unwrap();
+        let info = engine
+            .get_transfer(&added.info_hash)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(info.files[1].priority, TransferFilePriority::DoNotDownload);
 
-        // Now test BTN partial-pack 10%..99% guard on a private torrent:
-        let priv_torrent =
-            build_multi_file_test_torrent("https://example-private.invalid/ann", "PrivPack", &files, 16_384, true);
-        let priv_added = engine
-            .add_transfer(AddTransferRequest {
-                source: TransferSource::TorrentBytes(priv_torrent),
-                save_path: Some(dl_dir.clone()),
-                category: None,
-                tags: vec![],
-                paused: true,
-                skip_hash_check: false,
-                preferred_backend: None,
-                tracker_hint: None,
-                auto_tmm: None,
-                content_layout: None,
-                preferred_backend_name: None,
-                initial_file_priorities: None,
-                ratio_limit: None,
-                seeding_time_limit_mins: None,
-            })
-            .await
-            .unwrap();
-        let err = engine
-            .set_file_priority(&priv_added.info_hash, &[1], TransferFilePriority::DoNotDownload)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, MonarrError::Policy(_)));
+        // Now test BTN partial-pack 10%..99% guard on a private torrent (or quarantine block when compiled with bt-public-discovery):
+        let priv_torrent = build_multi_file_test_torrent(
+            "https://example-private.invalid/ann",
+            "PrivPack",
+            &files,
+            16_384,
+            true,
+        );
+        let priv_req = AddTransferRequest {
+            source: TransferSource::TorrentBytes(priv_torrent),
+            save_path: Some(dl_dir.clone()),
+            category: None,
+            tags: vec![],
+            paused: true,
+            skip_hash_check: false,
+            preferred_backend: None,
+            tracker_hint: None,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+        };
+        if !PUBLIC_DISCOVERY_COMPILED {
+            let priv_added = engine.add_transfer(priv_req).await.unwrap();
+            let err = engine
+                .set_file_priority(
+                    &priv_added.info_hash,
+                    &[1],
+                    TransferFilePriority::DoNotDownload,
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, MonarrError::Policy(_)));
+        } else {
+            let err = engine.add_transfer(priv_req).await.unwrap_err();
+            assert!(matches!(err, MonarrError::Policy(_)));
+        }
     }
 
     #[tokio::test]
@@ -4092,8 +4200,12 @@ mod tests {
             .await
             .unwrap();
 
-        let torrent =
-            build_test_torrent("http://127.0.0.1:9999/announce", "movie.bin", &payload, false);
+        let torrent = build_test_torrent(
+            "http://127.0.0.1:9999/announce",
+            "movie.bin",
+            &payload,
+            false,
+        );
         let added = engine
             .add_transfer(AddTransferRequest {
                 source: TransferSource::TorrentBytes(torrent),
@@ -4127,7 +4239,11 @@ mod tests {
             .await
             .unwrap();
 
-        let moved_info = engine.get_transfer(&added.info_hash).await.unwrap().unwrap();
+        let moved_info = engine
+            .get_transfer(&added.info_hash)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(moved_info.save_path, tv_dir);
         assert!(tv_dir.join("movie.bin").exists());
         let id_moved = StorageEngine::inspect_file(&tv_dir.join("movie.bin")).unwrap();
@@ -4154,8 +4270,12 @@ mod tests {
             ..Default::default()
         };
         let engine = NativeBtEngine::new(cfg, db, storage, events).unwrap();
-        let torrent =
-            build_test_torrent("http://127.0.0.1:9999/announce", "seed.bin", &payload, false);
+        let torrent = build_test_torrent(
+            "http://127.0.0.1:9999/announce",
+            "seed.bin",
+            &payload,
+            false,
+        );
         let added = engine
             .add_transfer(AddTransferRequest {
                 source: TransferSource::TorrentBytes(torrent),
@@ -4183,13 +4303,23 @@ mod tests {
 
         let paused = engine.evaluate_share_limits_once().await;
         assert_eq!(paused, vec![added.info_hash.clone()]);
-        let after = engine.get_transfer(&added.info_hash).await.unwrap().unwrap();
+        let after = engine
+            .get_transfer(&added.info_hash)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(after.state, TransferState::Paused);
-        assert!(dl_dir.join("seed.bin").exists(), "share limits MUST NOT delete files");
+        assert!(
+            dl_dir.join("seed.bin").exists(),
+            "share limits MUST NOT delete files"
+        );
 
         let mut saw_event = false;
         while let Ok(ev) = rx.try_recv() {
-            if let MonarrEvent::TransferShareLimitReached { info_hash, reason, .. } = ev {
+            if let MonarrEvent::TransferShareLimitReached {
+                info_hash, reason, ..
+            } = ev
+            {
                 if info_hash == added.info_hash && reason == "ratio" {
                     saw_event = true;
                 }
@@ -4221,8 +4351,18 @@ mod tests {
             .await
             .unwrap();
 
-        let t1 = build_test_torrent("http://127.0.0.1:9999/announce", "q1.bin", &[1u8; 16_384], false);
-        let t2 = build_test_torrent("http://127.0.0.1:9999/announce", "q2.bin", &[2u8; 16_384], false);
+        let t1 = build_test_torrent(
+            "http://127.0.0.1:9999/announce",
+            "q1.bin",
+            &[1u8; 16_384],
+            false,
+        );
+        let t2 = build_test_torrent(
+            "http://127.0.0.1:9999/announce",
+            "q2.bin",
+            &[2u8; 16_384],
+            false,
+        );
         let a1 = engine
             .add_transfer(AddTransferRequest {
                 source: TransferSource::TorrentBytes(t1),
@@ -4263,8 +4403,24 @@ mod tests {
             .unwrap();
 
         engine.rebalance_queue().await;
-        assert_eq!(engine.get_transfer(&a1.info_hash).await.unwrap().unwrap().state, TransferState::Downloading);
-        assert_eq!(engine.get_transfer(&a2.info_hash).await.unwrap().unwrap().state, TransferState::Queued);
+        assert_eq!(
+            engine
+                .get_transfer(&a1.info_hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            TransferState::Downloading
+        );
+        assert_eq!(
+            engine
+                .get_transfer(&a2.info_hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            TransferState::Queued
+        );
 
         // Setting force_start on q2 activates it despite max_active_downloads=1.
         engine
@@ -4278,6 +4434,14 @@ mod tests {
             .await
             .unwrap();
         engine.rebalance_queue().await;
-        assert_eq!(engine.get_transfer(&a2.info_hash).await.unwrap().unwrap().state, TransferState::Downloading);
+        assert_eq!(
+            engine
+                .get_transfer(&a2.info_hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            TransferState::Downloading
+        );
     }
 }

@@ -90,8 +90,7 @@ impl PartfileStore {
             next_offset: state.next_offset,
             slots: slots_map,
         };
-        let bytes =
-            serde_json::to_vec(&disk).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        let bytes = serde_json::to_vec(&disk).map_err(|e| MonarrError::Internal(e.to_string()))?;
         let idx_path = Self::index_file_path(&self.resume_dir, key);
         let tmp = idx_path.with_extension("idx.tmp");
         std::fs::write(&tmp, bytes)?;
@@ -152,6 +151,7 @@ impl PartfileStore {
         let parts_path = Self::parts_file_path(&self.resume_dir, &key);
         let mut file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&parts_path)?;
@@ -286,7 +286,9 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = PartfileStore::new(dir.path().to_path_buf());
         let hash = "0123456789abcdef0123456789abcdef01234567";
-        store.write_slice(hash, 3, 1, b"boundary-slice-bytes").unwrap();
+        store
+            .write_slice(hash, 3, 1, b"boundary-slice-bytes")
+            .unwrap();
 
         let store2 = PartfileStore::new(dir.path().to_path_buf());
         let got = store2

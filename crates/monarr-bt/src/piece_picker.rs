@@ -257,7 +257,13 @@ impl PiecePicker {
             .in_flight
             .keys()
             .copied()
-            .filter(|&idx| self.piece_priorities.get(idx as usize).copied().unwrap_or(1) == 0)
+            .filter(|&idx| {
+                self.piece_priorities
+                    .get(idx as usize)
+                    .copied()
+                    .unwrap_or(1)
+                    == 0
+            })
             .collect();
         for idx in drop_idxs {
             if let Some(piece) = self.in_flight.remove(&idx) {
@@ -282,8 +288,7 @@ impl PiecePicker {
             .iter()
             .enumerate()
             .filter(|&(i, _)| {
-                !self.have.has(i as u32)
-                    && self.piece_priorities.get(i).copied().unwrap_or(1) > 0
+                !self.have.has(i as u32) && self.piece_priorities.get(i).copied().unwrap_or(1) > 0
             })
             .map(|(_, &sz)| sz as u64)
             .sum();
@@ -905,9 +910,7 @@ impl PiecePicker {
                         best_avail = avail;
                         picks.clear();
                         picks.push(piece_idx);
-                    } else if prio == best_prio
-                        && avail == best_avail
-                        && picks.len() < pieces_want
+                    } else if prio == best_prio && avail == best_avail && picks.len() < pieces_want
                     {
                         picks.push(piece_idx);
                     }
@@ -1381,7 +1384,11 @@ impl PiecePicker {
     pub fn commit_verified_piece(&mut self, index: u32) {
         let was_in_flight = self.in_flight.remove(&index).is_some();
         if !self.have.has(index) {
-            let prio = self.piece_priorities.get(index as usize).copied().unwrap_or(1);
+            let prio = self
+                .piece_priorities
+                .get(index as usize)
+                .copied()
+                .unwrap_or(1);
             if !was_in_flight && prio > 0 {
                 if let Some(&av) = self.availability.get(index as usize) {
                     self.hist_dec(av);
@@ -1405,7 +1412,12 @@ impl PiecePicker {
         };
         if was_in_flight
             && !self.have.has(index)
-            && self.piece_priorities.get(index as usize).copied().unwrap_or(1) > 0
+            && self
+                .piece_priorities
+                .get(index as usize)
+                .copied()
+                .unwrap_or(1)
+                > 0
         {
             if let Some(&av) = self.availability.get(index as usize) {
                 self.hist_inc(av);
@@ -1469,6 +1481,22 @@ pub fn compute_piece_priorities(
                 }
             }
         }
+    }
+    // Probe one padding-bearing piece first. Padding that is not zero-filled can only be
+    // discovered by downloading such a piece, and it makes the whole torrent unusable; finding
+    // out on the first pieces keeps the loss under the 10% hit-and-run exemption instead of
+    // stranding a mostly-downloaded torrent. One piece does not disturb rarest-first.
+    if let Some(slot) = (0..n)
+        .find(|&p| {
+            out[p] > 0
+                && map
+                    .files_for_piece(p as u32)
+                    .into_iter()
+                    .any(|f| map.files.get(f).is_some_and(|mf| mf.is_padding))
+        })
+        .and_then(|p| out.get_mut(p))
+    {
+        *slot = (*slot).max(8);
     }
     out
 }

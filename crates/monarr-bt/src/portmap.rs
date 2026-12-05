@@ -13,7 +13,12 @@ const LEASE_SECS: u32 = 3600;
 const RENEW_INTERVAL_SECS: u64 = 1800;
 
 /// Encode an RFC 6886 NAT-PMP mapping request packet (`opcode=1` UDP, `opcode=2` TCP).
-pub fn encode_natpmp_map_request(opcode: u8, internal_port: u16, external_port: u16, lifetime_secs: u32) -> [u8; 12] {
+pub fn encode_natpmp_map_request(
+    opcode: u8,
+    internal_port: u16,
+    external_port: u16,
+    lifetime_secs: u32,
+) -> [u8; 12] {
     let mut pkt = [0u8; 12];
     pkt[0] = 0; // version 0
     pkt[1] = opcode;
@@ -143,7 +148,9 @@ async fn try_natpmp_map(gateway: Ipv4Addr, port: u16, map_udp: bool, lifetime: u
     let pkt_tcp = encode_natpmp_map_request(2, port, port, lifetime);
     if sock.send_to(&pkt_tcp, target).await.is_ok() {
         let mut buf = [0u8; 64];
-        if let Ok(Ok((n, _))) = tokio::time::timeout(Duration::from_secs(1), sock.recv_from(&mut buf)).await {
+        if let Ok(Ok((n, _))) =
+            tokio::time::timeout(Duration::from_secs(1), sock.recv_from(&mut buf)).await
+        {
             if decode_natpmp_map_response(&buf[..n]).is_ok_and(|r| r.result_code == 0) {
                 mapped_tcp = true;
             }
@@ -238,9 +245,8 @@ async fn upnp_delete_mapping(
         let inner = format!(
             "<u:DeletePortMapping xmlns:u=\"{service_type}\"><NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>{proto}</NewProtocol></u:DeletePortMapping>"
         );
-        let _ =
-            send_upnp_soap_action(http, control_url, service_type, "DeletePortMapping", &inner)
-                .await;
+        let _ = send_upnp_soap_action(http, control_url, service_type, "DeletePortMapping", &inner)
+            .await;
     }
 }
 
@@ -261,7 +267,10 @@ pub fn spawn_port_mapping_loop(
     }
 
     tokio::spawn(async move {
-        let http = Client::builder().no_proxy().build().unwrap_or_else(|_| Client::new());
+        let http = Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| Client::new());
         let gateway = discover_default_gateway_v4();
         let upnp = discover_upnp_control(&http).await;
 

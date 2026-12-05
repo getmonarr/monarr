@@ -1,14 +1,11 @@
 use crate::bencode::{decode, BencodeValue};
-use crate::metainfo::TorrentMetainfo;
+pub use crate::metainfo::{build_torrent_bytes_from_raw_info, TorrentMetainfo, MAX_METADATA_SIZE};
 use monarr_core::{MonarrError, Result};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 
 /// BEP-9 metadata piece size (16 KiB).
 pub const METADATA_PIECE_SIZE: usize = 16 * 1024;
-
-/// Hard upper bound on total BEP-9 `info` dictionary size (4 MiB).
-pub const MAX_METADATA_SIZE: usize = 4 * 1024 * 1024;
 
 /// Local BEP-10 extension message ID advertised for `ut_metadata`.
 pub const OUR_UT_METADATA_ID: u8 = 2;
@@ -41,9 +38,7 @@ impl UtMetadataMessage {
 
     pub fn piece(&self) -> u32 {
         match self {
-            Self::Request { piece }
-            | Self::Data { piece, .. }
-            | Self::Reject { piece } => *piece,
+            Self::Request { piece } | Self::Data { piece, .. } | Self::Reject { piece } => *piece,
         }
     }
 
@@ -388,60 +383,6 @@ pub fn verify_info_hash(raw_info: &[u8], expected_info_hash: &[u8; 20]) -> Resul
     Ok(())
 }
 
-/// Build a full `.torrent` file byte payload from exact `raw_info` bytes and tracker lists.
-pub fn build_torrent_bytes_from_raw_info(
-    raw_info: &[u8],
-    announce: Option<&str>,
-    announce_list: &[Vec<String>],
-) -> Vec<u8> {
-    let mut torrent_bytes = Vec::with_capacity(raw_info.len() + 256);
-    torrent_bytes.push(b'd');
-
-    let primary = announce
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            announce_list
-                .iter()
-                .flat_map(|t| t.iter())
-                .map(String::as_str)
-                .map(str::trim)
-                .find(|s| !s.is_empty())
-        });
-    if let Some(p) = primary {
-        append_bencode_bytes(&mut torrent_bytes, b"announce");
-        append_bencode_bytes(&mut torrent_bytes, p.as_bytes());
-    }
-    let filtered_tiers: Vec<Vec<&str>> = announce_list
-        .iter()
-        .map(|tier| {
-            tier.iter()
-                .map(String::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-        })
-        .filter(|t| !t.is_empty())
-        .collect();
-    if !filtered_tiers.is_empty() {
-        append_bencode_bytes(&mut torrent_bytes, b"announce-list");
-        torrent_bytes.push(b'l');
-        for tier in filtered_tiers {
-            torrent_bytes.push(b'l');
-            for tr in tier {
-                append_bencode_bytes(&mut torrent_bytes, tr.as_bytes());
-            }
-            torrent_bytes.push(b'e');
-        }
-        torrent_bytes.push(b'e');
-    }
-
-    append_bencode_bytes(&mut torrent_bytes, b"info");
-    torrent_bytes.extend_from_slice(raw_info);
-    torrent_bytes.push(b'e');
-    torrent_bytes
-}
-
 /// Convert verified raw BEP-9 `info` dictionary bytes into a full `TorrentMetainfo` without
 /// re-encoding the `info` dictionary (preserving byte-exact `info_hash`).
 pub fn info_dict_to_metainfo(
@@ -473,12 +414,6 @@ pub fn info_dict_to_metainfo(
         ));
     }
     Ok(meta)
-}
-
-fn append_bencode_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.extend_from_slice(bytes.len().to_string().as_bytes());
-    out.push(b':');
-    out.extend_from_slice(bytes);
 }
 
 fn bencode_root_dict_end(input: &[u8]) -> Result<usize> {
@@ -562,15 +497,26 @@ fn scan_bencode_bytes_end(input: &[u8], pos: usize) -> Result<usize> {
 mod tests {
     use super::*;
 
-    fn build_sample_info_dict(name: &str, payload: &[u8], piece_length: usize, private: bool) -> Vec<u8> {
+    fn build_sample_info_dict(
+        name: &str,
+        payload: &[u8],
+        piece_length: usize,
+        private: bool,
+    ) -> Vec<u8> {
         let mut pieces = Vec::new();
         for chunk in payload.chunks(piece_length) {
             pieces.extend_from_slice(&Sha1::digest(chunk));
         }
         let mut info = BTreeMap::new();
         info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
-        info.insert(b"name".to_vec(), BencodeValue::Bytes(name.as_bytes().to_vec()));
-        info.insert(b"piece length".to_vec(), BencodeValue::Int(piece_length as i64));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(name.as_bytes().to_vec()),
+        );
+        info.insert(
+            b"piece length".to_vec(),
+            BencodeValue::Int(piece_length as i64),
+        );
         info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces));
         if private {
             info.insert(b"private".to_vec(), BencodeValue::Int(1));
@@ -625,8 +571,14 @@ mod tests {
         }
         let mut info = BTreeMap::new();
         info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
-        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"big-meta.bin".to_vec()));
-        info.insert(b"piece length".to_vec(), BencodeValue::Int(piece_len as i64));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"big-meta.bin".to_vec()),
+        );
+        info.insert(
+            b"piece length".to_vec(),
+            BencodeValue::Int(piece_len as i64),
+        );
         info.insert(b"pieces".to_vec(), BencodeValue::Bytes(large_pieces));
         let raw_info = BencodeValue::Dict(info).encode();
         assert!(raw_info.len() > METADATA_PIECE_SIZE * 2);
@@ -662,7 +614,10 @@ mod tests {
         assert_eq!(meta.name, "big-meta.bin");
         assert_eq!(meta.total_size, payload.len() as u64);
         assert_eq!(meta.piece_length, piece_len as u64);
-        assert_eq!(meta.announce.as_deref(), Some("udp://tracker.example:6969/announce"));
+        assert_eq!(
+            meta.announce.as_deref(),
+            Some("udp://tracker.example:6969/announce")
+        );
         assert_eq!(meta.announce_list.len(), 2);
     }
 
@@ -678,8 +633,11 @@ mod tests {
         assert!(matches!(err, MonarrError::Policy(_)));
 
         // Out-of-bounds piece index rejected cleanly.
-        let mut oob_assembler = MetadataAssembler::with_total_size(wrong_hash, raw_info.len()).unwrap();
-        let oob_err = oob_assembler.push_piece(1, raw_info.len(), b"bad").unwrap_err();
+        let mut oob_assembler =
+            MetadataAssembler::with_total_size(wrong_hash, raw_info.len()).unwrap();
+        let oob_err = oob_assembler
+            .push_piece(1, raw_info.len(), b"bad")
+            .unwrap_err();
         assert!(matches!(oob_err, MonarrError::Parse(_)));
 
         // Hard 4 MiB cap enforced both in constructor and push_piece.

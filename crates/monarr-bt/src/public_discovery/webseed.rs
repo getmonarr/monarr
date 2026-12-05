@@ -41,9 +41,15 @@ pub fn build_webseed_file_url(
         }
         trimmed.to_string()
     } else if is_single_file {
-        format!("{trimmed}{}", utf8_percent_encode(torrent_name, PATH_ENCODE_SET))
+        format!(
+            "{trimmed}{}",
+            utf8_percent_encode(torrent_name, PATH_ENCODE_SET)
+        )
     } else {
-        let mut s = format!("{trimmed}{}", utf8_percent_encode(torrent_name, PATH_ENCODE_SET));
+        let mut s = format!(
+            "{trimmed}{}",
+            utf8_percent_encode(torrent_name, PATH_ENCODE_SET)
+        );
         for comp in rel_path.components() {
             let seg = comp.as_os_str().to_str().ok_or_else(|| {
                 MonarrError::Parse("non-utf8 path segment in BEP-19 webseed path".into())
@@ -179,16 +185,13 @@ pub async fn run_webseed_worker(
             let mut piece_buf = Vec::with_capacity(piece_len);
             let slices = piece_map.map_piece_slice(piece_idx, 0, piece_len)?;
             for slice in slices {
-                let file_meta = meta
-                    .files
-                    .get(slice.file_idx)
-                    .or_else(|| {
-                        meta.files
-                            .iter()
-                            .zip(piece_map.files.iter())
-                            .find(|(_, mf)| mf.path == slice.path)
-                            .map(|(meta_f, _)| meta_f)
-                    });
+                let file_meta = meta.files.get(slice.file_idx).or_else(|| {
+                    meta.files
+                        .iter()
+                        .zip(piece_map.files.iter())
+                        .find(|(_, mf)| mf.path == slice.path)
+                        .map(|(meta_f, _)| meta_f)
+                });
                 let rel_path = file_meta
                     .map(|f| f.relative_path.as_path())
                     .unwrap_or_else(|| Path::new(&meta.name));
@@ -199,7 +202,8 @@ pub async fn run_webseed_worker(
                     meta.is_single_file,
                     coord.cfg.ssrf_mitigation,
                 )?;
-                let chunk = fetch_range_bytes(&coord, &file_url, slice.file_offset, slice.len).await?;
+                let chunk =
+                    fetch_range_bytes(&coord, &file_url, slice.file_offset, slice.len).await?;
                 piece_buf.extend_from_slice(&chunk);
             }
             Ok(piece_buf)

@@ -357,7 +357,10 @@ mod tests {
         info.insert(b"name".to_vec(), BencodeValue::Bytes(b"perm.iso".to_vec()));
         info.insert(b"length".to_vec(), BencodeValue::Int(262_144));
         info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
-        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0x11u8; 16 * 20]));
+        info.insert(
+            b"pieces".to_vec(),
+            BencodeValue::Bytes(vec![0x11u8; 16 * 20]),
+        );
         let mut root = BTreeMap::new();
         root.insert(
             b"announce".to_vec(),

@@ -12,6 +12,12 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
+/// uTP connections are keyed by remote address and receive connection id.
+type UtpConnKey = (SocketAddr, u16);
+type UtpConnHandle = Arc<Mutex<UtpInner>>;
+/// Decoded uTP packet: header, optional selective-ack bitmask, payload.
+type DecodedUtpPacket<'a> = (UtpHeader, Option<Vec<u8>>, &'a [u8]);
+
 pub const UTP_MTU: usize = 1200;
 pub const UTP_HEADER_LEN: usize = 20;
 pub const MAX_UTP_BUFFER_BYTES: usize = 8 * 1024 * 1024;
@@ -67,9 +73,11 @@ impl UtpHeader {
         out.extend_from_slice(&self.ack_nr.to_be_bytes());
     }
 
-    pub fn decode(raw: &[u8]) -> Result<(Self, Option<Vec<u8>>, &[u8])> {
+    pub fn decode(raw: &[u8]) -> Result<DecodedUtpPacket<'_>> {
         if raw.len() < UTP_HEADER_LEN {
-            return Err(MonarrError::Parse("uTP packet shorter than 20 bytes".into()));
+            return Err(MonarrError::Parse(
+                "uTP packet shorter than 20 bytes".into(),
+            ));
         }
         let ver = raw[0] & 0x0F;
         if ver != 1 {
@@ -366,8 +374,7 @@ impl Drop for UtpStream {
             if !g.fin_sent && !g.closed {
                 g.fin_sent = true;
             }
-            let rx_bytes = g.recv_buf.len()
-                + g.recv_reorder.values().map(Vec::len).sum::<usize>();
+            let rx_bytes = g.recv_buf.len() + g.recv_reorder.values().map(Vec::len).sum::<usize>();
             let rel = rx_bytes.min(g.reserved_budget_bytes);
             g.reserved_budget_bytes = g.reserved_budget_bytes.saturating_sub(rel);
             g.recv_buf.clear();
@@ -472,7 +479,7 @@ impl AsyncWrite for UtpStream {
 pub struct UtpMux {
     sock: Arc<UdpSocket>,
     budget: Arc<UtpBufferBudget>,
-    conns: Arc<Mutex<HashMap<(SocketAddr, u16), Arc<Mutex<UtpInner>>>>>,
+    conns: Arc<Mutex<HashMap<UtpConnKey, UtpConnHandle>>>,
     epoch: Instant,
     tx_wake: Arc<Notify>,
     max_conns: usize,
@@ -613,7 +620,10 @@ impl UtpMux {
             return Err(MonarrError::Network("uTP connect timeout".into()));
         }
 
-        let connected = inner.lock().map(|g| g.connected && !g.closed).unwrap_or(false);
+        let connected = inner
+            .lock()
+            .map(|g| g.connected && !g.closed)
+            .unwrap_or(false);
         if !connected {
             if let Ok(mut g) = self.conns.lock() {
                 g.remove(&(peer_addr, recv_id));
@@ -880,8 +890,7 @@ impl UtpMux {
                     && !payload.is_empty()
                     && self.budget.try_reserve(payload.len())
                 {
-                    g.reserved_budget_bytes =
-                        g.reserved_budget_bytes.saturating_add(payload.len());
+                    g.reserved_budget_bytes = g.reserved_budget_bytes.saturating_add(payload.len());
                     g.recv_reorder.insert(hdr.seq_nr, payload.to_vec());
                 }
                 send_ack = true;
@@ -930,7 +939,7 @@ impl UtpMux {
     async fn pump_outbound(&self) {
         let now = Instant::now();
         let now_us = self.now_us();
-        let conns: Vec<((SocketAddr, u16), Arc<Mutex<UtpInner>>)> = self
+        let conns: Vec<(UtpConnKey, UtpConnHandle)> = self
             .conns
             .lock()
             .map(|g| g.iter().map(|(k, v)| (*k, Arc::clone(v))).collect())
@@ -950,7 +959,8 @@ impl UtpMux {
             // Retransmit timed-out packets (RTO = 500ms * 2^retransmits)
             let mut timed_out_seqs = Vec::new();
             for (&seq, pkt) in &g.unacked {
-                let rto = Duration::from_millis(500u64.saturating_mul(1u64 << pkt.retransmits.min(4)));
+                let rto =
+                    Duration::from_millis(500u64.saturating_mul(1u64 << pkt.retransmits.min(4)));
                 if now.saturating_duration_since(pkt.sent_at) >= rto {
                     timed_out_seqs.push(seq);
                 }
@@ -1135,7 +1145,10 @@ mod tests {
         // Inject a fake DHT KRPC packet onto the uTP socket; must be dropped cleanly.
         let probe_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         probe_sock
-            .send_to(b"d1:ad2:id20:01234567890123456789e1:q4:ping1:t2:aa1:y1:qe", srv_addr)
+            .send_to(
+                b"d1:ad2:id20:01234567890123456789e1:q4:ping1:t2:aa1:y1:qe",
+                srv_addr,
+            )
             .await
             .unwrap();
 
@@ -1151,7 +1164,10 @@ mod tests {
             stream.flush().await.unwrap();
         });
 
-        let mut cli = cli_mux.connect(srv_addr, Duration::from_secs(2)).await.unwrap();
+        let mut cli = cli_mux
+            .connect(srv_addr, Duration::from_secs(2))
+            .await
+            .unwrap();
         cli.write_all(&payload).await.unwrap();
         cli.flush().await.unwrap();
         let mut ack = [0u8; 6];

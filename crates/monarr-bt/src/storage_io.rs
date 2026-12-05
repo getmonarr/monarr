@@ -21,6 +21,101 @@ const WRITE_QUEUE_MAX_BYTES: usize = 96 * 1024 * 1024;
 const WRITE_WORKERS: usize = 8;
 const READ_AHEAD_BYTES: usize = 256 * 1024;
 
+/// Returns `true` when `err` represents a piece that failed hash verification: bytes a peer
+/// sent that do not match the torrent (as opposed to a local disk error or a defect in the
+/// torrent itself).
+pub fn is_hash_mismatch_error(err: &MonarrError) -> bool {
+    matches!(
+        err,
+        MonarrError::Transfer { backend, message }
+            if backend == "native_bt"
+                && (message.starts_with("SHA-1 mismatch")
+                    || message.starts_with("SHA-256 Merkle mismatch"))
+    )
+}
+
+const MALFORMED_TORRENT_PREFIX: &str = "malformed torrent:";
+
+/// Returns `true` when `err` reports a defect in the torrent itself: a piece that passed hash
+/// verification yet cannot be stored faithfully (non-zero BEP-47 padding). The peers that sent
+/// it did nothing wrong and no retry can succeed.
+pub fn is_malformed_torrent_error(err: &MonarrError) -> bool {
+    matches!(
+        err,
+        MonarrError::Transfer { backend, message }
+            if backend == "native_bt" && message.starts_with(MALFORMED_TORRENT_PREFIX)
+    )
+}
+
+/// Why a verified piece could not be written to local storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskFaultKind {
+    /// Out of space or quota: retrying cannot succeed until space is freed.
+    Full,
+    /// Permission denied or read-only filesystem.
+    Denied,
+    /// The save location (or its mount) is missing.
+    Gone,
+    /// Anything else (I/O error, interruption): may succeed on retry.
+    Transient,
+}
+
+impl DiskFaultKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "disk full",
+            Self::Denied => "write denied",
+            Self::Gone => "save location missing",
+            Self::Transient => "I/O error",
+        }
+    }
+
+    /// Hard faults cannot be cured by re-downloading the piece.
+    pub fn is_hard(self) -> bool {
+        !matches!(self, Self::Transient)
+    }
+}
+
+/// Classify a local storage failure from its underlying OS error kind.
+pub fn classify_disk_fault(err: &MonarrError) -> DiskFaultKind {
+    use std::io::ErrorKind;
+    match err {
+        MonarrError::Io(e) => match e.kind() {
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => DiskFaultKind::Full,
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => DiskFaultKind::Denied,
+            ErrorKind::NotFound => DiskFaultKind::Gone,
+            _ => DiskFaultKind::Transient,
+        },
+        _ => DiskFaultKind::Transient,
+    }
+}
+
+/// Whether `save_root` can take new data right now: it (or its nearest existing ancestor)
+/// accepts a file create+remove and has at least `need_bytes` free.
+pub fn probe_storage_writable(save_root: &Path, need_bytes: u64) -> Result<()> {
+    std::fs::create_dir_all(save_root)?;
+    let probe = save_root.join(format!(".monarr-write-probe-{}", std::process::id()));
+    let res = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&probe)
+        .and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(b"probe")
+        });
+    let _ = std::fs::remove_file(&probe);
+    res?;
+    let avail = available_disk_bytes(save_root)?;
+    if avail < need_bytes {
+        return Err(MonarrError::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            format!("{avail} bytes free, {need_bytes} needed"),
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bitfield {
     bytes: Vec<u8>,
@@ -194,26 +289,24 @@ impl PieceMap {
             })
             .collect();
         let piece_length = meta.piece_length.max(1);
-        let is_pure_v2 =
-            meta.pieces_v1.is_empty() && meta.protocol_version == TorrentVersion::V2;
+        let is_pure_v2 = meta.pieces_v1.is_empty() && meta.protocol_version == TorrentVersion::V2;
         let mut v2_pieces = Vec::new();
         if is_pure_v2 {
             for mf in &files {
                 if mf.is_padding || mf.length == 0 {
                     continue;
                 }
-                let root = meta
-                    .files
-                    .get(mf.file_idx)
-                    .and_then(|f| f.pieces_root);
+                let root = meta.files.get(mf.file_idx).and_then(|f| f.pieces_root);
                 let layer = root.and_then(|r| meta.piece_layers.get(&r));
                 let num_p = mf.length.div_ceil(piece_length) as usize;
                 for p_i in 0..num_p {
                     let off = (p_i as u64) * piece_length;
                     let len = (mf.length - off).min(piece_length) as usize;
-                    let expected_root = layer
-                        .and_then(|h| h.get(p_i).copied())
-                        .or_else(|| if num_p == 1 { root } else { None });
+                    let expected_root = layer.and_then(|h| h.get(p_i).copied()).or(if num_p == 1 {
+                        root
+                    } else {
+                        None
+                    });
                     v2_pieces.push(V2PieceSlot {
                         file_idx: mf.file_idx,
                         path: mf.path.clone(),
@@ -1010,6 +1103,9 @@ impl DiskIoEngine {
     pub async fn sync_torrent_files(&self, map: Arc<PieceMap>) -> Result<()> {
         tokio::task::spawn_blocking(move || -> Result<()> {
             for f in &map.files {
+                if f.is_padding {
+                    continue;
+                }
                 ensure_no_symlink_escape(&map.save_root, &f.path)?;
                 if !f.path.exists() {
                     continue;
@@ -1123,10 +1219,13 @@ impl DiskIoEngine {
                 .and_then(|p| p.get(file_idx).copied())
                 == Some(TransferFilePriority::DoNotDownload)
         };
+        let is_padding =
+            |file_idx: usize| -> bool { map.files.get(file_idx).is_some_and(|mf| mf.is_padding) };
 
         // Compute bounded single-file sequential read-ahead inside current piece & file bounds.
         let single_file_ra = if slices.len() == 1
             && len == BLOCK_SIZE
+            && !is_padding(slices[0].file_idx)
             && !is_skipped(slices[0].file_idx)
         {
             let s = &slices[0];
@@ -1173,6 +1272,15 @@ impl DiskIoEngine {
             let mut out = vec![0u8; len as usize];
             let mut pos = 0usize;
             for slice in slices {
+                if map
+                    .files
+                    .get(slice.file_idx)
+                    .is_some_and(|mf| mf.is_padding)
+                {
+                    out[pos..pos + slice.len].fill(0);
+                    pos += slice.len;
+                    continue;
+                }
                 let skipped = file_priorities
                     .as_ref()
                     .and_then(|p| p.get(slice.file_idx).copied())
@@ -1420,17 +1528,42 @@ impl DiskIoEngine {
             let res = (|| -> Result<()> {
                 let slices = map.map_piece_slice(piece, 0, data.len())?;
 
+                // Validate BEP-47 padding slices are zero before mutating any real file on disk.
+                let mut check_pos = 0usize;
+                for slice in &slices {
+                    let is_padding = map
+                        .files
+                        .get(slice.file_idx)
+                        .is_some_and(|mf| mf.is_padding);
+                    if is_padding
+                        && data[check_pos..check_pos + slice.len]
+                            .iter()
+                            .any(|&b| b != 0)
+                    {
+                        return Err(MonarrError::Transfer {
+                            backend: "native_bt".into(),
+                            message: format!(
+                                "{MALFORMED_TORRENT_PREFIX} BEP-47 padding in piece {piece} is not zero-filled"
+                            ),
+                        });
+                    }
+                    check_pos += slice.len;
+                }
+
                 let mut pos = 0usize;
                 for slice in slices {
                     let is_padding = map
                         .files
                         .get(slice.file_idx)
                         .is_some_and(|mf| mf.is_padding);
-                    let skipped = is_padding
-                        || file_priorities
-                            .as_ref()
-                            .and_then(|p| p.get(slice.file_idx).copied())
-                            == Some(TransferFilePriority::DoNotDownload);
+                    if is_padding {
+                        pos += slice.len;
+                        continue;
+                    }
+                    let skipped = file_priorities
+                        .as_ref()
+                        .and_then(|p| p.get(slice.file_idx).copied())
+                        == Some(TransferFilePriority::DoNotDownload);
                     if skipped {
                         if let Some((ref pf_store, ref pf_hash)) = partfile {
                             pf_store.write_slice(
@@ -1492,6 +1625,15 @@ impl DiskIoEngine {
                     let mut pos = 0usize;
                     let mut ok = true;
                     for slice in slices {
+                        if map
+                            .files
+                            .get(slice.file_idx)
+                            .is_some_and(|mf| mf.is_padding)
+                        {
+                            piece_buf[pos..pos + slice.len].fill(0);
+                            pos += slice.len;
+                            continue;
+                        }
                         if !open_files.contains_key(&slice.path) {
                             if ensure_no_symlink_escape(&map.save_root, &slice.path).is_err() {
                                 ok = false;
@@ -1528,16 +1670,34 @@ impl DiskIoEngine {
                 };
                 let mut hasher = Sha1::new();
                 let mut ok = true;
+                static ZERO_BUF: [u8; 64 * 1024] = [0u8; 64 * 1024];
                 for slice in slices {
+                    if map
+                        .files
+                        .get(slice.file_idx)
+                        .is_some_and(|mf| mf.is_padding)
+                    {
+                        let mut rem = slice.len;
+                        while rem > 0 {
+                            let chunk = rem.min(ZERO_BUF.len());
+                            hasher.update(&ZERO_BUF[..chunk]);
+                            rem -= chunk;
+                        }
+                        continue;
+                    }
                     let skipped = file_priorities
                         .as_ref()
                         .and_then(|p| p.get(slice.file_idx).copied())
                         == Some(TransferFilePriority::DoNotDownload);
                     if skipped && !slice.path.exists() {
                         if let Some((ref pf_store, ref pf_hash)) = partfile {
-                            if let Ok(Some(pf_bytes)) =
-                                pf_store.read_slice(pf_hash, piece_idx, slice.file_idx, 0, slice.len)
-                            {
+                            if let Ok(Some(pf_bytes)) = pf_store.read_slice(
+                                pf_hash,
+                                piece_idx,
+                                slice.file_idx,
+                                0,
+                                slice.len,
+                            ) {
                                 hasher.update(&pf_bytes);
                                 continue;
                             }
@@ -1898,10 +2058,7 @@ mod tests {
         let map = Arc::new(PieceMap::from_metainfo(&meta, save_root.path()));
         let disk = DiskIoEngine::new(256 * 1024);
 
-        let err = disk
-            .preallocate_files(Arc::clone(&map))
-            .await
-            .unwrap_err();
+        let err = disk.preallocate_files(Arc::clone(&map)).await.unwrap_err();
         assert!(
             err.to_string().contains("symlink escape blocked"),
             "unexpected preallocate error: {err}"
@@ -1995,5 +2152,236 @@ mod tests {
             TransferFilePriority::High,
         ]);
         assert_eq!(prios, vec![0, 6, 6]);
+    }
+
+    /// Two real files separated by a BEP-47 padding file filled with `pad_byte`; piece hashes
+    /// are computed over exactly those bytes. Returns `(meta, piece0, piece1, pad_len)`.
+    fn padded_torrent(pad_byte: u8) -> (TorrentMetainfo, Vec<u8>, Vec<u8>, usize) {
+        let real1 = vec![0xA5u8; 10_000];
+        let pad_len = 6_384usize; // 10_000 + 6_384 = 16_384 (aligns file2 to piece boundary)
+        let real2 = vec![0x5Au8; 16_384];
+
+        let mut p0 = Vec::new();
+        p0.extend_from_slice(&real1);
+        p0.extend(std::iter::repeat_n(pad_byte, pad_len));
+        let mut pieces = Vec::new();
+        pieces.extend_from_slice(&Sha1::digest(&p0));
+        pieces.extend_from_slice(&Sha1::digest(&real2));
+
+        let mut f1 = BTreeMap::new();
+        f1.insert(b"length".to_vec(), BencodeValue::Int(real1.len() as i64));
+        f1.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(b"track01.flac".to_vec())]),
+        );
+
+        let mut f_pad = BTreeMap::new();
+        f_pad.insert(b"length".to_vec(), BencodeValue::Int(pad_len as i64));
+        f_pad.insert(b"attr".to_vec(), BencodeValue::Bytes(b"p".to_vec()));
+        f_pad.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::Bytes(b".pad".to_vec()),
+                BencodeValue::Bytes(pad_len.to_string().into_bytes()),
+            ]),
+        );
+
+        let mut f2 = BTreeMap::new();
+        f2.insert(b"length".to_vec(), BencodeValue::Int(real2.len() as i64));
+        f2.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(b"track02.flac".to_vec())]),
+        );
+
+        let mut info = BTreeMap::new();
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"PadRelease".to_vec()),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces));
+        info.insert(
+            b"files".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::Dict(f1),
+                BencodeValue::Dict(f_pad),
+                BencodeValue::Dict(f2),
+            ]),
+        );
+        info.insert(b"private".to_vec(), BencodeValue::Int(1));
+        let mut root = BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(b"https://priv.tracker/announce".to_vec()),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let meta = TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+        assert!(meta.files[1].is_padding);
+        (meta, p0, real2, pad_len)
+    }
+
+    #[tokio::test]
+    async fn bep47_padding_files_virtual_zeros_never_touch_disk_or_partfile() {
+        let dir = tempdir().unwrap();
+        let (meta, p0, real2, pad_len) = padded_torrent(0);
+
+        let map = Arc::new(PieceMap::from_metainfo(&meta, dir.path()));
+        let disk = DiskIoEngine::new(1024 * 1024);
+        let pf = Arc::new(PartfileStore::new(dir.path().join("resume")));
+        let prios = vec![
+            TransferFilePriority::Normal,
+            TransferFilePriority::Normal,
+            TransferFilePriority::Normal,
+        ];
+
+        disk.preallocate_files_filtered(Arc::clone(&map), prios.clone())
+            .await
+            .unwrap();
+        let pad_dir = dir.path().join("PadRelease/.pad");
+        assert!(!pad_dir.exists(), ".pad directory must never be created");
+
+        disk.write_verified_piece_with_partfile(
+            meta.info_hash_v1,
+            Arc::clone(&map),
+            0,
+            p0.clone(),
+            None,
+            None,
+            Some(prios.clone()),
+            Some((Arc::clone(&pf), meta.info_hash_v1_hex.clone())),
+        )
+        .await
+        .unwrap();
+        disk.write_verified_piece_with_partfile(
+            meta.info_hash_v1,
+            Arc::clone(&map),
+            1,
+            real2.clone(),
+            None,
+            None,
+            Some(prios.clone()),
+            Some((Arc::clone(&pf), meta.info_hash_v1_hex.clone())),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !pad_dir.exists(),
+            ".pad directory must never be created on write"
+        );
+        assert!(
+            pf.read_slice(&meta.info_hash_v1_hex, 0, 1, 0, pad_len)
+                .unwrap()
+                .is_none(),
+            "BEP-47 padding must never write to partfile"
+        );
+
+        let blk = disk
+            .read_block_with_partfile(
+                meta.info_hash_v1,
+                Arc::clone(&map),
+                0,
+                0,
+                16_384,
+                Some(prios.clone()),
+                Some((Arc::clone(&pf), meta.info_hash_v1_hex.clone())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(&blk[..], p0.as_slice());
+
+        let bf = disk
+            .verify_bitfield_with_partfile(
+                Arc::clone(&map),
+                Some(prios),
+                Some((Arc::clone(&pf), meta.info_hash_v1_hex.clone())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bf.count_ones(), 2);
+
+        // verify_pieces_against_paths must succeed with content-only paths (omitting .pad/).
+        let (ok_c, tot_c) = meta
+            .verify_pieces_against_paths(&[
+                dir.path().join("PadRelease/track01.flac"),
+                dir.path().join("PadRelease/track02.flac"),
+            ])
+            .unwrap();
+        assert_eq!((ok_c, tot_c), (2, 2));
+
+        assert!(!is_hash_mismatch_error(&MonarrError::Storage(
+            "ENOSPC".into()
+        )));
+        assert!(is_hash_mismatch_error(&MonarrError::Transfer {
+            backend: "native_bt".into(),
+            message: "SHA-1 mismatch on piece 0".into(),
+        }));
+    }
+
+    #[tokio::test]
+    async fn bep47_non_zero_padding_is_a_torrent_defect_not_a_hash_failure() {
+        let dir = tempdir().unwrap();
+        let (meta, p0, _real2, _pad_len) = padded_torrent(0xFF);
+        let map = Arc::new(PieceMap::from_metainfo(&meta, dir.path()));
+        let disk = DiskIoEngine::new(1024 * 1024);
+
+        // The piece matches its SHA-1 (hash covers the 0xFF padding), yet cannot be stored:
+        // padding is virtual zeros on read, so it could never be verified or served again.
+        let err = disk
+            .write_verified_piece_with_partfile(
+                meta.info_hash_v1,
+                Arc::clone(&map),
+                0,
+                p0,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(is_malformed_torrent_error(&err), "unexpected error: {err}");
+        assert!(!is_hash_mismatch_error(&err));
+        // Nothing was written for the rejected piece.
+        assert!(!dir.path().join("PadRelease/track01.flac").exists());
+
+        // The first padding-bearing piece is probed before anything else.
+        let prios = crate::piece_picker::compute_piece_priorities(&map, &[], false);
+        assert!(
+            prios[0] > prios[1],
+            "padding piece not prioritised: {prios:?}"
+        );
+
+        use std::io::{Error, ErrorKind};
+        let io = |k: ErrorKind| MonarrError::Io(Error::new(k, "x"));
+        assert_eq!(
+            classify_disk_fault(&io(ErrorKind::StorageFull)),
+            DiskFaultKind::Full
+        );
+        assert_eq!(
+            classify_disk_fault(&io(ErrorKind::QuotaExceeded)),
+            DiskFaultKind::Full
+        );
+        assert_eq!(
+            classify_disk_fault(&io(ErrorKind::PermissionDenied)),
+            DiskFaultKind::Denied
+        );
+        assert_eq!(
+            classify_disk_fault(&io(ErrorKind::ReadOnlyFilesystem)),
+            DiskFaultKind::Denied
+        );
+        assert_eq!(
+            classify_disk_fault(&io(ErrorKind::NotFound)),
+            DiskFaultKind::Gone
+        );
+        assert_eq!(
+            classify_disk_fault(&io(ErrorKind::Interrupted)),
+            DiskFaultKind::Transient
+        );
+        assert_eq!(
+            classify_disk_fault(&MonarrError::Storage("x".into())),
+            DiskFaultKind::Transient
+        );
+        assert!(probe_storage_writable(dir.path(), 1).is_ok());
+        assert!(probe_storage_writable(dir.path(), u64::MAX).is_err());
     }
 }

@@ -93,7 +93,9 @@ fn encode_lsd_announce_to_host(
     cookie: &str,
 ) -> Result<Vec<u8>> {
     if port == 0 {
-        return Err(MonarrError::Parse("LSD listen port must be non-zero".into()));
+        return Err(MonarrError::Parse(
+            "LSD listen port must be non-zero".into(),
+        ));
     }
     if info_hashes.is_empty() {
         return Err(MonarrError::Parse(
@@ -531,13 +533,9 @@ mod tests {
         let self_pkt = encode_lsd_announce(6881, &hash, tracker.cookie(), false).unwrap();
         assert_eq!(tracker.parse_incoming(&self_pkt).unwrap(), None);
 
-        let upper_cookie_pkt = encode_lsd_announce(
-            6881,
-            &hash,
-            &tracker.cookie().to_ascii_uppercase(),
-            false,
-        )
-        .unwrap();
+        let upper_cookie_pkt =
+            encode_lsd_announce(6881, &hash, &tracker.cookie().to_ascii_uppercase(), false)
+                .unwrap();
         assert_eq!(tracker.parse_incoming(&upper_cookie_pkt).unwrap(), None);
 
         let peer_pkt = encode_lsd_announce(6882, &hash, "0011223344556677", false).unwrap();

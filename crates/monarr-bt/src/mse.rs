@@ -35,9 +35,9 @@ impl U768 {
 
     pub fn from_be_bytes(bytes: &[u8; 96]) -> Self {
         let mut limbs = [0u64; 12];
-        for i in 0..12 {
+        for (i, limb) in limbs.iter_mut().enumerate() {
             let start = (11 - i) * 8;
-            limbs[i] = u64::from_be_bytes([
+            *limb = u64::from_be_bytes([
                 bytes[start],
                 bytes[start + 1],
                 bytes[start + 2],
@@ -79,9 +79,9 @@ impl U768 {
     fn add_raw(&self, rhs: &Self) -> (Self, bool) {
         let mut out = [0u64; 12];
         let mut carry = 0u128;
-        for i in 0..12 {
+        for (i, limb) in out.iter_mut().enumerate() {
             let sum = u128::from(self.0[i]) + u128::from(rhs.0[i]) + carry;
-            out[i] = sum as u64;
+            *limb = sum as u64;
             carry = sum >> 64;
         }
         (Self(out), carry != 0)
@@ -90,13 +90,13 @@ impl U768 {
     fn sub_raw(&self, rhs: &Self) -> Self {
         let mut out = [0u64; 12];
         let mut borrow = 0i128;
-        for i in 0..12 {
+        for (i, limb) in out.iter_mut().enumerate() {
             let diff = i128::from(self.0[i]) - i128::from(rhs.0[i]) - borrow;
             if diff < 0 {
-                out[i] = (diff + (1i128 << 64)) as u64;
+                *limb = (diff + (1i128 << 64)) as u64;
                 borrow = 1;
             } else {
-                out[i] = diff as u64;
+                *limb = diff as u64;
                 borrow = 0;
             }
         }
@@ -206,7 +206,8 @@ impl Rc4Cipher {
             self.i = self.i.wrapping_add(1);
             self.j = self.j.wrapping_add(self.s[self.i as usize]);
             self.s.swap(self.i as usize, self.j as usize);
-            let k = self.s[(self.s[self.i as usize].wrapping_add(self.s[self.j as usize])) as usize];
+            let k =
+                self.s[(self.s[self.i as usize].wrapping_add(self.s[self.j as usize])) as usize];
             *b ^= k;
         }
     }
@@ -520,9 +521,12 @@ pub async fn connect_outbound<S: AsyncRead + AsyncWrite + Unpin>(
         let have = leftover.len();
         pad_d[..have].copy_from_slice(&leftover);
         leftover.clear();
-        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut pad_d[have..]))
-            .await
-            .map_err(|_| MonarrError::Network("MSE outbound PadD read timeout".into()))??;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            stream.read_exact(&mut pad_d[have..]),
+        )
+        .await
+        .map_err(|_| MonarrError::Network("MSE outbound PadD read timeout".into()))??;
     }
     rx_rc4.apply(&mut pad_d);
 
@@ -607,9 +611,12 @@ pub async fn accept_inbound<S: AsyncRead + AsyncWrite + Unpin>(
         let have = rest.len();
         xor_buf[..have].copy_from_slice(&rest);
         rest.clear();
-        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut xor_buf[have..]))
-            .await
-            .map_err(|_| MonarrError::Network("MSE inbound req2 read timeout".into()))??;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            stream.read_exact(&mut xor_buf[have..]),
+        )
+        .await
+        .map_err(|_| MonarrError::Network("MSE inbound req2 read timeout".into()))??;
     }
 
     let mut req2 = [0u8; 20];
@@ -647,7 +654,9 @@ pub async fn accept_inbound<S: AsyncRead + AsyncWrite + Unpin>(
     }
     rx_rc4.apply(&mut vc_prov_pad);
     if vc_prov_pad[..8] != [0u8; 8] {
-        return Err(MonarrError::Parse("MSE inbound VC verification failed".into()));
+        return Err(MonarrError::Parse(
+            "MSE inbound VC verification failed".into(),
+        ));
     }
     let crypto_provide = u32::from_be_bytes([
         vc_prov_pad[8],

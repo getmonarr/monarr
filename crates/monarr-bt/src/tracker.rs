@@ -1,11 +1,12 @@
 use crate::bencode::{decode, BencodeValue};
 use chrono::{DateTime, Utc};
+use monarr_core::config::EncryptionMode;
 use monarr_core::{redact_url_secrets, MonarrError, Result};
 use percent_encoding::{percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use rand::Rng;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
@@ -58,6 +59,39 @@ pub struct AnnounceParams {
     pub event: AnnounceEvent,
     pub numwant: u32,
     pub key: Option<String>,
+    pub is_private: bool,
+    pub corrupt: u64,
+    pub tracker_id: Option<Vec<u8>>,
+    pub encryption_mode: EncryptionMode,
+    pub announce_dual_stack_ip: bool,
+    pub listen_addr: String,
+    pub announce_ipv4: Option<Ipv4Addr>,
+    pub announce_ipv6: Option<Ipv6Addr>,
+}
+
+impl Default for AnnounceParams {
+    fn default() -> Self {
+        Self {
+            announce_url: String::new(),
+            info_hash: [0u8; 20],
+            peer_id: [0u8; 20],
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 0,
+            event: AnnounceEvent::None,
+            numwant: 50,
+            key: None,
+            is_private: false,
+            corrupt: 0,
+            tracker_id: None,
+            encryption_mode: EncryptionMode::Prefer,
+            announce_dual_stack_ip: false,
+            listen_addr: String::new(),
+            announce_ipv4: None,
+            announce_ipv6: None,
+        }
+    }
 }
 
 pub fn generate_session_key() -> String {
@@ -69,10 +103,132 @@ pub fn generate_session_key() -> String {
 pub struct PreparedAnnounce {
     pub uploaded: u64,
     pub downloaded: u64,
+    pub corrupt: u64,
     pub left: u64,
     pub event: AnnounceEvent,
     pub numwant: u32,
     pub key: String,
+    pub tracker_id: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackerRetryDirective {
+    Backoff,
+    AfterSecs(u64),
+    /// The tracker answered "not registered" for a torrent it previously acknowledged. That is
+    /// indistinguishable from a tracker outage, so the session stays alive with its counters
+    /// and retries at the tracker's own interval instead of going silent.
+    Dormant,
+    Never,
+}
+
+/// Dormant retries never run more often than this, whatever interval the tracker last gave.
+pub const DORMANT_MIN_RETRY_SECS: u64 = 1800;
+/// A dormant torrent is only declared permanently unregistered after this many consecutive
+/// dormant failures spanning at least `DORMANT_PROMOTE_MIN_SECS`, and only while other
+/// torrents on the same tracker host are announcing successfully.
+pub const DORMANT_PROMOTE_MIN_FAILURES: u32 = 3;
+pub const DORMANT_PROMOTE_MIN_SECS: u64 = 2 * 3600;
+
+/// A private torrent leaves its tracker for a different one only after the active tracker
+/// (every alias of it) has failed in this many consecutive announce rounds. One timeout must
+/// not cost the whole swarm.
+pub const SWITCH_MIN_FAILED_ROUNDS: u32 = 2;
+/// Delivery attempts for a `stopped` owed to a tracker we switched away from.
+pub const PARKED_STOP_MAX_ATTEMPTS: u32 = 5;
+
+/// Identity of the tracker behind an announce URL. URLs that differ only in scheme or port
+/// (`http`/`https`, `:80`/`:2710`) reach the same tracker and the same peer record, so moving
+/// between them is a retry, not a BEP-27 tracker switch. IP-literal hosts keep their port:
+/// nothing ties two ports on one address to one service.
+pub fn tracker_identity(announce_url: &str) -> String {
+    let Ok(u) = url::Url::parse(announce_url) else {
+        return announce_url.to_string();
+    };
+    let host = match u.host() {
+        Some(url::Host::Domain(d)) => d.trim_end_matches('.').to_ascii_lowercase(),
+        Some(ip) => format!(
+            "{ip}:{}",
+            u.port_or_known_default()
+                .map_or_else(String::new, |p| p.to_string())
+        ),
+        None => return announce_url.to_string(),
+    };
+    match u.query() {
+        Some(q) => format!("{host}{}?{q}", u.path()),
+        None => format!("{host}{}", u.path()),
+    }
+}
+
+/// A final `stopped` (with the totals the old tracker never acknowledged) still owed to a
+/// tracker we had to switch away from while it was unreachable.
+#[derive(Debug, Clone)]
+pub struct ParkedStop {
+    pub announce_url: String,
+    pub uploaded: u64,
+    pub downloaded: u64,
+    pub corrupt: u64,
+    pub left: u64,
+    pub key: String,
+    pub tracker_id: Option<Vec<u8>>,
+    pub attempts: u32,
+}
+
+/// Snapshot of how the *other* torrents on one tracker host are doing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrackerHostHealth {
+    /// Torrents whose most recent announce to this host succeeded.
+    pub healthy: usize,
+    /// Torrents whose most recent announce to this host failed as "not registered".
+    pub registration_failing: usize,
+}
+
+impl TrackerHostHealth {
+    /// At least three torrents and at least half of the host's torrents report
+    /// "not registered" at once: treat it as a tracker outage, not as deletions.
+    pub fn outage_suspected(&self) -> bool {
+        self.registration_failing >= 3
+            && self.registration_failing * 2 >= self.registration_failing + self.healthy
+    }
+
+    /// Positive evidence that the host is up and serving other torrents normally.
+    pub fn confirmed_healthy(&self) -> bool {
+        self.healthy >= 1 && !self.outage_suspected()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TrackerFailure {
+    pub reason: String,
+    pub retry: TrackerRetryDirective,
+    pub http_status: Option<u16>,
+    /// `true` when `retry` came from an explicit BEP-31 `retry in` key rather than from
+    /// heuristic classification of the failure text / HTTP status.
+    pub tracker_directed: bool,
+}
+
+/// How long a never-yet-acknowledged session keeps retrying a "torrent not registered"
+/// style failure before treating it as permanent. Trackers routinely answer this for a few
+/// seconds to minutes after an upload, before the announce backend has ingested the torrent.
+pub const REGISTRATION_GRACE_SECS: u64 = 600;
+
+/// Failure reasons that are transient immediately after upload (tracker has not yet
+/// registered the torrent) but permanent once the tracker has acknowledged us at least once.
+pub fn is_registration_race_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    [
+        "unregistered torrent",
+        "torrent not registered",
+        "torrent not found",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
+#[derive(Debug, Clone)]
+pub enum AnnounceOutcome {
+    Ok(AnnounceResponse),
+    Failure(TrackerFailure),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +262,28 @@ pub struct TrackerSession {
     pub pending_stopped: bool,
     pub session_uploaded: u64,
     pub session_downloaded: u64,
+    pub session_corrupt: u64,
+    pub tracker_id: Option<Vec<u8>>,
+    pub active_tracker_url: Option<String>,
+    pub dead_urls: HashSet<String>,
+    /// Set once any tracker has acknowledged an announce for this torrent.
+    pub ever_announced_ok: bool,
+    /// Start of the current unbroken run of failed announces.
+    pub first_failure_at: Option<Instant>,
+    /// The most recent announce failed with a "not registered" style reason.
+    pub registration_failing: bool,
+    /// Consecutive dormant ("not registered" after acknowledgement) failures.
+    pub dormant_failures: u32,
+    /// Start of the current dormant run.
+    pub dormant_since: Option<Instant>,
+    /// Consecutive announce rounds in which every alias of the active tracker failed.
+    pub active_failed_rounds: u32,
+    /// Identities of trackers that acknowledged us while we still had data left to download.
+    /// Only those may be told `completed`: a tracker that never saw the download cannot
+    /// truthfully be told it finished.
+    pub leeched_identities: HashSet<String>,
+    /// `stopped` announces owed to trackers we switched away from.
+    pub parked_stops: Vec<ParkedStop>,
     pub interval_secs: u64,
     pub min_interval_secs: u64,
     pub consecutive_failures: u32,
@@ -127,6 +305,18 @@ impl TrackerSession {
             pending_stopped: false,
             session_uploaded: 0,
             session_downloaded: 0,
+            session_corrupt: 0,
+            tracker_id: None,
+            active_tracker_url: None,
+            dead_urls: HashSet::new(),
+            ever_announced_ok: false,
+            first_failure_at: None,
+            registration_failing: false,
+            dormant_failures: 0,
+            dormant_since: None,
+            active_failed_rounds: 0,
+            leeched_identities: HashSet::new(),
+            parked_stops: Vec::new(),
             interval_secs: 1800,
             min_interval_secs: 60,
             consecutive_failures: 0,
@@ -143,6 +333,121 @@ impl TrackerSession {
 
     pub fn record_uploaded(&mut self, delta: u64) {
         self.session_uploaded = self.session_uploaded.saturating_add(delta);
+    }
+
+    pub fn record_corrupt(&mut self, delta: u64) {
+        self.session_corrupt = self.session_corrupt.saturating_add(delta);
+    }
+
+    /// Forget permanently-failed trackers (manual reannounce / resume). A session that was
+    /// never acknowledged gets a fresh registration grace window and a pending `started`.
+    pub fn clear_dead_urls(&mut self) {
+        if !self.dead_urls.is_empty() {
+            self.first_failure_at = None;
+            self.consecutive_failures = 0;
+            self.dormant_failures = 0;
+            self.dormant_since = None;
+        }
+        self.dead_urls.clear();
+    }
+
+    /// Host (lowercased) of the most recent announce attempt, successful or not.
+    pub fn last_announce_host(&self) -> Option<&str> {
+        self.recent_announces
+            .back()
+            .map(|r| r.tracker_host.as_str())
+    }
+
+    /// Whether the most recent announce attempt succeeded.
+    pub fn last_announce_ok(&self) -> bool {
+        self.recent_announces.back().is_some_and(|r| r.ok)
+    }
+
+    /// Resolve the retry directive actually applied for `fail`.
+    ///
+    /// A heuristic `Never` for a "not registered" reason is never taken at face value:
+    /// - on a torrent no tracker has acknowledged yet it is a short retry while the upload
+    ///   registration grace window is open;
+    /// - on a previously acknowledged torrent it is `Dormant` (slow retry, state kept), and
+    ///   becomes permanent only with positive evidence that the tracker itself is healthy
+    ///   (`host_health`) after repeated dormant failures.
+    ///
+    /// An explicit BEP-31 `retry in: never` is always honored.
+    pub fn effective_retry_directive(
+        &self,
+        fail: &TrackerFailure,
+        now: Instant,
+        host_health: TrackerHostHealth,
+    ) -> TrackerRetryDirective {
+        if fail.retry != TrackerRetryDirective::Never
+            || fail.tracker_directed
+            || !is_registration_race_reason(&fail.reason)
+        {
+            return fail.retry;
+        }
+        if self.ever_announced_ok {
+            let dormant_secs = self
+                .dormant_since
+                .map_or(0, |t| now.saturating_duration_since(t).as_secs());
+            // `dormant_failures` counts failures already committed; this one is the next.
+            let confirmed_gone = host_health.confirmed_healthy()
+                && self.dormant_failures >= DORMANT_PROMOTE_MIN_FAILURES
+                && dormant_secs >= DORMANT_PROMOTE_MIN_SECS;
+            return if confirmed_gone {
+                TrackerRetryDirective::Never
+            } else {
+                TrackerRetryDirective::Dormant
+            };
+        }
+        let elapsed = self
+            .first_failure_at
+            .map_or(0, |t| now.saturating_duration_since(t).as_secs());
+        if elapsed >= REGISTRATION_GRACE_SECS {
+            return TrackerRetryDirective::Never;
+        }
+        let wait = match self.consecutive_failures {
+            0 => 5,
+            1 => 10,
+            2 => 20,
+            3 => 40,
+            _ => 60,
+        };
+        TrackerRetryDirective::AfterSecs(wait)
+    }
+
+    /// The active tracker has permanently refused us and no alias of it remains, so there is
+    /// nobody to send `stopped` to. Close the session locally instead of reporting its
+    /// counters to an unrelated tracker.
+    pub fn abandon_session(&mut self) {
+        self.session_started = false;
+        self.pending_started = false;
+        self.pending_completed = false;
+        self.pending_stopped = false;
+        self.session_uploaded = 0;
+        self.session_downloaded = 0;
+        self.session_corrupt = 0;
+        self.tracker_id = None;
+        self.active_tracker_url = None;
+        self.next_announce_at = None;
+    }
+
+    /// Reset per-tracker session state before failing over to a new private tracker (BEP-27).
+    /// A `completed` that was still owed survives the switch only when `new_url`'s tracker
+    /// already knows us as a downloader; `next_due_event` then sends it after `started`.
+    pub fn reset_for_tracker_switch(&mut self, new_url: &str, completing_now: bool) {
+        let owes_completed = (self.pending_completed || completing_now) && !self.completed_sent;
+        self.session_started = false;
+        self.pending_started = true;
+        self.pending_completed =
+            owes_completed && self.leeched_identities.contains(&tracker_identity(new_url));
+        self.active_failed_rounds = 0;
+        self.pending_stopped = false;
+        self.session_uploaded = 0;
+        self.session_downloaded = 0;
+        self.session_corrupt = 0;
+        self.tracker_id = None;
+        self.active_tracker_url = None;
+        self.consecutive_failures = 0;
     }
 
     /// Pure read-only announce planning: never mutates `session_started`, `completed_sent`,
@@ -192,10 +497,12 @@ impl TrackerSession {
         Some(PreparedAnnounce {
             uploaded: self.session_uploaded,
             downloaded: self.session_downloaded,
+            corrupt: self.session_corrupt,
             left,
             event,
             numwant,
             key: self.session_key.clone(),
+            tracker_id: self.tracker_id.clone(),
         })
     }
 
@@ -221,18 +528,41 @@ impl TrackerSession {
         }
         self.consecutive_failures = 0;
         self.last_announce_at = Some(now);
+        self.ever_announced_ok = true;
+        self.first_failure_at = None;
+        self.registration_failing = false;
+        self.dormant_failures = 0;
+        self.dormant_since = None;
+        self.active_failed_rounds = 0;
+        if prepared.left > 0 && prepared.event != AnnounceEvent::Stopped {
+            self.leeched_identities
+                .insert(tracker_identity(announce_url));
+        }
+
+        if let Some(ref tid) = resp.tracker_id {
+            self.tracker_id = Some(tid.clone());
+        }
 
         match prepared.event {
             AnnounceEvent::Started => {
                 self.session_started = true;
                 self.pending_started = false;
                 self.pending_stopped = false;
-                self.next_announce_at = Some(now + Duration::from_secs(interval));
+                self.active_tracker_url = Some(announce_url.to_string());
+                // A `completed` carried across a tracker switch follows as soon as the
+                // tracker's minimum interval allows, not a full interval later.
+                let wait = if self.pending_completed && !self.completed_sent {
+                    self.min_interval_secs.min(interval)
+                } else {
+                    interval
+                };
+                self.next_announce_at = Some(now + Duration::from_secs(wait));
             }
             AnnounceEvent::Completed => {
                 self.completed_sent = true;
                 self.completed_fire_count = self.completed_fire_count.saturating_add(1);
                 self.pending_completed = false;
+                self.active_tracker_url = Some(announce_url.to_string());
                 if self.session_started {
                     self.next_announce_at = Some(now + Duration::from_secs(interval));
                 }
@@ -244,9 +574,12 @@ impl TrackerSession {
                 self.pending_stopped = false;
                 self.session_uploaded = 0;
                 self.session_downloaded = 0;
+                self.session_corrupt = 0;
+                self.tracker_id = None;
                 self.next_announce_at = None;
             }
             AnnounceEvent::None => {
+                self.active_tracker_url = Some(announce_url.to_string());
                 if self.session_started {
                     self.next_announce_at = Some(now + Duration::from_secs(interval));
                 }
@@ -285,8 +618,32 @@ impl TrackerSession {
         latency_ms: u64,
         now: Instant,
     ) {
+        self.commit_announce_failure_with_directive(
+            announce_url,
+            prepared,
+            err,
+            TrackerRetryDirective::Backoff,
+            &[],
+            latency_ms,
+            now,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_announce_failure_with_directive(
+        &mut self,
+        announce_url: &str,
+        prepared: &PreparedAnnounce,
+        err: &str,
+        directive: TrackerRetryDirective,
+        all_urls: &[String],
+        latency_ms: u64,
+        now: Instant,
+    ) {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         self.last_announce_at = Some(now);
+        self.first_failure_at.get_or_insert(now);
+        self.registration_failing = is_registration_race_reason(err);
         match prepared.event {
             AnnounceEvent::Started => {
                 self.pending_started = true;
@@ -304,18 +661,56 @@ impl TrackerSession {
             AnnounceEvent::None => {}
         }
 
-        let base_backoff = match self.consecutive_failures {
-            1 => 30,
-            2 => 60,
-            3 => 120,
-            _ => 300,
-        };
-        let backoff_secs = if prepared.event == AnnounceEvent::None {
-            base_backoff.max(self.min_interval_secs)
-        } else {
-            base_backoff
-        };
-        self.next_announce_at = Some(now + Duration::from_secs(backoff_secs));
+        match directive {
+            TrackerRetryDirective::Never => {
+                self.dead_urls.insert(announce_url.to_string());
+                let all_dead =
+                    !all_urls.is_empty() && all_urls.iter().all(|u| self.dead_urls.contains(u));
+                if all_urls.is_empty() || all_dead {
+                    self.pending_started = false;
+                    self.pending_completed = false;
+                    self.pending_stopped = false;
+                    self.next_announce_at = None;
+                } else {
+                    self.next_announce_at = Some(now + Duration::from_secs(30));
+                }
+            }
+            TrackerRetryDirective::Dormant => {
+                self.dormant_failures = self.dormant_failures.saturating_add(1);
+                self.dormant_since.get_or_insert(now);
+                // Retry at the tracker's own cadence (never faster than 30 min or its
+                // `min interval`), with +0..10% jitter so a recovering tracker is not hit by
+                // every torrent in the same second.
+                let base = self
+                    .interval_secs
+                    .max(DORMANT_MIN_RETRY_SECS)
+                    .max(self.min_interval_secs);
+                let jitter = rand::thread_rng().gen_range(0..=base / 10);
+                self.next_announce_at = Some(now + Duration::from_secs(base + jitter));
+            }
+            TrackerRetryDirective::AfterSecs(secs) => {
+                let wait = if prepared.event == AnnounceEvent::None {
+                    secs.max(self.min_interval_secs)
+                } else {
+                    secs
+                };
+                self.next_announce_at = Some(now + Duration::from_secs(wait));
+            }
+            TrackerRetryDirective::Backoff => {
+                let base_backoff = match self.consecutive_failures {
+                    1 => 30,
+                    2 => 60,
+                    3 => 120,
+                    _ => 300,
+                };
+                let backoff_secs = if prepared.event == AnnounceEvent::None {
+                    base_backoff.max(self.min_interval_secs)
+                } else {
+                    base_backoff
+                };
+                self.next_announce_at = Some(now + Duration::from_secs(backoff_secs));
+            }
+        }
 
         let host = url::Url::parse(announce_url)
             .ok()
@@ -368,6 +763,7 @@ pub struct AnnounceResponse {
     pub incomplete: Option<u32>,
     pub peers: Vec<SocketAddr>,
     pub warning_message: Option<String>,
+    pub tracker_id: Option<Vec<u8>>,
 }
 
 pub async fn announce(
@@ -387,13 +783,73 @@ pub async fn announce_with_guard(
     proxy_url: Option<&str>,
     user_agent: &str,
 ) -> Result<AnnounceResponse> {
+    match announce_outcome_with_guard(
+        http,
+        params,
+        timeout,
+        ssrf_mitigation,
+        bind_interface,
+        proxy_url,
+        user_agent,
+    )
+    .await?
+    {
+        AnnounceOutcome::Ok(resp) => Ok(resp),
+        AnnounceOutcome::Failure(fail) => Err(MonarrError::Transfer {
+            backend: "native_bt".into(),
+            message: format!("tracker failure: {}", fail.reason),
+        }),
+    }
+}
+
+pub async fn announce_outcome_with_guard(
+    http: &Client,
+    params: &AnnounceParams,
+    timeout: Duration,
+    ssrf_mitigation: bool,
+    bind_interface: Option<&str>,
+    proxy_url: Option<&str>,
+    user_agent: &str,
+) -> Result<AnnounceOutcome> {
+    if crate::PUBLIC_DISCOVERY_COMPILED
+        && (params.is_private
+            || crate::policy::looks_like_private_tracker_url(&params.announce_url))
+    {
+        return Err(MonarrError::Policy(
+            "private torrent/tracker hard-blocked: binary compiled with bt-public-discovery (benchmark-only)"
+                .to_string(),
+        ));
+    }
     crate::net_guard::validate_tracker_url(&params.announce_url, ssrf_mitigation)?;
     if params.announce_url.starts_with("udp://") {
-        announce_udp(params, timeout, ssrf_mitigation, bind_interface, proxy_url).await
+        match announce_udp(params, timeout, ssrf_mitigation, bind_interface, proxy_url).await {
+            Ok(resp) => Ok(AnnounceOutcome::Ok(resp)),
+            Err(MonarrError::Transfer { message, .. })
+                if message.starts_with("udp tracker ") && message.contains(" error: ") =>
+            {
+                let retry = classify_fatal_failure_reason(&message, None);
+                Ok(AnnounceOutcome::Failure(TrackerFailure {
+                    reason: message,
+                    retry,
+                    http_status: None,
+                    tracker_directed: false,
+                }))
+            }
+            Err(e) => Err(e),
+        }
     } else if params.announce_url.starts_with("http://")
         || params.announce_url.starts_with("https://")
     {
-        announce_http(http, params, timeout, ssrf_mitigation, bind_interface, proxy_url, user_agent).await
+        announce_http(
+            http,
+            params,
+            timeout,
+            ssrf_mitigation,
+            bind_interface,
+            proxy_url,
+            user_agent,
+        )
+        .await
     } else {
         Err(MonarrError::Transfer {
             backend: "native_bt".into(),
@@ -444,6 +900,25 @@ async fn read_http_body_capped(mut resp: reqwest::Response, max_bytes: usize) ->
     Ok(raw)
 }
 
+async fn resolve_connected_is_v6(announce_url: &str) -> Option<bool> {
+    let parsed = url::Url::parse(announce_url).ok()?;
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    match parsed.host()? {
+        url::Host::Ipv4(_) => Some(false),
+        url::Host::Ipv6(_) => Some(true),
+        url::Host::Domain(dom) => {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((dom, port)).await.ok()?.collect();
+            if addrs.is_empty() {
+                None
+            } else if addrs.iter().any(SocketAddr::is_ipv4) {
+                Some(false)
+            } else {
+                Some(true)
+            }
+        }
+    }
+}
+
 async fn announce_http(
     http: &Client,
     params: &AnnounceParams,
@@ -452,7 +927,7 @@ async fn announce_http(
     bind_interface: Option<&str>,
     proxy_url: Option<&str>,
     user_agent: &str,
-) -> Result<AnnounceResponse> {
+) -> Result<AnnounceOutcome> {
     let encoded_hash = percent_encode(&params.info_hash, RFC3986_UNRESERVED).to_string();
     let encoded_peer = percent_encode(&params.peer_id, RFC3986_UNRESERVED).to_string();
 
@@ -462,16 +937,55 @@ async fn announce_http(
         "?"
     };
     let mut url = format!(
-        "{}{sep}info_hash={encoded_hash}&peer_id={encoded_peer}&port={}&uploaded={}&downloaded={}&left={}&compact=1&no_peer_id=1&numwant={}",
-        params.announce_url, params.port, params.uploaded, params.downloaded, params.left, params.numwant
+        "{}{sep}info_hash={encoded_hash}&peer_id={encoded_peer}&port={}&uploaded={}&downloaded={}&left={}&corrupt={}&compact=1&no_peer_id=1&numwant={}",
+        params.announce_url, params.port, params.uploaded, params.downloaded, params.left, params.corrupt, params.numwant
     );
     if let Some(ref key) = params.key {
         url.push_str("&key=");
         url.push_str(key);
     }
+    if let Some(ref tid) = params.tracker_id {
+        if !tid.is_empty() {
+            url.push_str("&trackerid=");
+            url.push_str(&percent_encode(tid, RFC3986_UNRESERVED).to_string());
+        }
+    }
     if let Some(ev) = params.event.as_str() {
         url.push_str("&event=");
         url.push_str(ev);
+    }
+    match params.encryption_mode {
+        EncryptionMode::Disabled => {}
+        EncryptionMode::Prefer | EncryptionMode::Allow => {
+            url.push_str("&supportcrypto=1");
+        }
+        EncryptionMode::Require => {
+            url.push_str("&supportcrypto=1&requirecrypto=1");
+        }
+    }
+    if params.announce_dual_stack_ip && crate::net_guard::non_empty_opt(proxy_url).is_none() {
+        if let Some(connected_is_v6) = resolve_connected_is_v6(&params.announce_url).await {
+            if let Some(hint_ip) = crate::net_guard::probe_complementary_global_ip(
+                connected_is_v6,
+                &params.listen_addr,
+                bind_interface,
+                proxy_url,
+                params.announce_ipv4,
+                params.announce_ipv6,
+            ) {
+                match hint_ip {
+                    IpAddr::V6(v6) => {
+                        let s = v6.to_string();
+                        url.push_str("&ipv6=");
+                        url.push_str(&percent_encode(s.as_bytes(), RFC3986_UNRESERVED).to_string());
+                    }
+                    IpAddr::V4(v4) => {
+                        url.push_str("&ipv4=");
+                        url.push_str(&v4.to_string());
+                    }
+                }
+            }
+        }
     }
 
     if let Some(proxy) = crate::net_guard::non_empty_opt(proxy_url) {
@@ -487,15 +1001,22 @@ async fn announce_http(
             )
             .await?;
             if !(200..300).contains(&status) {
-                return Err(MonarrError::Transfer {
-                    backend: "native_bt".into(),
-                    message: format!(
+                if let Ok(AnnounceOutcome::Failure(fail)) =
+                    parse_http_announce_outcome(&raw, Some(status))
+                {
+                    return Ok(AnnounceOutcome::Failure(fail));
+                }
+                return Ok(AnnounceOutcome::Failure(TrackerFailure {
+                    reason: format!(
                         "tracker HTTP {status} ({})",
                         redact_url_secrets(&params.announce_url)
                     ),
-                });
+                    retry: classify_fatal_failure_reason("", Some(status)),
+                    http_status: Some(status),
+                    tracker_directed: false,
+                }));
             }
-            return parse_http_announce_response(&raw);
+            return parse_http_announce_outcome(&raw, Some(status));
         }
     }
 
@@ -512,19 +1033,29 @@ async fn announce_http(
             ),
         })?;
 
-    if !resp.status().is_success() {
-        return Err(MonarrError::Transfer {
-            backend: "native_bt".into(),
-            message: format!(
-                "tracker HTTP {} ({})",
-                resp.status(),
+    let status = resp.status();
+    if !status.is_success() {
+        let raw = read_http_body_capped(resp, MAX_TRACKER_RESPONSE_BYTES)
+            .await
+            .unwrap_or_default();
+        if let Ok(AnnounceOutcome::Failure(fail)) =
+            parse_http_announce_outcome(&raw, Some(status.as_u16()))
+        {
+            return Ok(AnnounceOutcome::Failure(fail));
+        }
+        return Ok(AnnounceOutcome::Failure(TrackerFailure {
+            reason: format!(
+                "tracker HTTP {status} ({})",
                 redact_url_secrets(&params.announce_url)
             ),
-        });
+            retry: classify_fatal_failure_reason("", Some(status.as_u16())),
+            http_status: Some(status.as_u16()),
+            tracker_directed: false,
+        }));
     }
 
     let raw = read_http_body_capped(resp, MAX_TRACKER_RESPONSE_BYTES).await?;
-    parse_http_announce_response(&raw)
+    parse_http_announce_outcome(&raw, Some(status.as_u16()))
 }
 
 /// Decode BEP-23 compact IPv4 peers (6 bytes per peer: 4-byte IPv4 + 2-byte big-endian port).
@@ -557,7 +1088,51 @@ pub fn parse_compact_peers_v6(compact: &[u8]) -> Vec<SocketAddr> {
     peers
 }
 
+pub fn classify_fatal_failure_reason(
+    reason: &str,
+    http_status: Option<u16>,
+) -> TrackerRetryDirective {
+    let lower = reason.to_ascii_lowercase();
+    const FATAL_PATTERNS: &[&str] = &[
+        "unregistered torrent",
+        "torrent not registered",
+        "torrent has been deleted",
+        "torrent deleted",
+        "torrent banned",
+        "invalid passkey",
+        "passkey not found",
+        "not authorized",
+        "client is not on the whitelist",
+        "client not whitelisted",
+        "banned client",
+        "account disabled",
+    ];
+    if FATAL_PATTERNS.iter().any(|p| lower.contains(p)) {
+        return TrackerRetryDirective::Never;
+    }
+    // Only `410 Gone` is unambiguous. 401/403/404 are routinely produced by CDN/WAF
+    // challenges and maintenance pages in front of a healthy tracker; going silent on those
+    // would stop reporting seed time on torrents that are still registered.
+    if http_status == Some(410) {
+        return TrackerRetryDirective::Never;
+    }
+    TrackerRetryDirective::Backoff
+}
+
 pub fn parse_http_announce_response(raw: &[u8]) -> Result<AnnounceResponse> {
+    match parse_http_announce_outcome(raw, None)? {
+        AnnounceOutcome::Ok(resp) => Ok(resp),
+        AnnounceOutcome::Failure(fail) => Err(MonarrError::Transfer {
+            backend: "native_bt".into(),
+            message: format!("tracker failure: {}", fail.reason),
+        }),
+    }
+}
+
+pub fn parse_http_announce_outcome(
+    raw: &[u8],
+    http_status: Option<u16>,
+) -> Result<AnnounceOutcome> {
     let val = decode(raw)?;
     if !matches!(val, BencodeValue::Dict(_)) {
         return Err(MonarrError::Parse(
@@ -568,10 +1143,23 @@ pub fn parse_http_announce_response(raw: &[u8]) -> Result<AnnounceResponse> {
         .dict_get("failure reason")
         .and_then(BencodeValue::as_str)
     {
-        return Err(MonarrError::Transfer {
-            backend: "native_bt".into(),
-            message: format!("tracker failure: {failure}"),
-        });
+        let (retry, tracker_directed) = match val.dict_get("retry in") {
+            Some(BencodeValue::Int(mins)) if *mins > 0 => {
+                // BEP-31 specifies `retry in` integer values in minutes.
+                let secs = (*mins as u64).saturating_mul(60).clamp(60, 7 * 86_400);
+                (TrackerRetryDirective::AfterSecs(secs), true)
+            }
+            Some(BencodeValue::Bytes(b)) if b.eq_ignore_ascii_case(b"never") => {
+                (TrackerRetryDirective::Never, true)
+            }
+            _ => (classify_fatal_failure_reason(failure, http_status), false),
+        };
+        return Ok(AnnounceOutcome::Failure(TrackerFailure {
+            reason: failure.to_string(),
+            retry,
+            http_status,
+            tracker_directed,
+        }));
     }
 
     let interval = val
@@ -594,6 +1182,11 @@ pub fn parse_http_announce_response(raw: &[u8]) -> Result<AnnounceResponse> {
     let warning_message = val
         .dict_get("warning message")
         .and_then(BencodeValue::as_str)
+        .map(ToOwned::to_owned);
+    let tracker_id = val
+        .dict_get("tracker id")
+        .and_then(BencodeValue::as_bytes)
+        .filter(|b| !b.is_empty())
         .map(ToOwned::to_owned);
 
     let mut peers = Vec::new();
@@ -625,14 +1218,15 @@ pub fn parse_http_announce_response(raw: &[u8]) -> Result<AnnounceResponse> {
         peers.extend(parse_compact_peers_v6(compact6));
     }
 
-    Ok(AnnounceResponse {
+    Ok(AnnounceOutcome::Ok(AnnounceResponse {
         interval,
         min_interval,
         complete,
         incomplete,
         peers,
         warning_message,
-    })
+        tracker_id,
+    }))
 }
 
 fn parse_udp_error_packet(buf: &[u8], expected_tx: u32) -> Option<String> {
@@ -864,6 +1458,7 @@ async fn announce_udp(
         incomplete: Some(incomplete),
         peers,
         warning_message: None,
+        tracker_id: None,
     })
 }
 
@@ -1070,9 +1665,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let err_streamed = read_http_body_capped(streamed_resp, 256)
-            .await
-            .unwrap_err();
+        let err_streamed = read_http_body_capped(streamed_resp, 256).await.unwrap_err();
         assert!(err_streamed.to_string().contains("exceeds 256 bytes limit"));
     }
 
@@ -1103,7 +1696,10 @@ mod tests {
         assert_eq!(session.session_downloaded, 8192);
 
         let retry_at = now + Duration::from_secs(31);
-        assert_eq!(session.next_due_event(retry_at), Some(AnnounceEvent::Stopped));
+        assert_eq!(
+            session.next_due_event(retry_at),
+            Some(AnnounceEvent::Stopped)
+        );
         let retry_plan = session
             .plan_announce(AnnounceEvent::Stopped, 0, true, retry_at, true)
             .unwrap();
@@ -1117,6 +1713,7 @@ mod tests {
             incomplete: Some(0),
             peers: Vec::new(),
             warning_message: None,
+            tracker_id: None,
         };
         session.commit_announce_success(
             "https://tracker.example/announce",
@@ -1128,7 +1725,10 @@ mod tests {
         assert!(!session.pending_stopped);
         assert_eq!(session.session_uploaded, 0);
         assert_eq!(session.session_downloaded, 0);
-        assert_eq!(session.next_due_event(retry_at + Duration::from_secs(5)), None);
+        assert_eq!(
+            session.next_due_event(retry_at + Duration::from_secs(5)),
+            None
+        );
     }
 
     #[tokio::test]
@@ -1172,6 +1772,7 @@ mod tests {
             event: AnnounceEvent::Started,
             numwant: 50,
             key: Some("AABBCCDD".into()),
+            ..Default::default()
         };
         let err = announce_udp(&params_err, Duration::from_secs(2), false, None, None)
             .await
@@ -1227,6 +1828,7 @@ mod tests {
             event: AnnounceEvent::Started,
             numwant: 50,
             key: Some("11223344".into()),
+            ..Default::default()
         };
         let ok = announce_udp(&params_ok, Duration::from_millis(900), false, None, None)
             .await
@@ -1235,5 +1837,507 @@ mod tests {
         assert_eq!(ok.complete, Some(5));
         assert_eq!(ok.incomplete, Some(2));
         assert_eq!(ok.peers, vec!["203.0.113.9:6881".parse().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn bep3_tracker_id_corrupt_supportcrypto_and_bep7_hint_in_http_announce() {
+        use axum::{extract::Query, routing::get, Router};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let seen_queries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sq = Arc::clone(&seen_queries);
+        let call_no = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cn = Arc::clone(&call_no);
+        let app = Router::new().route(
+            "/announce",
+            get(
+                move |raw_q: axum::extract::RawQuery,
+                      _q: Query<std::collections::HashMap<String, String>>| {
+                    let sq = Arc::clone(&sq);
+                    let cn = Arc::clone(&cn);
+                    async move {
+                        sq.lock().unwrap().push(raw_q.0.unwrap_or_default());
+                        let idx = cn.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let mut d = std::collections::BTreeMap::new();
+                        d.insert(b"interval".to_vec(), BencodeValue::Int(900));
+                        d.insert(b"peers".to_vec(), BencodeValue::Bytes(vec![]));
+                        if idx == 0 {
+                            d.insert(
+                                b"tracker id".to_vec(),
+                                BencodeValue::Bytes(b"trk/id+1".to_vec()),
+                            );
+                        }
+                        BencodeValue::Dict(d).encode()
+                    }
+                },
+            ),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let http = Client::builder().no_proxy().build().unwrap();
+        let mut session = TrackerSession::new(false);
+        session.record_corrupt(32_768);
+        let now = Instant::now();
+        let p1 = session
+            .plan_announce(AnnounceEvent::Started, 1024, false, now, true)
+            .unwrap();
+        assert_eq!(p1.corrupt, 32_768);
+        assert!(p1.tracker_id.is_none());
+
+        let r1 = announce_with_guard(
+            &http,
+            &AnnounceParams {
+                announce_url: format!("http://{addr}/announce"),
+                info_hash: [0x11; 20],
+                peer_id: *b"-MN0100-123456789012",
+                port: 6881,
+                uploaded: p1.uploaded,
+                downloaded: p1.downloaded,
+                left: p1.left,
+                event: p1.event,
+                numwant: p1.numwant,
+                key: Some(p1.key.clone()),
+                is_private: false,
+                corrupt: p1.corrupt,
+                tracker_id: p1.tracker_id.clone(),
+                encryption_mode: EncryptionMode::Require,
+                announce_dual_stack_ip: true,
+                listen_addr: "[::]:6881".into(),
+                announce_ipv4: None,
+                announce_ipv6: Some("2606:4700:4700::1111".parse().unwrap()),
+            },
+            Duration::from_secs(3),
+            false,
+            None,
+            None,
+            "Monarr/0.1.0",
+        )
+        .await
+        .unwrap();
+        session.commit_announce_success(&format!("http://{addr}/announce"), &p1, &r1, 5, now);
+        assert_eq!(session.tracker_id.as_deref(), Some(b"trk/id+1".as_slice()));
+
+        // Second response omits `tracker id` -> session retains and echoes &trackerid=trk%2Fid%2B1.
+        let p2 = session
+            .plan_announce(
+                AnnounceEvent::None,
+                0,
+                true,
+                now + Duration::from_secs(10),
+                true,
+            )
+            .unwrap();
+        let r2 = announce_with_guard(
+            &http,
+            &AnnounceParams {
+                announce_url: format!("http://{addr}/announce"),
+                info_hash: [0x11; 20],
+                peer_id: *b"-MN0100-123456789012",
+                port: 6881,
+                uploaded: p2.uploaded,
+                downloaded: p2.downloaded,
+                left: p2.left,
+                event: p2.event,
+                numwant: p2.numwant,
+                key: Some(p2.key.clone()),
+                is_private: false,
+                corrupt: p2.corrupt,
+                tracker_id: p2.tracker_id.clone(),
+                encryption_mode: EncryptionMode::Disabled,
+                announce_dual_stack_ip: false,
+                listen_addr: "0.0.0.0:6881".into(),
+                announce_ipv4: None,
+                announce_ipv6: None,
+            },
+            Duration::from_secs(3),
+            false,
+            None,
+            None,
+            "Monarr/0.1.0",
+        )
+        .await
+        .unwrap();
+        session.commit_announce_success(
+            &format!("http://{addr}/announce"),
+            &p2,
+            &r2,
+            5,
+            now + Duration::from_secs(10),
+        );
+        assert_eq!(session.tracker_id.as_deref(), Some(b"trk/id+1".as_slice()));
+
+        let qs = seen_queries.lock().unwrap();
+        assert!(qs[0].contains("corrupt=32768"));
+        assert!(qs[0].contains("supportcrypto=1"));
+        assert!(qs[0].contains("requirecrypto=1"));
+        assert!(qs[0].contains("ipv6=2606%3A4700%3A4700%3A%3A1111"));
+        assert!(!qs[0].contains("trackerid="));
+
+        assert!(qs[1].contains("trackerid=trk%2Fid%2B1"));
+        assert!(!qs[1].contains("supportcrypto="));
+        assert!(!qs[1].contains("ipv6="));
+    }
+
+    #[test]
+    fn bep31_retry_in_minutes_and_never_stops_automatic_retries() {
+        let mut dict_mins = std::collections::BTreeMap::new();
+        dict_mins.insert(
+            b"failure reason".to_vec(),
+            BencodeValue::Bytes(b"tracker overloaded".to_vec()),
+        );
+        dict_mins.insert(b"retry in".to_vec(), BencodeValue::Int(5));
+        let out_mins =
+            parse_http_announce_outcome(&BencodeValue::Dict(dict_mins).encode(), Some(200))
+                .unwrap();
+        let AnnounceOutcome::Failure(f_mins) = out_mins else {
+            panic!("expected failure");
+        };
+        assert_eq!(f_mins.retry, TrackerRetryDirective::AfterSecs(300));
+
+        let mut dict_never = std::collections::BTreeMap::new();
+        dict_never.insert(
+            b"failure reason".to_vec(),
+            BencodeValue::Bytes(b"not a tracker".to_vec()),
+        );
+        dict_never.insert(b"retry in".to_vec(), BencodeValue::Bytes(b"never".to_vec()));
+        let out_never =
+            parse_http_announce_outcome(&BencodeValue::Dict(dict_never).encode(), Some(200))
+                .unwrap();
+        let AnnounceOutcome::Failure(f_never) = out_never else {
+            panic!("expected failure");
+        };
+        assert_eq!(f_never.retry, TrackerRetryDirective::Never);
+
+        assert_eq!(
+            classify_fatal_failure_reason("Unregistered torrent", Some(200)),
+            TrackerRetryDirective::Never
+        );
+
+        let mut session = TrackerSession::new(false);
+        let now = Instant::now();
+        let p = session
+            .plan_announce(AnnounceEvent::Started, 1024, false, now, true)
+            .unwrap();
+        let url = "https://priv.tracker/announce".to_string();
+        session.commit_announce_failure_with_directive(
+            &url,
+            &p,
+            "tracker overloaded",
+            TrackerRetryDirective::AfterSecs(300),
+            std::slice::from_ref(&url),
+            10,
+            now,
+        );
+        assert_eq!(session.next_due_event(now + Duration::from_secs(60)), None);
+        assert_eq!(
+            session.next_due_event(now + Duration::from_secs(301)),
+            Some(AnnounceEvent::Started)
+        );
+
+        session.commit_announce_failure_with_directive(
+            &url,
+            &p,
+            "Unregistered torrent",
+            TrackerRetryDirective::Never,
+            std::slice::from_ref(&url),
+            10,
+            now + Duration::from_secs(301),
+        );
+        assert!(session.dead_urls.contains(&url));
+        assert_eq!(
+            session.next_due_event(now + Duration::from_secs(999_999)),
+            None
+        );
+    }
+
+    #[test]
+    fn tracker_identity_ignores_scheme_and_port_for_named_hosts_only() {
+        let id = tracker_identity;
+        assert_eq!(
+            id("http://Tracker.Example:2710/abc123/announce"),
+            id("https://tracker.example/abc123/announce")
+        );
+        // Different passkey path, query, or host: different tracker.
+        assert_ne!(
+            id("https://tracker.example/abc123/announce"),
+            id("https://tracker.example/zzz999/announce")
+        );
+        assert_ne!(
+            id("https://tracker.example/announce?passkey=a"),
+            id("https://tracker.example/announce?passkey=b")
+        );
+        assert_ne!(
+            id("https://tracker.example/announce"),
+            id("https://backup.example/announce")
+        );
+        // Subdomains are not assumed to be the same service.
+        assert_ne!(
+            id("https://t1.example.org/announce"),
+            id("https://t2.example.org/announce")
+        );
+        // IP literals: the port is part of the identity.
+        assert_ne!(
+            id("http://127.0.0.1:7001/announce"),
+            id("http://127.0.0.1:7002/announce")
+        );
+        assert_eq!(
+            id("http://127.0.0.1:80/announce"),
+            id("http://127.0.0.1/announce")
+        );
+    }
+
+    #[test]
+    fn completed_follows_a_tracker_switch_only_to_trackers_that_saw_the_download() {
+        let a = "https://a.example/announce";
+        let b = "https://b.example/announce";
+        let ok = AnnounceResponse {
+            interval: 1800,
+            min_interval: Some(60),
+            complete: None,
+            incomplete: None,
+            peers: Vec::new(),
+            warning_message: None,
+            tracker_id: None,
+        };
+        let now = Instant::now();
+
+        // Leeched on A only, finishes while switching to B: B must not be told `completed`.
+        let mut s = TrackerSession::new(false);
+        let p = s
+            .plan_announce(AnnounceEvent::Started, 1000, false, now, true)
+            .unwrap();
+        s.commit_announce_success(a, &p, &ok, 1, now);
+        assert!(s.leeched_identities.contains(&tracker_identity(a)));
+        s.reset_for_tracker_switch(b, true);
+        assert!(!s.pending_completed);
+        assert!(s.pending_started && !s.session_started);
+        assert_eq!(s.session_uploaded, 0);
+
+        // Leeched on A and on B, then completion is owed while returning to A.
+        let mut s = TrackerSession::new(false);
+        for url in [a, b] {
+            let p = s
+                .plan_announce(AnnounceEvent::Started, 1000, false, now, true)
+                .unwrap();
+            s.commit_announce_success(url, &p, &ok, 1, now);
+        }
+        s.reset_for_tracker_switch(a, true);
+        assert!(s.pending_completed);
+        // `started` first, then `completed` after the tracker's minimum interval, once.
+        let p = s
+            .plan_announce(AnnounceEvent::Started, 0, true, now, true)
+            .unwrap();
+        s.commit_announce_success(a, &p, &ok, 1, now);
+        assert_eq!(s.next_due_event(now + Duration::from_secs(59)), None);
+        assert_eq!(
+            s.next_due_event(now + Duration::from_secs(60)),
+            Some(AnnounceEvent::Completed)
+        );
+        let p = s
+            .plan_announce(
+                AnnounceEvent::Completed,
+                0,
+                true,
+                now + Duration::from_secs(60),
+                true,
+            )
+            .unwrap();
+        s.commit_announce_success(a, &p, &ok, 1, now + Duration::from_secs(60));
+        assert!(s.completed_sent && !s.pending_completed);
+        assert_eq!(s.completed_fire_count, 1);
+
+        // A torrent that was already complete when added never owes `completed`.
+        let mut seeded = TrackerSession::new(true);
+        seeded.reset_for_tracker_switch(a, true);
+        assert!(!seeded.pending_completed);
+    }
+
+    #[test]
+    fn unregistered_after_ack_goes_dormant_and_only_dies_with_healthy_host_evidence() {
+        let unreg = TrackerFailure {
+            reason: "Unregistered torrent".into(),
+            retry: TrackerRetryDirective::Never,
+            http_status: Some(200),
+            tracker_directed: false,
+        };
+        let url = "https://priv.tracker/announce".to_string();
+        let t0 = Instant::now();
+        let inconclusive = TrackerHostHealth::default();
+        let outage = TrackerHostHealth {
+            healthy: 2,
+            registration_failing: 3,
+        };
+        let healthy = TrackerHostHealth {
+            healthy: 4,
+            registration_failing: 1,
+        };
+        assert!(outage.outage_suspected() && !outage.confirmed_healthy());
+        assert!(healthy.confirmed_healthy() && !healthy.outage_suspected());
+        assert!(!inconclusive.confirmed_healthy());
+
+        // Acknowledged seeding session with unreported upload.
+        let mut s = TrackerSession::new(true);
+        let ok = AnnounceResponse {
+            interval: 2700,
+            min_interval: Some(900),
+            complete: Some(1),
+            incomplete: Some(0),
+            peers: Vec::new(),
+            warning_message: None,
+            tracker_id: None,
+        };
+        let p0 = s
+            .plan_announce(AnnounceEvent::Started, 0, true, t0, true)
+            .unwrap();
+        s.commit_announce_success(&url, &p0, &ok, 5, t0);
+        s.record_uploaded(1_000_000);
+
+        // Each dormant failure keeps the session, the counters and a slow retry.
+        let mut now = t0;
+        for round in 1..=4u32 {
+            now += Duration::from_secs(3600);
+            let p = s
+                .plan_announce(AnnounceEvent::None, 0, true, now, false)
+                .unwrap();
+            // Even a healthy-looking host cannot kill it before 3 failures over 2 h.
+            let d = s.effective_retry_directive(&unreg, now, outage);
+            assert_eq!(d, TrackerRetryDirective::Dormant);
+            s.commit_announce_failure_with_directive(
+                &url,
+                &p,
+                "Unregistered torrent",
+                d,
+                std::slice::from_ref(&url),
+                5,
+                now,
+            );
+            assert_eq!(s.dormant_failures, round);
+            assert!(s.dead_urls.is_empty());
+            assert!(s.session_started && s.registration_failing);
+            assert_eq!(s.session_uploaded, 1_000_000);
+            // Never sooner than the tracker interval (2700 s), at most +10% jitter.
+            assert_eq!(s.next_due_event(now + Duration::from_secs(2699)), None);
+            assert_eq!(
+                s.next_due_event(now + Duration::from_secs(2700 + 270)),
+                Some(AnnounceEvent::None)
+            );
+        }
+
+        // An outage or an inconclusive picture never promotes, however long it lasts.
+        let late = now + Duration::from_secs(48 * 3600);
+        assert_eq!(
+            s.effective_retry_directive(&unreg, late, outage),
+            TrackerRetryDirective::Dormant
+        );
+        assert_eq!(
+            s.effective_retry_directive(&unreg, late, inconclusive),
+            TrackerRetryDirective::Dormant
+        );
+        // Siblings announce fine + >=3 failures over >=2 h: this torrent really is gone.
+        assert_eq!(
+            s.effective_retry_directive(&unreg, late, healthy),
+            TrackerRetryDirective::Never
+        );
+
+        // Recovery: the next success reports the accumulated upload and clears dormancy.
+        let p = s
+            .plan_announce(AnnounceEvent::None, 0, true, late, false)
+            .unwrap();
+        assert_eq!(p.uploaded, 1_000_000);
+        s.commit_announce_success(&url, &p, &ok, 5, late);
+        assert_eq!(s.dormant_failures, 0);
+        assert!(s.dormant_since.is_none() && !s.registration_failing);
+
+        // A healthy host alone is not enough on the first failures.
+        let mut quick = TrackerSession::new(true);
+        quick.ever_announced_ok = true;
+        assert_eq!(
+            quick.effective_retry_directive(&unreg, t0, healthy),
+            TrackerRetryDirective::Dormant
+        );
+    }
+
+    #[test]
+    fn unregistered_on_fresh_session_retries_within_grace_then_goes_permanent() {
+        let unreg = |directed: bool| TrackerFailure {
+            reason: "Unregistered torrent".into(),
+            retry: TrackerRetryDirective::Never,
+            http_status: Some(200),
+            tracker_directed: directed,
+        };
+        let url = "https://priv.tracker/announce".to_string();
+        let now = Instant::now();
+
+        // Never acknowledged: short retries, torrent stays alive and still owes `started`.
+        let mut fresh = TrackerSession::new(false);
+        let p = fresh
+            .plan_announce(AnnounceEvent::Started, 1024, false, now, true)
+            .unwrap();
+        let d0 = fresh.effective_retry_directive(&unreg(false), now, TrackerHostHealth::default());
+        assert_eq!(d0, TrackerRetryDirective::AfterSecs(5));
+        fresh.commit_announce_failure_with_directive(
+            &url,
+            &p,
+            "Unregistered torrent",
+            d0,
+            std::slice::from_ref(&url),
+            1,
+            now,
+        );
+        assert!(fresh.dead_urls.is_empty());
+        assert_eq!(
+            fresh.next_due_event(now + Duration::from_secs(6)),
+            Some(AnnounceEvent::Started)
+        );
+        assert_eq!(
+            fresh.effective_retry_directive(
+                &unreg(false),
+                now + Duration::from_secs(6),
+                TrackerHostHealth::default()
+            ),
+            TrackerRetryDirective::AfterSecs(10)
+        );
+        // Grace window exhausted -> permanent.
+        assert_eq!(
+            fresh.effective_retry_directive(
+                &unreg(false),
+                now + Duration::from_secs(REGISTRATION_GRACE_SECS),
+                TrackerHostHealth::default()
+            ),
+            TrackerRetryDirective::Never
+        );
+        // Explicit BEP-31 `retry in: never` is honored even inside the window.
+        assert_eq!(
+            fresh.effective_retry_directive(&unreg(true), now, TrackerHostHealth::default()),
+            TrackerRetryDirective::Never
+        );
+        // Non-registration fatal reasons get no grace.
+        let banned = TrackerFailure {
+            reason: "Invalid passkey".into(),
+            retry: TrackerRetryDirective::Never,
+            http_status: Some(200),
+            tracker_directed: false,
+        };
+        assert_eq!(
+            fresh.effective_retry_directive(&banned, now, TrackerHostHealth::default()),
+            TrackerRetryDirective::Never
+        );
+
+        // Bare CDN/WAF statuses keep backing off; only 410 Gone is permanent.
+        for status in [401, 403, 404, 502] {
+            assert_eq!(
+                classify_fatal_failure_reason("", Some(status)),
+                TrackerRetryDirective::Backoff
+            );
+        }
+        assert_eq!(
+            classify_fatal_failure_reason("", Some(410)),
+            TrackerRetryDirective::Never
+        );
     }
 }

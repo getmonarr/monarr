@@ -613,6 +613,9 @@ impl StorageEngine {
         #[cfg(unix)]
         {
             match rustix::fs::statvfs(&probe_path) {
+                // statvfs field widths differ by platform (u32 on some 32-bit
+                // targets), so the casts are required off 64-bit hosts.
+                #[allow(clippy::unnecessary_cast)]
                 Ok(v) => {
                     let block_size = if v.f_frsize > 0 {
                         v.f_frsize as u64
