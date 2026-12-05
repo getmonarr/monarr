@@ -1,3 +1,8 @@
+#![cfg_attr(
+    not(any(feature = "bt-native", feature = "bt-external")),
+    allow(dead_code)
+)]
+
 use chrono::{Datelike, Duration as ChronoDuration, Utc};
 use flate2::read::GzDecoder;
 use monarr_core::{

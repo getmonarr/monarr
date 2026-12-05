@@ -18,6 +18,7 @@ members = [
     "crates/monarr-guardian",
     "crates/monarr-racer",
     "crates/monarr-maker",
+    "crates/monarr-postprocess",
     "crates/monarr-mediaserver",
     "crates/monarr-livetv",
     "crates/monarr-plex",
@@ -61,6 +62,7 @@ monarr-crossseed = { path = "crates/monarr-crossseed" }
 monarr-guardian = { path = "crates/monarr-guardian" }
 monarr-racer = { path = "crates/monarr-racer" }
 monarr-maker = { path = "crates/monarr-maker" }
+monarr-postprocess = { path = "crates/monarr-postprocess", default-features = false }
 monarr-mediaserver = { path = "crates/monarr-mediaserver" }
 monarr-livetv = { path = "crates/monarr-livetv" }
 monarr-plex = { path = "crates/monarr-plex" }

@@ -14,7 +14,6 @@ all = [
     "sonarr",
     "radarr",
     "feeds",
-    "bazarr",
     "tdarr",
     "checkrr",
     "kometa",
@@ -27,7 +26,6 @@ all = [
 sonarr = []
 radarr = []
 feeds = []
-bazarr = []
 tdarr = []
 checkrr = []
 kometa = []
@@ -43,7 +41,6 @@ argon2.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
-encoding_rs.workspace = true
 hex.workspace = true
 image.workspace = true
 monarr-core.workspace = true

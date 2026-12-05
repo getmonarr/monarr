@@ -1313,6 +1313,7 @@ dependencies = [
  "monarr-media",
  "monarr-mediaserver",
  "monarr-plex",
+ "monarr-postprocess",
  "monarr-racer",
  "monarr-scoring",
  "monarr-storage",
@@ -1342,7 +1343,6 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
- "encoding_rs",
  "hex",
  "image",
  "monarr-core",
@@ -1679,15 +1679,10 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
- "bytes",
  "chrono",
- "encoding_rs",
- "flate2",
- "futures",
  "monarr-core",
  "monarr-db",
- "monarr-kernel",
- "monarr-storage",
+ "monarr-postprocess",
  "reqwest",
  "serde",
  "serde_json",
@@ -1696,7 +1691,6 @@ dependencies = [
  "tokio-util",
  "tower",
  "tracing",
- "zip",
 ]
 
 [[package]]
@@ -1740,6 +1734,28 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "monarr-postprocess"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "encoding_rs",
+ "futures",
+ "monarr-core",
+ "monarr-db",
+ "monarr-kernel",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "zip",
 ]
 
 [[package]]

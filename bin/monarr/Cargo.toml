@@ -74,21 +74,21 @@ bt-external = ["dep:monarr-clients"]
 usenet = ["dep:monarr-usenet", "dep:monarr-clients"]
 media-tv = ["dep:monarr-media", "monarr-media/tv", "dep:monarr-arr", "monarr-arr/sonarr", "indexers", "bt-external"]
 media-movies = ["dep:monarr-media", "monarr-media/movies", "dep:monarr-arr", "monarr-arr/radarr", "indexers", "bt-external"]
-media-subtitles = ["indexers", "bt-external", "dep:monarr-arr", "monarr-arr/bazarr", "dep:monarr-mediaserver"]
-media-feeds = ["dep:monarr-arr", "monarr-arr/feeds", "dep:monarr-mediaserver"]
+media-subtitles = ["dep:monarr-postprocess", "monarr-postprocess/subtitles"]
+media-feeds = ["dep:monarr-arr", "monarr-arr/feeds", "dep:monarr-postprocess"]
 crossseed = ["dep:monarr-crossseed", "dep:monarr-clients"]
 guardian = ["dep:monarr-guardian", "dep:monarr-clients"]
 racer = ["dep:monarr-racer"]
 maker = ["dep:monarr-maker"]
 transcode = ["dep:monarr-arr", "monarr-arr/tdarr"]
 integrity = ["dep:monarr-arr", "monarr-arr/checkrr"]
-collections = ["dep:monarr-arr", "monarr-arr/kometa", "dep:monarr-mediaserver"]
+collections = ["dep:monarr-arr", "monarr-arr/kometa", "dep:monarr-postprocess"]
 policy-sync = ["dep:monarr-arr", "monarr-arr/recyclarr"]
 requests = ["dep:monarr-arr", "monarr-arr/seerr"]
 retention = ["dep:monarr-arr", "monarr-arr/maintainerr"]
 notifications = ["dep:monarr-arr", "monarr-arr/notifiarr"]
 live-tv = ["dep:monarr-arr", "monarr-arr/dispatcharr"]
-mediaserver = ["dep:monarr-mediaserver"]
+mediaserver = ["dep:monarr-mediaserver", "dep:monarr-postprocess"]
 plex = ["dep:monarr-plex"]
 horizon = ["dep:monarr-horizon"]
 web = ["dep:monarr-web"]
@@ -134,6 +134,7 @@ monarr-mcp = { workspace = true, optional = true }
 monarr-media = { workspace = true, optional = true, default-features = false }
 monarr-mediaserver = { workspace = true, optional = true }
 monarr-plex = { workspace = true, optional = true }
+monarr-postprocess = { workspace = true, optional = true, default-features = false }
 monarr-racer = { workspace = true, optional = true }
 monarr-usenet = { workspace = true, optional = true }
 monarr-web = { workspace = true, optional = true }

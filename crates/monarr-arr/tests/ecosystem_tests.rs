@@ -5,7 +5,6 @@ use monarr_arr::ops::maintainerr::RetentionEngine;
 use monarr_arr::ops::notifiarr::NotificationsEngine;
 use monarr_arr::ops::seerr::{RequestCatalogProvisioner, RequestsEngine, SubmitRequestInput};
 use monarr_arr::policy::recyclarr::PolicySyncEngine;
-use monarr_arr::postops::bazarr::BazarrEngine;
 use monarr_arr::postops::checkrr::{stream_sha256_file, IntegrityEngine};
 use monarr_arr::postops::kometa::CollectionsEngine;
 use monarr_arr::postops::tdarr::{cow_output_path, TranscodeActionMode, TranscodeEngine};
@@ -95,7 +94,7 @@ fn dissimilar_catalog_domains_execute_distinct_planning_and_gating() {
 }
 
 #[tokio::test]
-async fn tdarr_hardlink_cow_and_checkrr_and_bazarr_work() {
+async fn tdarr_hardlink_cow_and_checkrr_work() {
     let dir = tempdir().unwrap();
     let db = Database::open_in_memory().unwrap();
     let events = EventBus::default();
@@ -147,17 +146,6 @@ async fn tdarr_hardlink_cow_and_checkrr_and_bazarr_work() {
     })
     .await
     .unwrap();
-
-    // Bazarr finds existing `en` sidecar on `mf-good`, reports `es` missing.
-    let bazarr = BazarrEngine::new(db.clone(), vec!["en".into(), "es".into()]);
-    let sub_rep = bazarr.scan_library(true).await.unwrap();
-    assert_eq!(sub_rep.scanned_files, 2);
-    let good_sub = sub_rep
-        .items
-        .iter()
-        .find(|i| i.media_file_id == "mf-good")
-        .unwrap();
-    assert_eq!(good_sub.missing_languages, vec!["es".to_string()]);
 
     // Tdarr enforces hardlink safety invariant: nlink=2 requires copy-on-write and refuses direct in-place check.
     let tdarr = TranscodeEngine::new(TranscodeModuleConfig::default(), db.clone(), events.clone());
@@ -775,144 +763,6 @@ async fn maintainerr_rules_grace_queue_and_safety_fail_closed() {
     assert!(!safe_path.exists());
     assert!(hl_path.exists());
     assert!(hl_link.exists());
-}
-
-#[tokio::test]
-async fn bazarr_sidecar_ext_strip_embedded_mkv_mp4_probe_and_opensubtitles_mock() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let dir = tempdir().unwrap();
-    let db = Database::open(&dir.path().join("bazarr_test.db")).unwrap();
-    let bazarr_plain = BazarrEngine::new(db.clone(), vec!["en".into()]);
-
-    // 1. Extension-strip fix: "Movie.srt" must NOT parse "srt" as language; forced.en -> "en" + forced.
-    let mv_dir = dir.path().join("sidecar");
-    std::fs::create_dir_all(&mv_dir).unwrap();
-    let mv_path = mv_dir.join("Movie.mkv");
-    std::fs::write(&mv_path, b"not-mkv").unwrap();
-    std::fs::write(
-        mv_dir.join("Movie.srt"),
-        b"1\n00:00:01,000 --> 00:00:02,000\nhi",
-    )
-    .unwrap();
-    std::fs::write(
-        mv_dir.join("Movie.forced.en.srt"),
-        b"1\n00:00:01,000 --> 00:00:02,000\nhi",
-    )
-    .unwrap();
-    let sidecars = bazarr_plain.detect_sidecars("mf-side", &mv_path);
-    assert!(sidecars.iter().any(|t| t.language == "und"));
-    assert!(sidecars.iter().any(|t| t.language == "en" && t.forced));
-    assert!(!sidecars.iter().any(|t| t.language == "srt"));
-
-    // 2. Pure-Rust MKV embedded subtitle probe: EBML header + TrackEntry (TrackType=0x11, Language="eng").
-    let mkv_path = dir.path().join("sample.mkv");
-    let mut track_payload = Vec::new();
-    track_payload.extend_from_slice(&[0x83, 0x81, 0x11]); // TrackType = subtitle (0x11)
-    track_payload.extend_from_slice(&[0x22, 0xB5, 0x9C, 0x83]); // Language, len 3
-    track_payload.extend_from_slice(b"eng");
-    let mut mkv_bytes = vec![0x1A, 0x45, 0xDF, 0xA3, 0x80]; // EBML magic
-    mkv_bytes.push(0xAE); // TrackEntry
-    mkv_bytes.push(0x80 | (track_payload.len() as u8));
-    mkv_bytes.extend_from_slice(&track_payload);
-    std::fs::write(&mkv_path, &mkv_bytes).unwrap();
-    let mkv_tracks = BazarrEngine::probe_embedded_subtitle_languages("mf-mkv", &mkv_path);
-    assert_eq!(mkv_tracks.len(), 1);
-    assert_eq!(mkv_tracks[0].language, "en");
-    assert_eq!(mkv_tracks[0].provider.as_deref(), Some("embedded"));
-
-    // 3. Pure-Rust MP4 embedded subtitle probe: ftyp + moov -> trak -> mdia -> mdhd ("spa") + hdlr ("sbtl").
-    fn mp4_box(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
-        let len = (8 + payload.len()) as u32;
-        let mut out = Vec::with_capacity(len as usize);
-        out.extend_from_slice(&len.to_be_bytes());
-        out.extend_from_slice(tag);
-        out.extend_from_slice(payload);
-        out
-    }
-    let mut mdhd_payload = vec![0u8; 24];
-    // Encode "spa": 's'-0x60=19, 'p'-0x60=16, 'a'-0x60=1
-    let packed: u16 = (19 << 10) | (16 << 5) | 1;
-    mdhd_payload[20..22].copy_from_slice(&packed.to_be_bytes());
-    let mut hdlr_payload = vec![0u8; 16];
-    hdlr_payload[8..12].copy_from_slice(b"sbtl");
-    let mut mdia_payload = mp4_box(b"mdhd", &mdhd_payload);
-    mdia_payload.extend_from_slice(&mp4_box(b"hdlr", &hdlr_payload));
-    let trak = mp4_box(b"trak", &mp4_box(b"mdia", &mdia_payload));
-    let moov = mp4_box(b"moov", &trak);
-    let mut mp4_bytes = mp4_box(b"ftyp", b"isom\0\0\0\0");
-    mp4_bytes.extend_from_slice(&moov);
-    let mp4_path = dir.path().join("sample.mp4");
-    std::fs::write(&mp4_path, &mp4_bytes).unwrap();
-    let mp4_tracks = BazarrEngine::probe_embedded_subtitle_languages("mf-mp4", &mp4_path);
-    assert_eq!(mp4_tracks.len(), 1);
-    assert_eq!(mp4_tracks[0].language, "es");
-
-    // 4. OpenSubtitles v1 mock fetch writes sidecar without touching video bytes.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        for _ in 0..3 {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            let mut buf = [0u8; 4096];
-            let n = sock.read(&mut buf).await.unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]).to_string();
-            let first_line = req.lines().next().unwrap_or("");
-            let (ctype, body) = if first_line.starts_with("GET /subtitles") {
-                (
-                    "application/json",
-                    serde_json::json!({
-                        "data": [{ "attributes": { "files": [{ "file_id": 42 }] } }]
-                    })
-                    .to_string(),
-                )
-            } else if first_line.starts_with("POST /download") {
-                (
-                    "application/json",
-                    serde_json::json!({ "link": "/dl/42.srt" }).to_string(),
-                )
-            } else {
-                (
-                    "text/plain",
-                    "1\n00:00:01,000 --> 00:00:02,000\nBonjour\n".to_string(),
-                )
-            };
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = sock.write_all(resp.as_bytes()).await;
-            let _ = sock.shutdown().await;
-        }
-    });
-
-    let os_engine = BazarrEngine::new(db, vec!["fr".into()])
-        .with_api_key(Some("os-test-key".into()))
-        .with_api_base_url(format!("http://{addr}"))
-        .with_http_client(reqwest::Client::builder().no_proxy().build().unwrap());
-    let video_dir = dir.path().join("os_video");
-    std::fs::create_dir_all(&video_dir).unwrap();
-    let video_file = video_dir.join("Amelie.mkv");
-    std::fs::write(&video_file, b"untouched-video-bytes").unwrap();
-
-    let fetched = os_engine
-        .fetch_missing_for_file("mf-os", &video_file, "Amelie", false)
-        .await
-        .unwrap();
-    assert_eq!(fetched, vec!["fr".to_string()]);
-    assert_eq!(
-        std::fs::read_to_string(video_dir.join("Amelie.fr.srt")).unwrap(),
-        "1\n00:00:01,000 --> 00:00:02,000\nBonjour\n"
-    );
-    assert_eq!(
-        std::fs::read(&video_file).unwrap(),
-        b"untouched-video-bytes"
-    );
-
-    server.abort();
 }
 
 #[cfg(unix)]

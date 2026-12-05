@@ -1,0 +1,41 @@
+[package]
+name = "monarr-postprocess"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+subtitles-core = ["dep:encoding_rs"]
+subtitles = [
+    "subtitles-core",
+    "dep:futures",
+    "dep:reqwest",
+    "dep:zip",
+    "dep:uuid",
+]
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+monarr-core.workspace = true
+monarr-db.workspace = true
+monarr-kernel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+encoding_rs = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+zip = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true

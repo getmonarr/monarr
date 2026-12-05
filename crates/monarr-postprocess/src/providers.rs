@@ -2049,6 +2049,7 @@ pub fn extract_subtitle_payload(
 
 #[derive(Debug, Clone)]
 struct CachedJwt {
+    api_key: String,
     token: String,
     base_url: Option<String>,
     expires_at: DateTime<Utc>,
@@ -2100,13 +2101,18 @@ impl OpenSubtitlesV1Provider {
         self
     }
 
+    pub fn with_shared_api_key(mut self, api_key: Arc<RwLock<Option<String>>>) -> Self {
+        self.api_key = api_key;
+        self
+    }
+
     pub fn with_base_url(mut self, base_url: impl Into<String>, allow_private: bool) -> Self {
         self.base_url = base_url.into().trim_end_matches('/').to_string();
         self.allow_private_endpoints = allow_private;
         self
     }
 
-    fn current_api_key(&self) -> Option<String> {
+    pub fn current_api_key(&self) -> Option<String> {
         self.api_key.read().ok().and_then(|g| g.clone())
     }
 
@@ -2125,7 +2131,9 @@ impl OpenSubtitlesV1Provider {
 
         if let Ok(guard) = self.jwt_cache.read() {
             if let Some(ref cached) = *guard {
-                if cached.expires_at > Utc::now() + ChronoDuration::minutes(5) {
+                if cached.api_key == api_key
+                    && cached.expires_at > Utc::now() + ChronoDuration::minutes(5)
+                {
                     return Ok(Some((cached.token.clone(), cached.base_url.clone())));
                 }
             }
@@ -2179,6 +2187,7 @@ impl OpenSubtitlesV1Provider {
 
         if let Ok(mut guard) = self.jwt_cache.write() {
             *guard = Some(CachedJwt {
+                api_key: api_key.to_string(),
                 token: token.clone(),
                 base_url: base_url.clone(),
                 expires_at: Utc::now() + ChronoDuration::hours(23),
