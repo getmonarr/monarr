@@ -1,9 +1,7 @@
 pub mod domains;
-pub mod lifecycle;
 pub mod ops;
 pub mod policy;
 pub mod postops;
-pub mod signal;
 
 use monarr_core::{
     ArrArchetype, ArrModuleMeta, MediaKind, ModuleDescriptor, ModuleId, ModuleState, SafetyVerdict,
@@ -45,7 +43,7 @@ pub(crate) fn sanitize_path_segment(name: &str) -> String {
         .to_string()
 }
 
-/// Canonical registry describing all 32 modular `*arr` capabilities across all 6 archetypes,
+/// Canonical registry describing all 24 modular `*arr` capabilities across all 6 archetypes,
 /// documenting each module's shared foundation and dissimilar engineering axes.
 pub struct ArrEcosystemRegistry;
 
@@ -92,106 +90,6 @@ impl ArrEcosystemRegistry {
                     supports_provenance: true,
                     supports_dry_run: false,
                     safety_badges: vec!["hardlink_nlink", "hnr_lock"],
-                },
-            },
-            ArrModuleMeta {
-                id: ModuleId::MediaMusic,
-                archetype: ArrArchetype::CatalogAcquisition,
-                upstream_projects: vec!["Lidarr"],
-                display_name: "Music Manager (Lidarr)",
-                shared_foundation: "Shared CatalogItem + ExternalIdRef + SearchQuery + Scoring + TransferBinding + Hardlink Import",
-                dissimilar_axes: vec![
-                    "Artist->ReleaseGroup->Release->Track tree",
-                    "MusicBrainz ID federation",
-                    "Lossless FLAC 24-bit + Log + Cue scoring & folder-atomic import",
-                ],
-                supported_kinds: vec![MediaKind::Music],
-                default_categories: vec![3000, 3010, 3040],
-                ui_surface: UiSurfaceSpec {
-                    primary_tab: "library",
-                    supports_provenance: true,
-                    supports_dry_run: false,
-                    safety_badges: vec!["hardlink_nlink", "hnr_lock"],
-                },
-            },
-            ArrModuleMeta {
-                id: ModuleId::MediaBooks,
-                archetype: ArrArchetype::CatalogAcquisition,
-                upstream_projects: vec!["Chaptarr", "Readarr (retired)"],
-                display_name: "Books & Audiobooks (Chaptarr)",
-                shared_foundation: "Shared CatalogItem + ExternalIdRef + SearchQuery + Scoring + TransferBinding + Hardlink Import",
-                dissimilar_axes: vec![
-                    "Author->Work->Edition dual Ebook (EPUB/AZW3) & Audiobook (M4B) model",
-                    "ISBN13/ASIN/Hardcover/Goodreads IDs",
-                    "Narrator & chaptered M4B distinction",
-                ],
-                supported_kinds: vec![MediaKind::Book, MediaKind::Audiobook],
-                default_categories: vec![3030, 7000, 7020],
-                ui_surface: UiSurfaceSpec {
-                    primary_tab: "library",
-                    supports_provenance: true,
-                    supports_dry_run: false,
-                    safety_badges: vec!["hardlink_nlink", "hnr_lock"],
-                },
-            },
-            ArrModuleMeta {
-                id: ModuleId::MediaComics,
-                archetype: ArrArchetype::CatalogAcquisition,
-                upstream_projects: vec!["Kapowarr", "Mylar3"],
-                display_name: "Comics Manager (Kapowarr)",
-                shared_foundation: "Shared CatalogItem + ExternalIdRef + SearchQuery + Scoring + TransferBinding + Hardlink Import",
-                dissimilar_axes: vec![
-                    "Volume->Issue & StoryArc hierarchy",
-                    "TPB/Omnibus vs single-issue coverage dedup",
-                    "CBZ/CBR ComicInfo.xml generation",
-                ],
-                supported_kinds: vec![MediaKind::Comic],
-                default_categories: vec![7030],
-                ui_surface: UiSurfaceSpec {
-                    primary_tab: "library",
-                    supports_provenance: true,
-                    supports_dry_run: false,
-                    safety_badges: vec!["hardlink_nlink"],
-                },
-            },
-            ArrModuleMeta {
-                id: ModuleId::MediaManga,
-                archetype: ArrArchetype::CatalogAcquisition,
-                upstream_projects: vec!["Kaizoku", "Suwayomi"],
-                display_name: "Manga Manager (Kaizoku)",
-                shared_foundation: "Shared CatalogItem + ExternalIdRef + SearchQuery + Scoring + TransferBinding + Hardlink Import",
-                dissimilar_axes: vec![
-                    "Series->Volume/Chapter hierarchy",
-                    "Scanlation group vs official digital scoring",
-                    "AniList/MAL/MangaDex IDs",
-                ],
-                supported_kinds: vec![MediaKind::Manga],
-                default_categories: vec![7030],
-                ui_surface: UiSurfaceSpec {
-                    primary_tab: "library",
-                    supports_provenance: true,
-                    supports_dry_run: false,
-                    safety_badges: vec!["hardlink_nlink"],
-                },
-            },
-            ArrModuleMeta {
-                id: ModuleId::MediaAdult,
-                archetype: ArrArchetype::CatalogAcquisition,
-                upstream_projects: vec!["Whisparr"],
-                display_name: "Adult Scene Manager (Whisparr)",
-                shared_foundation: "Shared CatalogItem + ExternalIdRef + SearchQuery + Scoring + TransferBinding + Hardlink Import",
-                dissimilar_axes: vec![
-                    "Studio/Performer->Scene indexing",
-                    "StashDB/TPDB ID federation",
-                    "Strict privacy root & search isolation guard",
-                ],
-                supported_kinds: vec![MediaKind::Adult],
-                default_categories: vec![6000, 6040],
-                ui_surface: UiSurfaceSpec {
-                    primary_tab: "library",
-                    supports_provenance: true,
-                    supports_dry_run: false,
-                    safety_badges: vec!["privacy_isolated", "hardlink_nlink"],
                 },
             },
             ArrModuleMeta {
@@ -259,31 +157,6 @@ impl ArrEcosystemRegistry {
                     supports_provenance: false,
                     supports_dry_run: false,
                     safety_badges: vec!["rate_capped"],
-                },
-            },
-            ArrModuleMeta {
-                id: ModuleId::Hunter,
-                archetype: ArrArchetype::DiscoveryAndSignal,
-                upstream_projects: vec!["Huntarr"],
-                display_name: "Quota-Safe Backlog Hunter (Huntarr)",
-                shared_foundation: "Shared CatalogItem/Node wanted state + IndexerHub BacklogHunt lane",
-                dissimilar_axes: vec![
-                    "Missing & cutoff-unmet prioritization with per-item cooldown",
-                    "Yields automatically when hourly quota <= interactive_reserve",
-                ],
-                supported_kinds: vec![
-                    MediaKind::Tv,
-                    MediaKind::Movie,
-                    MediaKind::Music,
-                    MediaKind::Book,
-                    MediaKind::Comic,
-                ],
-                default_categories: vec![],
-                ui_surface: UiSurfaceSpec {
-                    primary_tab: "automation",
-                    supports_provenance: true,
-                    supports_dry_run: true,
-                    safety_badges: vec!["interactive_reserve"],
                 },
             },
             // ---- Archetype C: Transport & Seed Lifecycle ----
@@ -380,44 +253,6 @@ impl ArrEcosystemRegistry {
                     supports_provenance: true,
                     supports_dry_run: true,
                     safety_badges: vec!["dry_run_default", "hnr_lock", "hardlink_nlink"],
-                },
-            },
-            ArrModuleMeta {
-                id: ModuleId::Unpack,
-                archetype: ArrArchetype::TransportAndLifecycle,
-                upstream_projects: vec!["Unpackerr"],
-                display_name: "Archive Unpacker (Unpackerr)",
-                shared_foundation: "StorageEngine + EventBus",
-                dissimilar_axes: vec![
-                    "Zip-Slip traversal-safe extraction + rar/7z staging",
-                    "Never deletes packed seed archive while seeding",
-                ],
-                supported_kinds: vec![],
-                default_categories: vec![],
-                ui_surface: UiSurfaceSpec {
-                    primary_tab: "transfers",
-                    supports_provenance: false,
-                    supports_dry_run: false,
-                    safety_badges: vec!["zip_slip_safe"],
-                },
-            },
-            ArrModuleMeta {
-                id: ModuleId::Maker,
-                archetype: ArrArchetype::TransportAndLifecycle,
-                upstream_projects: vec!["mkbrr"],
-                display_name: "Torrent Maker (mkbrr)",
-                shared_foundation: "BEP-3/BEP-27 Metainfo encoder",
-                dissimilar_axes: vec![
-                    "Adaptive power-of-two piece sizing",
-                    "Private=1 + source tag enforcement",
-                ],
-                supported_kinds: vec![],
-                default_categories: vec![],
-                ui_surface: UiSurfaceSpec {
-                    primary_tab: "transfers",
-                    supports_provenance: false,
-                    supports_dry_run: false,
-                    safety_badges: vec!["bep27_private"],
                 },
             },
             // ---- Archetype D: Post-Import Ops ----
@@ -576,25 +411,6 @@ impl ArrEcosystemRegistry {
                 },
             },
             ArrModuleMeta {
-                id: ModuleId::Telemetry,
-                archetype: ArrArchetype::RequestsAndOps,
-                upstream_projects: vec!["Tautulli", "Tracearr"],
-                display_name: "Watch Telemetry (Tautulli)",
-                shared_foundation: "watch_events + media_files + EventBus",
-                dissimilar_axes: vec![
-                    "Playback session tracking & completion aggregation",
-                    "Feeds Maintainerr retention eligibility",
-                ],
-                supported_kinds: vec![MediaKind::Movie, MediaKind::Tv, MediaKind::Music],
-                default_categories: vec![],
-                ui_surface: UiSurfaceSpec {
-                    primary_tab: "ops",
-                    supports_provenance: false,
-                    supports_dry_run: false,
-                    safety_badges: vec![],
-                },
-            },
-            ArrModuleMeta {
                 id: ModuleId::Notifications,
                 archetype: ArrArchetype::RequestsAndOps,
                 upstream_projects: vec!["Notifiarr"],
@@ -611,24 +427,6 @@ impl ArrEcosystemRegistry {
                     supports_provenance: false,
                     supports_dry_run: true,
                     safety_badges: vec!["secret_redacted"],
-                },
-            },
-            ArrModuleMeta {
-                id: ModuleId::Invites,
-                archetype: ArrArchetype::RequestsAndOps,
-                upstream_projects: vec!["Wizarr"],
-                display_name: "User Onboarding & Invites (Wizarr)",
-                shared_foundation: "kv_settings invite ledger",
-                dissimilar_axes: vec![
-                    "Expiring multi-use invite tokens & redemption accounting",
-                ],
-                supported_kinds: vec![],
-                default_categories: vec![],
-                ui_surface: UiSurfaceSpec {
-                    primary_tab: "ops",
-                    supports_provenance: false,
-                    supports_dry_run: false,
-                    safety_badges: vec![],
                 },
             },
             ArrModuleMeta {
@@ -811,6 +609,7 @@ mod tests {
     #[test]
     fn registry_covers_every_module_id_across_all_six_archetypes() {
         let meta = ArrEcosystemRegistry::all_metadata();
+        assert_eq!(meta.len(), 24);
         assert_eq!(meta.len(), ModuleId::ALL.len());
         let ids: HashSet<ModuleId> = meta.iter().map(|m| m.id).collect();
         for &id in ModuleId::ALL {

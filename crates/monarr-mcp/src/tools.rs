@@ -838,7 +838,7 @@ pub fn all_tool_definitions() -> Value {
     if let Value::Array(eco) = json!([
         {
             "name": "monarr_ecosystem_overview",
-            "description": "Inspect all 32 *arr ecosystem modules grouped by the 6 structural archetypes, showing shared foundations, dissimilar axes, and live compiled/running state.",
+            "description": "Inspect all 24 *arr ecosystem modules grouped by the 6 structural archetypes, showing shared foundations, dissimilar axes, and live compiled/running state.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -856,14 +856,6 @@ pub fn all_tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": { "dry_run": { "type": "boolean", "default": true } }
-            }
-        },
-        {
-            "name": "monarr_hunt_run",
-            "description": "Plan or execute a quota-safe Huntarr backlog hunt cycle respecting per-indexer interactive reserves.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "execute_searches": { "type": "boolean", "default": false } }
             }
         },
         {
@@ -950,17 +942,17 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_telemetry_summary",
-            "description": "Inspect playback watch telemetry summary (Tautulli).",
+            "description": "Inspect playback watch telemetry summary.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "monarr_invites_list",
-            "description": "List user onboarding invites (Wizarr).",
+            "description": "List user onboarding invites.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "monarr_invite_create",
-            "description": "Create an expiring user onboarding invite token (Wizarr).",
+            "description": "Create an expiring user onboarding invite token.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

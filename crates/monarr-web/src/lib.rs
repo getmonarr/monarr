@@ -5455,23 +5455,27 @@ async fn api_transfer_blocklist(
 async fn api_hunt_run(
     State(st): State<WebAppState>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    _body: axum::body::Bytes,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let payload = match parse_optional_json_body(&body) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let exec = payload
-        .get("execute_searches")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    match st.control.run_hunt_cycle(exec).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => monarr_err_response(&e),
-    }
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::HeaderName::from_static("deprecation"),
+        header::HeaderValue::from_static("true"),
+    );
+    (
+        StatusCode::GONE,
+        resp_headers,
+        Json(json!({
+            "error": "The legacy backlog hunter module has been retired; use /api/v1/tv/rss-sync or /api/v1/movies/rss-sync instead.",
+            "code": "endpoint_gone",
+            "deprecated": true,
+            "replacement": ["/api/v1/tv/rss-sync", "/api/v1/movies/rss-sync"]
+        })),
+    )
+        .into_response()
 }
 
 async fn api_hygiene_evaluate(
@@ -9551,7 +9555,7 @@ mod tests {
                 Ok(json!({}))
             }
             async fn ecosystem_overview(&self) -> Result<Value> {
-                Ok(json!({ "total_modules": 32, "archetypes": [] }))
+                Ok(json!({ "total_modules": 24, "archetypes": [] }))
             }
             async fn library_item_provenance(&self, item_id: &str) -> Result<Value> {
                 Ok(
@@ -9667,13 +9671,12 @@ mod tests {
                     json!({ "synced": true, "dry_run": req.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true) }),
                 )
             }
-            async fn redeem_invite_with_user(
-                &self,
-                code: &str,
-                username: Option<&str>,
-                email: Option<&str>,
-            ) -> Result<Value> {
-                Ok(json!({ "code": code, "username": username, "email": email }))
+            async fn seerr_redeem_invite(&self, req: Value) -> Result<Value> {
+                Ok(json!({
+                    "code": req.get("code").and_then(Value::as_str).unwrap_or(""),
+                    "username": req.get("username").and_then(Value::as_str),
+                    "email": req.get("email").and_then(Value::as_str),
+                }))
             }
             async fn livetv_import_m3u(&self, m3u: &str) -> Result<Value> {
                 Ok(json!({ "imported_count": 1, "bytes": m3u.len() }))
@@ -9757,6 +9760,29 @@ mod tests {
                 "missing {expected_key} on {uri}: {v}"
             );
         }
+
+        // Retired /api/v1/hunt/run returns 410 Gone with Deprecation: true.
+        let hunt_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/hunt/run")
+                    .header(header::AUTHORIZATION, "Bearer exec-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"execute_searches":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hunt_resp.status(), StatusCode::GONE);
+        assert_eq!(
+            hunt_resp
+                .headers()
+                .get("deprecation")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
     }
 
     #[tokio::test]

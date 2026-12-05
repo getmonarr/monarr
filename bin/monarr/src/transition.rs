@@ -11,9 +11,6 @@ use monarr_db::{
     feature = "indexers",
     feature = "media-tv",
     feature = "media-movies",
-    feature = "media-music",
-    feature = "media-books",
-    feature = "media-subtitles",
     feature = "plex",
     feature = "bt-native",
     feature = "bt-external",
@@ -1045,13 +1042,7 @@ impl MonarrRuntime {
         #[cfg(not(feature = "indexers"))]
         let indexers_sync = json!({ "available": false });
 
-        #[cfg(any(
-            feature = "media-tv",
-            feature = "media-movies",
-            feature = "media-music",
-            feature = "media-books",
-            feature = "media-subtitles"
-        ))]
+        #[cfg(any(feature = "media-tv", feature = "media-movies"))]
         let library_sync = match self
             .discover_library(json!({
                 "roots": [],
@@ -1063,13 +1054,7 @@ impl MonarrRuntime {
             Ok(v) => v,
             Err(e) => json!({ "error": e.to_string() }),
         };
-        #[cfg(not(any(
-            feature = "media-tv",
-            feature = "media-movies",
-            feature = "media-music",
-            feature = "media-books",
-            feature = "media-subtitles"
-        )))]
+        #[cfg(not(any(feature = "media-tv", feature = "media-movies")))]
         let library_sync = json!({ "available": false });
 
         #[cfg(feature = "plex")]
@@ -1758,13 +1743,7 @@ impl MonarrRuntime {
         let _ = cfg;
         #[cfg(feature = "indexers")]
         self.indexers.set_arr_sources(cfg.arr_sync.clone()).await;
-        #[cfg(any(
-            feature = "media-tv",
-            feature = "media-movies",
-            feature = "media-music",
-            feature = "media-books",
-            feature = "media-subtitles"
-        ))]
+        #[cfg(any(feature = "media-tv", feature = "media-movies"))]
         self.media.set_arr_sources(cfg.arr_sync.clone());
     }
 
@@ -1790,13 +1769,7 @@ impl MonarrRuntime {
         }
 
         // 3. Media automation & TMDB key
-        #[cfg(any(
-            feature = "media-tv",
-            feature = "media-movies",
-            feature = "media-music",
-            feature = "media-books",
-            feature = "media-subtitles"
-        ))]
+        #[cfg(any(feature = "media-tv", feature = "media-movies"))]
         {
             self.media.update_media_config(cfg.media.clone());
             self.media
@@ -1927,8 +1900,6 @@ impl MonarrRuntime {
         self.seerr.update_config(cfg.arr.requests.clone());
         #[cfg(feature = "retention")]
         self.maintainerr.update_config(cfg.arr.retention.clone());
-        #[cfg(feature = "telemetry")]
-        self.tautulli.update_config(cfg.arr.telemetry.clone());
         #[cfg(feature = "collections")]
         self.kometa.update_cfg(cfg.arr.collections.clone());
         #[cfg(feature = "policy-sync")]

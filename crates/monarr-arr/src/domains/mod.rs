@@ -1,19 +1,9 @@
-#[cfg(feature = "chaptarr")]
-pub mod chaptarr;
 #[cfg(feature = "feeds")]
 pub mod feeds;
-#[cfg(feature = "kaizoku")]
-pub mod kaizoku;
-#[cfg(feature = "kapowarr")]
-pub mod kapowarr;
-#[cfg(feature = "lidarr")]
-pub mod lidarr;
 #[cfg(feature = "radarr")]
 pub mod radarr;
 #[cfg(feature = "sonarr")]
 pub mod sonarr;
-#[cfg(feature = "whisparr")]
-pub mod whisparr;
 #[cfg(feature = "feeds")]
 pub mod youtube;
 #[cfg(feature = "feeds")]
@@ -33,16 +23,6 @@ pub fn active_domains() -> Vec<Box<dyn ArrCatalogDomain>> {
     out.push(Box::new(sonarr::SonarrDomain));
     #[cfg(feature = "radarr")]
     out.push(Box::new(radarr::RadarrDomain));
-    #[cfg(feature = "lidarr")]
-    out.push(Box::new(lidarr::LidarrDomain));
-    #[cfg(feature = "chaptarr")]
-    out.push(Box::new(chaptarr::ChaptarrDomain));
-    #[cfg(feature = "kapowarr")]
-    out.push(Box::new(kapowarr::KapowarrDomain));
-    #[cfg(feature = "kaizoku")]
-    out.push(Box::new(kaizoku::KaizokuDomain));
-    #[cfg(feature = "whisparr")]
-    out.push(Box::new(whisparr::WhisparrDomain));
     #[cfg(feature = "feeds")]
     out.push(Box::new(feeds::FeedsDomain));
     out

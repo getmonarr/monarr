@@ -246,7 +246,7 @@ enum TransitionCommands {
     Parity,
     /// Progressively cut over selected domains to active Monarr control (dry-run by default)
     Cutover {
-        /// Comma-separated or repeated domains (tv,movies,music,books,subtitles,indexers,racer,crossseed,requests,retention,transfers,compat_shims,plex)
+        /// Comma-separated or repeated domains (tv,movies,subtitles,indexers,racer,crossseed,requests,retention,transfers,compat_shims,plex)
         #[arg(long = "domain")]
         domains: Vec<String>,
         #[arg(long, default_value_t = true)]
@@ -845,13 +845,7 @@ async fn async_main() -> Result<()> {
             api_key,
             apply,
         } => {
-            #[cfg(any(
-                feature = "media-tv",
-                feature = "media-movies",
-                feature = "media-music",
-                feature = "media-books",
-                feature = "media-subtitles"
-            ))]
+            #[cfg(any(feature = "media-tv", feature = "media-movies"))]
             {
                 let src =
                     monarr_media::import_arr::ArrSourceKind::parse(&kind).ok_or_else(|| {
@@ -867,13 +861,7 @@ async fn async_main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
                 Ok(())
             }
-            #[cfg(not(any(
-                feature = "media-tv",
-                feature = "media-movies",
-                feature = "media-music",
-                feature = "media-books",
-                feature = "media-subtitles"
-            )))]
+            #[cfg(not(any(feature = "media-tv", feature = "media-movies")))]
             {
                 let _ = (kind, url, api_key, apply);
                 anyhow::bail!("at least one 'media-*' Cargo feature is required for import-arr");

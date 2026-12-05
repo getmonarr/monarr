@@ -3889,33 +3889,6 @@ define_media_module!(
     "Movie tracking, custom-format quality scoring, and atomic hardlink import"
 );
 
-#[cfg(feature = "music")]
-define_media_module!(
-    MusicMediaModule,
-    ModuleId::MediaMusic,
-    MediaKind::Music,
-    "Music Manager (Lidarr)",
-    "Artist/album tracking with lossless FLAC/log/cue scoring"
-);
-
-#[cfg(feature = "books")]
-define_media_module!(
-    BookMediaModule,
-    ModuleId::MediaBooks,
-    MediaKind::Book,
-    "Books & Audiobooks (Readarr)",
-    "Author/book/audiobook catalog management"
-);
-
-#[cfg(feature = "subtitles")]
-define_media_module!(
-    SubtitleMediaModule,
-    ModuleId::MediaSubtitles,
-    MediaKind::Subtitle,
-    "Subtitle Manager (Bazarr)",
-    "Automated subtitle matching and language tracking for imported video files"
-);
-
 fn is_importable_file(path: &Path) -> bool {
     let ext = path
         .extension()

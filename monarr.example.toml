@@ -19,28 +19,18 @@ bt_external = true
 usenet = false
 media_tv = true
 media_movies = true
-media_music = false
-media_books = false
 media_subtitles = false
-media_comics = false
-media_manga = false
-media_adult = false
 media_feeds = false
-hunter = false
 crossseed = true
 guardian = true
 racer = false
-unpack = false
-maker = true
 transcode = false
 integrity = false
 collections = false
 policy_sync = false
 requests = false
 retention = false
-telemetry = false
 notifications = false
-invites = false
 live_tv = false
 horizon = true
 mediaserver = true
@@ -280,11 +270,6 @@ log_player_ips = false
 
 # ---- Full *arr Ecosystem Module Configuration ----
 
-[arr.hunter]
-interval_secs = 900
-batch_size = 5
-respect_interactive_reserve = true
-
 [arr.transcode]
 dry_run = true
 target_codec = "hevc"
@@ -326,17 +311,6 @@ default_expiry_hours = 72
 
 [arr.live_tv]
 epg_refresh_secs = 3600
-
-[arr.adult]
-root_path = "./monarr-data/media/adult"
-hide_from_global_search = true
-
-[arr.comics]
-root_path = "./monarr-data/media/comics"
-
-[arr.manga]
-root_path = "./monarr-data/media/manga"
-prefer_cbz = true
 
 [arr.feeds]
 root_path = "./monarr-data/media/feeds"

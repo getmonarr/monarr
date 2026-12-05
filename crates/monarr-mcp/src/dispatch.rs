@@ -976,17 +976,6 @@ impl McpServer {
                 let res = self.control.evaluate_queue_hygiene(dry).await?;
                 Ok(self.fence_payload(res))
             }
-            "monarr_hunt_run" => {
-                let exec = args
-                    .get("execute_searches")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if exec {
-                    self.check_read_only(name, "hunt_execute").await?;
-                }
-                let res = self.control.run_hunt_cycle(exec).await?;
-                Ok(self.fence_payload(res))
-            }
             "monarr_subtitles_scan" => {
                 let dry = args
                     .get("dry_run")
@@ -2717,7 +2706,7 @@ mod parity_tests {
     fn parity_tool_schemas_annotations_and_toolsets_are_valid() {
         let defs = McpServer::tool_definitions();
         let arr = defs.as_array().expect("tool_definitions must be array");
-        assert_eq!(arr.len(), 137);
+        assert_eq!(arr.len(), 136);
 
         let mut seen = HashSet::new();
         for t in arr {
@@ -3278,5 +3267,70 @@ mod parity_tests {
                 "MCP transition_shadow must reject unsafe write_config_path: {bad}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_definitions_and_dispatch_have_exact_1_to_1_parity() {
+        let defs = McpServer::tool_definitions();
+        let arr = defs.as_array().expect("tool_definitions must be array");
+        assert_eq!(arr.len(), 136);
+
+        let defined_names: HashSet<String> = arr
+            .iter()
+            .map(|t| t["name"].as_str().expect("tool name").to_string())
+            .collect();
+        assert_eq!(defined_names.len(), 136);
+        assert!(!defined_names.contains("monarr_hunt_run"));
+
+        // Verify zero orphan handlers by extracting match-arm tool names from dispatch_tool().
+        let src = include_str!("dispatch.rs");
+        let fn_start = src
+            .find("pub(crate) async fn dispatch_tool")
+            .expect("dispatch_tool fn start");
+        let fn_end = src[fn_start..]
+            .find("_ => Err(MonarrError::NotFound")
+            .map(|rel| fn_start + rel)
+            .expect("dispatch_tool fallback arm");
+        let dispatch_body = &src[fn_start..fn_end];
+        let mut dispatched_names = HashSet::new();
+        for line in dispatch_body.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("\"monarr_") {
+                if let Some(end_q) = rest.find('"') {
+                    let after_q = rest[end_q + 1..].trim_start();
+                    if after_q.starts_with("=>") || after_q.starts_with('|') {
+                        dispatched_names.insert(format!("monarr_{}", &rest[..end_q]));
+                    }
+                }
+            }
+        }
+        let orphan_defs: Vec<&String> = defined_names.difference(&dispatched_names).collect();
+        let orphan_handlers: Vec<&String> = dispatched_names.difference(&defined_names).collect();
+        assert!(
+            orphan_defs.is_empty(),
+            "tool_definitions missing from dispatch_tool: {orphan_defs:?}"
+        );
+        assert!(
+            orphan_handlers.is_empty(),
+            "dispatch_tool handlers missing from tool_definitions: {orphan_handlers:?}"
+        );
+
+        // Execute every defined tool name through dispatch_tool and verify none hits Unknown tool.
+        let db = Database::open_in_memory().unwrap();
+        let ctrl = Arc::new(ParityControl::default());
+        let mcp = McpServer::with_config_and_db(ctrl, McpConfig::default(), db);
+        for name in &defined_names {
+            if let Err(MonarrError::NotFound(msg)) = mcp.dispatch_tool(name, json!({})).await {
+                assert!(
+                    !msg.starts_with("unknown MCP tool"),
+                    "defined tool '{name}' hit unknown-tool fallback: {msg}"
+                );
+            }
+        }
+        let retired = mcp.dispatch_tool("monarr_hunt_run", json!({})).await;
+        assert!(
+            matches!(retired, Err(MonarrError::NotFound(ref m)) if m.starts_with("unknown MCP tool")),
+            "retired tool monarr_hunt_run must hit unknown-tool fallback, got: {retired:?}"
+        );
     }
 }

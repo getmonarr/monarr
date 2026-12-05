@@ -940,7 +940,6 @@ async fn api_auth_invites_list(
     }
     match st.control.seerr_list_invites().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) if e.is_module_unavailable() => json_control_result(st.control.list_invites().await),
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -977,12 +976,8 @@ async fn api_auth_invites_create(
             }
         }
     }
-    match st.control.seerr_create_invite(payload.clone()).await {
+    match st.control.seerr_create_invite(payload).await {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-        Err(e) if e.is_module_unavailable() => match st.control.create_invite(payload).await {
-            Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-            Err(e) => monarr_err_response(&e),
-        },
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -1011,30 +1006,11 @@ pub(crate) async fn redeem_invite_with_cookie(
             "too many invite attempts; try again later",
         );
     }
-    match st.control.seerr_redeem_invite(body.clone()).await {
+    match st.control.seerr_redeem_invite(body).await {
         Ok(v) => {
             let mut resp_headers = HeaderMap::new();
             attach_session_cookie_from_value(&mut resp_headers, st, headers, &v);
             (StatusCode::OK, resp_headers, Json(v)).into_response()
-        }
-        Err(e) if e.is_module_unavailable() => {
-            let Some(code) = body.get("code").and_then(Value::as_str) else {
-                return json_err(StatusCode::BAD_REQUEST, "missing 'code'");
-            };
-            let username = body.get("username").and_then(Value::as_str);
-            let email = body.get("email").and_then(Value::as_str);
-            match st
-                .control
-                .redeem_invite_with_user(code, username, email)
-                .await
-            {
-                Ok(v) => {
-                    let mut resp_headers = HeaderMap::new();
-                    attach_session_cookie_from_value(&mut resp_headers, st, headers, &v);
-                    (StatusCode::OK, resp_headers, Json(v)).into_response()
-                }
-                Err(e) => monarr_err_response(&e),
-            }
         }
         Err(e) => monarr_err_response(&e),
     }

@@ -25,7 +25,6 @@ pub struct MonarrConfig {
     pub crossseed: CrossSeedConfig,
     pub guardian: GuardianConfig,
     pub racer: RacerConfig,
-    pub unpack: UnpackConfig,
     pub usenet: UsenetConfig,
     pub maker: MakerConfig,
     pub mediaserver: MediaServerConfig,
@@ -128,29 +127,19 @@ const KNOWN_MODULES_CONFIG_KEYS: &[&str] = &[
     "usenet",
     "media_tv",
     "media_movies",
-    "media_music",
-    "media_books",
     "media_subtitles",
-    "media_comics",
-    "media_manga",
-    "media_adult",
     "media_feeds",
-    "hunter",
     "crossseed",
     "cross-seed",
     "guardian",
     "racer",
-    "unpack",
-    "maker",
     "transcode",
     "integrity",
     "collections",
     "policy_sync",
     "requests",
     "retention",
-    "telemetry",
     "notifications",
-    "invites",
     "live_tv",
     "horizon",
     "mediaserver",
@@ -310,14 +299,6 @@ fn restore_redacted_secrets(updated: &mut MonarrConfig, prev: &MonarrConfig) {
         }
     }
     keep_if_redacted(
-        &mut updated.arr.comics.comicvine_api_key,
-        &prev.arr.comics.comicvine_api_key,
-    );
-    keep_if_redacted(
-        &mut updated.arr.adult.stashdb_api_key,
-        &prev.arr.adult.stashdb_api_key,
-    );
-    keep_if_redacted(
         &mut updated.horizon.curator.api_key,
         &prev.horizon.curator.api_key,
     );
@@ -453,29 +434,19 @@ pub struct ModulesConfig {
     pub usenet: bool,
     pub media_tv: bool,
     pub media_movies: bool,
-    pub media_music: bool,
-    pub media_books: bool,
     pub media_subtitles: bool,
-    pub media_comics: bool,
-    pub media_manga: bool,
-    pub media_adult: bool,
     pub media_feeds: bool,
-    pub hunter: bool,
     #[serde(alias = "cross-seed")]
     pub crossseed: bool,
     pub guardian: bool,
     pub racer: bool,
-    pub unpack: bool,
-    pub maker: bool,
     pub transcode: bool,
     pub integrity: bool,
     pub collections: bool,
     pub policy_sync: bool,
     pub requests: bool,
     pub retention: bool,
-    pub telemetry: bool,
     pub notifications: bool,
-    pub invites: bool,
     pub live_tv: bool,
     pub horizon: bool,
     #[serde(alias = "media-server")]
@@ -494,28 +465,18 @@ impl Default for ModulesConfig {
             usenet: false,
             media_tv: true,
             media_movies: true,
-            media_music: false,
-            media_books: false,
             media_subtitles: false,
-            media_comics: false,
-            media_manga: false,
-            media_adult: false,
             media_feeds: false,
-            hunter: false,
             crossseed: true,
             guardian: true,
             racer: false,
-            unpack: false,
-            maker: true,
             transcode: false,
             integrity: false,
             collections: false,
             policy_sync: false,
             requests: false,
             retention: false,
-            telemetry: false,
             notifications: false,
-            invites: false,
             live_tv: false,
             horizon: true,
             mediaserver: true,
@@ -535,28 +496,18 @@ impl ModulesConfig {
             ModuleId::Usenet => self.usenet,
             ModuleId::MediaTv => self.media_tv,
             ModuleId::MediaMovies => self.media_movies,
-            ModuleId::MediaMusic => self.media_music,
-            ModuleId::MediaBooks => self.media_books,
             ModuleId::MediaSubtitles => self.media_subtitles,
-            ModuleId::MediaComics => self.media_comics,
-            ModuleId::MediaManga => self.media_manga,
-            ModuleId::MediaAdult => self.media_adult,
             ModuleId::MediaFeeds => self.media_feeds,
-            ModuleId::Hunter => self.hunter,
             ModuleId::CrossSeed => self.crossseed,
             ModuleId::Guardian => self.guardian,
             ModuleId::Racer => self.racer,
-            ModuleId::Unpack => self.unpack,
-            ModuleId::Maker => self.maker,
             ModuleId::Transcode => self.transcode,
             ModuleId::Integrity => self.integrity,
             ModuleId::Collections => self.collections,
             ModuleId::PolicySync => self.policy_sync,
             ModuleId::Requests => self.requests,
             ModuleId::Retention => self.retention,
-            ModuleId::Telemetry => self.telemetry,
             ModuleId::Notifications => self.notifications,
-            ModuleId::Invites => self.invites,
             ModuleId::LiveTv => self.live_tv,
             ModuleId::Horizon => self.horizon,
             ModuleId::MediaServer => self.mediaserver,
@@ -574,28 +525,18 @@ impl ModulesConfig {
             ModuleId::Usenet => self.usenet = enabled,
             ModuleId::MediaTv => self.media_tv = enabled,
             ModuleId::MediaMovies => self.media_movies = enabled,
-            ModuleId::MediaMusic => self.media_music = enabled,
-            ModuleId::MediaBooks => self.media_books = enabled,
             ModuleId::MediaSubtitles => self.media_subtitles = enabled,
-            ModuleId::MediaComics => self.media_comics = enabled,
-            ModuleId::MediaManga => self.media_manga = enabled,
-            ModuleId::MediaAdult => self.media_adult = enabled,
             ModuleId::MediaFeeds => self.media_feeds = enabled,
-            ModuleId::Hunter => self.hunter = enabled,
             ModuleId::CrossSeed => self.crossseed = enabled,
             ModuleId::Guardian => self.guardian = enabled,
             ModuleId::Racer => self.racer = enabled,
-            ModuleId::Unpack => self.unpack = enabled,
-            ModuleId::Maker => self.maker = enabled,
             ModuleId::Transcode => self.transcode = enabled,
             ModuleId::Integrity => self.integrity = enabled,
             ModuleId::Collections => self.collections = enabled,
             ModuleId::PolicySync => self.policy_sync = enabled,
             ModuleId::Requests => self.requests = enabled,
             ModuleId::Retention => self.retention = enabled,
-            ModuleId::Telemetry => self.telemetry = enabled,
             ModuleId::Notifications => self.notifications = enabled,
-            ModuleId::Invites => self.invites = enabled,
             ModuleId::LiveTv => self.live_tv = enabled,
             ModuleId::Horizon => self.horizon = enabled,
             ModuleId::MediaServer => self.mediaserver = enabled,
@@ -1875,26 +1816,6 @@ pub struct RacerFilterConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct UnpackConfig {
-    pub staging_dir: PathBuf,
-    pub delete_extracted_after_import: bool,
-    pub unrar_bin: String,
-    pub sevenzip_bin: String,
-}
-
-impl Default for UnpackConfig {
-    fn default() -> Self {
-        Self {
-            staging_dir: PathBuf::from("./monarr-data/unpack-staging"),
-            delete_extracted_after_import: true,
-            unrar_bin: "unrar".to_string(),
-            sevenzip_bin: "7z".to_string(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
 pub struct UsenetConfig {
     pub servers: Vec<NntpServerConfig>,
     pub download_dir: PathBuf,
@@ -2002,7 +1923,6 @@ impl Default for MediaServerConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ArrEcosystemConfig {
-    pub hunter: HunterModuleConfig,
     pub transcode: TranscodeModuleConfig,
     pub integrity: IntegrityModuleConfig,
     pub collections: CollectionsModuleConfig,
@@ -2013,9 +1933,6 @@ pub struct ArrEcosystemConfig {
     pub notifications: NotificationsModuleConfig,
     pub invites: InvitesModuleConfig,
     pub live_tv: LiveTvModuleConfig,
-    pub adult: AdultDomainConfig,
-    pub comics: ComicsDomainConfig,
-    pub manga: MangaDomainConfig,
     pub feeds: FeedsDomainConfig,
     pub postprocess: PostProcessWorkerConfig,
     pub subtitles: SubtitlesModuleConfig,
@@ -2089,24 +2006,6 @@ impl Default for SubtitlesModuleConfig {
             sync_timeout_secs: 120,
             sync_max_offset_secs: 60,
             plex_refresh_on_download: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct HunterModuleConfig {
-    pub interval_secs: u64,
-    pub batch_size: usize,
-    pub respect_interactive_reserve: bool,
-}
-
-impl Default for HunterModuleConfig {
-    fn default() -> Self {
-        Self {
-            interval_secs: 900,
-            batch_size: 5,
-            respect_interactive_reserve: true,
         }
     }
 }
@@ -2467,56 +2366,6 @@ impl Default for LiveTvModuleConfig {
             ffmpeg_bin: default_livetv_ffmpeg_bin(),
             hw_accel: HwAccelMode::None,
             plex_dvr_reload_on_epg_sync: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AdultDomainConfig {
-    pub root_path: PathBuf,
-    pub hide_from_global_search: bool,
-    pub stashdb_api_key: Option<SecretString>,
-}
-
-impl Default for AdultDomainConfig {
-    fn default() -> Self {
-        Self {
-            root_path: PathBuf::from("./monarr-data/media/adult"),
-            hide_from_global_search: true,
-            stashdb_api_key: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ComicsDomainConfig {
-    pub root_path: PathBuf,
-    pub comicvine_api_key: Option<SecretString>,
-}
-
-impl Default for ComicsDomainConfig {
-    fn default() -> Self {
-        Self {
-            root_path: PathBuf::from("./monarr-data/media/comics"),
-            comicvine_api_key: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct MangaDomainConfig {
-    pub root_path: PathBuf,
-    pub prefer_cbz: bool,
-}
-
-impl Default for MangaDomainConfig {
-    fn default() -> Self {
-        Self {
-            root_path: PathBuf::from("./monarr-data/media/manga"),
-            prefer_cbz: true,
         }
     }
 }
@@ -3065,8 +2914,6 @@ mod tests {
                 enabled: true,
                 allow_local: false,
             });
-        cfg.arr.comics.comicvine_api_key = Some(SecretString::new("cv-key-1"));
-        cfg.arr.adult.stashdb_api_key = Some(SecretString::new("stash-key-1"));
         cfg.arr.feeds.oauth.client_secret = SecretString::new("yt-oauth-secret-1");
         cfg.horizon.curator.api_key = Some(SecretString::new("curator-key-1"));
         cfg.email.muddlemail_provision_token = Some(SecretString::new("mbx-tok-1"));
@@ -3115,8 +2962,6 @@ mod tests {
             "bridge-pw-1",
             "arr-sync-key-1",
             "wh-hmac-secret-1",
-            "cv-key-1",
-            "stash-key-1",
             "yt-oauth-secret-1",
             "curator-key-1",
             "mbx-tok-1",
@@ -3268,24 +3113,6 @@ mod tests {
             "wh-hmac-secret-1"
         );
         assert_eq!(
-            cfg.arr
-                .comics
-                .comicvine_api_key
-                .as_ref()
-                .unwrap()
-                .expose_secret(),
-            "cv-key-1"
-        );
-        assert_eq!(
-            cfg.arr
-                .adult
-                .stashdb_api_key
-                .as_ref()
-                .unwrap()
-                .expose_secret(),
-            "stash-key-1"
-        );
-        assert_eq!(
             cfg.arr.feeds.oauth.client_secret.expose_secret(),
             "yt-oauth-secret-1"
         );
@@ -3330,6 +3157,7 @@ mod tests {
 
     #[test]
     fn module_id_as_str_matches_serde_kebab_case_and_aliases() {
+        assert_eq!(ModuleId::ALL.len(), 24);
         for &id in ModuleId::ALL {
             let serialized = serde_json::to_value(id).expect("serialize ModuleId");
             assert_eq!(
@@ -3407,5 +3235,152 @@ future_unknown = true
         let cfg: MonarrConfig = toml::from_str(raw).expect("unknown keys must remain non-fatal");
         assert!(cfg.modules.media_tv);
         assert!(cfg.modules.crossseed);
+    }
+
+    #[test]
+    fn legacy_34_key_toml_and_overlay_deserialize_ok_and_preserve_active_settings() {
+        let legacy_34_toml = r#"
+[modules]
+indexers = true
+bt_native = false
+bt_external = true
+usenet = false
+media_tv = true
+media_movies = true
+media_music = true
+media_books = true
+media_subtitles = true
+media_comics = true
+media_manga = true
+media_adult = true
+media_feeds = true
+hunter = true
+crossseed = true
+guardian = true
+racer = true
+unpack = false
+maker = true
+transcode = false
+integrity = false
+collections = true
+policy_sync = true
+requests = true
+retention = true
+telemetry = true
+notifications = false
+invites = true
+live_tv = false
+horizon = true
+mediaserver = false
+plex = true
+web = true
+mcp = true
+
+[unpack]
+staging_dir = "/legacy/unpack"
+delete_extracted_after_import = true
+
+[maker]
+default_private = false
+created_by = "LegacyMaker/1.0"
+
+[arr.hunter]
+interval_secs = 600
+batch_size = 10
+
+[arr.telemetry]
+retain_days = 180
+
+[arr.invites]
+default_expiry_hours = 48
+
+[arr.live_tv]
+epg_refresh_secs = 7200
+
+[arr.adult]
+root_path = "/legacy/adult"
+stashdb_api_key = "legacy-stash-secret"
+
+[arr.comics]
+root_path = "/legacy/comics"
+comicvine_api_key = "legacy-cv-secret"
+
+[arr.manga]
+root_path = "/legacy/manga"
+prefer_cbz = true
+"#;
+        let deprecated = warn_deprecated_toml_keys(legacy_34_toml);
+        assert_eq!(
+            deprecated,
+            vec![
+                "hunter",
+                "invites",
+                "maker",
+                "media_adult",
+                "media_books",
+                "media_comics",
+                "media_manga",
+                "media_music",
+                "telemetry",
+                "unpack",
+            ]
+        );
+
+        let mut cfg: MonarrConfig =
+            toml::from_str(legacy_34_toml).expect("legacy 34-key TOML must deserialize cleanly");
+        assert!(cfg.modules.media_tv);
+        assert!(cfg.modules.media_subtitles);
+        assert!(!cfg.modules.bt_native);
+        assert_eq!(cfg.arr.telemetry.retain_days, 180);
+        assert_eq!(cfg.arr.invites.default_expiry_hours, 48);
+        assert_eq!(cfg.arr.live_tv.epg_refresh_secs, 7200);
+        assert!(!cfg.maker.default_private);
+        assert_eq!(cfg.maker.created_by, "LegacyMaker/1.0");
+
+        // Legacy 34-key runtime:config_overlay JSON must apply cleanly without clobbering secrets.
+        cfg.web.auth_token = Some(SecretString::new("keep-web-secret"));
+        let legacy_overlay = serde_json::json!({
+            "modules": {
+                "media_music": true,
+                "media_books": true,
+                "media_comics": true,
+                "media_manga": true,
+                "media_adult": true,
+                "hunter": true,
+                "unpack": false,
+                "maker": true,
+                "telemetry": true,
+                "invites": true,
+                "cross-seed": false
+            },
+            "unpack": { "staging_dir": "/tmp/unpack" },
+            "arr": {
+                "hunter": { "interval_secs": 300 },
+                "telemetry": { "retain_days": 90 },
+                "invites": { "default_expiry_hours": 24 },
+                "comics": { "root_path": "/tmp/comics" }
+            },
+            "web": { "auth_token": "[REDACTED]" }
+        });
+        cfg.apply_json_patch(&legacy_overlay)
+            .expect("legacy 34-key overlay JSON must apply cleanly");
+        assert!(!cfg.modules.crossseed);
+        assert_eq!(cfg.arr.telemetry.retain_days, 90);
+        assert_eq!(cfg.arr.invites.default_expiry_hours, 24);
+        assert_eq!(
+            cfg.web.auth_token.as_ref().unwrap().expose_secret(),
+            "keep-web-secret"
+        );
+
+        // Current monarr.example.toml must deserialize cleanly with zero deprecated keys.
+        let example_raw = include_str!("../../../monarr.example.toml");
+        assert!(
+            warn_deprecated_toml_keys(example_raw).is_empty(),
+            "monarr.example.toml must not contain deprecated [modules] keys"
+        );
+        let example_cfg: MonarrConfig =
+            toml::from_str(example_raw).expect("monarr.example.toml must parse cleanly");
+        assert!(example_cfg.modules.web);
+        assert!(example_cfg.modules.mcp);
     }
 }

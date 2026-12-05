@@ -9,12 +9,9 @@ license.workspace = true
 workspace = true
 
 [features]
-default = ["tv", "movies", "music", "books", "subtitles"]
+default = ["tv", "movies"]
 tv = ["dep:monarr-arr", "monarr-arr/sonarr"]
 movies = ["dep:monarr-arr", "monarr-arr/radarr"]
-music = []
-books = []
-subtitles = []
 
 [dependencies]
 async-trait.workspace = true

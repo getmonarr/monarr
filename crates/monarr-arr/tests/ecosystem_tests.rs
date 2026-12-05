@@ -1,32 +1,22 @@
 use chrono::{Duration as ChronoDuration, Utc};
-use monarr_arr::domains::{
-    chaptarr::ChaptarrDomain, feeds::FeedsDomain, kaizoku::KaizokuDomain, kapowarr::KapowarrDomain,
-    lidarr::LidarrDomain, radarr::RadarrDomain, sonarr::SonarrDomain, whisparr::WhisparrDomain,
-};
-use monarr_arr::lifecycle::cleanuperr::{CleanupActionKind, CleanuperrEngine, HygieneVerdict};
+use monarr_arr::domains::{feeds::FeedsDomain, radarr::RadarrDomain, sonarr::SonarrDomain};
 use monarr_arr::ops::dispatcharr::{parse_m3u_playlist, LiveTvEngine};
 use monarr_arr::ops::maintainerr::RetentionEngine;
 use monarr_arr::ops::notifiarr::NotificationsEngine;
 use monarr_arr::ops::seerr::{RequestCatalogProvisioner, RequestsEngine, SubmitRequestInput};
-use monarr_arr::ops::tautulli::TelemetryEngine;
-use monarr_arr::ops::wizarr::InvitesEngine;
 use monarr_arr::policy::recyclarr::PolicySyncEngine;
 use monarr_arr::postops::bazarr::BazarrEngine;
 use monarr_arr::postops::checkrr::{stream_sha256_file, IntegrityEngine};
 use monarr_arr::postops::kometa::CollectionsEngine;
 use monarr_arr::postops::tdarr::{cow_output_path, TranscodeActionMode, TranscodeEngine};
-use monarr_arr::signal::huntarr::HuntarrEngine;
 use monarr_arr::{compute_safety_verdict, ArrEcosystemRegistry};
 use monarr_core::config::{
-    AdultDomainConfig, CollectionsModuleConfig, HunterModuleConfig, IntegrityModuleConfig,
-    InvitesModuleConfig, LiveTvModuleConfig, NotificationsModuleConfig, PolicySyncModuleConfig,
-    RequestsModuleConfig, RetentionModuleConfig, TelemetryModuleConfig, TranscodeModuleConfig,
+    CollectionsModuleConfig, IntegrityModuleConfig, LiveTvModuleConfig, NotificationsModuleConfig,
+    PolicySyncModuleConfig, RequestsModuleConfig, RetentionModuleConfig, TranscodeModuleConfig,
 };
 use monarr_core::{
-    ArrCatalogDomain, CatalogItem, CatalogNode, CatalogNodeKind, EventBus, ExternalIdRef,
-    ExternalIdScheme, LiveChannelSpec, MediaKind, NodeStatus, PostImportProcessor,
-    ReleaseGateStatus, TransferBackendKind, TransferBinding, TransferBindingState, TransferFile,
-    TransferInfo, TransferState,
+    ArrCatalogDomain, CatalogItem, EventBus, ExternalIdRef, ExternalIdScheme, LiveChannelSpec,
+    MediaKind, PostImportProcessor, ReleaseGateStatus, TransferBinding, TransferBindingState,
 };
 use monarr_db::{Database, MediaFileEntry};
 use std::path::{Path, PathBuf};
@@ -94,69 +84,7 @@ fn dissimilar_catalog_domains_execute_distinct_planning_and_gating() {
     );
     assert!(rad_path.to_string_lossy().contains("Director's Cut"));
 
-    // 3. Lidarr: lossless FLAC evaluation + artist/album path
-    let artist = sample_item("mus-1", MediaKind::Music, "Boards of Canada");
-    let score = LidarrDomain.evaluate_candidate(
-        "Boards.of.Canada.Geogaddi.2002.24bit.FLAC.Log.Cue-GRP",
-        "default",
-        &artist,
-    );
-    assert!(score.accepted);
-
-    // 4. Chaptarr (superseding retired Readarr): audiobook M4B narrator layout
-    let book = sample_item("bk-1", MediaKind::Audiobook, "Project Hail Mary");
-    let book_eval = ChaptarrDomain.evaluate_candidate(
-        "Andy.Weir.Project.Hail.Mary.Unabridged.M4B",
-        "default",
-        &book,
-    );
-    assert!(book_eval.accepted);
-
-    // 5. Kapowarr: TPB issue-range coverage dedup + ComicInfo.xml
-    let comic = sample_item("com-1", MediaKind::Comic, "Saga");
-    let tpb_node = CatalogNode {
-        id: "tpb-1".into(),
-        catalog_item_id: comic.id.clone(),
-        parent_node_id: None,
-        node_kind: CatalogNodeKind::Edition,
-        index_number: Some(1),
-        secondary_index: None,
-        title: "Vol 1 TPB".into(),
-        monitored: true,
-        air_or_release_at: None,
-        status: NodeStatus::Available,
-        cutoff_met: true,
-        domain_meta: serde_json::json!({"covers_start": 1, "covers_end": 6}),
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-    };
-    assert_eq!(
-        KapowarrDomain::covered_issue_numbers(&[tpb_node]),
-        vec![1, 2, 3, 4, 5, 6]
-    );
-    let xml = KapowarrDomain::render_comic_info_xml(&comic, 1, Some("First Arc"));
-    assert!(xml.contains("<Series>Saga</Series>"));
-    assert!(xml.contains("<StoryArc>First Arc</StoryArc>"));
-
-    // 6. Kaizoku: Manga vNN query
-    let manga = sample_item("mg-1", MediaKind::Manga, "Vagabond");
-    let mq = KaizokuDomain.build_search_queries(&manga, None, &[]);
-    assert_eq!(mq[0].kind, Some(MediaKind::Manga));
-
-    // 7. Whisparr: privacy isolation validation
-    let adult_cfg = AdultDomainConfig::default();
-    assert!(WhisparrDomain::validate_isolated_root(
-        &adult_cfg,
-        &adult_cfg.root_path,
-        &[PathBuf::from("./monarr-data/media/movies")]
-    ));
-    assert!(!WhisparrDomain::validate_isolated_root(
-        &adult_cfg,
-        &PathBuf::from("./monarr-data/media/movies"),
-        &[PathBuf::from("./monarr-data/media/movies")]
-    ));
-
-    // 8. Feeds (Pinchflat/Podgrab): Atom/RSS enclosure parsing
+    // 3. Feeds (Pinchflat/Podgrab): Atom/RSS enclosure parsing
     let rss = r#"<rss version="2.0"><channel><item>
         <title>Ep 42 - Rust Systems</title>
         <enclosure url="https://cdn.example/ep42.mp3" length="12345" type="audio/mpeg" />
@@ -287,7 +215,7 @@ async fn tdarr_hardlink_cow_and_checkrr_and_bazarr_work() {
 }
 
 #[tokio::test]
-async fn recyclarr_seerr_tautulli_maintainerr_wizarr_dispatcharr_cleanuperr_huntarr_work() {
+async fn recyclarr_seerr_maintainerr_dispatcharr_kometa_notifiarr_work() {
     let dir = tempdir().unwrap();
     let db = Database::open_in_memory().unwrap();
     let events = EventBus::default();
@@ -338,14 +266,20 @@ async fn recyclarr_seerr_tautulli_maintainerr_wizarr_dispatcharr_cleanuperr_hunt
     let cat_id = approved.catalog_item_id.clone().unwrap();
     assert_eq!(seerr.mark_fulfilled_for_item(&cat_id).await.unwrap(), 1);
 
-    // 3. Tautulli telemetry + Maintainerr HnR-safe retention.
-    let tautulli =
-        TelemetryEngine::new(TelemetryModuleConfig::default(), db.clone(), events.clone());
-    tautulli
-        .record_watch_event(&cat_id, "mf-1", "alice", 1200.0, 1200.0, true)
-        .await
-        .unwrap();
-    let t_sum = tautulli.summary().await.unwrap();
+    // 3. Core DB watch telemetry + Maintainerr HnR-safe retention.
+    db.insert_watch_event(&monarr_core::WatchTelemetryEvent {
+        id: "we-1".into(),
+        catalog_item_id: cat_id.clone(),
+        media_file_id: "mf-1".into(),
+        profile_name: "alice".into(),
+        position_secs: 1200.0,
+        duration_secs: 1200.0,
+        completed: true,
+        watched_at: Utc::now(),
+    })
+    .await
+    .unwrap();
+    let t_sum = db.watch_telemetry_summary(50).await.unwrap();
     assert_eq!(t_sum.total_events, 1);
     assert_eq!(t_sum.completed_plays, 1);
 
@@ -394,17 +328,7 @@ async fn recyclarr_seerr_tautulli_maintainerr_wizarr_dispatcharr_cleanuperr_hunt
     assert_eq!(ret_rep.blocked_by_safety_count, 1);
     assert!(!ret_rep.candidates[0].eligible);
 
-    // 4. Wizarr invites: create -> redeem -> exhaust.
-    let wizarr = InvitesEngine::new(InvitesModuleConfig::default(), db.clone());
-    let inv = wizarr
-        .create_invite("admin", Some(1), Some(24))
-        .await
-        .unwrap();
-    let redeemed = wizarr.redeem_invite(&inv.code).await.unwrap();
-    assert_eq!(redeemed.uses, 1);
-    assert!(wizarr.redeem_invite(&inv.code).await.is_err());
-
-    // 5. Dispatcharr Live TV M3U + XMLTV.
+    // 4. Dispatcharr Live TV M3U + XMLTV.
     let livetv = LiveTvEngine::new(LiveTvModuleConfig::default(), db.clone());
     livetv
         .upsert_channel(LiveChannelSpec {
@@ -421,56 +345,7 @@ async fn recyclarr_seerr_tautulli_maintainerr_wizarr_dispatcharr_cleanuperr_hunt
     let xmltv = livetv.generate_xmltv().await.unwrap();
     assert!(xmltv.contains("<tv") && xmltv.contains("monarr.cinema"));
 
-    // 6. Cleanuperr: detects malware file & respects HnR on stalled private transfer.
-    let cleanuperr = CleanuperrEngine::default();
-    let bad_tr = TransferInfo {
-        id: "t-bad".into(),
-        info_hash: "badhash".into(),
-        name: "Sketchy.Release".into(),
-        backend: TransferBackendKind::Qbittorrent,
-        state: TransferState::Downloading,
-        is_private: false,
-        tracker_domain: None,
-        tracker_status: None,
-        category: None,
-        tags: vec![],
-        save_path: PathBuf::from("/dl"),
-        total_bytes: 100,
-        downloaded_bytes: 10,
-        uploaded_bytes: 0,
-        download_rate_bps: 0,
-        upload_rate_bps: 0,
-        progress: 0.1,
-        ratio: 0.0,
-        seed_time_secs: 0,
-        added_at: Utc::now() - ChronoDuration::hours(2),
-        completed_at: None,
-        files: vec![TransferFile {
-            path: PathBuf::from("payload.exe"),
-            size_bytes: 100,
-            progress: 1.0,
-            ..Default::default()
-        }],
-        last_activity_at: None,
-        ratio_limit: None,
-        seeding_time_limit_mins: None,
-        inactive_seeding_time_limit_mins: None,
-        client_state: None,
-    };
-    let hygiene = cleanuperr.evaluate(&[bad_tr], &[], true);
-    assert_eq!(hygiene.flagged, 1);
-    assert_eq!(
-        hygiene.entries[0].verdict,
-        HygieneVerdict::MalwareFileDetected
-    );
-
-    // 7. Huntarr + Kometa + Notifiarr.
-    let huntarr = HuntarrEngine::new(HunterModuleConfig::default(), db.clone(), events.clone());
-    let hunt_rep = huntarr.plan_hunt_cycle(true).await.unwrap();
-    assert!(!hunt_rep.targets.is_empty());
-    let hunt_rep_2 = huntarr.plan_hunt_cycle(true).await.unwrap();
-    assert!(hunt_rep_2.cooldown_skipped >= 1);
-
+    // 5. Kometa + Notifiarr.
     let kometa = CollectionsEngine::new(CollectionsModuleConfig::default(), db.clone());
     let cols = kometa.evaluate_collections(None).await.unwrap();
     assert!(!cols.is_empty());
@@ -742,10 +617,9 @@ async fn recyclarr_upstream_etag_304_diff_and_db_sync() {
 }
 
 #[tokio::test]
-async fn tautulli_sql_summary_and_retain_days_prune() {
+async fn watch_telemetry_sql_summary_and_retain_days_prune() {
     let dir = tempdir().unwrap();
-    let db = Database::open(&dir.path().join("tautulli_test.db")).unwrap();
-    let events = EventBus::default();
+    let db = Database::open(&dir.path().join("telemetry_test.db")).unwrap();
     let now = Utc::now();
 
     let mut item = sample_item("mv-tautulli", MediaKind::Movie, "Dune");
@@ -778,22 +652,20 @@ async fn tautulli_sql_summary_and_retain_days_prune() {
     .await
     .unwrap();
 
-    let eng = TelemetryEngine::new(
-        TelemetryModuleConfig { retain_days: 30 },
-        db.clone(),
-        events,
-    );
-    let sum = eng.summary().await.unwrap();
+    let sum = db.watch_telemetry_summary(50).await.unwrap();
     assert_eq!(sum.total_events, 2);
     assert_eq!(sum.completed_plays, 1);
     assert_eq!(sum.unique_items_watched, 1);
-    assert_eq!(sum.top_users[0].profile_name, "alice");
-    assert_eq!(sum.top_users[0].plays, 2);
-    assert_eq!(sum.top_items[0].title, "Dune");
+    assert_eq!(sum.top_users[0].0, "alice");
+    assert_eq!(sum.top_users[0].1, 2);
+    assert_eq!(sum.top_items[0].1, "Dune");
 
-    let pruned = eng.prune_expired_events().await.unwrap();
+    let pruned = db
+        .prune_watch_events_older_than(now - ChronoDuration::days(30))
+        .await
+        .unwrap();
     assert_eq!(pruned, 1);
-    let after = eng.summary().await.unwrap();
+    let after = db.watch_telemetry_summary(50).await.unwrap();
     assert_eq!(after.total_events, 1);
 }
 
@@ -1369,61 +1241,6 @@ async fn kometa_mock_plex_collection_sync_honors_dry_run_and_token_header() {
     server.abort();
 }
 
-#[tokio::test]
-async fn wizarr_invite_redemption_quota_and_expiry_enforcement() {
-    let dir = tempdir().unwrap();
-    let db = Database::open(&dir.path().join("wizarr_test.db")).unwrap();
-    let wizarr = InvitesEngine::new(InvitesModuleConfig::default(), db.clone());
-
-    // 1. Valid multi-use invite redemption + quota exhaustion.
-    let inv = wizarr
-        .create_invite("admin", Some(2), Some(24))
-        .await
-        .unwrap();
-    let r1 = wizarr
-        .redeem_invite_for_user(&inv.code, "alice", "alice@example.org")
-        .await
-        .unwrap();
-    assert_eq!(r1.invite.uses, 1);
-    assert_eq!(r1.remaining_uses, 1);
-    assert_eq!(r1.username, "alice");
-
-    let r2 = wizarr
-        .redeem_invite_for_user(&inv.code, "bob", "bob@example.org")
-        .await
-        .unwrap();
-    assert_eq!(r2.invite.uses, 2);
-    assert_eq!(r2.remaining_uses, 0);
-
-    let exhausted = wizarr
-        .redeem_invite_for_user(&inv.code, "charlie", "charlie@example.org")
-        .await
-        .unwrap_err();
-    assert!(matches!(exhausted, monarr_core::MonarrError::Policy(_)));
-    assert_eq!(wizarr.list_redemptions().await.unwrap().len(), 2);
-
-    // 2. Expired invite rejection.
-    let expired_rec = monarr_core::InviteRecord {
-        id: "inv-expired".into(),
-        code: "EXPIRED1".into(),
-        created_by: "admin".into(),
-        expires_at: Some(Utc::now() - ChronoDuration::minutes(5)),
-        max_uses: 5,
-        uses: 0,
-    };
-    let mut all = wizarr.list_invites().await.unwrap();
-    all.push(expired_rec);
-    db.set_kv("wizarr_invites", &serde_json::to_value(&all).unwrap())
-        .await
-        .unwrap();
-
-    let exp_err = wizarr
-        .redeem_invite_for_user("EXPIRED1", "dave", "dave@example.org")
-        .await
-        .unwrap_err();
-    assert!(matches!(exp_err, monarr_core::MonarrError::Policy(_)));
-}
-
 #[test]
 fn dispatcharr_m3u_playlist_parsing_and_unsafe_scheme_filtering() {
     let playlist = "\
@@ -1458,127 +1275,4 @@ http://10.0.0.5:8080/live/news.ts
 
     assert_eq!(parsed[1].tvg_id.as_deref(), Some("good.http"));
     assert_eq!(parsed[1].stream_url, "http://10.0.0.5:8080/live/news.ts");
-}
-
-#[test]
-fn cleanuperr_hnr_and_category_allowlist_fail_closed_execution_plan() {
-    let engine = CleanuperrEngine::default();
-    let old = Utc::now() - ChronoDuration::hours(3);
-
-    let make_tr = |hash: &str, name: &str, cat: Option<&str>, is_priv: bool| TransferInfo {
-        id: hash.into(),
-        info_hash: hash.into(),
-        name: name.into(),
-        backend: TransferBackendKind::Qbittorrent,
-        state: TransferState::Downloading,
-        is_private: is_priv,
-        tracker_domain: None,
-        tracker_status: None,
-        category: cat.map(ToOwned::to_owned),
-        tags: vec![],
-        save_path: PathBuf::from("/dl"),
-        total_bytes: 1000,
-        downloaded_bytes: 200,
-        uploaded_bytes: 0,
-        download_rate_bps: 0,
-        upload_rate_bps: 0,
-        progress: 0.2,
-        ratio: 0.0,
-        seed_time_secs: 0,
-        added_at: old,
-        completed_at: None,
-        files: vec![],
-        last_activity_at: None,
-        ratio_limit: None,
-        seeding_time_limit_mins: None,
-        inactive_seeding_time_limit_mins: None,
-        client_state: None,
-    };
-
-    // 1. HnR-protected malware transfer (even in allowed category) -> MUST refuse removal.
-    let mut hnr_malware = make_tr("h-hnr-mal", "Private.Malware", Some("movies"), true);
-    hnr_malware.files.push(TransferFile {
-        path: PathBuf::from("setup.exe"),
-        size_bytes: 10,
-        progress: 1.0,
-        ..Default::default()
-    });
-
-    // 2. Non-HnR malware in allowed category -> BlocklistAndRemove (destructive=true).
-    let mut pub_malware = make_tr("h-pub-mal", "Public.Malware", Some("movies"), false);
-    pub_malware.files.push(TransferFile {
-        path: PathBuf::from("crack.bat"),
-        size_bytes: 10,
-        progress: 1.0,
-        ..Default::default()
-    });
-
-    // 3. Non-HnR unregistered in allowed category -> ReannounceOrPrune (destructive=true).
-    let mut pub_unreg = make_tr("h-pub-unreg", "Public.Unreg", Some("tv"), false);
-    pub_unreg.tracker_status = Some("torrent unregistered".into());
-
-    // 4. Non-HnR malware in disallowed category ("music-permaseed") -> MUST refuse removal.
-    let mut disallowed_cat = make_tr(
-        "h-disallowed",
-        "OtherCat.Malware",
-        Some("music-permaseed"),
-        false,
-    );
-    disallowed_cat.files.push(TransferFile {
-        path: PathBuf::from("bad.ps1"),
-        size_bytes: 10,
-        progress: 1.0,
-        ..Default::default()
-    });
-
-    let transfers = [hnr_malware, pub_malware, pub_unreg, disallowed_cat];
-    let allowed = vec!["movies".to_string(), "tv".to_string()];
-
-    // Dry-run report refuses ALL destructive actions.
-    let dry_report = engine.evaluate(&transfers, &[], true);
-    let dry_plan = engine.build_execution_plan(&dry_report, &allowed);
-    assert_eq!(dry_plan.destructive_count, 0);
-    assert_eq!(dry_plan.refused_count, 4);
-    assert!(dry_plan.actions.iter().all(|a| !a.destructive));
-
-    // Live report executes only allowed non-HnR entries, refusing HnR and disallowed categories.
-    let live_report = engine.evaluate(&transfers, &[], false);
-    let live_plan = engine.build_execution_plan(&live_report, &allowed);
-    assert_eq!(live_plan.destructive_count, 2);
-    assert_eq!(live_plan.refused_count, 2);
-
-    let act_hnr = live_plan
-        .actions
-        .iter()
-        .find(|a| a.info_hash == "h-hnr-mal")
-        .unwrap();
-    assert!(!act_hnr.destructive);
-    assert_eq!(act_hnr.action, CleanupActionKind::KeepForHnr);
-
-    let act_disallowed = live_plan
-        .actions
-        .iter()
-        .find(|a| a.info_hash == "h-disallowed")
-        .unwrap();
-    assert!(!act_disallowed.destructive);
-    assert_eq!(
-        act_disallowed.action,
-        CleanupActionKind::SkipDisallowedCategory
-    );
-
-    let act_pub_mal = live_plan
-        .actions
-        .iter()
-        .find(|a| a.info_hash == "h-pub-mal")
-        .unwrap();
-    assert!(act_pub_mal.destructive);
-    assert_eq!(act_pub_mal.action, CleanupActionKind::BlocklistAndRemove);
-
-    let act_pub_unreg = live_plan
-        .actions
-        .iter()
-        .find(|a| a.info_hash == "h-pub-unreg")
-        .unwrap();
-    assert!(act_pub_unreg.destructive);
-    assert_eq!(act_pub_unreg.action, CleanupActionKind::ReannounceOrPrune);
 }

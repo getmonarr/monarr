@@ -1027,6 +1027,37 @@ mod tests {
                     notes: Vec::new(),
                     metadata: BTreeMap::new(),
                 },
+                DiscoveredApp {
+                    id: "jellyfin".into(),
+                    kind: UpstreamAppKind::Jellyfin,
+                    name: "Jellyfin".into(),
+                    family: AppFamily::MediaAndCompanions,
+                    sources: vec![DiscoverySource::LocalFilesystem],
+                    url: Some("http://127.0.0.1:8096".into()),
+                    candidate_urls: Vec::new(),
+                    url_base: None,
+                    port: Some(8096),
+                    reachable: false,
+                    container_id: None,
+                    container_name: None,
+                    container_image: None,
+                    container_running: None,
+                    compose_file: None,
+                    compose_service: None,
+                    unraid_template: None,
+                    config_dir: None,
+                    config_file: None,
+                    db_file: None,
+                    mounts: Vec::new(),
+                    root_folders: Vec::new(),
+                    download_dirs: Vec::new(),
+                    username: None,
+                    vault_slots: Vec::new(),
+                    auth_status: AuthHarvestStatus::NoAuthRequired,
+                    recommended_modules: UpstreamAppKind::Jellyfin.recommended_modules().to_vec(),
+                    notes: Vec::new(),
+                    metadata: BTreeMap::new(),
+                },
             ],
             ecosystem: HarvestedEcosystemData {
                 indexers: vec![HarvestedIndexer {
@@ -1077,8 +1108,8 @@ mod tests {
             plan.shadow_config_patch["clients"]["default_backend"],
             "qbittorrent"
         );
-        assert!(plan.skipped_modules.contains(&ModuleId::MediaMusic));
-        assert!(!plan.recommended_modules.contains(&ModuleId::MediaMusic));
+        assert!(plan.skipped_modules.contains(&ModuleId::MediaServer));
+        assert!(!plan.recommended_modules.contains(&ModuleId::MediaServer));
         assert!(plan.artifacts.docker_compose_yml.contains("PUID="));
         assert!(plan.artifacts.docker_compose_yml.contains("PGID="));
         assert!(plan.artifacts.docker_compose_yml.contains("TZ="));
@@ -1107,7 +1138,11 @@ mod tests {
         let cut = build_cutover_patch_with_options(
             &report,
             &CutoverRequest {
-                domains: vec![CutoverDomain::Transfers, CutoverDomain::Music],
+                domains: vec![
+                    CutoverDomain::Transfers,
+                    CutoverDomain::Music,
+                    CutoverDomain::Tv,
+                ],
                 enable_compat_shims: false,
                 migrate_non_whitelist_transfers: true,
                 dry_run: true,
@@ -1122,7 +1157,8 @@ mod tests {
             cut.config_patch["clients"]["default_backend"],
             "qbittorrent"
         );
-        assert!(cut.skipped_modules.contains(&ModuleId::MediaMusic));
+        assert!(cut.skipped_modules.contains(&ModuleId::MediaTv));
+        assert!(cut.warnings.iter().any(|w| w.contains("music")));
 
         // Parity: unreachable qBit + disconnected Plex must warn and score < 100
         let live_unhealthy = MonarrLiveSnapshot {

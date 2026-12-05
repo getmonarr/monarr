@@ -101,12 +101,6 @@ pub enum MonarrEvent {
         reason: String,
         at: DateTime<Utc>,
     },
-    HuntTriggered {
-        module: ModuleId,
-        catalog_item_id: String,
-        indexer_count: usize,
-        at: DateTime<Utc>,
-    },
     PostProcessCompleted {
         module: ModuleId,
         catalog_item_id: String,

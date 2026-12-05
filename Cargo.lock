@@ -1317,7 +1317,6 @@ dependencies = [
  "monarr-scoring",
  "monarr-storage",
  "monarr-transition",
- "monarr-unpack",
  "monarr-usenet",
  "monarr-web",
  "reqwest",
@@ -1612,7 +1611,6 @@ dependencies = [
 name = "monarr-maker"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "chrono",
  "monarr-bt",
  "monarr-core",
@@ -1620,9 +1618,6 @@ dependencies = [
  "serde",
  "sha1",
  "tempfile",
- "tokio",
- "tokio-util",
- "tracing",
  "walkdir",
 ]
 
@@ -1816,20 +1811,6 @@ dependencies = [
  "uuid",
  "walkdir",
  "zeroize",
-]
-
-[[package]]
-name = "monarr-unpack"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "monarr-core",
- "serde",
- "tempfile",
- "tokio",
- "tokio-util",
- "tracing",
- "zip",
 ]
 
 [[package]]

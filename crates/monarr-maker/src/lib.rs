@@ -1,9 +1,8 @@
-use async_trait::async_trait;
 use chrono::Utc;
 use monarr_bt::bencode::BencodeValue;
 use monarr_bt::metainfo::TorrentMetainfo;
 use monarr_core::config::MakerConfig;
-use monarr_core::{Module, ModuleId, MonarrError, Result};
+use monarr_core::{MonarrError, Result};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
@@ -11,8 +10,6 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use tokio_util::sync::CancellationToken;
-use tracing::debug;
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -503,30 +500,6 @@ impl MakerEngine {
             comment: None,
             created_by: self.cfg.created_by.clone(),
         })
-    }
-}
-
-#[async_trait]
-impl Module for MakerEngine {
-    fn id(&self) -> ModuleId {
-        ModuleId::Maker
-    }
-
-    fn display_name(&self) -> &'static str {
-        "Torrent Maker & Uploader (mkbrr)"
-    }
-
-    fn description(&self) -> &'static str {
-        "Fast `.torrent` generator with automatic piece sizing, BEP-27 private flag, and source tags"
-    }
-
-    async fn run(&self, cancel: CancellationToken) -> Result<()> {
-        debug!(
-            private_default = self.cfg.default_private,
-            "maker module active"
-        );
-        cancel.cancelled().await;
-        Ok(())
     }
 }
 

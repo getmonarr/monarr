@@ -15,28 +15,18 @@ pub enum ModuleId {
     Usenet,
     MediaTv,
     MediaMovies,
-    MediaMusic,
-    MediaBooks,
     MediaSubtitles,
-    MediaComics,
-    MediaManga,
-    MediaAdult,
     MediaFeeds,
-    Hunter,
     CrossSeed,
     Guardian,
     Racer,
-    Unpack,
-    Maker,
     Transcode,
     Integrity,
     Collections,
     PolicySync,
     Requests,
     Retention,
-    Telemetry,
     Notifications,
-    Invites,
     LiveTv,
     Horizon,
     MediaServer,
@@ -53,28 +43,18 @@ impl ModuleId {
         ModuleId::Usenet,
         ModuleId::MediaTv,
         ModuleId::MediaMovies,
-        ModuleId::MediaMusic,
-        ModuleId::MediaBooks,
         ModuleId::MediaSubtitles,
-        ModuleId::MediaComics,
-        ModuleId::MediaManga,
-        ModuleId::MediaAdult,
         ModuleId::MediaFeeds,
-        ModuleId::Hunter,
         ModuleId::CrossSeed,
         ModuleId::Guardian,
         ModuleId::Racer,
-        ModuleId::Unpack,
-        ModuleId::Maker,
         ModuleId::Transcode,
         ModuleId::Integrity,
         ModuleId::Collections,
         ModuleId::PolicySync,
         ModuleId::Requests,
         ModuleId::Retention,
-        ModuleId::Telemetry,
         ModuleId::Notifications,
-        ModuleId::Invites,
         ModuleId::LiveTv,
         ModuleId::Horizon,
         ModuleId::MediaServer,
@@ -91,28 +71,18 @@ impl ModuleId {
             Self::Usenet => "usenet",
             Self::MediaTv => "media-tv",
             Self::MediaMovies => "media-movies",
-            Self::MediaMusic => "media-music",
-            Self::MediaBooks => "media-books",
             Self::MediaSubtitles => "media-subtitles",
-            Self::MediaComics => "media-comics",
-            Self::MediaManga => "media-manga",
-            Self::MediaAdult => "media-adult",
             Self::MediaFeeds => "media-feeds",
-            Self::Hunter => "hunter",
             Self::CrossSeed => "cross-seed",
             Self::Guardian => "guardian",
             Self::Racer => "racer",
-            Self::Unpack => "unpack",
-            Self::Maker => "maker",
             Self::Transcode => "transcode",
             Self::Integrity => "integrity",
             Self::Collections => "collections",
             Self::PolicySync => "policy-sync",
             Self::Requests => "requests",
             Self::Retention => "retention",
-            Self::Telemetry => "telemetry",
             Self::Notifications => "notifications",
-            Self::Invites => "invites",
             Self::LiveTv => "live-tv",
             Self::Horizon => "horizon",
             Self::MediaServer => "media-server",
@@ -130,31 +100,17 @@ impl ModuleId {
             "usenet" | "nzb" => Some(Self::Usenet),
             "media-tv" | "media_tv" | "tv" | "sonarr" => Some(Self::MediaTv),
             "media-movies" | "media_movies" | "movies" | "radarr" => Some(Self::MediaMovies),
-            "media-music" | "media_music" | "music" | "lidarr" => Some(Self::MediaMusic),
-            "media-books" | "media_books" | "books" | "readarr" | "chaptarr" => {
-                Some(Self::MediaBooks)
-            }
             "media-subtitles" | "media_subtitles" | "subtitles" | "bazarr" => {
                 Some(Self::MediaSubtitles)
             }
-            "media-comics" | "media_comics" | "comics" | "kapowarr" | "mylar3" => {
-                Some(Self::MediaComics)
-            }
-            "media-manga" | "media_manga" | "manga" | "kaizoku" | "suwayomi" => {
-                Some(Self::MediaManga)
-            }
-            "media-adult" | "media_adult" | "adult" | "whisparr" => Some(Self::MediaAdult),
             "media-feeds" | "media_feeds" | "feeds" | "pinchflat" | "podgrab" => {
                 Some(Self::MediaFeeds)
             }
-            "hunter" | "huntarr" => Some(Self::Hunter),
             "crossseed" | "cross-seed" | "cross_seed" => Some(Self::CrossSeed),
             "guardian" | "hnr" | "qbit_manage" | "cleanuperr" | "decluttarr" | "swaparr" => {
                 Some(Self::Guardian)
             }
             "racer" | "autobrr" => Some(Self::Racer),
-            "unpack" | "unpackerr" => Some(Self::Unpack),
-            "maker" | "mkbrr" => Some(Self::Maker),
             "transcode" | "tdarr" | "unmanic" | "fileflows" => Some(Self::Transcode),
             "integrity" | "checkrr" => Some(Self::Integrity),
             "collections" | "kometa" | "pmm" => Some(Self::Collections),
@@ -163,9 +119,7 @@ impl ModuleId {
             }
             "requests" | "seerr" | "overseerr" | "jellyseerr" => Some(Self::Requests),
             "retention" | "maintainerr" | "janitorr" => Some(Self::Retention),
-            "telemetry" | "tautulli" | "tracearr" => Some(Self::Telemetry),
             "notifications" | "notifiarr" => Some(Self::Notifications),
-            "invites" | "wizarr" => Some(Self::Invites),
             "live-tv" | "live_tv" | "dispatcharr" | "tunarr" => Some(Self::LiveTv),
             "horizon" => Some(Self::Horizon),
             "mediaserver" | "media-server" | "media_server" | "stream" => Some(Self::MediaServer),
@@ -178,33 +132,20 @@ impl ModuleId {
 
     pub fn archetype(&self) -> ArrArchetype {
         match self {
-            Self::MediaTv
-            | Self::MediaMovies
-            | Self::MediaMusic
-            | Self::MediaBooks
-            | Self::MediaComics
-            | Self::MediaManga
-            | Self::MediaAdult
-            | Self::MediaFeeds => ArrArchetype::CatalogAcquisition,
-            Self::Indexers | Self::Racer | Self::Hunter | Self::Horizon => {
-                ArrArchetype::DiscoveryAndSignal
+            Self::MediaTv | Self::MediaMovies | Self::MediaFeeds => {
+                ArrArchetype::CatalogAcquisition
             }
-            Self::BtNative
-            | Self::BtExternal
-            | Self::Usenet
-            | Self::CrossSeed
-            | Self::Guardian
-            | Self::Unpack
-            | Self::Maker => ArrArchetype::TransportAndLifecycle,
+            Self::Indexers | Self::Racer | Self::Horizon => ArrArchetype::DiscoveryAndSignal,
+            Self::BtNative | Self::BtExternal | Self::Usenet | Self::CrossSeed | Self::Guardian => {
+                ArrArchetype::TransportAndLifecycle
+            }
             Self::MediaSubtitles | Self::Transcode | Self::Integrity | Self::Collections => {
                 ArrArchetype::PostImportOps
             }
             Self::PolicySync => ArrArchetype::PolicyAndScoring,
             Self::Requests
             | Self::Retention
-            | Self::Telemetry
             | Self::Notifications
-            | Self::Invites
             | Self::LiveTv
             | Self::MediaServer
             | Self::Plex

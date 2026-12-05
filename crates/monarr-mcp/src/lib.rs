@@ -1485,7 +1485,7 @@ mod tests {
     async fn lists_all_ecosystem_mcp_tools_and_enforces_readonly_on_mutations() {
         let defs = McpServer::tool_definitions();
         let arr = defs.as_array().unwrap();
-        assert_eq!(arr.len(), 137);
+        assert_eq!(arr.len(), 136);
         for t in arr {
             assert!(
                 t.get("annotations").is_some_and(Value::is_object),

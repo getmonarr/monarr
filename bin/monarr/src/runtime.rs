@@ -1,12 +1,6 @@
 use async_trait::async_trait;
 use monarr_core::config::ArrAppKind;
-#[cfg(any(
-    feature = "media-tv",
-    feature = "media-movies",
-    feature = "media-music",
-    feature = "media-books",
-    feature = "media-subtitles"
-))]
+#[cfg(any(feature = "media-tv", feature = "media-movies"))]
 use monarr_core::CatalogItem;
 #[cfg(any(
     feature = "bt-native",
@@ -57,10 +51,6 @@ use monarr_arr::ops::notifiarr::{
 use monarr_arr::ops::seerr::{
     auth::AuthService, RequestCatalogProvisioner, RequestsEngine, SubmitRequestInput,
 };
-#[cfg(feature = "telemetry")]
-use monarr_arr::ops::tautulli::TelemetryEngine;
-#[cfg(feature = "invites")]
-use monarr_arr::ops::wizarr::InvitesEngine;
 #[cfg(feature = "policy-sync")]
 use monarr_arr::policy::recyclarr::PolicySyncEngine;
 #[cfg(feature = "media-subtitles")]
@@ -71,8 +61,6 @@ use monarr_arr::postops::checkrr::IntegrityEngine;
 use monarr_arr::postops::kometa::CollectionsEngine;
 #[cfg(feature = "transcode")]
 use monarr_arr::postops::tdarr::TranscodeEngine;
-#[cfg(feature = "hunter")]
-use monarr_arr::signal::huntarr::HuntarrEngine;
 #[cfg(feature = "bt-native")]
 use monarr_bt::NativeBtEngine;
 #[cfg(all(
@@ -97,17 +85,9 @@ use monarr_guardian::{CleanuperrRunner, GuardianEngine};
 use monarr_horizon::{HorizonEngine, ResolveConflictInput};
 #[cfg(feature = "indexers")]
 use monarr_indexers::IndexerHub;
-#[cfg(feature = "maker")]
-use monarr_maker::MakerEngine;
 #[cfg(any(feature = "mcp", feature = "web"))]
 use monarr_mcp::McpServer;
-#[cfg(any(
-    feature = "media-tv",
-    feature = "media-movies",
-    feature = "media-music",
-    feature = "media-books",
-    feature = "media-subtitles"
-))]
+#[cfg(any(feature = "media-tv", feature = "media-movies"))]
 use monarr_media::{AddCatalogRequest, AddItemMetadataHints, DiscoverLibraryRequest, MediaManager};
 #[cfg(feature = "mediaserver")]
 use monarr_mediaserver::MediaServerEngine;
@@ -122,8 +102,6 @@ use monarr_mediaserver::PostProcessWorker;
 use monarr_plex::{PlexAuthClient, PlexEngine};
 #[cfg(feature = "racer")]
 use monarr_racer::{RacerEngine, RacerNetworkSupervisor, RacerStore};
-#[cfg(feature = "unpack")]
-use monarr_unpack::UnpackEngine;
 #[cfg(feature = "usenet")]
 use monarr_usenet::UsenetEngine;
 #[cfg(feature = "web")]
@@ -219,13 +197,7 @@ pub struct MonarrRuntime {
     pub transfers: TransferRouter,
     #[cfg(feature = "bt-native")]
     pub bt_native: NativeBtEngine,
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     pub media: Arc<MediaManager>,
     #[cfg(feature = "crossseed")]
     pub crossseed: CrossSeedEngine,
@@ -244,8 +216,6 @@ pub struct MonarrRuntime {
     pub postprocess_worker: Arc<PostProcessWorker>,
     #[cfg(feature = "plex")]
     pub plex: PlexEngine,
-    #[cfg(feature = "hunter")]
-    pub huntarr: HuntarrEngine,
     #[cfg(feature = "media-subtitles")]
     pub bazarr: BazarrEngine,
     #[cfg(feature = "transcode")]
@@ -262,14 +232,8 @@ pub struct MonarrRuntime {
     pub auth_service: AuthService,
     #[cfg(feature = "retention")]
     pub maintainerr: RetentionEngine,
-    #[cfg(feature = "telemetry")]
-    pub tautulli: TelemetryEngine,
     #[cfg(feature = "notifications")]
     pub notifiarr: NotificationsEngine,
-    #[cfg(feature = "invites")]
-    #[allow(dead_code)]
-    // Retired in Phase 2; invite ControlPlane routes now delegate to auth_service.
-    pub wizarr: InvitesEngine,
     #[cfg(feature = "live-tv")]
     pub dispatcharr: LiveTvEngine,
     #[cfg(feature = "horizon")]
@@ -487,10 +451,7 @@ impl MonarrRuntime {
             any(
                 feature = "mediaserver",
                 feature = "media-tv",
-                feature = "media-movies",
-                feature = "media-music",
-                feature = "media-books",
-                feature = "media-subtitles"
+                feature = "media-movies"
             )
         ))]
         let defer_cancel = cancel.clone();
@@ -501,10 +462,7 @@ impl MonarrRuntime {
             any(
                 feature = "mediaserver",
                 feature = "media-tv",
-                feature = "media-movies",
-                feature = "media-music",
-                feature = "media-books",
-                feature = "media-subtitles"
+                feature = "media-movies"
             )
         ))]
         let defer_events = events.clone();
@@ -626,13 +584,7 @@ impl MonarrRuntime {
             hmac_hex.as_bytes(),
         )?);
 
-        #[cfg(any(
-            feature = "media-tv",
-            feature = "media-movies",
-            feature = "media-music",
-            feature = "media-books",
-            feature = "media-subtitles"
-        ))]
+        #[cfg(any(feature = "media-tv", feature = "media-movies"))]
         let media = {
             let m = Arc::new(MediaManager::with_discovery(
                 cfg.media.clone(),
@@ -664,22 +616,6 @@ impl MonarrRuntime {
             .register(
                 Arc::new(monarr_media::MovieMediaModule::new(Arc::clone(&media))),
                 cfg.modules.is_enabled(ModuleId::MediaMovies),
-            )
-            .await;
-
-        #[cfg(feature = "media-music")]
-        registry
-            .register(
-                Arc::new(monarr_media::MusicMediaModule::new(Arc::clone(&media))),
-                cfg.modules.is_enabled(ModuleId::MediaMusic),
-            )
-            .await;
-
-        #[cfg(feature = "media-books")]
-        registry
-            .register(
-                Arc::new(monarr_media::BookMediaModule::new(Arc::clone(&media))),
-                cfg.modules.is_enabled(ModuleId::MediaBooks),
             )
             .await;
 
@@ -849,22 +785,6 @@ impl MonarrRuntime {
             media.set_announce_resolver(Some(resolver));
         }
 
-        #[cfg(feature = "unpack")]
-        registry
-            .register(
-                Arc::new(UnpackEngine::new(cfg.unpack.clone())),
-                cfg.modules.is_enabled(ModuleId::Unpack),
-            )
-            .await;
-
-        #[cfg(feature = "maker")]
-        registry
-            .register(
-                Arc::new(MakerEngine::new(cfg.maker.clone())),
-                cfg.modules.is_enabled(ModuleId::Maker),
-            )
-            .await;
-
         #[cfg(feature = "mediaserver")]
         let mediaserver = MediaServerEngine::new(cfg.mediaserver.clone(), db.clone());
         #[cfg(feature = "mediaserver")]
@@ -890,48 +810,11 @@ impl MonarrRuntime {
                 cfg.modules.is_enabled(ModuleId::Plex),
             )
             .await;
-        #[cfg(all(
-            feature = "plex",
-            any(
-                feature = "media-tv",
-                feature = "media-movies",
-                feature = "media-music",
-                feature = "media-books",
-                feature = "media-subtitles"
-            )
-        ))]
+        #[cfg(all(feature = "plex", any(feature = "media-tv", feature = "media-movies")))]
         if cfg.modules.is_enabled(ModuleId::Plex) {
             media.set_plex_handled_externally(true);
         }
 
-        #[cfg(feature = "media-comics")]
-        registry
-            .register(
-                Arc::new(monarr_arr::domains::kapowarr::ComicsMediaModule::new(
-                    db.clone(),
-                )),
-                cfg.modules.is_enabled(ModuleId::MediaComics),
-            )
-            .await;
-        #[cfg(feature = "media-manga")]
-        registry
-            .register(
-                Arc::new(monarr_arr::domains::kaizoku::MangaMediaModule::new(
-                    db.clone(),
-                )),
-                cfg.modules.is_enabled(ModuleId::MediaManga),
-            )
-            .await;
-        #[cfg(feature = "media-adult")]
-        registry
-            .register(
-                Arc::new(monarr_arr::domains::whisparr::AdultMediaModule::new(
-                    db.clone(),
-                    cfg.arr.adult.clone(),
-                )),
-                cfg.modules.is_enabled(ModuleId::MediaAdult),
-            )
-            .await;
         #[cfg(feature = "media-feeds")]
         let youtube = monarr_arr::domains::youtube::YouTubeEngine::with_admission(
             cfg.arr.feeds.clone(),
@@ -951,16 +834,6 @@ impl MonarrRuntime {
                     rss_feeds.clone(),
                 )),
                 cfg.modules.is_enabled(ModuleId::MediaFeeds),
-            )
-            .await;
-
-        #[cfg(feature = "hunter")]
-        let huntarr = HuntarrEngine::new(cfg.arr.hunter.clone(), db.clone(), events.clone());
-        #[cfg(feature = "hunter")]
-        registry
-            .register(
-                Arc::new(huntarr.clone()),
-                cfg.modules.is_enabled(ModuleId::Hunter),
             )
             .await;
 
@@ -993,13 +866,7 @@ impl MonarrRuntime {
             let mut k = CollectionsEngine::new(cfg.arr.collections.clone(), db.clone())
                 .with_http_pool(http_pool.clone())
                 .with_events(events.clone());
-            #[cfg(any(
-                feature = "media-tv",
-                feature = "media-movies",
-                feature = "media-music",
-                feature = "media-books",
-                feature = "media-subtitles"
-            ))]
+            #[cfg(any(feature = "media-tv", feature = "media-movies"))]
             {
                 k = k
                     .with_metadata_provider(Arc::new(RuntimeCollectionMetadataProvider {
@@ -1022,13 +889,7 @@ impl MonarrRuntime {
                         CollectionsEngine::new(cfg.arr.collections.clone(), db.clone())
                             .with_http_pool(http_pool.clone())
                             .with_events(events.clone());
-                    #[cfg(any(
-                        feature = "media-tv",
-                        feature = "media-movies",
-                        feature = "media-music",
-                        feature = "media-books",
-                        feature = "media-subtitles"
-                    ))]
+                    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
                     {
                         fallback = fallback
                             .with_metadata_provider(Arc::new(RuntimeCollectionMetadataProvider {
@@ -1073,13 +934,7 @@ impl MonarrRuntime {
         #[cfg(feature = "requests")]
         let seerr = {
             let eng = RequestsEngine::new(cfg.arr.requests.clone(), db.clone(), events.clone());
-            #[cfg(any(
-                feature = "media-tv",
-                feature = "media-movies",
-                feature = "media-music",
-                feature = "media-books",
-                feature = "media-subtitles"
-            ))]
+            #[cfg(any(feature = "media-tv", feature = "media-movies"))]
             let eng = eng.with_provisioner(Arc::new(MediaRequestProvisioner {
                 media: Arc::clone(&media),
                 config: Arc::clone(&shared_cfg),
@@ -1113,16 +968,6 @@ impl MonarrRuntime {
             )
             .await;
 
-        #[cfg(feature = "telemetry")]
-        let tautulli = TelemetryEngine::new(cfg.arr.telemetry.clone(), db.clone(), events.clone());
-        #[cfg(feature = "telemetry")]
-        registry
-            .register(
-                Arc::new(tautulli.clone()),
-                cfg.modules.is_enabled(ModuleId::Telemetry),
-            )
-            .await;
-
         #[cfg(feature = "notifications")]
         let notifiarr =
             NotificationsEngine::new(cfg.arr.notifications.clone(), db.clone(), events.clone())
@@ -1135,16 +980,6 @@ impl MonarrRuntime {
             .register(
                 Arc::new(notifiarr.clone()),
                 cfg.modules.is_enabled(ModuleId::Notifications),
-            )
-            .await;
-
-        #[cfg(feature = "invites")]
-        let wizarr = InvitesEngine::new(cfg.arr.invites.clone(), db.clone());
-        #[cfg(feature = "invites")]
-        registry
-            .register(
-                Arc::new(wizarr.clone()),
-                cfg.modules.is_enabled(ModuleId::Invites),
             )
             .await;
 
@@ -1396,13 +1231,7 @@ impl MonarrRuntime {
             transfers,
             #[cfg(feature = "bt-native")]
             bt_native,
-            #[cfg(any(
-                feature = "media-tv",
-                feature = "media-movies",
-                feature = "media-music",
-                feature = "media-books",
-                feature = "media-subtitles"
-            ))]
+            #[cfg(any(feature = "media-tv", feature = "media-movies"))]
             media,
             #[cfg(feature = "crossseed")]
             crossseed,
@@ -1421,8 +1250,6 @@ impl MonarrRuntime {
             postprocess_worker,
             #[cfg(feature = "plex")]
             plex,
-            #[cfg(feature = "hunter")]
-            huntarr,
             #[cfg(feature = "media-subtitles")]
             bazarr,
             #[cfg(feature = "transcode")]
@@ -1439,12 +1266,8 @@ impl MonarrRuntime {
             auth_service,
             #[cfg(feature = "retention")]
             maintainerr,
-            #[cfg(feature = "telemetry")]
-            tautulli,
             #[cfg(feature = "notifications")]
             notifiarr,
-            #[cfg(feature = "invites")]
-            wizarr,
             #[cfg(feature = "live-tv")]
             dispatcharr,
             #[cfg(feature = "horizon")]
@@ -1523,13 +1346,7 @@ impl MonarrRuntime {
             });
         }
 
-        #[cfg(any(
-            feature = "media-tv",
-            feature = "media-movies",
-            feature = "media-music",
-            feature = "media-books",
-            feature = "media-subtitles"
-        ))]
+        #[cfg(any(feature = "media-tv", feature = "media-movies"))]
         {
             let m_probe = Arc::clone(&runtime.media);
             let adm_probe = runtime.admission.clone();
@@ -2196,13 +2013,7 @@ impl MonarrRuntime {
             });
         }
 
-        #[cfg(any(
-            feature = "media-tv",
-            feature = "media-movies",
-            feature = "media-music",
-            feature = "media-books",
-            feature = "media-subtitles"
-        ))]
+        #[cfg(any(feature = "media-tv", feature = "media-movies"))]
         runtime
             .media
             .set_stream_deferral_flag(Arc::clone(&stream_defer_flag));
@@ -2212,10 +2023,7 @@ impl MonarrRuntime {
             any(
                 feature = "mediaserver",
                 feature = "media-tv",
-                feature = "media-movies",
-                feature = "media-music",
-                feature = "media-books",
-                feature = "media-subtitles"
+                feature = "media-movies"
             )
         ))]
         {
@@ -3041,16 +2849,7 @@ impl ControlPlane for MonarrRuntime {
             let mut cfg = self.config.write().await;
             cfg.modules.set_enabled(id, enabled);
         }
-        #[cfg(all(
-            feature = "plex",
-            any(
-                feature = "media-tv",
-                feature = "media-movies",
-                feature = "media-music",
-                feature = "media-books",
-                feature = "media-subtitles"
-            )
-        ))]
+        #[cfg(all(feature = "plex", any(feature = "media-tv", feature = "media-movies")))]
         if id == ModuleId::Plex {
             self.media.set_plex_handled_externally(enabled);
         }
@@ -3081,23 +2880,11 @@ impl ControlPlane for MonarrRuntime {
         ) = {
             let mut cfg = self.config.write().await;
             cfg.apply_json_patch(&patch)?;
-            #[cfg(any(
-                feature = "media-tv",
-                feature = "media-movies",
-                feature = "media-music",
-                feature = "media-books",
-                feature = "media-subtitles"
-            ))]
+            #[cfg(any(feature = "media-tv", feature = "media-movies"))]
             if patch.get("media").is_some() {
                 self.media.update_media_config(cfg.media.clone());
             }
-            #[cfg(any(
-                feature = "media-tv",
-                feature = "media-movies",
-                feature = "media-music",
-                feature = "media-books",
-                feature = "media-subtitles"
-            ))]
+            #[cfg(any(feature = "media-tv", feature = "media-movies"))]
             if patch.get("general").is_some() {
                 self.media
                     .set_mutation_policy(cfg.general.mutation_policy());
@@ -3141,8 +2928,6 @@ impl ControlPlane for MonarrRuntime {
             self.recyclarr.update_config(cfg.arr.policy_sync.clone());
             #[cfg(feature = "retention")]
             self.maintainerr.update_config(cfg.arr.retention.clone());
-            #[cfg(feature = "telemetry")]
-            self.tautulli.update_config(cfg.arr.telemetry.clone());
             #[cfg(feature = "media-subtitles")]
             self.bazarr.update_config(
                 cfg.media.subtitle_languages.clone(),
@@ -3694,13 +3479,7 @@ impl ControlPlane for MonarrRuntime {
         let detail = self.transfers.inspect_transfer(info_hash).await?;
         let mut val =
             serde_json::to_value(&detail).map_err(|e| MonarrError::Internal(e.to_string()))?;
-        #[cfg(any(
-            feature = "media-tv",
-            feature = "media-movies",
-            feature = "media-music",
-            feature = "media-books",
-            feature = "media-subtitles"
-        ))]
+        #[cfg(any(feature = "media-tv", feature = "media-movies"))]
         if let Some(obj) = val.as_object_mut() {
             if let Ok(prov) = self.media.provenance_for_transfer(info_hash, &detail).await {
                 obj.insert("provenance".to_string(), prov);
@@ -4032,24 +3811,12 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(report).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn list_library(&self, kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
         self.media.list_items(kind).await
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn add_library_item(&self, req: Value) -> Result<CatalogItem> {
         let parsed: AddCatalogRequest = serde_json::from_value(req.clone())
             .map_err(|e| MonarrError::Parse(format!("invalid library item payload: {e}")))?;
@@ -4059,13 +3826,7 @@ impl ControlPlane for MonarrRuntime {
         self.media.add_item_with_hints(parsed, hints).await
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn discover_library(&self, req: Value) -> Result<Value> {
         let parsed: DiscoverLibraryRequest = if req.is_null() {
             DiscoverLibraryRequest::default()
@@ -4224,7 +3985,7 @@ impl ControlPlane for MonarrRuntime {
                 name: "Lidarr",
                 default_port: 8686,
                 ping_path: "/ping",
-                recommended_modules: &["media-music"],
+                recommended_modules: &[],
             },
             TargetSpec {
                 id: "bazarr",
@@ -4266,21 +4027,21 @@ impl ControlPlane for MonarrRuntime {
                 name: "Chaptarr",
                 default_port: 8789,
                 ping_path: "/ping",
-                recommended_modules: &["media-books"],
+                recommended_modules: &[],
             },
             TargetSpec {
                 id: "kapowarr",
                 name: "Kapowarr",
                 default_port: 5656,
                 ping_path: "/api/system/status",
-                recommended_modules: &["media-comics"],
+                recommended_modules: &[],
             },
             TargetSpec {
                 id: "whisparr",
                 name: "Whisparr",
                 default_port: 6969,
                 ping_path: "/ping",
-                recommended_modules: &["media-adult"],
+                recommended_modules: &[],
             },
             TargetSpec {
                 id: "seerr",
@@ -4301,7 +4062,7 @@ impl ControlPlane for MonarrRuntime {
                 name: "Tautulli",
                 default_port: 8181,
                 ping_path: "/status",
-                recommended_modules: &["telemetry"],
+                recommended_modules: &[],
             },
             TargetSpec {
                 id: "tdarr",
@@ -4507,13 +4268,7 @@ impl ControlPlane for MonarrRuntime {
             "reason": "indexers feature not compiled"
         });
 
-        #[cfg(any(
-            feature = "media-tv",
-            feature = "media-movies",
-            feature = "media-music",
-            feature = "media-books",
-            feature = "media-subtitles"
-        ))]
+        #[cfg(any(feature = "media-tv", feature = "media-movies"))]
         let library_discover = match self
             .discover_library(json!({
                 "roots": parsed.roots,
@@ -4525,13 +4280,7 @@ impl ControlPlane for MonarrRuntime {
             Ok(v) => v,
             Err(e) => json!({ "error": e.to_string() }),
         };
-        #[cfg(not(any(
-            feature = "media-tv",
-            feature = "media-movies",
-            feature = "media-music",
-            feature = "media-books",
-            feature = "media-subtitles"
-        )))]
+        #[cfg(not(any(feature = "media-tv", feature = "media-movies")))]
         let library_discover = json!({
             "available": false,
             "reason": "media feature not compiled"
@@ -4749,44 +4498,34 @@ impl ControlPlane for MonarrRuntime {
     async fn ecosystem_overview(&self) -> Result<Value> {
         let live = self.registry.list().await;
         #[cfg(any(
-            feature = "bt-external",
+            feature = "media-tv",
+            feature = "media-movies",
             feature = "media-subtitles",
-            feature = "media-comics",
-            feature = "media-manga",
-            feature = "media-adult",
             feature = "media-feeds",
-            feature = "hunter",
             feature = "transcode",
             feature = "integrity",
             feature = "collections",
             feature = "policy-sync",
             feature = "requests",
             feature = "retention",
-            feature = "telemetry",
             feature = "notifications",
-            feature = "invites",
             feature = "live-tv"
         ))]
         {
             Ok(monarr_arr::ArrEcosystemRegistry::ecosystem_json(&live))
         }
         #[cfg(not(any(
-            feature = "bt-external",
+            feature = "media-tv",
+            feature = "media-movies",
             feature = "media-subtitles",
-            feature = "media-comics",
-            feature = "media-manga",
-            feature = "media-adult",
             feature = "media-feeds",
-            feature = "hunter",
             feature = "transcode",
             feature = "integrity",
             feature = "collections",
             feature = "policy-sync",
             feature = "requests",
             feature = "retention",
-            feature = "telemetry",
             feature = "notifications",
-            feature = "invites",
             feature = "live-tv"
         )))]
         {
@@ -4798,13 +4537,7 @@ impl ControlPlane for MonarrRuntime {
         }
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn library_item_provenance(&self, item_id: &str) -> Result<Value> {
         let prov = self.media.provenance_for_item(item_id).await?;
         let mut val =
@@ -4847,13 +4580,7 @@ impl ControlPlane for MonarrRuntime {
         Ok(val)
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn bind_transfer_files(&self, info_hash: &str, req: Value) -> Result<Value> {
         let item_id = req
             .get("catalog_item_id")
@@ -4903,13 +4630,7 @@ impl ControlPlane for MonarrRuntime {
             .await
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn set_library_node_priority(
         &self,
         item_id: &str,
@@ -4928,13 +4649,7 @@ impl ControlPlane for MonarrRuntime {
             .await
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn library_item_search(&self, item_id: &str, profile: Option<&str>) -> Result<Value> {
         let ranked = self
             .media
@@ -4943,13 +4658,7 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(ranked).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn library_item_grab(&self, item_id: &str, req: Value) -> Result<Value> {
         self.ensure_item_mutations_allowed(item_id, "library_item_grab")
             .await?;
@@ -4995,25 +4704,13 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(binding).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn library_item_nodes(&self, item_id: &str) -> Result<Value> {
         let nodes = self.media.list_nodes(item_id).await?;
         serde_json::to_value(nodes).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn add_library_node(&self, item_id: &str, req: Value) -> Result<Value> {
         self.ensure_item_mutations_allowed(item_id, "add_library_node")
             .await?;
@@ -5075,13 +4772,7 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(saved).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn add_external_id(&self, item_id: &str, req: Value) -> Result<Value> {
         self.ensure_item_mutations_allowed(item_id, "add_external_id")
             .await?;
@@ -5102,13 +4793,7 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(ext).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn blocklist_transfer(&self, info_hash: &str, reason: &str) -> Result<Value> {
         let bindings = self
             .db
@@ -5127,38 +4812,6 @@ impl ControlPlane for MonarrRuntime {
         Ok(
             json!({ "ok": true, "info_hash": info_hash, "updated_bindings": updated, "reason": reason }),
         )
-    }
-
-    #[cfg(feature = "hunter")]
-    async fn run_hunt_cycle(&self, execute_searches: bool) -> Result<Value> {
-        let plan = self.huntarr.plan_hunt_cycle(execute_searches).await?;
-        #[cfg(feature = "indexers")]
-        let mut executed = Vec::new();
-        #[cfg(feature = "indexers")]
-        if execute_searches {
-            for target in &plan.targets {
-                let rep = self
-                    .indexers
-                    .search_with_intent(
-                        &target.query,
-                        monarr_core::IndexerSearchIntent::BacklogHunt,
-                    )
-                    .await;
-                executed.push(json!({
-                    "catalog_item_id": target.catalog_item_id,
-                    "title": target.title,
-                    "results_count": rep.results.len(),
-                    "errors": rep.errors,
-                }));
-            }
-        }
-        #[cfg(not(feature = "indexers"))]
-        let executed: Vec<Value> = Vec::new();
-
-        Ok(json!({
-            "plan": plan,
-            "executed_searches": executed,
-        }))
     }
 
     #[cfg(feature = "guardian")]
@@ -5964,13 +5617,7 @@ impl ControlPlane for MonarrRuntime {
             .await
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn library_node_monitor(
         &self,
         item_id: &str,
@@ -6050,13 +5697,7 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(rows).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn interactive_search(&self, item_id: &str, req: Value) -> Result<Value> {
         let parsed: monarr_media::sonarr_radarr::InteractiveSearchRequest = if req.is_null() {
             Default::default()
@@ -6069,39 +5710,21 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(report).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn wanted_missing(&self, kind: Option<monarr_core::MediaKind>) -> Result<Value> {
         let mut val = self.media.list_wanted_missing(kind).await?;
         deduplicate_wanted_payload(&mut val);
         Ok(val)
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn wanted_cutoff(&self, kind: Option<monarr_core::MediaKind>) -> Result<Value> {
         let mut val = self.media.list_wanted_cutoff(kind).await?;
         deduplicate_wanted_payload(&mut val);
         Ok(val)
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn wanted_unreleased(
         &self,
         kind: Option<monarr_core::MediaKind>,
@@ -6112,13 +5735,7 @@ impl ControlPlane for MonarrRuntime {
         Ok(val)
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn activity_queue(&self) -> Result<Value> {
         self.media.list_activity_queue().await
     }
@@ -6148,13 +5765,7 @@ impl ControlPlane for MonarrRuntime {
         Ok(serde_json::json!({ "deleted": deleted, "id": id }))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn calendar_events(
         &self,
         start: Option<&str>,
@@ -6343,24 +5954,12 @@ impl ControlPlane for MonarrRuntime {
         Ok(cal)
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn rename_preview(&self, item_id: &str) -> Result<Value> {
         self.media.preview_rename(item_id).await
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn rename_apply(&self, item_id: &str, dry_run: bool) -> Result<Value> {
         if !dry_run {
             self.ensure_item_mutations_allowed(item_id, "rename_apply")
@@ -6553,13 +6152,7 @@ impl ControlPlane for MonarrRuntime {
         if let Some(cfg) = self.db.get_naming_config(kind).await? {
             return Ok(cfg);
         }
-        #[cfg(any(
-            feature = "media-tv",
-            feature = "media-movies",
-            feature = "media-music",
-            feature = "media-books",
-            feature = "media-subtitles"
-        ))]
+        #[cfg(any(feature = "media-tv", feature = "media-movies"))]
         {
             return match kind {
                 monarr_core::MediaKind::Tv => {
@@ -6573,13 +6166,7 @@ impl ControlPlane for MonarrRuntime {
                 _ => Ok(serde_json::json!({})),
             };
         }
-        #[cfg(not(any(
-            feature = "media-tv",
-            feature = "media-movies",
-            feature = "media-music",
-            feature = "media-books",
-            feature = "media-subtitles"
-        )))]
+        #[cfg(not(any(feature = "media-tv", feature = "media-movies")))]
         Ok(serde_json::json!({}))
     }
 
@@ -7147,25 +6734,13 @@ impl ControlPlane for MonarrRuntime {
         Ok(json!({ "deleted": deleted }))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn quality_definitions_list(&self, kind: Option<MediaKind>) -> Result<Value> {
         let target_kind = kind.unwrap_or(MediaKind::Movie);
         self.media.arr_compat_quality_definitions(target_kind).await
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn quality_definition_upsert(&self, body: Value) -> Result<Value> {
         let kind = body
             .get("kind")
@@ -7181,26 +6756,14 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(row).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn manual_import_preview(&self, folder: &str, kind: Option<MediaKind>) -> Result<Value> {
         self.media
             .manual_import_preview(std::path::Path::new(folder), kind)
             .await
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn manual_import_execute(&self, body: Value) -> Result<Value> {
         let items_val = if body.is_array() {
             body
@@ -8476,13 +8039,7 @@ impl ControlPlane for MonarrRuntime {
             let secret = monarr_core::SecretString::new(raw_value.to_string());
             let mut cfg = self.config.write().await;
             cfg.media.tmdb_api_key = Some(secret.clone());
-            #[cfg(any(
-                feature = "media-tv",
-                feature = "media-movies",
-                feature = "media-music",
-                feature = "media-books",
-                feature = "media-subtitles"
-            ))]
+            #[cfg(any(feature = "media-tv", feature = "media-movies"))]
             self.media.set_tmdb_api_key(Some(secret));
             true
         } else if key == "media.tvdb_api_key" {
@@ -8568,13 +8125,7 @@ impl ControlPlane for MonarrRuntime {
         } else if key == "media.tmdb_api_key" {
             let mut cfg = self.config.write().await;
             cfg.media.tmdb_api_key = None;
-            #[cfg(any(
-                feature = "media-tv",
-                feature = "media-movies",
-                feature = "media-music",
-                feature = "media-books",
-                feature = "media-subtitles"
-            ))]
+            #[cfg(any(feature = "media-tv", feature = "media-movies"))]
             self.media.set_tmdb_api_key(None);
         } else if key == "media.tvdb_api_key" {
             let mut cfg = self.config.write().await;
@@ -9485,24 +9036,12 @@ impl ControlPlane for MonarrRuntime {
         }))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn metadata_status(&self) -> Result<Value> {
         self.media.metadata_status().await
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn metadata_lookup(&self, kind: &str, query: &str, year: Option<i32>) -> Result<Value> {
         let mk = match kind.trim().to_ascii_lowercase().as_str() {
             "movie" | "movies" => MediaKind::Movie,
@@ -9511,13 +9050,7 @@ impl ControlPlane for MonarrRuntime {
         self.media.metadata_lookup(mk, query, year).await
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn metadata_refresh(&self, req: Value) -> Result<Value> {
         let sidecar_write = {
             let guard = self.config.read().await;
@@ -9576,24 +9109,12 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn artwork_candidates(&self, item_id: &str, kind: &str) -> Result<Value> {
         self.media.artwork_candidates(item_id, kind).await
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn artwork_pin(&self, item_id: &str, req: Value) -> Result<Value> {
         self.ensure_mutations_allowed("artwork_pin").await?;
         let kind = req.get("kind").and_then(Value::as_str).unwrap_or("poster");
@@ -9616,13 +9137,7 @@ impl ControlPlane for MonarrRuntime {
         Ok(res)
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn artwork_signed(
         &self,
         item_id: &str,
@@ -9718,37 +9233,19 @@ impl ControlPlane for MonarrRuntime {
     // Parity 01–02: Library, Sonarr v4 & Radarr v5 Operations
     // -------------------------------------------------------------------------
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn list_catalog_wall_items(&self, kind: MediaKind) -> Result<Value> {
         let items = self.media.list_catalog_wall_items(kind).await?;
         Ok(json!({ "kind": kind.as_str(), "count": items.len(), "items": items }))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn catalog_delete_preview(&self, id: &str) -> Result<Value> {
         let prev = self.media.catalog_delete_preview(id).await?;
         serde_json::to_value(prev).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn delete_catalog_item(&self, id: &str, opts: Value) -> Result<Value> {
         self.ensure_item_mutations_allowed(id, "delete_catalog_item")
             .await?;
@@ -9761,13 +9258,7 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn bulk_delete_catalog_items(&self, req: Value) -> Result<Value> {
         self.ensure_mutations_allowed("bulk_delete_catalog_items")
             .await?;
@@ -9794,13 +9285,7 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn delete_media_file(&self, item_id: &str, file_id: &str, opts: Value) -> Result<Value> {
         self.ensure_item_mutations_allowed(item_id, "delete_media_file")
             .await?;
@@ -9813,13 +9298,7 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn probe_media_file(&self, item_id: &str, file_id: &str) -> Result<Value> {
         let item =
             self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
@@ -9870,25 +9349,13 @@ impl ControlPlane for MonarrRuntime {
             .await
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn list_import_lists(&self, kind: Option<MediaKind>) -> Result<Value> {
         let lists = self.media.list_import_lists(kind).await?;
         Ok(json!({ "count": lists.len(), "items": lists }))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn upsert_import_list(&self, req: Value) -> Result<Value> {
         let kind_str = req.get("kind").and_then(Value::as_str).unwrap_or("tv");
         let kind = MediaKind::parse(kind_str).unwrap_or(MediaKind::Tv);
@@ -9901,51 +9368,27 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(saved).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn delete_import_list(&self, id: &str) -> Result<Value> {
         self.ensure_mutations_allowed("delete_import_list").await?;
         let deleted = self.media.delete_import_list(id).await?;
         Ok(json!({ "deleted": deleted, "id": id }))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn sync_import_list(&self, id: &str) -> Result<Value> {
         self.ensure_mutations_allowed("sync_import_list").await?;
         let rep = self.media.sync_import_list(id, None).await?;
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn list_import_exclusions(&self, kind: Option<MediaKind>) -> Result<Value> {
         let rows = self.media.list_import_exclusions(kind).await?;
         Ok(json!({ "count": rows.len(), "items": rows }))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn add_import_exclusion(&self, req: Value) -> Result<Value> {
         let kind_str = req.get("kind").and_then(Value::as_str).unwrap_or("tv");
         let kind = MediaKind::parse(kind_str)
@@ -9985,13 +9428,7 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(row).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn delete_import_exclusion(&self, id: &str) -> Result<Value> {
         self.ensure_mutations_allowed("delete_import_exclusion")
             .await?;
@@ -9999,13 +9436,7 @@ impl ControlPlane for MonarrRuntime {
         Ok(json!({ "deleted": deleted > 0, "count": deleted, "id": id }))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn upsert_delay_profile(&self, req: Value) -> Result<Value> {
         let kind_str = req.get("kind").and_then(Value::as_str).unwrap_or("tv");
         let kind = MediaKind::parse(kind_str)
@@ -10046,13 +9477,7 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(saved).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn delete_delay_profile(&self, id: &str) -> Result<Value> {
         self.ensure_mutations_allowed("delete_delay_profile")
             .await?;
@@ -10060,13 +9485,7 @@ impl ControlPlane for MonarrRuntime {
         Ok(json!({ "deleted": n > 0, "id": id }))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn upsert_release_profile(&self, req: Value) -> Result<Value> {
         let kind_str = req.get("kind").and_then(Value::as_str).unwrap_or("tv");
         let kind = MediaKind::parse(kind_str)
@@ -10103,13 +9522,7 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(saved).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    ))]
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     async fn delete_release_profile(&self, id: &str) -> Result<Value> {
         self.ensure_mutations_allowed("delete_release_profile")
             .await?;
@@ -12700,23 +12113,11 @@ impl MonarrRuntime {
         let plex_cfg = self.config.read().await.effective_plex_config();
         let plex_mode = plex_cfg.artwork_mode.to_ascii_lowercase();
         let catalog_items = {
-            #[cfg(any(
-                feature = "media-tv",
-                feature = "media-movies",
-                feature = "media-music",
-                feature = "media-books",
-                feature = "media-subtitles"
-            ))]
+            #[cfg(any(feature = "media-tv", feature = "media-movies"))]
             {
                 self.media.list_items(None).await.unwrap_or_default()
             }
-            #[cfg(not(any(
-                feature = "media-tv",
-                feature = "media-movies",
-                feature = "media-music",
-                feature = "media-books",
-                feature = "media-subtitles"
-            )))]
+            #[cfg(not(any(feature = "media-tv", feature = "media-movies")))]
             {
                 self.db.list_catalog_items(None).await.unwrap_or_default()
             }
@@ -12898,26 +12299,14 @@ impl MonarrRuntime {
     async fn verify_vault_secret_live(&self, key: &str) -> Result<Value> {
         match key {
             "media.tmdb_api_key" => {
-                #[cfg(any(
-                    feature = "media-tv",
-                    feature = "media-movies",
-                    feature = "media-music",
-                    feature = "media-books",
-                    feature = "media-subtitles"
-                ))]
+                #[cfg(any(feature = "media-tv", feature = "media-movies"))]
                 {
                     match self.media.verify_tmdb_api_key().await {
                         Ok(msg) => Ok(json!({ "ok": true, "message": msg })),
                         Err(e) => Ok(json!({ "ok": false, "error": e.to_string() })),
                     }
                 }
-                #[cfg(not(any(
-                    feature = "media-tv",
-                    feature = "media-movies",
-                    feature = "media-music",
-                    feature = "media-books",
-                    feature = "media-subtitles"
-                )))]
+                #[cfg(not(any(feature = "media-tv", feature = "media-movies")))]
                 {
                     Ok(json!({ "ok": false, "error": "media features disabled in build" }))
                 }
@@ -14349,13 +13738,7 @@ impl MonarrRuntime {
 
 #[cfg(all(
     feature = "requests",
-    any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    )
+    any(feature = "media-tv", feature = "media-movies")
 ))]
 struct MediaRequestProvisioner {
     media: Arc<monarr_media::MediaManager>,
@@ -14364,13 +13747,7 @@ struct MediaRequestProvisioner {
 
 #[cfg(all(
     feature = "requests",
-    any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    )
+    any(feature = "media-tv", feature = "media-movies")
 ))]
 #[async_trait]
 impl RequestCatalogProvisioner for MediaRequestProvisioner {
@@ -16227,13 +15604,7 @@ impl MonarrRuntime {
 
 #[cfg(all(
     feature = "collections",
-    any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    )
+    any(feature = "media-tv", feature = "media-movies")
 ))]
 struct RuntimeCollectionMetadataProvider {
     media: Arc<MediaManager>,
@@ -16245,13 +15616,7 @@ struct RuntimeCollectionMetadataProvider {
 
 #[cfg(all(
     feature = "collections",
-    any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    )
+    any(feature = "media-tv", feature = "media-movies")
 ))]
 #[async_trait]
 impl monarr_arr::postops::kometa::connectors::CollectionMetadataProvider
@@ -16406,13 +15771,7 @@ impl monarr_arr::postops::kometa::connectors::CollectionMetadataProvider
 
 #[cfg(all(
     feature = "collections",
-    any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    )
+    any(feature = "media-tv", feature = "media-movies")
 ))]
 struct RuntimeMissingMediaAdder {
     media: Arc<MediaManager>,
@@ -16421,13 +15780,7 @@ struct RuntimeMissingMediaAdder {
 
 #[cfg(all(
     feature = "collections",
-    any(
-        feature = "media-tv",
-        feature = "media-movies",
-        feature = "media-music",
-        feature = "media-books",
-        feature = "media-subtitles"
-    )
+    any(feature = "media-tv", feature = "media-movies")
 ))]
 #[async_trait]
 impl monarr_arr::postops::kometa::connectors::MissingMediaAdder for RuntimeMissingMediaAdder {
@@ -18485,5 +17838,128 @@ mod tests {
         // Web self-kill guard via toggle_module.
         let web_err = rt.toggle_module(ModuleId::Web, false).await.unwrap_err();
         assert!(matches!(web_err, MonarrError::Policy(_)));
+    }
+
+    #[tokio::test]
+    async fn phase2_module_counts_and_live_http_endpoints_match_profile() {
+        let tmp = TempDirGuard::new("monarr-phase2");
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.0.clone();
+        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        cfg.web.auth_token = Some(monarr_core::SecretString::new("p2-test-token"));
+        let rt = MonarrRuntime::build(cfg.clone())
+            .await
+            .expect("build runtime");
+
+        let modules = rt.list_modules().await;
+        assert_eq!(ModuleId::ALL.len(), 24);
+        assert_eq!(modules.len(), 24);
+        let compiled_count = modules.iter().filter(|m| m.compiled).count();
+        #[cfg(feature = "full")]
+        assert_eq!(
+            compiled_count, 24,
+            "full build must compile all 24 ModuleIds"
+        );
+        #[cfg(all(feature = "nas-mediacenter", not(feature = "full")))]
+        assert_eq!(
+            compiled_count, 17,
+            "nas-mediacenter build must compile exactly 17 ModuleIds"
+        );
+
+        #[cfg(feature = "web")]
+        {
+            let free_port = {
+                let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free port");
+                probe.local_addr().unwrap().port()
+            };
+            let mut web_cfg = cfg.web.clone();
+            web_cfg.bind_addr = format!("127.0.0.1:{free_port}");
+            let web_mod = WebServerModule::new(
+                WebAppState {
+                    cfg: web_cfg,
+                    control: rt.clone(),
+                    mcp: None,
+                    events: rt.events.clone(),
+                },
+                None,
+            );
+            let cancel = CancellationToken::new();
+            let cancel_srv = cancel.clone();
+            let srv = tokio::spawn(async move {
+                let _ = monarr_core::Module::run(&web_mod, cancel_srv).await;
+            });
+
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("reqwest client");
+            let base = format!("http://127.0.0.1:{free_port}");
+
+            // Wait for server listener to become ready.
+            let mut ready = false;
+            for _ in 0..40 {
+                if let Ok(r) = client.get(format!("{base}/healthz")).send().await {
+                    if r.status().is_success() {
+                        ready = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert!(ready, "test web server did not become ready on {base}");
+
+            // GET /api/v1/telemetry -> 200 on all profiles (unconditional core DB)
+            let tel = client
+                .get(format!("{base}/api/v1/telemetry"))
+                .header("Authorization", "Bearer p2-test-token")
+                .send()
+                .await
+                .expect("GET /api/v1/telemetry");
+            assert_eq!(tel.status().as_u16(), 200);
+
+            // GET /api/v1/invites -> 200 on nas-mediacenter and full (AuthService)
+            #[cfg(feature = "requests")]
+            {
+                let inv = client
+                    .get(format!("{base}/api/v1/invites"))
+                    .header("Authorization", "Bearer p2-test-token")
+                    .send()
+                    .await
+                    .expect("GET /api/v1/invites");
+                assert_eq!(inv.status().as_u16(), 200);
+            }
+
+            // POST /api/v1/hygiene/evaluate -> 200 on guardian-enabled builds
+            #[cfg(feature = "guardian")]
+            {
+                let hyg = client
+                    .post(format!("{base}/api/v1/hygiene/evaluate"))
+                    .header("Authorization", "Bearer p2-test-token")
+                    .json(&json!({ "dry_run": true }))
+                    .send()
+                    .await
+                    .expect("POST /api/v1/hygiene/evaluate");
+                assert_eq!(hyg.status().as_u16(), 200);
+            }
+
+            // POST /api/v1/hunt/run -> 410 Gone with Deprecation: true
+            let hunt = client
+                .post(format!("{base}/api/v1/hunt/run"))
+                .header("Authorization", "Bearer p2-test-token")
+                .json(&json!({ "execute_searches": false }))
+                .send()
+                .await
+                .expect("POST /api/v1/hunt/run");
+            assert_eq!(hunt.status().as_u16(), 410);
+            assert_eq!(
+                hunt.headers()
+                    .get("deprecation")
+                    .and_then(|v| v.to_str().ok()),
+                Some("true")
+            );
+
+            cancel.cancel();
+            let _ = srv.await;
+        }
     }
 }

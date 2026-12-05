@@ -17,18 +17,11 @@ full = [
     "usenet",
     "media-tv",
     "media-movies",
-    "media-music",
-    "media-books",
     "media-subtitles",
-    "media-comics",
-    "media-manga",
-    "media-adult",
     "media-feeds",
-    "hunter",
     "crossseed",
     "guardian",
     "racer",
-    "unpack",
     "maker",
     "transcode",
     "integrity",
@@ -36,9 +29,7 @@ full = [
     "policy-sync",
     "requests",
     "retention",
-    "telemetry",
     "notifications",
-    "invites",
     "live-tv",
     "horizon",
     "mediaserver",
@@ -60,48 +51,34 @@ nas-mediacenter = [
     "policy-sync",
     "requests",
     "retention",
-    "telemetry",
     "plex",
     "horizon",
     "web",
     "mcp",
 ]
 arr-ecosystem = [
-    "media-comics",
-    "media-manga",
-    "media-adult",
     "media-feeds",
-    "hunter",
     "transcode",
     "integrity",
     "collections",
     "policy-sync",
     "requests",
     "retention",
-    "telemetry",
     "notifications",
-    "invites",
     "live-tv",
 ]
 indexers = ["dep:monarr-indexers"]
 bt-native = ["dep:monarr-bt", "dep:monarr-clients"]
 bt-public-bench = ["bt-native", "monarr-bt/bt-public-discovery"]
-bt-external = ["dep:monarr-clients", "dep:monarr-arr", "monarr-arr/cleanuperr"]
+bt-external = ["dep:monarr-clients"]
 usenet = ["dep:monarr-usenet", "dep:monarr-clients"]
 media-tv = ["dep:monarr-media", "monarr-media/tv", "dep:monarr-arr", "monarr-arr/sonarr", "indexers", "bt-external"]
 media-movies = ["dep:monarr-media", "monarr-media/movies", "dep:monarr-arr", "monarr-arr/radarr", "indexers", "bt-external"]
-media-music = ["dep:monarr-media", "monarr-media/music", "indexers", "bt-external"]
-media-books = ["dep:monarr-media", "monarr-media/books", "indexers", "bt-external"]
-media-subtitles = ["dep:monarr-media", "monarr-media/subtitles", "indexers", "bt-external", "dep:monarr-arr", "monarr-arr/bazarr", "dep:monarr-mediaserver"]
-media-comics = ["dep:monarr-arr", "monarr-arr/kapowarr"]
-media-manga = ["dep:monarr-arr", "monarr-arr/kaizoku"]
-media-adult = ["dep:monarr-arr", "monarr-arr/whisparr"]
+media-subtitles = ["indexers", "bt-external", "dep:monarr-arr", "monarr-arr/bazarr", "dep:monarr-mediaserver"]
 media-feeds = ["dep:monarr-arr", "monarr-arr/feeds", "dep:monarr-mediaserver"]
-hunter = ["dep:monarr-arr", "monarr-arr/huntarr"]
 crossseed = ["dep:monarr-crossseed", "dep:monarr-clients"]
 guardian = ["dep:monarr-guardian", "dep:monarr-clients"]
 racer = ["dep:monarr-racer"]
-unpack = ["dep:monarr-unpack"]
 maker = ["dep:monarr-maker"]
 transcode = ["dep:monarr-arr", "monarr-arr/tdarr"]
 integrity = ["dep:monarr-arr", "monarr-arr/checkrr"]
@@ -109,9 +86,7 @@ collections = ["dep:monarr-arr", "monarr-arr/kometa", "dep:monarr-mediaserver"]
 policy-sync = ["dep:monarr-arr", "monarr-arr/recyclarr"]
 requests = ["dep:monarr-arr", "monarr-arr/seerr"]
 retention = ["dep:monarr-arr", "monarr-arr/maintainerr"]
-telemetry = ["dep:monarr-arr", "monarr-arr/tautulli"]
 notifications = ["dep:monarr-arr", "monarr-arr/notifiarr"]
-invites = ["dep:monarr-arr", "monarr-arr/wizarr"]
 live-tv = ["dep:monarr-arr", "monarr-arr/dispatcharr"]
 mediaserver = ["dep:monarr-mediaserver"]
 plex = ["dep:monarr-plex"]
@@ -160,7 +135,6 @@ monarr-media = { workspace = true, optional = true, default-features = false }
 monarr-mediaserver = { workspace = true, optional = true }
 monarr-plex = { workspace = true, optional = true }
 monarr-racer = { workspace = true, optional = true }
-monarr-unpack = { workspace = true, optional = true }
 monarr-usenet = { workspace = true, optional = true }
 monarr-web = { workspace = true, optional = true }
 

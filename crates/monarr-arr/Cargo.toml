@@ -13,14 +13,7 @@ default = ["all"]
 all = [
     "sonarr",
     "radarr",
-    "lidarr",
-    "chaptarr",
-    "kapowarr",
-    "kaizoku",
-    "whisparr",
     "feeds",
-    "huntarr",
-    "cleanuperr",
     "bazarr",
     "tdarr",
     "checkrr",
@@ -28,21 +21,12 @@ all = [
     "recyclarr",
     "seerr",
     "maintainerr",
-    "tautulli",
     "notifiarr",
-    "wizarr",
     "dispatcharr",
 ]
 sonarr = []
 radarr = []
-lidarr = []
-chaptarr = []
-kapowarr = []
-kaizoku = []
-whisparr = []
 feeds = []
-huntarr = []
-cleanuperr = []
 bazarr = []
 tdarr = []
 checkrr = []
@@ -50,9 +34,7 @@ kometa = []
 recyclarr = []
 seerr = []
 maintainerr = []
-tautulli = []
 notifiarr = []
-wizarr = []
 dispatcharr = []
 
 [dependencies]

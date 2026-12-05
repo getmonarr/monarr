@@ -260,7 +260,7 @@ impl UpstreamAppKind {
             Self::Sonarr => &[ModuleId::MediaTv],
             Self::Radarr => &[ModuleId::MediaMovies],
             Self::Prowlarr | Self::Jackett => &[ModuleId::Indexers],
-            Self::Lidarr => &[ModuleId::MediaMusic],
+            Self::Lidarr => &[],
             Self::Bazarr => &[ModuleId::MediaSubtitles],
             Self::Qbittorrent | Self::Transmission => &[ModuleId::BtExternal, ModuleId::Guardian],
             Self::Sabnzbd | Self::Nzbget => &[ModuleId::Usenet],
@@ -270,11 +270,11 @@ impl UpstreamAppKind {
             Self::Autobrr => &[ModuleId::Racer],
             Self::CrossSeed => &[ModuleId::CrossSeed],
             Self::Recyclarr => &[ModuleId::PolicySync],
-            Self::Readarr | Self::Chaptarr => &[ModuleId::MediaBooks],
-            Self::Whisparr => &[ModuleId::MediaAdult],
-            Self::Kapowarr => &[ModuleId::MediaComics],
+            Self::Readarr | Self::Chaptarr => &[],
+            Self::Whisparr => &[],
+            Self::Kapowarr => &[],
             Self::Maintainerr => &[ModuleId::Retention],
-            Self::Tautulli => &[ModuleId::Telemetry],
+            Self::Tautulli => &[],
         }
     }
 

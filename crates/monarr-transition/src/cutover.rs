@@ -61,12 +61,16 @@ pub fn build_cutover_patch_with_options(
                 media_obj.insert("auto_import_on_complete".into(), json!(true));
             }
             CutoverDomain::Music => {
-                enable_modules.insert(ModuleId::MediaMusic);
-                modules_obj.insert(module_config_key(ModuleId::MediaMusic).into(), json!(true));
+                warnings.push(
+                    "cutover domain 'music' (Lidarr) has no active Monarr module and was skipped"
+                        .to_string(),
+                );
             }
             CutoverDomain::Books => {
-                enable_modules.insert(ModuleId::MediaBooks);
-                modules_obj.insert(module_config_key(ModuleId::MediaBooks).into(), json!(true));
+                warnings.push(
+                    "cutover domain 'books' (Readarr/Chaptarr) has no active Monarr module and was skipped"
+                        .to_string(),
+                );
             }
             CutoverDomain::Subtitles => {
                 enable_modules.insert(ModuleId::MediaSubtitles);

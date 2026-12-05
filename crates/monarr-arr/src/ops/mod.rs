@@ -6,7 +6,3 @@ pub mod maintainerr;
 pub mod notifiarr;
 #[cfg(feature = "seerr")]
 pub mod seerr;
-#[cfg(feature = "tautulli")]
-pub mod tautulli;
-#[cfg(feature = "wizarr")]
-pub mod wizarr;
