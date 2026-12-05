@@ -1,0 +1,277 @@
+mod api;
+mod components;
+mod shell;
+mod state;
+mod views;
+
+use api::{api_get, b_field, register_leave_globe, s_field, start_events_ws, window};
+use components::auth_gate::AuthGate;
+use leptos::prelude::*;
+use state::{
+    AppState, AuthSession, LibraryTab, OpsTab, PipelineTab, RequestsTab, Route, SettingsTab,
+};
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::spawn_local;
+
+#[component]
+fn App() -> impl IntoView {
+    let loc = window().location();
+    let pathname = loc.pathname().unwrap_or_else(|_| "/".to_string());
+    let hash = loc.hash().unwrap_or_default();
+    let initial = Route::from_location(&pathname, &hash);
+    let app = AppState::new(initial);
+    provide_context(app);
+
+    // Expose window.leaveGlobe for globe.js exit button / Escape key
+    register_leave_globe(move || {
+        let back = app.prev_non_globe_route.get_untracked();
+        app.navigate(back);
+    });
+
+    // Browser back / forward (popstate)
+    {
+        let on_pop = Closure::<dyn FnMut()>::new(move || {
+            let l = window().location();
+            let p = l.pathname().unwrap_or_else(|_| "/".to_string());
+            let h = l.hash().unwrap_or_default();
+            app.route.set(Route::from_location(&p, &h));
+        });
+        let _ =
+            window().add_event_listener_with_callback("popstate", on_pop.as_ref().unchecked_ref());
+        on_pop.forget();
+    }
+
+    // Global Keyboard Shortcuts (Cmd/Ctrl+K, Shift+I, ?, Escape, g <chord>)
+    {
+        let chord_armed = RwSignal::new(false);
+        let on_key =
+            Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(move |ev: web_sys::KeyboardEvent| {
+                let key = ev.key();
+                if (ev.meta_key() || ev.ctrl_key()) && key.eq_ignore_ascii_case("k") {
+                    ev.prevent_default();
+                    app.cmd_open.update(|v| *v = !*v);
+                    return;
+                }
+                if key == "Escape" {
+                    app.cmd_open.set(false);
+                    app.shortcuts_open.set(false);
+                    app.modules_popover_open.set(false);
+                    app.danger_confirm.set(None);
+                    app.delete_target.set(None);
+                    app.isearch_target.set(None);
+                    app.help_ctx.set(None);
+                    app.pr_merge_target.set(None);
+                    app.detail_target.set(None);
+                    return;
+                }
+
+                if let Some(target) = ev
+                    .target()
+                    .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                {
+                    let tag = target.tag_name().to_ascii_uppercase();
+                    if matches!(tag.as_str(), "INPUT" | "TEXTAREA" | "SELECT") {
+                        return;
+                    }
+                }
+
+                if ev.shift_key() && key.eq_ignore_ascii_case("i") {
+                    ev.prevent_default();
+                    app.toggle_incognito();
+                    return;
+                }
+                if key == "?" {
+                    ev.prevent_default();
+                    app.shortcuts_open.update(|v| *v = !*v);
+                    return;
+                }
+
+                if !app.auth.get_untracked().is_admin {
+                    return;
+                }
+                if chord_armed.get_untracked() {
+                    chord_armed.set(false);
+                    match key.to_ascii_lowercase().as_str() {
+                        "o" => app.navigate(Route::Overview),
+                        "l" => app.navigate(Route::Library(LibraryTab::Tv)),
+                        "c" => app.navigate(Route::Schedule),
+                        "r" => app.navigate(Route::Requests(RequestsTab::Discover)),
+                        "p" => app.navigate(Route::Pipeline(PipelineTab::Transfers)),
+                        "g" => app.navigate(Route::Globe),
+                        "x" => app.navigate(Route::Ops(OpsTab::Guardian)),
+                        "s" => app.navigate(Route::Settings(SettingsTab::Indexers)),
+                        _ => {}
+                    }
+                } else if key.eq_ignore_ascii_case("g") && !ev.meta_key() && !ev.ctrl_key() {
+                    chord_armed.set(true);
+                    let ca = chord_armed;
+                    let cb = Closure::once(move || ca.set(false));
+                    let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(
+                        cb.as_ref().unchecked_ref(),
+                        1000,
+                    );
+                    cb.forget();
+                }
+            });
+        if let Some(doc) = window().document() {
+            let _ =
+                doc.add_event_listener_with_callback("keydown", on_key.as_ref().unchecked_ref());
+        }
+        on_key.forget();
+    }
+
+    let start_runtime = move || {
+        shell::hydrate_shell(app);
+        start_events_ws(app.ws_state, move |ev_val| {
+            app.events.update(|list| {
+                list.insert(0, ev_val);
+                if list.len() > 200 {
+                    list.truncate(200);
+                }
+            });
+        });
+    };
+
+    Effect::new(move |_| {
+        spawn_local(async move {
+            match api_get("/api/v1/auth/me").await {
+                Ok(v) => {
+                    let auth_req = b_field(&v, &["auth_required"]);
+                    let authed = b_field(&v, &["authenticated"]) || !auth_req;
+                    let is_admin = if !auth_req {
+                        true
+                    } else {
+                        b_field(&v, &["is_admin"])
+                    };
+                    let role = s_field(&v, &["role"]).to_string();
+                    let username = s_field(&v, &["username"]).to_string();
+                    app.auth.set(AuthSession {
+                        checked: true,
+                        unlocked: authed,
+                        auth_required: auth_req,
+                        is_admin,
+                        role: if role.is_empty() {
+                            "admin".to_string()
+                        } else {
+                            role
+                        },
+                        username: if username.is_empty() {
+                            "admin".to_string()
+                        } else {
+                            username
+                        },
+                        portal_preview: false,
+                    });
+                    if authed {
+                        if !is_admin && !matches!(app.route.get_untracked(), Route::Requests(_)) {
+                            app.navigate(Route::Requests(RequestsTab::Discover));
+                        }
+                        start_runtime();
+                    }
+                }
+                Err(_) => {
+                    app.auth.set(AuthSession {
+                        checked: true,
+                        unlocked: false,
+                        auth_required: true,
+                        ..AuthSession::default()
+                    });
+                }
+            }
+        });
+    });
+
+    let route_body = move || {
+        let r = app.route.get();
+        match r {
+            Route::Overview => view! { <views::overview::OverviewView /> }.into_any(),
+            Route::Library(t) => {
+                let sig = Signal::derive(move || match app.route.get() {
+                    Route::Library(cur) => cur,
+                    _ => t,
+                });
+                view! { <views::library::LibraryView tab=sig /> }.into_any()
+            }
+            Route::Schedule => view! { <views::schedule::ScheduleView /> }.into_any(),
+            Route::Requests(t) => {
+                let sig = Signal::derive(move || match app.route.get() {
+                    Route::Requests(cur) => cur,
+                    _ => t,
+                });
+                view! { <views::requests::RequestsView tab=sig /> }.into_any()
+            }
+            Route::Pipeline(t) => {
+                let sig = Signal::derive(move || match app.route.get() {
+                    Route::Pipeline(cur) => cur,
+                    _ => t,
+                });
+                view! { <views::pipeline::PipelineView tab=sig /> }.into_any()
+            }
+            Route::Globe => view! { <views::globe::GlobeView /> }.into_any(),
+            Route::Ops(t) => {
+                let sig = Signal::derive(move || match app.route.get() {
+                    Route::Ops(cur) => cur,
+                    _ => t,
+                });
+                view! { <views::ops::OpsView tab=sig /> }.into_any()
+            }
+            Route::Settings(t) => {
+                let sig = Signal::derive(move || match app.route.get() {
+                    Route::Settings(cur) => cur,
+                    _ => t,
+                });
+                view! { <views::settings::SettingsView tab=sig /> }.into_any()
+            }
+        }
+    };
+
+    view! {
+        {move || {
+            let auth = app.auth.get();
+            if !auth.checked {
+                return view! {
+                    <div class="auth-gate">
+                        <div class="auth-card" style="max-width:340px;text-align:center;">
+                            <div class="brand-title">"MONARR"</div>
+                            <div class="field-hint">"Verifying session..."</div>
+                        </div>
+                    </div>
+                }.into_any();
+            }
+            if !auth.unlocked {
+                return view! { <AuthGate on_unlocked=Callback::new(move |_| start_runtime()) /> }.into_any();
+            }
+            if !auth.is_admin {
+                let req_sig = Signal::derive(move || match app.route.get() {
+                    Route::Requests(cur) => cur,
+                    _ => RequestsTab::Discover,
+                });
+                return view! {
+                    <shell::PortalShell>
+                        <views::requests::RequestsView tab=req_sig />
+                    </shell::PortalShell>
+                }.into_any();
+            }
+            view! {
+                <shell::AdminShell>
+                    {route_body}
+                </shell::AdminShell>
+            }.into_any()
+        }}
+    }
+}
+
+fn main() {
+    console_error_panic_hook::set_once();
+    let app_el = window()
+        .document()
+        .and_then(|d| d.get_element_by_id("app"))
+        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok());
+    if let Some(el) = app_el {
+        let handle = mount_to(el, App);
+        handle.forget();
+    } else {
+        mount_to_body(App);
+    }
+}

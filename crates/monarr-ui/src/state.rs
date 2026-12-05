@@ -1,0 +1,438 @@
+use crate::api::{get_stored, set_root_dataset, set_stored};
+use leptos::prelude::*;
+use serde_json::Value;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Route {
+    Overview,
+    Library(LibraryTab),
+    Schedule,
+    Requests(RequestsTab),
+    Pipeline(PipelineTab),
+    Globe,
+    Ops(OpsTab),
+    Settings(SettingsTab),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryTab {
+    Tv,
+    Movies,
+    Youtube,
+    All,
+    Collections,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestsTab {
+    Discover,
+    Requests,
+    Issues,
+    Users,
+    Notifications,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipelineTab {
+    Transfers,
+    Wanted,
+    CrossSeed,
+    History,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpsTab {
+    Guardian,
+    Automation,
+    Plex,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsTab {
+    Indexers,
+    Profiles,
+    Vault,
+    Setup,
+    System,
+}
+
+impl Route {
+    pub fn to_path(&self) -> String {
+        match self {
+            Route::Overview => "/overview".to_string(),
+            Route::Library(t) => match t {
+                LibraryTab::Tv => "/library/tv",
+                LibraryTab::Movies => "/library/movies",
+                LibraryTab::Youtube => "/library/youtube",
+                LibraryTab::All => "/library/all",
+                LibraryTab::Collections => "/library/collections",
+            }
+            .to_string(),
+            Route::Schedule => "/schedule".to_string(),
+            Route::Requests(t) => match t {
+                RequestsTab::Discover => "/requests",
+                RequestsTab::Requests => "/requests/list",
+                RequestsTab::Issues => "/requests/issues",
+                RequestsTab::Users => "/requests/users",
+                RequestsTab::Notifications => "/requests/notifications",
+            }
+            .to_string(),
+            Route::Pipeline(t) => match t {
+                PipelineTab::Transfers => "/pipeline/transfers",
+                PipelineTab::Wanted => "/pipeline/wanted",
+                PipelineTab::CrossSeed => "/pipeline/crossseed",
+                PipelineTab::History => "/pipeline/history",
+            }
+            .to_string(),
+            Route::Globe => "/globe".to_string(),
+            Route::Ops(t) => match t {
+                OpsTab::Guardian => "/ops/guardian",
+                OpsTab::Automation => "/ops/automation",
+                OpsTab::Plex => "/ops/plex",
+            }
+            .to_string(),
+            Route::Settings(t) => match t {
+                SettingsTab::Indexers => "/settings/indexers",
+                SettingsTab::Profiles => "/settings/profiles",
+                SettingsTab::Vault => "/settings/vault",
+                SettingsTab::Setup => "/settings/setup",
+                SettingsTab::System => "/settings/system",
+            }
+            .to_string(),
+        }
+    }
+
+    pub fn from_location(pathname: &str, hash: &str) -> Self {
+        let p = pathname.trim_end_matches('/');
+        // Legacy hash URL compatibility
+        let h = hash.trim_start_matches('#').trim_start_matches('/');
+        if (p.is_empty() || p == "/") && !h.is_empty() {
+            return match h {
+                "tv" => Route::Library(LibraryTab::Tv),
+                "movies" => Route::Library(LibraryTab::Movies),
+                "youtube" => Route::Library(LibraryTab::Youtube),
+                "catalog" => Route::Library(LibraryTab::All),
+                "collections" => Route::Library(LibraryTab::Collections),
+                "calendar" => Route::Schedule,
+                "requests" => Route::Requests(RequestsTab::Discover),
+                "transfers" => Route::Pipeline(PipelineTab::Transfers),
+                "wanted" | "wanted/missing" | "wanted/cutoff" | "wanted/unreleased"
+                | "wanted/subtitles" | "wanted/queue" => Route::Pipeline(PipelineTab::Wanted),
+                "wanted/history" | "wanted/blocklist" => Route::Pipeline(PipelineTab::History),
+                "crossseed" => Route::Pipeline(PipelineTab::CrossSeed),
+                "globe" => Route::Globe,
+                "guardian" => Route::Ops(OpsTab::Guardian),
+                "automation" => Route::Ops(OpsTab::Automation),
+                "plex" => Route::Ops(OpsTab::Plex),
+                "indexers" => Route::Settings(SettingsTab::Indexers),
+                "rules" => Route::Settings(SettingsTab::Profiles),
+                "vault" => Route::Settings(SettingsTab::Vault),
+                "modules" | "transition" => Route::Settings(SettingsTab::Setup),
+                "config" => Route::Settings(SettingsTab::System),
+                _ => Route::Overview,
+            };
+        }
+
+        if p.is_empty() || p == "/" || p == "/overview" {
+            Route::Overview
+        } else if p == "/library" || p == "/library/tv" {
+            Route::Library(LibraryTab::Tv)
+        } else if p == "/library/movies" {
+            Route::Library(LibraryTab::Movies)
+        } else if p == "/library/youtube" {
+            Route::Library(LibraryTab::Youtube)
+        } else if p == "/library/all" {
+            Route::Library(LibraryTab::All)
+        } else if p == "/library/collections" {
+            Route::Library(LibraryTab::Collections)
+        } else if p.starts_with("/schedule") {
+            Route::Schedule
+        } else if p == "/requests/list" {
+            Route::Requests(RequestsTab::Requests)
+        } else if p == "/requests/issues" {
+            Route::Requests(RequestsTab::Issues)
+        } else if p == "/requests/users" {
+            Route::Requests(RequestsTab::Users)
+        } else if p == "/requests/notifications" {
+            Route::Requests(RequestsTab::Notifications)
+        } else if p.starts_with("/requests") {
+            Route::Requests(RequestsTab::Discover)
+        } else if p == "/pipeline/wanted" {
+            Route::Pipeline(PipelineTab::Wanted)
+        } else if p == "/pipeline/crossseed" {
+            Route::Pipeline(PipelineTab::CrossSeed)
+        } else if p == "/pipeline/history" {
+            Route::Pipeline(PipelineTab::History)
+        } else if p.starts_with("/pipeline") {
+            Route::Pipeline(PipelineTab::Transfers)
+        } else if p == "/globe" {
+            Route::Globe
+        } else if p == "/ops/automation" {
+            Route::Ops(OpsTab::Automation)
+        } else if p == "/ops/plex" {
+            Route::Ops(OpsTab::Plex)
+        } else if p.starts_with("/ops") {
+            Route::Ops(OpsTab::Guardian)
+        } else if p == "/settings/profiles" {
+            Route::Settings(SettingsTab::Profiles)
+        } else if p == "/settings/vault" {
+            Route::Settings(SettingsTab::Vault)
+        } else if p == "/settings/setup" {
+            Route::Settings(SettingsTab::Setup)
+        } else if p == "/settings/system" {
+            Route::Settings(SettingsTab::System)
+        } else if p.starts_with("/settings") {
+            Route::Settings(SettingsTab::Indexers)
+        } else {
+            Route::Overview
+        }
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self {
+            Route::Overview => "System Overview",
+            Route::Library(LibraryTab::Tv) => "Library · TV Series",
+            Route::Library(LibraryTab::Movies) => "Library · Movies",
+            Route::Library(LibraryTab::Youtube) => "Library · YouTube & Feeds",
+            Route::Library(LibraryTab::All) => "Library · All Media",
+            Route::Library(LibraryTab::Collections) => "Library · Collections & Overlays",
+            Route::Schedule => "Release Schedule & Horizon",
+            Route::Requests(_) => "Discover & Requests",
+            Route::Pipeline(PipelineTab::Transfers) => "Pipeline · Transfers",
+            Route::Pipeline(PipelineTab::Wanted) => "Pipeline · Wanted & Subtitles",
+            Route::Pipeline(PipelineTab::CrossSeed) => "Pipeline · Cross-Seed",
+            Route::Pipeline(PipelineTab::History) => "Pipeline · History & Blocklist",
+            Route::Globe => "Swarm Globe",
+            Route::Ops(OpsTab::Guardian) => "Operations · HnR Guardian & BTN",
+            Route::Ops(OpsTab::Automation) => "Operations · Automation & IRC",
+            Route::Ops(OpsTab::Plex) => "Operations · Plex Server",
+            Route::Settings(SettingsTab::Indexers) => "Settings · Indexers & Scorer",
+            Route::Settings(SettingsTab::Profiles) => "Settings · Profiles & Naming",
+            Route::Settings(SettingsTab::Vault) => "Settings · Secrets Vault",
+            Route::Settings(SettingsTab::Setup) => "Settings · Setup & Modules",
+            Route::Settings(SettingsTab::System) => "Settings · System & MCP",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuthSession {
+    pub checked: bool,
+    pub unlocked: bool,
+    pub auth_required: bool,
+    pub is_admin: bool,
+    pub role: String,
+    pub username: String,
+    pub portal_preview: bool,
+}
+
+impl Default for AuthSession {
+    fn default() -> Self {
+        Self {
+            checked: false,
+            unlocked: false,
+            auth_required: false,
+            is_admin: true,
+            role: "admin".to_string(),
+            username: "admin".to_string(),
+            portal_preview: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ToastItem {
+    pub id: u64,
+    pub kind: String, // ok | warn | danger | info
+    pub message: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct DetailTarget {
+    pub item_id: String,
+    pub initial_tab: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ISearchTarget {
+    pub item_id: String,
+    pub title: String,
+    pub query: String,
+    pub node_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DangerConfirmReq {
+    pub title: String,
+    pub subtitle: String,
+    pub blast_summary: String,
+    pub confirm_label: String,
+    pub endpoint: String,
+    pub method: String,
+    pub payload: Value,
+    pub on_done_msg: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeleteTarget {
+    pub ids: Vec<String>,
+    pub label: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct HelpContext {
+    pub topic: String,
+    pub summary: String,
+}
+
+#[derive(Clone, Copy)]
+pub struct AppState {
+    pub route: RwSignal<Route>,
+    pub prev_non_globe_route: RwSignal<Route>,
+    pub auth: RwSignal<AuthSession>,
+    pub theme: RwSignal<String>,
+    pub density: RwSignal<String>,
+    pub incognito: RwSignal<bool>,
+    pub rail_collapsed: RwSignal<bool>,
+    pub mobile_rail_open: RwSignal<bool>,
+    pub ws_state: RwSignal<String>,
+    pub status: RwSignal<Value>,
+    pub modules: RwSignal<Vec<Value>>,
+    pub events: RwSignal<Vec<Value>>,
+    pub tv_alerts: RwSignal<Vec<Value>>,
+    pub toasts: RwSignal<Vec<ToastItem>>,
+    pub next_toast_id: RwSignal<u64>,
+    pub cmd_open: RwSignal<bool>,
+    pub shortcuts_open: RwSignal<bool>,
+    pub modules_popover_open: RwSignal<bool>,
+    pub detail_target: RwSignal<Option<DetailTarget>>,
+    pub isearch_target: RwSignal<Option<ISearchTarget>>,
+    pub danger_confirm: RwSignal<Option<DangerConfirmReq>>,
+    pub delete_target: RwSignal<Option<DeleteTarget>>,
+    pub help_ctx: RwSignal<Option<HelpContext>>,
+    pub pr_merge_target: RwSignal<Option<Value>>,
+    pub globe_hash_filter: RwSignal<Option<String>>,
+    pub globe_backend_filter: RwSignal<Option<String>>,
+    pub refresh_tick: RwSignal<u64>,
+}
+
+impl AppState {
+    pub fn new(initial_route: Route) -> Self {
+        let theme = get_stored("monarr_theme").unwrap_or_else(|| "dark".to_string());
+        let density = get_stored("monarr_density").unwrap_or_else(|| "comfortable".to_string());
+        let incognito = get_stored("monarr_incognito").as_deref() == Some("true");
+        set_root_dataset("theme", &theme);
+        set_root_dataset("density", &density);
+        set_root_dataset("incognito", if incognito { "true" } else { "false" });
+
+        Self {
+            route: RwSignal::new(initial_route.clone()),
+            prev_non_globe_route: RwSignal::new(if initial_route == Route::Globe {
+                Route::Overview
+            } else {
+                initial_route
+            }),
+            auth: RwSignal::new(AuthSession::default()),
+            theme: RwSignal::new(theme),
+            density: RwSignal::new(density),
+            incognito: RwSignal::new(incognito),
+            rail_collapsed: RwSignal::new(false),
+            mobile_rail_open: RwSignal::new(false),
+            ws_state: RwSignal::new("connecting".to_string()),
+            status: RwSignal::new(Value::Null),
+            modules: RwSignal::new(Vec::new()),
+            events: RwSignal::new(Vec::new()),
+            tv_alerts: RwSignal::new(Vec::new()),
+            toasts: RwSignal::new(Vec::new()),
+            next_toast_id: RwSignal::new(1),
+            cmd_open: RwSignal::new(false),
+            shortcuts_open: RwSignal::new(false),
+            modules_popover_open: RwSignal::new(false),
+            detail_target: RwSignal::new(None),
+            isearch_target: RwSignal::new(None),
+            danger_confirm: RwSignal::new(None),
+            delete_target: RwSignal::new(None),
+            help_ctx: RwSignal::new(None),
+            pr_merge_target: RwSignal::new(None),
+            globe_hash_filter: RwSignal::new(None),
+            globe_backend_filter: RwSignal::new(None),
+            refresh_tick: RwSignal::new(0),
+        }
+    }
+
+    pub fn navigate(&self, target: Route) {
+        let cur = self.route.get_untracked();
+        if cur != Route::Globe {
+            self.prev_non_globe_route.set(cur);
+        }
+        let path = target.to_path();
+        if let Ok(hist) = crate::api::window().history() {
+            let _ = hist.push_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&path));
+        }
+        self.route.set(target);
+        self.mobile_rail_open.set(false);
+        self.modules_popover_open.set(false);
+    }
+
+    pub fn toast(&self, kind: &str, msg: impl Into<String>) {
+        let id = self.next_toast_id.get_untracked();
+        self.next_toast_id.set(id + 1);
+        let item = ToastItem {
+            id,
+            kind: kind.to_string(),
+            message: msg.into(),
+        };
+        self.toasts.update(|list| {
+            list.push(item);
+            if list.len() > 5 {
+                list.remove(0);
+            }
+        });
+        let toasts = self.toasts;
+        let cb = wasm_bindgen::closure::Closure::once(move || {
+            toasts.update(|list| list.retain(|t| t.id != id));
+        });
+        let _ = crate::api::window().set_timeout_with_callback_and_timeout_and_arguments_0(
+            wasm_bindgen::JsCast::unchecked_ref(cb.as_ref()),
+            4500,
+        );
+        cb.forget();
+    }
+
+    pub fn toggle_theme(&self) {
+        let next = if self.theme.get_untracked() == "light" {
+            "dark"
+        } else {
+            "light"
+        };
+        self.theme.set(next.to_string());
+        set_root_dataset("theme", next);
+        set_stored("monarr_theme", next, true);
+    }
+
+    pub fn toggle_density(&self) {
+        let next = if self.density.get_untracked() == "compact" {
+            "comfortable"
+        } else {
+            "compact"
+        };
+        self.density.set(next.to_string());
+        set_root_dataset("density", next);
+        set_stored("monarr_density", next, true);
+    }
+
+    pub fn toggle_incognito(&self) {
+        let next = !self.incognito.get_untracked();
+        self.incognito.set(next);
+        set_root_dataset("incognito", if next { "true" } else { "false" });
+        set_stored(
+            "monarr_incognito",
+            if next { "true" } else { "false" },
+            true,
+        );
+    }
+
+    pub fn trigger_refresh(&self) {
+        self.refresh_tick.update(|n| *n += 1);
+    }
+}

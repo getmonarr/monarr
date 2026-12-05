@@ -8,8 +8,15 @@ include!(concat!(env!("OUT_DIR"), "/ui_assets_meta.rs"));
 
 pub(crate) const DASHBOARD_HTML_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/dashboard.html.gz"));
-pub(crate) const GLOBE_JS_GZ: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/globe.js.gz"));
+pub(crate) const MONARR_UI_CSS_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/monarr_ui.css.gz"));
+pub(crate) const MONARR_UI_JS_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/monarr_ui.js.gz"));
+pub(crate) const MONARR_UI_WASM_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/monarr_ui_bg.wasm.gz"));
+pub(crate) const MONARR_BOOT_JS_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/monarr_boot.js.gz"));
+pub(crate) const GLOBE_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/globe.js.gz"));
 pub(crate) const WORLD_LAND_BIN_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/world_land.bin.gz"));
 pub(crate) const WORLD_BORDERS_BIN_GZ: &[u8] =
@@ -22,8 +29,11 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         .get(header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|enc| {
-            enc.split(',')
-                .any(|part| part.split(';').next().is_some_and(|t| t.trim().eq_ignore_ascii_case("gzip")))
+            enc.split(',').any(|part| {
+                part.split(';')
+                    .next()
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("gzip"))
+            })
         })
 }
 
@@ -75,8 +85,6 @@ pub(crate) fn serve_precompressed_asset(
             .into_response();
     }
 
-    // Gunzip only when a client explicitly omits `Accept-Encoding: gzip` so
-    // release binaries store only compressed bytes in `.rodata`.
     let mut decoder = GzDecoder::new(gz_bytes);
     let mut plain = Vec::with_capacity(gz_bytes.len().saturating_mul(3));
     if decoder.read_to_end(&mut plain).is_err() {

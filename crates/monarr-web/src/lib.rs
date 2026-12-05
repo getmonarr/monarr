@@ -22,8 +22,8 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use monarr_core::config::WebConfig;
 use monarr_core::{
-    redact_url_secrets, AddTransferRequest, CatalogItem, DeletePolicy, EventBus, MediaKind,
-    Module, ModuleId, MonarrError, MonarrEvent, Result, SearchQuery, SecretString, TransferAction,
+    redact_url_secrets, AddTransferRequest, CatalogItem, DeletePolicy, EventBus, MediaKind, Module,
+    ModuleId, MonarrError, MonarrEvent, Result, SearchQuery, SecretString, TransferAction,
     TransferInfo, TransferSource, TransferState,
 };
 use monarr_kernel::ControlPlane;
@@ -39,20 +39,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
-
-#[cfg(test)]
-const UI_INDEX_HTML: &str = include_str!("ui/index.html");
-#[cfg(test)]
-const UI_APP_CSS: &str = include_str!("ui/app.css");
-#[cfg(test)]
-const UI_APP_JS: &str = include_str!("ui/app.js");
-
-#[cfg(test)]
-static RENDERED_DASHBOARD_HTML: LazyLock<String> = LazyLock::new(|| {
-    UI_INDEX_HTML
-        .replace("/*__MONARR_CSS__*/", UI_APP_CSS)
-        .replace("/*__MONARR_JS__*/", UI_APP_JS)
-});
 
 #[derive(Clone)]
 pub struct WebAppState {
@@ -98,9 +84,7 @@ fn sanitize_unsigned_artwork_urls(val: &mut Value) {
             }
         }
         Value::Object(map) => {
-            map.retain(|_, v| {
-                !matches!(v, Value::String(s) if is_unsafe_unsigned_artwork_url(s))
-            });
+            map.retain(|_, v| !matches!(v, Value::String(s) if is_unsafe_unsigned_artwork_url(s)));
             for (_, v) in map.iter_mut() {
                 sanitize_unsigned_artwork_urls(v);
             }
@@ -369,12 +353,12 @@ impl WebTelemetryState {
         let norm_path = normalize_route_path(raw_path);
         let route_key = format!("{} {}", method, norm_path);
         let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        let key = if guard.routes.contains_key(&route_key) || guard.routes.len() < MAX_TELEMETRY_ROUTES
-        {
-            route_key
-        } else {
-            "other".to_string()
-        };
+        let key =
+            if guard.routes.contains_key(&route_key) || guard.routes.len() < MAX_TELEMETRY_ROUTES {
+                route_key
+            } else {
+                "other".to_string()
+            };
         let entry = guard.routes.entry(key).or_default();
         entry.count = entry.count.saturating_add(1);
         entry.total_ms = entry.total_ms.saturating_add(duration_ms);
@@ -481,8 +465,13 @@ impl WebTelemetryState {
         });
         routes.truncate(60);
 
-        let recent_http_errors: Vec<HttpErrorRecord> =
-            guard.recent_http_errors.iter().rev().take(100).cloned().collect();
+        let recent_http_errors: Vec<HttpErrorRecord> = guard
+            .recent_http_errors
+            .iter()
+            .rev()
+            .take(100)
+            .cloned()
+            .collect();
         let recent_client_errors: Vec<ClientErrorRecord> = guard
             .recent_client_errors
             .iter()
@@ -674,7 +663,10 @@ fn spawn_auto_remediate(tel: Arc<WebTelemetryState>, entry: ActiveErrorEntry, fo
 
     tokio::spawn(async move {
         let _permit = permit;
-        let url = format!("{}/v1/auto-remediate", tel.assistant_url.trim_end_matches('/'));
+        let url = format!(
+            "{}/v1/auto-remediate",
+            tel.assistant_url.trim_end_matches('/')
+        );
         let recent_events = tel
             .events
             .as_ref()
@@ -726,7 +718,8 @@ fn spawn_auto_remediate(tel: Arc<WebTelemetryState>, entry: ActiveErrorEntry, fo
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| {
-                    if status.is_success() && resp.get("ok").and_then(Value::as_bool) == Some(true) {
+                    if status.is_success() && resp.get("ok").and_then(Value::as_bool) == Some(true)
+                    {
                         "queued".to_string()
                     } else {
                         "failed".to_string()
@@ -1039,7 +1032,11 @@ async fn web_telemetry_middleware(
             capture_site_error(
                 &tel,
                 sev,
-                if status >= 500 { "http_5xx" } else { "http_slow" },
+                if status >= 500 {
+                    "http_5xx"
+                } else {
+                    "http_slow"
+                },
                 "monarr-web",
                 &format!("{method} {norm_path}"),
                 &msg,
@@ -1419,8 +1416,8 @@ async fn local_lan_auth_middleware(
     // Loopback (without proxy forwarding headers) or verified LAN bypass is permitted;
     // missing peer_ip must never bypass auth.
     if req.uri().path() == "/media" || req.uri().path().starts_with("/media/") {
-        let is_direct_loopback =
-            peer_ip.is_some_and(|ip| ip.is_loopback()) && !has_proxy_forwarding_header(req.headers());
+        let is_direct_loopback = peer_ip.is_some_and(|ip| ip.is_loopback())
+            && !has_proxy_forwarding_header(req.headers());
         if !is_direct_loopback && !check_auth(&st.cfg, req.headers()) {
             let query_tok = req.uri().query().and_then(|q| {
                 url::form_urlencoded::parse(q.as_bytes())
@@ -1511,7 +1508,7 @@ fn transfer_state_str(s: TransferState) -> &'static str {
     }
 }
 
-const CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' ws: wss:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+const CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' ws: wss:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
 async fn security_headers_middleware(req: axum::extract::Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
@@ -1552,9 +1549,29 @@ fn build_router_with_telemetry(
         .route("/favicon.ico", get(favicon_svg))
         .route("/api/v1/health", get(healthz))
         .route("/", get(index_html))
+        .route("/overview", get(index_html))
+        .route("/library", get(index_html))
+        .route("/library/{*rest}", get(index_html))
+        .route("/schedule", get(index_html))
+        .route("/schedule/{*rest}", get(index_html))
         .route("/requests", get(index_html))
+        .route("/requests/{*rest}", get(index_html))
+        .route("/pipeline", get(index_html))
+        .route("/pipeline/{*rest}", get(index_html))
+        .route("/globe", get(index_html))
+        .route("/ops", get(index_html))
+        .route("/ops/{*rest}", get(index_html))
+        .route("/settings", get(index_html))
+        .route("/settings/{*rest}", get(index_html))
+        .route("/assets/monarr-ui.css", get(asset_monarr_ui_css))
+        .route("/assets/monarr-ui.js", get(asset_monarr_ui_js))
+        .route("/assets/monarr-ui.wasm", get(asset_monarr_ui_wasm))
+        .route("/assets/monarr-boot.js", get(asset_monarr_boot_js))
         .route("/api/v1/status", get(api_status))
-        .route("/api/v1/system/cutover-readiness", get(api_cutover_readiness))
+        .route(
+            "/api/v1/system/cutover-readiness",
+            get(api_cutover_readiness),
+        )
         .route("/api/v1/modules", get(api_modules_list))
         .route("/api/v1/modules/{id}/toggle", post(api_module_toggle))
         .route("/api/v1/config", get(api_config_get))
@@ -1647,7 +1664,10 @@ fn build_router_with_telemetry(
         .route("/api/v1/transcode/execute", post(api_transcode_execute))
         .route("/api/v1/integrity/scan", post(api_integrity_scan))
         .route("/api/v1/collections", get(api_collections))
-        .route("/api/v1/collections/sync-plex", post(api_collections_sync_plex))
+        .route(
+            "/api/v1/collections/sync-plex",
+            post(api_collections_sync_plex),
+        )
         .route("/api/v1/policy/bundles", get(api_policy_bundles))
         .route("/api/v1/policy/sync", post(api_policy_sync))
         .route("/api/v1/requests", get(api_requests_list))
@@ -1660,13 +1680,19 @@ fn build_router_with_telemetry(
             "/api/v1/retention/rules",
             get(api_retention_rules_list).post(api_retention_rule_upsert),
         )
-        .route("/api/v1/retention/rules/{id}", delete(api_retention_rule_delete))
+        .route(
+            "/api/v1/retention/rules/{id}",
+            delete(api_retention_rule_delete),
+        )
         .route("/api/v1/retention/queue", get(api_retention_queue_list))
         .route(
             "/api/v1/retention/queue/execute",
             post(api_retention_queue_execute),
         )
-        .route("/api/v1/retention/execute", post(api_retention_queue_execute))
+        .route(
+            "/api/v1/retention/execute",
+            post(api_retention_queue_execute),
+        )
         .route("/api/v1/telemetry", get(api_telemetry_summary))
         .route("/api/v1/telemetry/events", post(api_telemetry_record))
         .route(
@@ -1755,8 +1781,7 @@ fn build_router_with_telemetry(
         )
         .route(
             "/api/v1/profiles/quality-definitions",
-            get(api_profiles_quality_definitions_list)
-                .put(api_profiles_quality_definitions_upsert),
+            get(api_profiles_quality_definitions_list).put(api_profiles_quality_definitions_upsert),
         )
         .route(
             "/api/v1/profiles/custom-formats",
@@ -1809,10 +1834,7 @@ fn build_router_with_telemetry(
         .route("/api/v1/plex/scan", post(api_plex_scan))
         .route("/api/v1/plex/test", post(api_plex_test))
         .route("/api/v1/plex/auth/pin", post(api_plex_auth_pin_create))
-        .route(
-            "/api/v1/plex/auth/pin/{id}",
-            get(api_plex_auth_pin_check),
-        )
+        .route("/api/v1/plex/auth/pin/{id}", get(api_plex_auth_pin_check))
         .route("/api/v1/artwork/{item_id}", get(api_plex_artwork_signed))
         .route("/api/v1/metadata/status", get(api_metadata_status))
         .route("/api/v1/metadata/lookup", get(api_metadata_lookup))
@@ -1906,7 +1928,10 @@ fn build_router_with_telemetry(
             "/api/v1/racer/filters",
             get(api_racer_filters_list).post(api_racer_filter_upsert),
         )
-        .route("/api/v1/racer/filters/{id}", delete(api_racer_filter_delete))
+        .route(
+            "/api/v1/racer/filters/{id}",
+            delete(api_racer_filter_delete),
+        )
         .route("/api/v1/email/status", get(api_email_status))
         .route("/api/v1/email/config", put(api_email_config))
         .route("/api/v1/email/provision", post(api_email_provision))
@@ -2204,6 +2229,46 @@ async fn index_html(State(st): State<WebAppState>, headers: HeaderMap) -> Respon
     )
 }
 
+async fn asset_monarr_ui_css(headers: HeaderMap) -> Response {
+    assets::serve_precompressed_asset(
+        &headers,
+        assets::MONARR_UI_CSS_GZ,
+        "text/css; charset=utf-8",
+        assets::MONARR_UI_CSS_ETAG,
+        "public, max-age=31536000, immutable",
+    )
+}
+
+async fn asset_monarr_ui_js(headers: HeaderMap) -> Response {
+    assets::serve_precompressed_asset(
+        &headers,
+        assets::MONARR_UI_JS_GZ,
+        "application/javascript; charset=utf-8",
+        assets::MONARR_UI_JS_ETAG,
+        "public, max-age=31536000, immutable",
+    )
+}
+
+async fn asset_monarr_ui_wasm(headers: HeaderMap) -> Response {
+    assets::serve_precompressed_asset(
+        &headers,
+        assets::MONARR_UI_WASM_GZ,
+        "application/wasm",
+        assets::MONARR_UI_WASM_ETAG,
+        "public, max-age=31536000, immutable",
+    )
+}
+
+async fn asset_monarr_boot_js(headers: HeaderMap) -> Response {
+    assets::serve_precompressed_asset(
+        &headers,
+        assets::MONARR_BOOT_JS_GZ,
+        "application/javascript; charset=utf-8",
+        assets::MONARR_BOOT_JS_ETAG,
+        "public, max-age=31536000, immutable",
+    )
+}
+
 pub(crate) fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
 }
@@ -2294,7 +2359,9 @@ fn validate_outbound_service_url(field: &str, val: &Value) -> std::result::Resul
     match parsed.host() {
         Some(url::Host::Ipv4(ip)) => {
             if ip.is_link_local() || ip.is_unspecified() {
-                return Err(format!("{field} cannot target link-local or unspecified IP"));
+                return Err(format!(
+                    "{field} cannot target link-local or unspecified IP"
+                ));
             }
         }
         Some(url::Host::Ipv6(ip)) => {
@@ -2303,7 +2370,9 @@ fn validate_outbound_service_url(field: &str, val: &Value) -> std::result::Resul
                 .to_ipv4_mapped()
                 .is_some_and(|v4| v4.is_link_local() || v4.is_unspecified());
             if ip.is_unspecified() || is_link_local_v6 || mapped_blocked {
-                return Err(format!("{field} cannot target link-local or unspecified IP"));
+                return Err(format!(
+                    "{field} cannot target link-local or unspecified IP"
+                ));
             }
         }
         Some(url::Host::Domain(dom)) => {
@@ -2455,12 +2524,11 @@ async fn api_transfers_list(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let q_needle = p
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+    let q_needle =
+        p.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
     let cat_needle = p
         .category
         .as_deref()
@@ -2946,12 +3014,11 @@ async fn api_library_list(
         Ok(k) => k,
         Err(resp) => return resp,
     };
-    let q_needle = p
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+    let q_needle =
+        p.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
     let avail_filter = p
         .availability
         .as_deref()
@@ -3226,16 +3293,20 @@ async fn api_scoring_explain(
         }
     }
 
-    let kind = p.kind.as_deref().and_then(MediaKind::parse).unwrap_or_else(|| {
-        if !ep_parsed.season_numbers.is_empty()
-            || !ep_parsed.episode_numbers.is_empty()
-            || !ep_parsed.absolute_episode_numbers.is_empty()
-        {
-            MediaKind::Tv
-        } else {
-            MediaKind::Movie
-        }
-    });
+    let kind = p
+        .kind
+        .as_deref()
+        .and_then(MediaKind::parse)
+        .unwrap_or_else(|| {
+            if !ep_parsed.season_numbers.is_empty()
+                || !ep_parsed.episode_numbers.is_empty()
+                || !ep_parsed.absolute_episode_numbers.is_empty()
+            {
+                MediaKind::Tv
+            } else {
+                MediaKind::Movie
+            }
+        });
     let profile_ident = p.profile.as_deref().unwrap_or("default");
     let (qps_res, cfs_res, qds_res, rps_res, dps_res) = tokio::join!(
         st.control.quality_profiles_list(Some(kind)),
@@ -3458,7 +3529,10 @@ async fn api_movie_update(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let Some(obj) = body.as_object() else {
-        return json_err(StatusCode::BAD_REQUEST, "movie update body must be a JSON object");
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "movie update body must be a JSON object",
+        );
     };
     let mut patch = serde_json::Map::new();
     let monitored = obj.get("monitored").and_then(Value::as_bool);
@@ -3492,7 +3566,11 @@ async fn api_movie_update(
         ("root_path", "rootPath", Some("path")),
         ("move_files", "moveFiles", None),
         ("allow_hardcoded_subs", "allowHardcodedSubs", None),
-        ("whitelisted_hardcoded_subs", "whitelistedHardcodedSubs", None),
+        (
+            "whitelisted_hardcoded_subs",
+            "whitelistedHardcodedSubs",
+            None,
+        ),
         ("edition", "edition", None),
         ("release_group", "releaseGroup", None),
         ("certification", "certification", None),
@@ -3529,7 +3607,11 @@ async fn api_movie_update(
             "at least one movie update field is required",
         );
     }
-    let res = match st.control.movie_update_patch(&id, Value::Object(patch)).await {
+    let res = match st
+        .control
+        .movie_update_patch(&id, Value::Object(patch))
+        .await
+    {
         Err(MonarrError::ModuleUnavailable(_)) => {
             st.control.movie_update(&id, monitored, qp_i64).await
         }
@@ -4189,11 +4271,7 @@ async fn api_guardian_prune(
         _ => DeletePolicy::SafeHardlink,
     });
     let dry_run = body.dry_run.unwrap_or(true);
-    match st
-        .control
-        .guardian_prune(Some(dry_run), policy)
-        .await
-    {
+    match st.control.guardian_prune(Some(dry_run), policy).await {
         Ok(v) => {
             if !dry_run {
                 cache.invalidate_guardian_and_transfers().await;
@@ -4475,10 +4553,7 @@ async fn api_plex_artwork_signed(
                     header::HeaderName::from_static("x-content-type-options"),
                     "nosniff".to_string(),
                 ),
-                (
-                    header::CACHE_CONTROL,
-                    "private, max-age=86400".to_string(),
-                ),
+                (header::CACHE_CONTROL, "private, max-age=86400".to_string()),
             ],
             bytes,
         )
@@ -4882,7 +4957,9 @@ async fn api_collections_sync_plex(
         Err(resp) => return resp,
     };
     let res = match st.control.kometa_sync_plex(payload.clone()).await {
-        Err(MonarrError::ModuleUnavailable(_)) => st.control.sync_collections_to_plex(payload).await,
+        Err(MonarrError::ModuleUnavailable(_)) => {
+            st.control.sync_collections_to_plex(payload).await
+        }
         other => other,
     };
     json_control_result(res)
@@ -5740,15 +5817,17 @@ async fn api_youtube_oauth_device_poll(
     }
 }
 
-fn parse_valid_host_header(headers: &HeaderMap) -> std::result::Result<Option<String>, &'static str> {
+fn parse_valid_host_header(
+    headers: &HeaderMap,
+) -> std::result::Result<Option<String>, &'static str> {
     let Some(raw_val) = headers.get(header::HOST) else {
         return Ok(None);
     };
     let raw = raw_val.to_str().map_err(|_| "invalid Host header")?;
     if raw.is_empty()
-        || raw
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '?' | '#'))
+        || raw.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '?' | '#')
+        })
     {
         return Err("invalid Host header");
     }
@@ -5918,9 +5997,7 @@ async fn api_youtube_oauth_web_callback(
                 .unwrap_or("YouTube Account");
             html_page(
                 "YouTube Connected",
-                &format!(
-                    "Linked {label}. Returning to Monarr and syncing your subscriptions..."
-                ),
+                &format!("Linked {label}. Returning to Monarr and syncing your subscriptions..."),
                 true,
                 Some(label),
             )
@@ -6343,8 +6420,7 @@ async fn api_assistant_config_set(
         return json_err(StatusCode::BAD_REQUEST, msg);
     }
     if let Some(enabled) = body.get("auto_triage_enabled").and_then(Value::as_bool) {
-        tel.auto_remediate_enabled
-            .store(enabled, Ordering::Relaxed);
+        tel.auto_remediate_enabled.store(enabled, Ordering::Relaxed);
     }
     assistant_proxy_post(&st, &headers, "/v1/config", body, 15).await
 }
@@ -6736,7 +6812,8 @@ impl Module for WebServerModule {
                 }
             }
         });
-        let app = build_router_with_telemetry(self.state.clone(), self.media_router.clone(), web_tel);
+        let app =
+            build_router_with_telemetry(self.state.clone(), self.media_router.clone(), web_tel);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         info!(bind = %addr, "monarr web server listening");
         if let Err(e) = axum::serve(
@@ -6941,11 +7018,7 @@ mod tests {
                 let mut hints = self.vault_hints.write().await;
                 for (ck, cv) in creds {
                     if let Some(raw) = cv.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        let slot = format!(
-                            "{}.{}",
-                            preset_id.as_deref().unwrap_or(&id),
-                            ck.trim()
-                        );
+                        let slot = format!("{}.{}", preset_id.as_deref().unwrap_or(&id), ck.trim());
                         hints.insert(slot, monarr_core::mask_secret_hint(raw));
                     }
                 }
@@ -6966,7 +7039,10 @@ mod tests {
                 "stats": { "queries": 0, "grabs": 0, "failedQueries": 0 },
             });
             let mut list = self.native_indexers.write().await;
-            if let Some(pos) = list.iter().position(|x| x.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+            if let Some(pos) = list
+                .iter()
+                .position(|x| x.get("id").and_then(Value::as_str) == Some(id.as_str()))
+            {
                 list[pos] = entry.clone();
             } else {
                 list.push(entry.clone());
@@ -6986,7 +7062,9 @@ mod tests {
             let before = list.len();
             list.retain(|x| x.get("id").and_then(Value::as_str) != Some(id));
             if list.len() == before {
-                return Err(MonarrError::NotFound(format!("native indexer '{id}' not found")));
+                return Err(MonarrError::NotFound(format!(
+                    "native indexer '{id}' not found"
+                )));
             }
             Ok(json!({ "ok": true, "deleted": true, "id": id }))
         }
@@ -7112,7 +7190,9 @@ mod tests {
                     })
                 })
                 .collect();
-            Ok(json!({ "secrets": entries, "hidden_slots": hidden, "shown_slots": shown, "write_only": true }))
+            Ok(
+                json!({ "secrets": entries, "hidden_slots": hidden, "shown_slots": shown, "write_only": true }),
+            )
         }
         async fn guardian_btn_intel(&self) -> Result<Value> {
             Ok(json!({
@@ -7226,7 +7306,9 @@ mod tests {
             guard.dedup();
             shown_guard.sort();
             shown_guard.dedup();
-            Ok(json!({ "ok": true, "hidden_slots": guard.clone(), "shown_slots": shown_guard.clone() }))
+            Ok(
+                json!({ "ok": true, "hidden_slots": guard.clone(), "shown_slots": shown_guard.clone() }),
+            )
         }
         async fn secrets_extract_passkey(&self, req: Value) -> Result<Value> {
             let extracted = if let Some(b64) = req.get("torrent_base64").and_then(|v| v.as_str()) {
@@ -7344,7 +7426,9 @@ mod tests {
             Ok(json!({ "id": 11, "label": label }))
         }
         async fn arr_compat_tag_create(&self, domain: &str, label: &str) -> Result<Value> {
-            Ok(json!({ "id": if domain == "radarr" { 22 } else { 11 }, "label": label, "domain": domain }))
+            Ok(
+                json!({ "id": if domain == "radarr" { 22 } else { 11 }, "label": label, "domain": domain }),
+            )
         }
         async fn sonarr_compat_command(&self, body: Value) -> Result<Value> {
             Ok(json!({ "ok": true, "command": body["name"] }))
@@ -7464,7 +7548,9 @@ mod tests {
             Ok(json!([{ "title": term, "tmdbId": tmdb_id.unwrap_or(329865) }]))
         }
         async fn radarr_compat_movie_list(&self, _tmdb_id: Option<u64>) -> Result<Value> {
-            Ok(json!([{ "id": 329865, "title": "Arrival", "tmdbId": 329865, "qualityProfileId": 6 }]))
+            Ok(
+                json!([{ "id": 329865, "title": "Arrival", "tmdbId": 329865, "qualityProfileId": 6 }]),
+            )
         }
         async fn radarr_compat_movie_get(&self, id: u64) -> Result<Value> {
             Ok(json!({ "id": id, "title": "Arrival", "tmdbId": 329865, "qualityProfileId": 6 }))
@@ -7488,7 +7574,9 @@ mod tests {
             movie_id: Option<u64>,
             _file_ids: Option<Vec<u64>>,
         ) -> Result<Value> {
-            Ok(json!([{ "id": 888, "movieId": movie_id.unwrap_or(329865), "path": "/data/Library/movies/Arrival (2016)/Arrival.mkv" }]))
+            Ok(
+                json!([{ "id": 888, "movieId": movie_id.unwrap_or(329865), "path": "/data/Library/movies/Arrival (2016)/Arrival.mkv" }]),
+            )
         }
         async fn radarr_compat_movie_file_delete(&self, file_id: u64) -> Result<Value> {
             Ok(json!({ "deleted": true, "id": file_id }))
@@ -7500,10 +7588,14 @@ mod tests {
             Ok(json!({ "id": id, "monitored": body["monitored"] }))
         }
         async fn radarr_compat_exclusions_list(&self) -> Result<Value> {
-            Ok(json!([{ "id": 329865, "tmdbId": 329865, "movieTitle": "Arrival", "movieYear": 2016 }]))
+            Ok(
+                json!([{ "id": 329865, "tmdbId": 329865, "movieTitle": "Arrival", "movieYear": 2016 }]),
+            )
         }
         async fn radarr_compat_exclusion_add(&self, body: Value) -> Result<Value> {
-            Ok(json!({ "id": body["tmdbId"], "tmdbId": body["tmdbId"], "movieTitle": body["movieTitle"] }))
+            Ok(
+                json!({ "id": body["tmdbId"], "tmdbId": body["tmdbId"], "movieTitle": body["movieTitle"] }),
+            )
         }
         async fn radarr_compat_exclusion_delete(&self, id: u64) -> Result<Value> {
             Ok(json!({ "deleted": true, "id": id }))
@@ -7558,10 +7650,16 @@ mod tests {
             let indexers_ready = idx_enabled > 0;
             let plex_ready = false;
             let email_ready = false;
-            let core_done = [vault_ready, metadata_ready, indexers_ready, plex_ready, email_ready]
-                .into_iter()
-                .filter(|b| *b)
-                .count();
+            let core_done = [
+                vault_ready,
+                metadata_ready,
+                indexers_ready,
+                plex_ready,
+                email_ready,
+            ]
+            .into_iter()
+            .filter(|b| *b)
+            .count();
             Ok(json!({
                 "vault": {
                     "secrets": secrets_arr,
@@ -8732,7 +8830,9 @@ mod tests {
                 Ok(json!({}))
             }
             async fn execute_transcode_job(&self, req: Value) -> Result<Value> {
-                Ok(json!({ "executed": true, "dry_run": req.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true) }))
+                Ok(
+                    json!({ "executed": true, "dry_run": req.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true) }),
+                )
             }
             async fn run_integrity_check_detailed(
                 &self,
@@ -8741,10 +8841,14 @@ mod tests {
                 use_ffprobe: bool,
                 include_sha256: bool,
             ) -> Result<Value> {
-                Ok(json!({ "detailed": true, "limit": limit, "use_ffprobe": use_ffprobe, "include_sha256": include_sha256 }))
+                Ok(
+                    json!({ "detailed": true, "limit": limit, "use_ffprobe": use_ffprobe, "include_sha256": include_sha256 }),
+                )
             }
             async fn sync_collections_to_plex(&self, req: Value) -> Result<Value> {
-                Ok(json!({ "synced": true, "dry_run": req.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true) }))
+                Ok(
+                    json!({ "synced": true, "dry_run": req.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true) }),
+                )
             }
             async fn redeem_invite_with_user(
                 &self,
@@ -8787,11 +8891,31 @@ mod tests {
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
         for (uri, payload, expected_key) in [
-            ("/api/v1/transcode/execute", r##"{"dry_run":true}"##, "executed"),
-            ("/api/v1/integrity/scan", r##"{"detailed":true,"use_ffprobe":false,"limit":5}"##, "detailed"),
-            ("/api/v1/collections/sync-plex", r##"{"dry_run":true}"##, "synced"),
-            ("/api/v1/invites/redeem", r##"{"code":"INV-1","username":"alice","email":"a@b.c"}"##, "username"),
-            ("/api/v1/livetv/import-m3u", r##"{"m3u":"#EXTM3U\n"}"##, "imported_count"),
+            (
+                "/api/v1/transcode/execute",
+                r##"{"dry_run":true}"##,
+                "executed",
+            ),
+            (
+                "/api/v1/integrity/scan",
+                r##"{"detailed":true,"use_ffprobe":false,"limit":5}"##,
+                "detailed",
+            ),
+            (
+                "/api/v1/collections/sync-plex",
+                r##"{"dry_run":true}"##,
+                "synced",
+            ),
+            (
+                "/api/v1/invites/redeem",
+                r##"{"code":"INV-1","username":"alice","email":"a@b.c"}"##,
+                "username",
+            ),
+            (
+                "/api/v1/livetv/import-m3u",
+                r##"{"m3u":"#EXTM3U\n"}"##,
+                "imported_count",
+            ),
         ] {
             let resp = app
                 .clone()
@@ -8811,7 +8935,10 @@ mod tests {
                 .await
                 .unwrap();
             let v: Value = serde_json::from_slice(&bytes).unwrap();
-            assert!(v.get(expected_key).is_some(), "missing {expected_key} on {uri}: {v}");
+            assert!(
+                v.get(expected_key).is_some(),
+                "missing {expected_key} on {uri}: {v}"
+            );
         }
     }
 
@@ -8995,7 +9122,7 @@ mod tests {
                     json!({ "count": 1, "status": status, "items": [{ "id": "conf-1", "conflict_kind": "date_discrepancy" }] }),
                 )
             }
-        async fn youtube_status(&self) -> Result<Value> {
+            async fn youtube_status(&self) -> Result<Value> {
                 Ok(json!({
                     "module_enabled": true,
                     "stats": { "channels_total": 2, "channels_enabled": 1, "videos_queued": 1 }
@@ -9076,19 +9203,18 @@ mod tests {
         )
         .unwrap();
         for needle in [
-            r#"id="auth-gate""#,
-            r#"id="cmd-palette""#,
-            r#"id="detail-drawer""#,
-            r#"data-tab="overview""#,
-            r#"data-tab="tv""#,
-            r#"data-tab="movies""#,
-            r#"data-tab="wanted""#,
-            "TV Series",
-            "Movies",
-            "interactive-search-modal",
+            r#"id="app""#,
+            r#"id="monarr-boot-splash""#,
+            "/assets/monarr-ui.css?v=",
+            "/assets/monarr-boot.js?v=",
+            "/assets/globe.js?v=",
+            "Monarr",
         ] {
             assert!(html.contains(needle), "dashboard missing {needle}");
         }
+        assert!(!html.contains("__CSS_V__"));
+        assert!(!html.contains("__BOOT_V__"));
+        assert!(!html.contains("__GLOBE_V__"));
         assert!(!html.contains("/*__MONARR_CSS__*/"));
         assert!(!html.contains("/*__MONARR_JS__*/"));
 
@@ -9408,7 +9534,7 @@ mod tests {
                     json!({ "count": 1, "status": status, "items": [{ "id": "conf-1", "conflict_kind": "date_discrepancy" }] }),
                 )
             }
-        async fn youtube_status(&self) -> Result<Value> {
+            async fn youtube_status(&self) -> Result<Value> {
                 Ok(json!({
                     "module_enabled": true,
                     "stats": { "channels_total": 2, "channels_enabled": 1, "videos_queued": 1 }
@@ -9810,180 +9936,156 @@ mod tests {
     }
 
     #[test]
-    fn ui_html_handlers_and_dom_ids_are_wired() {
+    fn wasm_ui_bundle_and_csp_invariants_hold() {
+        use flate2::read::GzDecoder;
+        use std::io::Read as _;
+
+        let total_gz = assets::MONARR_UI_WASM_GZ.len()
+            + assets::MONARR_UI_JS_GZ.len()
+            + assets::MONARR_UI_CSS_GZ.len()
+            + assets::MONARR_BOOT_JS_GZ.len();
         assert!(
-            !UI_APP_JS.contains(".innerHTML"),
-            "app.js must not use innerHTML"
+            total_gz <= 1_048_576,
+            "combined gzipped WASM UI bundle ({total_gz} B) exceeds 1 MiB limit"
         );
 
-        // 1. Every inline HTML on<event>="..." call must resolve to a `window.<fn> =` export.
-        let mut rest = UI_INDEX_HTML;
-        let mut handler_count = 0usize;
-        while let Some(on_pos) = rest.find(" on") {
-            let after_on = &rest[on_pos + 3..];
-            let Some(eq_quote) = after_on.find("=\"") else {
-                rest = after_on;
-                continue;
-            };
-            let attr_name = &after_on[..eq_quote];
-            if attr_name.is_empty() || !attr_name.chars().all(|c| c.is_ascii_alphabetic()) {
-                rest = after_on;
-                continue;
-            }
-            let val_start = &after_on[eq_quote + 2..];
-            let Some(val_end) = val_start.find('"') else {
-                break;
-            };
-            let expr = &val_start[..val_end];
-            rest = &val_start[val_end + 1..];
+        assert!(CONTENT_SECURITY_POLICY_VALUE.contains("'wasm-unsafe-eval'"));
+        assert!(!CONTENT_SECURITY_POLICY_VALUE.contains("script-src 'self' 'unsafe-inline'"));
 
-            // Strip single-quoted string literals so labels like 'Backlog Hunt (Dry-Run)'
-            // are not mistaken for function calls.
-            let mut stripped = String::with_capacity(expr.len());
-            let mut in_sq = false;
-            for ch in expr.chars() {
-                if ch == '\'' {
-                    in_sq = !in_sq;
-                } else if !in_sq {
-                    stripped.push(ch);
-                }
-            }
-
-            let bytes = stripped.as_bytes();
-            let mut i = 0usize;
-            while i < bytes.len() {
-                if bytes[i] == b'(' && i > 0 {
-                    let mut start = i;
-                    while start > 0
-                        && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_')
-                    {
-                        start -= 1;
-                    }
-                    let ident = &stripped[start..i];
-                    if !ident.is_empty()
-                        && !matches!(ident, "event" | "this" | "if" | "return")
-                        && (ident.as_bytes()[0].is_ascii_alphabetic() || ident.starts_with('_'))
-                    {
-                        handler_count += 1;
-                        let eq_sp = format!("window.{ident} =");
-                        let eq_nosp = format!("window.{ident}=");
-                        assert!(
-                            UI_APP_JS.contains(&eq_sp) || UI_APP_JS.contains(&eq_nosp),
-                            "HTML inline handler `{ident}()` in `{expr}` is missing `window.{ident} = ...` export in app.js"
-                        );
-                    }
-                }
-                i += 1;
-            }
-        }
-        assert!(
-            handler_count >= 35,
-            "expected >=35 inline handlers, found {handler_count}"
-        );
-
-        // 2. Every getElementById('...') in app.js must exist in index.html or app.js dynamic elements.
-        let mut js_rest = UI_APP_JS;
-        let mut id_count = 0usize;
-        while let Some(pos) = js_rest.find("getElementById(") {
-            let after = &js_rest[pos + "getElementById(".len()..];
-            let Some(quote) = after.chars().next().filter(|c| *c == '\'' || *c == '"') else {
-                js_rest = after;
-                continue;
-            };
-            let after_q = &after[1..];
-            let Some(end_q) = after_q.find(quote) else {
-                break;
-            };
-            let id = &after_q[..end_q];
-            let trailing = &after_q[end_q + 1..];
-            js_rest = trailing;
-            // Skip prefix expressions such as getElementById('tab-' + tab).
-            if id.is_empty() || !trailing.trim_start().starts_with(')') {
-                continue;
-            }
-            id_count += 1;
-            let html_pat = format!("id=\"{id}\"");
-            let js_pat1 = format!("id: '{id}'");
-            let js_pat2 = format!("id: \"{id}\"");
+        let mut html = String::new();
+        GzDecoder::new(assets::DASHBOARD_HTML_GZ)
+            .read_to_string(&mut html)
+            .unwrap();
+        assert!(html.contains(r#"id="app""#));
+        assert!(html.contains("/assets/monarr-ui.css?v="));
+        assert!(html.contains("/assets/monarr-boot.js?v="));
+        assert!(html.contains("/assets/globe.js?v="));
+        assert!(!html.contains("__CSS_V__"));
+        assert!(!html.contains("__BOOT_V__"));
+        assert!(!html.contains("__GLOBE_V__"));
+        assert!(!html.contains("onclick="));
+        assert!(!html.contains(".innerHTML"));
+        // Verify no inline <script> body exists (every <script ...> immediately closes with </script>).
+        let mut rest = html.as_str();
+        while let Some(pos) = rest.find("<script") {
+            let after = &rest[pos..];
+            let gt = after.find('>').expect("script open tag closes");
+            let after_gt = &after[gt + 1..];
             assert!(
-                UI_INDEX_HTML.contains(&html_pat)
-                    || UI_APP_JS.contains(&js_pat1)
-                    || UI_APP_JS.contains(&js_pat2),
-                "getElementById(`{id}`) in app.js has no matching element id"
+                after_gt.starts_with("</script>"),
+                "inline script body forbidden under strict CSP: {}",
+                &after[..after.len().min(120)]
             );
+            rest = &after_gt["</script>".len()..];
         }
-        assert!(
-            id_count >= 80,
-            "expected >=80 getElementById references, found {id_count}"
-        );
+
+        let mut css = String::new();
+        GzDecoder::new(assets::MONARR_UI_CSS_GZ)
+            .read_to_string(&mut css)
+            .unwrap();
+        assert!(css.contains(":root {"));
+        assert_eq!(css.matches('{').count(), css.matches('}').count());
     }
 
-    #[test]
-    fn rendered_dashboard_contains_multi_view_calendar_and_inlined_assets() {
-        assert!(
-            UI_APP_CSS.contains(":root {") || UI_APP_CSS.contains(":root{"),
-            "app.css must contain valid :root selector block"
+    #[tokio::test]
+    async fn wasm_spa_routes_and_assets_serve_with_gzip_etag_and_csp() {
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig::default(),
+                control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
         );
-        assert!(
-            !UI_APP_CSS.contains(":root--bg:"),
-            "app.css appears corrupted with stripped CSS braces"
-        );
-        let open_braces = UI_APP_CSS.matches('{').count();
-        let close_braces = UI_APP_CSS.matches('}').count();
-        assert_eq!(
-            open_braces, close_braces,
-            "app.css must have balanced CSS braces ({open_braces} != {close_braces})"
-        );
-        assert!(
-            open_braces >= 350,
-            "expected >=350 CSS rule blocks in app.css, found {open_braces}"
-        );
-        assert!(
-            UI_APP_CSS.contains("flex-shrink: 0"),
-            "app.css must prevent flex event items from shrinking into slivers"
-        );
-        let html = RENDERED_DASHBOARD_HTML.as_str();
-        assert!(!html.contains("/*__MONARR_CSS__*/"));
-        assert!(!html.contains("/*__MONARR_JS__*/"));
-        assert!(!html.contains(r#"data-tab="horizon""#));
-        assert!(!html.contains(r#"id="tab-horizon""#));
-        for marker in [
-            r#"data-cal-view="month""#,
-            r#"data-cal-view="week""#,
-            r#"data-cal-view="agenda""#,
-            r#"data-cal-view="forecast""#,
-            r#"id="cal-stage""#,
-            r#"id="cal-status-chips""#,
-            r#"id="cal-horizon-mode""#,
-            r#"id="cal-radar-ops-btn""#,
-            r#"id="horizon-drawer""#,
-            r#"id="ui-scale-label""#,
-            r#"id="tv-nag-banner""#,
-            r#"id="help-assistant-modal""#,
-            ".cal-month-layout",
-            ".cal-radar-new",
-            "function classifyCalendarItem",
-            "function collapseBingeDrops",
-            "function renderHeatMeter",
-            "window.stepUiScale",
-            "window.openHelpAssistant",
-            r#"data-tab="youtube""#,
-            r#"id="yt-kpis""#,
-            r#"id="yt-onboarding-card""#,
-            r#"id="yt-bulk-bar""#,
-            r#"id="yt-view-cards""#,
-            r#"id="yt-view-table""#,
-            r#"role="tab""#,
-            "function openYoutubeChannelDrawer",
-            "function openYoutubeConfirmModal",
-            "kpi:yt-selected",
-            ".yt-switch",
+
+        for route in [
+            "/",
+            "/overview",
+            "/library/tv",
+            "/schedule",
+            "/requests",
+            "/pipeline/transfers",
+            "/globe",
+            "/ops/guardian",
+            "/settings/vault",
         ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(route)
+                        .header(header::ACCEPT_ENCODING, "gzip")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "route={route}");
+            let csp = resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(csp.contains("'wasm-unsafe-eval'"), "route={route}");
             assert!(
-                html.contains(marker),
-                "expected rendered dashboard HTML to contain '{marker}'"
+                !csp.contains("script-src 'self' 'unsafe-inline'"),
+                "route={route}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_ENCODING)
+                    .and_then(|v| v.to_str().ok()),
+                Some("gzip"),
+                "route={route}"
             );
         }
+
+        let wasm_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/monarr-ui.wasm")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wasm_resp.status(), StatusCode::OK);
+        assert_eq!(
+            wasm_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/wasm")
+        );
+        assert_eq!(
+            wasm_resp
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let etag = wasm_resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert_eq!(etag, assets::MONARR_UI_WASM_ETAG);
+
+        let not_mod = app
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/monarr-ui.wasm")
+                    .header(header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
     }
 
     #[tokio::test]
@@ -10269,7 +10371,10 @@ mod tests {
             ("/radarr/api/v3/queue?apikey=radarr-shim-key", false),
             ("/radarr/api/v3/queue/status", true),
             ("/radarr/api/v3/history", true),
-            ("/radarr/api/v3/wanted/missing?apikey=radarr-shim-key", false),
+            (
+                "/radarr/api/v3/wanted/missing?apikey=radarr-shim-key",
+                false,
+            ),
             ("/radarr/api/v3/wanted/cutoff", true),
             ("/radarr/api/v3/calendar", true),
             ("/radarr/api/v3/manualimport?folder=/Inbox", true),
@@ -10398,8 +10503,16 @@ mod tests {
         for (method, uri, body_opt) in [
             ("POST", "/api/v1/movies/rss-sync?dry_run=true", None),
             ("GET", "/api/v1/movies/exclusions", None),
-            ("GET", "/api/v1/profiles/quality-definitions?kind=movie", None),
-            ("GET", "/api/v1/manual-import?folder=/Inbox&kind=movie", None),
+            (
+                "GET",
+                "/api/v1/profiles/quality-definitions?kind=movie",
+                None,
+            ),
+            (
+                "GET",
+                "/api/v1/manual-import?folder=/Inbox&kind=movie",
+                None,
+            ),
             (
                 "POST",
                 "/api/v1/manual-import",
@@ -11317,7 +11430,9 @@ mod tests {
                     .method("POST")
                     .uri("/api/v1/assistant/config")
                     .header("content-type", "application/json")
-                    .body(Body::from(json!({ "auto_triage_enabled": false }).to_string()))
+                    .body(Body::from(
+                        json!({ "auto_triage_enabled": false }).to_string(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -11381,7 +11496,9 @@ mod tests {
                     .method("POST")
                     .uri("/api/v1/assistant/incidents/inc-1/verification")
                     .header("content-type", "application/json")
-                    .body(Body::from(json!({ "head_sha": "abc", "status": "pass" }).to_string()))
+                    .body(Body::from(
+                        json!({ "head_sha": "abc", "status": "pass" }).to_string(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -11395,7 +11512,9 @@ mod tests {
                     .uri("/api/v1/assistant/incidents/inc%2E%2Ebad/verification")
                     .header(header::AUTHORIZATION, "Bearer secret-token")
                     .header("content-type", "application/json")
-                    .body(Body::from(json!({ "head_sha": "abc", "status": "pass" }).to_string()))
+                    .body(Body::from(
+                        json!({ "head_sha": "abc", "status": "pass" }).to_string(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -11475,7 +11594,14 @@ mod tests {
 
         let tel_url = format!("http://{addr}/api/v1/web/telemetry");
         let client = reqwest::Client::new();
-        let before: Value = client.get(&tel_url).send().await.unwrap().json().await.unwrap();
+        let before: Value = client
+            .get(&tel_url)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert_eq!(before["websocket"]["ws_events_active"], 1);
 
         // Send masked RFC 6455 Close(1000) frame and verify clean Close echo (0x88) before TCP shutdown
@@ -11499,14 +11625,24 @@ mod tests {
         let mut released = false;
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(25)).await;
-            let after: Value = client.get(&tel_url).send().await.unwrap().json().await.unwrap();
+            let after: Value = client
+                .get(&tel_url)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
             if after["websocket"]["ws_events_active"] == 0 {
                 released = true;
                 break;
             }
         }
         server.abort();
-        assert!(released, "ws_events_active should return to 0 on client close");
+        assert!(
+            released,
+            "ws_events_active should return to 0 on client close"
+        );
     }
 
     #[tokio::test]
@@ -11598,7 +11734,10 @@ mod tests {
         let full_lib_bytes = cache.get_library_full_json(&st).await.unwrap();
         let parsed_lib: Value = serde_json::from_slice(&full_lib_bytes).unwrap();
         assert_eq!(parsed_lib["total"], 1);
-        assert_eq!(parsed_lib["items"][0], enrich_library_item_value(&item, now));
+        assert_eq!(
+            parsed_lib["items"][0],
+            enrich_library_item_value(&item, now)
+        );
 
         let cache2 = Arc::new(WebReadCache::new());
         let resp = api_wanted_missing(
@@ -11836,7 +11975,12 @@ mod tests {
                     "coverage": { "total_items": 10, "missing_poster": 1, "missing_fanart": 2 }
                 }))
             }
-            async fn metadata_lookup(&self, kind: &str, query: &str, _year: Option<i32>) -> Result<Value> {
+            async fn metadata_lookup(
+                &self,
+                kind: &str,
+                query: &str,
+                _year: Option<i32>,
+            ) -> Result<Value> {
                 Ok(json!({
                     "kind": kind,
                     "query": query,
@@ -12129,10 +12273,7 @@ mod tests {
             slow_threshold_ms_for_path("/api/v1/assistant/incidents/:id/verification"),
             60_000
         );
-        assert_eq!(
-            slow_threshold_ms_for_path("/api/v1/guardian/prune"),
-            35_000
-        );
+        assert_eq!(slow_threshold_ms_for_path("/api/v1/guardian/prune"), 35_000);
         assert_eq!(slow_threshold_ms_for_path("/sonarr/api/v3/command"), 10_000);
         assert_eq!(slow_threshold_ms_for_path("/radarr/api/v3/command"), 10_000);
         assert_eq!(slow_threshold_ms_for_path("/api/v1/library"), 3_000);
@@ -12208,7 +12349,14 @@ mod tests {
             status_calls: AtomicU64::new(0),
             queue_calls: AtomicU64::new(0),
             transfers: vec![
-                make_transfer("h1", "Show.S01E01", Some("tv-sonarr"), &[], "downloading", None),
+                make_transfer(
+                    "h1",
+                    "Show.S01E01",
+                    Some("tv-sonarr"),
+                    &[],
+                    "downloading",
+                    None,
+                ),
                 make_transfer("h2", "Show.S01E02", Some("tv"), &[], "seeding", None),
                 make_transfer("h3", "Movie.2025", Some("radarr"), &[], "error", None),
             ],
@@ -12454,7 +12602,11 @@ mod tests {
             async fn list_modules(&self) -> Vec<ModuleDescriptor> {
                 vec![]
             }
-            async fn toggle_module(&self, _id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+            async fn toggle_module(
+                &self,
+                _id: ModuleId,
+                _enabled: bool,
+            ) -> Result<ModuleDescriptor> {
                 Err(MonarrError::Policy("denied".into()))
             }
             async fn get_redacted_config(&self) -> Result<Value> {
@@ -12483,10 +12635,18 @@ mod tests {
             async fn mediaserver_status(&self) -> Result<Value> {
                 Err(MonarrError::NotFound("no media server".into()))
             }
-            async fn activity_history(&self, _item_id: Option<&str>, limit: usize) -> Result<Value> {
+            async fn activity_history(
+                &self,
+                _item_id: Option<&str>,
+                limit: usize,
+            ) -> Result<Value> {
                 Ok(json!({ "limit": limit }))
             }
-            async fn horizon_conflicts(&self, _status: Option<&str>, limit: usize) -> Result<Value> {
+            async fn horizon_conflicts(
+                &self,
+                _status: Option<&str>,
+                limit: usize,
+            ) -> Result<Value> {
                 Ok(json!({ "limit": limit }))
             }
             async fn horizon_audit(&self, limit: usize) -> Result<Value> {
@@ -12661,10 +12821,7 @@ mod tests {
             .unwrap();
         assert_eq!(bad_kind.status(), StatusCode::BAD_REQUEST);
 
-        for uri in [
-            "/api/v1/transfers?offset=0",
-            "/api/v1/library?offset=0",
-        ] {
+        for uri in ["/api/v1/transfers?offset=0", "/api/v1/library?offset=0"] {
             let r = ok_app
                 .clone()
                 .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
@@ -12677,7 +12834,10 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-            assert!(v.get("limit").is_none(), "{uri} must not serialize limit: null");
+            assert!(
+                v.get("limit").is_none(),
+                "{uri} must not serialize limit: null"
+            );
         }
 
         for uri in [
@@ -12713,7 +12873,11 @@ mod tests {
             async fn list_modules(&self) -> Vec<ModuleDescriptor> {
                 vec![]
             }
-            async fn toggle_module(&self, _id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+            async fn toggle_module(
+                &self,
+                _id: ModuleId,
+                _enabled: bool,
+            ) -> Result<ModuleDescriptor> {
                 Err(MonarrError::Policy("unused".into()))
             }
             async fn get_redacted_config(&self) -> Result<Value> {
@@ -13160,10 +13324,11 @@ mod tests {
                 id: u64,
                 label: &str,
             ) -> Result<Value> {
-                self.tag_update_calls
-                    .lock()
-                    .unwrap()
-                    .push((domain.to_string(), id, label.to_string()));
+                self.tag_update_calls.lock().unwrap().push((
+                    domain.to_string(),
+                    id,
+                    label.to_string(),
+                ));
                 Ok(json!({ "id": id, "label": label, "domain": domain }))
             }
             async fn arr_compat_tag_delete(&self, domain: &str, id: u64) -> Result<Value> {
@@ -13205,7 +13370,9 @@ mod tests {
             }
             async fn radarr_compat_movie_list(&self, tmdb_id: Option<u64>) -> Result<Value> {
                 self.movie_list_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(json!([{ "id": 329865, "title": "Arrival", "tmdbId": tmdb_id.unwrap_or(329865) }]))
+                Ok(
+                    json!([{ "id": 329865, "title": "Arrival", "tmdbId": tmdb_id.unwrap_or(329865) }]),
+                )
             }
             async fn radarr_compat_movie_add(&self, body: Value) -> Result<Value> {
                 Ok(json!({ "id": 329866, "title": body["title"] }))
@@ -13564,12 +13731,7 @@ mod tests {
                 "sonarr-k",
                 Body::from(r#"{"label":"t2"}"#),
             ),
-            (
-                "DELETE",
-                "/sonarr/api/v3/tag/7",
-                "sonarr-k",
-                Body::empty(),
-            ),
+            ("DELETE", "/sonarr/api/v3/tag/7", "sonarr-k", Body::empty()),
         ];
         let mut expected_series_calls = 2;
         for (method, uri, key, body) in sonarr_writes {
@@ -13640,12 +13802,7 @@ mod tests {
                 "radarr-k",
                 Body::from(r#"{"label":"r2"}"#),
             ),
-            (
-                "DELETE",
-                "/radarr/api/v3/tag/7",
-                "radarr-k",
-                Body::empty(),
-            ),
+            ("DELETE", "/radarr/api/v3/tag/7", "radarr-k", Body::empty()),
         ];
         let mut expected_movie_calls = 2;
         for (method, uri, key, body) in radarr_writes {
@@ -13685,8 +13842,16 @@ mod tests {
                 "/api/v1/movies/radarr:329865",
                 r#"{"monitored":true}"#,
             ),
-            ("POST", "/api/v1/tv/sonarr:15/monitor", r#"{"monitor_type":"all"}"#),
-            ("POST", "/api/v1/library", r#"{"kind":"movie","title":"Arrival"}"#),
+            (
+                "POST",
+                "/api/v1/tv/sonarr:15/monitor",
+                r#"{"monitor_type":"all"}"#,
+            ),
+            (
+                "POST",
+                "/api/v1/library",
+                r#"{"kind":"movie","title":"Arrival"}"#,
+            ),
         ] {
             let w = app
                 .clone()
@@ -13875,7 +14040,9 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert!(lib_json["items"][0]["metadata_json"].get("poster_url").is_none());
+        assert!(lib_json["items"][0]["metadata_json"]
+            .get("poster_url")
+            .is_none());
         assert_eq!(
             lib_json["items"][0]["metadata_json"]["fanart_url"],
             "/api/v1/artwork/mov%3A1?kind=fanart&exp=1999999999&sig=valid-sig"
@@ -13925,7 +14092,9 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert!(det_json["item"]["metadata_json"].get("poster_url").is_none());
+        assert!(det_json["item"]["metadata_json"]
+            .get("poster_url")
+            .is_none());
         assert_eq!(
             det_json["item"]["metadata_json"]["fanart_url"],
             "https://image.tmdb.org/t/p/w1280/ok.jpg"
@@ -14001,11 +14170,15 @@ mod tests {
             }
             async fn sonarr_compat_queue(&self) -> Result<Value> {
                 self.sonarr_q_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(json!({ "page": 1, "pageSize": 20, "totalRecords": 1, "records": [{ "id": 1, "title": "Show.S01E01" }] }))
+                Ok(
+                    json!({ "page": 1, "pageSize": 20, "totalRecords": 1, "records": [{ "id": 1, "title": "Show.S01E01" }] }),
+                )
             }
             async fn radarr_compat_queue(&self) -> Result<Value> {
                 self.radarr_q_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(json!({ "page": 1, "pageSize": 20, "totalRecords": 1, "records": [{ "id": 2, "title": "Movie.2025" }] }))
+                Ok(
+                    json!({ "page": 1, "pageSize": 20, "totalRecords": 1, "records": [{ "id": 2, "title": "Movie.2025" }] }),
+                )
             }
             async fn activity_queue(&self) -> Result<Value> {
                 self.activity_q_calls.fetch_add(1, Ordering::SeqCst);
@@ -14183,14 +14356,15 @@ mod tests {
                     allowed_write_categories: vec![],
                     audit_concurrency: 4,
                 });
-                cfg.arr.notifications.channels = vec![monarr_core::config::NotificationChannelConfig {
-                    name: "Discord".into(),
-                    kind: "webhook".into(),
-                    target: "https://discord.com/api/webhooks/123?token=secret_tok".into(),
-                    webhook_secret: Some(SecretString::new("wh-secret")),
-                    enabled: true,
-                    allow_local: false,
-                }];
+                cfg.arr.notifications.channels =
+                    vec![monarr_core::config::NotificationChannelConfig {
+                        name: "Discord".into(),
+                        kind: "webhook".into(),
+                        target: "https://discord.com/api/webhooks/123?token=secret_tok".into(),
+                        webhook_secret: Some(SecretString::new("wh-secret")),
+                        enabled: true,
+                        allow_local: false,
+                    }];
                 cfg.to_redacted_json()
             }
             async fn patch_config(&self, _patch: Value) -> Result<Value> {
@@ -14231,15 +14405,29 @@ mod tests {
                 }))
             }
             async fn sonarr_compat_history(&self, _page_size: usize) -> Result<Value> {
-                let recs: Vec<Value> = (1..=5).map(|i| json!({ "id": i, "sourceTitle": format!("Hist{i}") })).collect();
+                let recs: Vec<Value> = (1..=5)
+                    .map(|i| json!({ "id": i, "sourceTitle": format!("Hist{i}") }))
+                    .collect();
                 Ok(json!({ "page": 1, "pageSize": 50, "totalRecords": 5, "records": recs }))
             }
-            async fn sonarr_compat_wanted(&self, _cutoff: bool, _page_size: usize) -> Result<Value> {
-                let recs: Vec<Value> = (1..=5).map(|i| json!({ "id": i, "title": format!("Want{i}") })).collect();
+            async fn sonarr_compat_wanted(
+                &self,
+                _cutoff: bool,
+                _page_size: usize,
+            ) -> Result<Value> {
+                let recs: Vec<Value> = (1..=5)
+                    .map(|i| json!({ "id": i, "title": format!("Want{i}") }))
+                    .collect();
                 Ok(json!({ "page": 1, "pageSize": 50, "totalRecords": 5, "records": recs }))
             }
-            async fn radarr_compat_wanted(&self, _cutoff: bool, _page_size: usize) -> Result<Value> {
-                let recs: Vec<Value> = (1..=5).map(|i| json!({ "id": i, "title": format!("Cutoff{i}") })).collect();
+            async fn radarr_compat_wanted(
+                &self,
+                _cutoff: bool,
+                _page_size: usize,
+            ) -> Result<Value> {
+                let recs: Vec<Value> = (1..=5)
+                    .map(|i| json!({ "id": i, "title": format!("Cutoff{i}") }))
+                    .collect();
                 Ok(json!({ "page": 1, "pageSize": 50, "totalRecords": 5, "records": recs }))
             }
             async fn control_transfer(
@@ -14305,7 +14493,9 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK);
             let v: Value = serde_json::from_slice(
-                &axum::body::to_bytes(resp.into_body(), 16 * 1024).await.unwrap(),
+                &axum::body::to_bytes(resp.into_body(), 16 * 1024)
+                    .await
+                    .unwrap(),
             )
             .unwrap();
             assert_eq!(v["urlBase"], exp_base);
@@ -14341,7 +14531,8 @@ mod tests {
                     .header("X-Api-Key", "sk")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        json!({ "renameEpisodes": false, "seriesFolderFormat": "{Series Title}" }).to_string(),
+                        json!({ "renameEpisodes": false, "seriesFolderFormat": "{Series Title}" })
+                            .to_string(),
                     ))
                     .unwrap(),
             )
@@ -14349,7 +14540,9 @@ mod tests {
             .unwrap();
         assert_eq!(naming_put.status(), StatusCode::OK);
         let naming_v: Value = serde_json::from_slice(
-            &axum::body::to_bytes(naming_put.into_body(), 16 * 1024).await.unwrap(),
+            &axum::body::to_bytes(naming_put.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(naming_v["renameEpisodes"], false);
@@ -14427,7 +14620,9 @@ mod tests {
             .unwrap();
         assert_eq!(qd_ok.status(), StatusCode::OK);
         let qd_arr: Value = serde_json::from_slice(
-            &axum::body::to_bytes(qd_ok.into_body(), 16 * 1024).await.unwrap(),
+            &axum::body::to_bytes(qd_ok.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(qd_arr.as_array().unwrap().len(), 1);
@@ -14453,7 +14648,11 @@ mod tests {
             "/sonarr/api/v3/wanted/missing?page=2&pageSize=2",
             "/radarr/api/v3/wanted/cutoff?page=2&pageSize=2",
         ] {
-            let key = if uri.starts_with("/radarr") { "rk" } else { "sk" };
+            let key = if uri.starts_with("/radarr") {
+                "rk"
+            } else {
+                "sk"
+            };
             let r = app
                 .clone()
                 .oneshot(
@@ -14467,13 +14666,19 @@ mod tests {
                 .unwrap();
             assert_eq!(r.status(), StatusCode::OK, "{uri}");
             let v: Value = serde_json::from_slice(
-                &axum::body::to_bytes(r.into_body(), 16 * 1024).await.unwrap(),
+                &axum::body::to_bytes(r.into_body(), 16 * 1024)
+                    .await
+                    .unwrap(),
             )
             .unwrap();
             assert_eq!(v["page"], 2, "{uri}");
             assert_eq!(v["pageSize"], 2, "{uri}");
             let expected_len = if uri.contains("/queue") { 1 } else { 2 };
-            assert_eq!(v["records"].as_array().unwrap().len(), expected_len, "{uri}");
+            assert_eq!(
+                v["records"].as_array().unwrap().len(),
+                expected_len,
+                "{uri}"
+            );
         }
 
         // POST /queue/grab/{id}
@@ -14550,7 +14755,9 @@ mod tests {
                     .uri("/sonarr/api/v3/episode/monitor")
                     .header("X-Api-Key", "sk")
                     .header("content-type", "application/json")
-                    .body(Body::from(json!({ "episodeIds": [999], "monitored": false }).to_string()))
+                    .body(Body::from(
+                        json!({ "episodeIds": [999], "monitored": false }).to_string(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -14675,7 +14882,11 @@ mod tests {
         }
 
         // Unauthenticated 404/401/403 probe traffic must NOT capture site errors.
-        for uri in ["/nonexistent-probe", "/api/v1/status", "/sonarr/api/v3/system/status"] {
+        for uri in [
+            "/nonexistent-probe",
+            "/api/v1/status",
+            "/sonarr/api/v3/system/status",
+        ] {
             let _ = app
                 .clone()
                 .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
@@ -14694,7 +14905,9 @@ mod tests {
             .await
             .unwrap();
         let errs_json: Value = serde_json::from_slice(
-            &axum::body::to_bytes(errs_resp.into_body(), 16 * 1024).await.unwrap(),
+            &axum::body::to_bytes(errs_resp.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(errs_json["total_count"], 0);
@@ -14824,7 +15037,9 @@ mod tests {
             .unwrap();
         assert_eq!(ok_xfp.status(), StatusCode::OK);
         let ok_xfp_v: Value = serde_json::from_slice(
-            &axum::body::to_bytes(ok_xfp.into_body(), 16 * 1024).await.unwrap(),
+            &axum::body::to_bytes(ok_xfp.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -14916,7 +15131,10 @@ mod tests {
         // savepath outside download_roots or with '..' must be rejected with 400.
         for bad_save in ["../escape", "/etc/evil"] {
             let body = url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("urls", "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+                .append_pair(
+                    "urls",
+                    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                )
                 .append_pair("savepath", bad_save)
                 .finish();
             let r = app
@@ -14956,7 +15174,12 @@ mod tests {
         // 1. /healthz sets strict security headers.
         let hz = app
             .clone()
-            .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(hz.status(), StatusCode::OK);

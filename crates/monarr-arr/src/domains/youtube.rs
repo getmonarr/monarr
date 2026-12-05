@@ -69,6 +69,7 @@ struct PendingWebOAuth {
 #[derive(Debug, Clone)]
 struct BinaryProbeCache {
     checked_at: DateTime<Utc>,
+    engine: YouTubeEngineStatus,
     yt_dlp: BinaryStatus,
     ffmpeg: BinaryStatus,
 }
@@ -78,6 +79,32 @@ pub struct BinaryStatus {
     pub available: bool,
     pub version: Option<String>,
     pub bin: String,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EngineFallbackStatus {
+    pub available: bool,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EngineComponentStatus {
+    pub ready: bool,
+    pub builtin: bool,
+    pub name: String,
+    pub version: String,
+    pub external_fallback: EngineFallbackStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct YouTubeEngineStatus {
+    pub ready: bool,
+    pub mode: String,
+    pub downloader: EngineComponentStatus,
+    pub muxer: EngineComponentStatus,
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -329,7 +356,11 @@ impl YouTubeEngine {
     }
 
     pub async fn cookies_configured(&self) -> bool {
-        if let Ok(Some(_)) = self.db.get_vault_secret_blob(VAULT_COOKIES_SECRET_KEY).await {
+        if let Ok(Some(_)) = self
+            .db
+            .get_vault_secret_blob(VAULT_COOKIES_SECRET_KEY)
+            .await
+        {
             return true;
         }
         let cfg = self.cfg.read().await;
@@ -663,11 +694,16 @@ impl YouTubeEngine {
         let creds = self.resolve_oauth_creds().await;
         let accounts = self.db.list_youtube_oauth_accounts_redacted().await?;
         let stats: YouTubeStatsRow = self.db.youtube_stats().await?;
-        let (yt_dlp, ffmpeg) = self.probe_binaries().await;
+        let (engine, yt_dlp, ffmpeg) = self.probe_engine_and_binaries().await;
         let cfg = self.cfg.read().await.clone();
         let active_count = self.active_downloads.lock().map(|g| g.len()).unwrap_or(0);
         let cookies_configured = self.cookies_configured().await;
-        let presets_count = self.db.list_youtube_presets().await.map(|p| p.len()).unwrap_or(0);
+        let presets_count = self
+            .db
+            .list_youtube_presets()
+            .await
+            .map(|p| p.len())
+            .unwrap_or(0);
         let active_progress = self.active_progress_snapshot();
         let client_secret_hint = if creds.client_secret.is_empty() {
             Value::Null
@@ -676,6 +712,7 @@ impl YouTubeEngine {
         };
 
         Ok(json!({
+            "engine": engine,
             "binaries": {
                 "yt_dlp": yt_dlp,
                 "ffmpeg": ffmpeg,
@@ -827,12 +864,18 @@ impl YouTubeEngine {
         ytdl_sub_import::execute_import(&self.db, &cfg, req).await
     }
 
-    pub async fn probe_binaries(&self) -> (BinaryStatus, BinaryStatus) {
+    pub async fn probe_engine_and_binaries(
+        &self,
+    ) -> (YouTubeEngineStatus, BinaryStatus, BinaryStatus) {
         if let Ok(guard) = self.binary_cache.lock() {
             if let Some(ref cached) = *guard {
                 if Utc::now().signed_duration_since(cached.checked_at) < ChronoDuration::seconds(60)
                 {
-                    return (cached.yt_dlp.clone(), cached.ffmpeg.clone());
+                    return (
+                        cached.engine.clone(),
+                        cached.yt_dlp.clone(),
+                        cached.ffmpeg.clone(),
+                    );
                 }
             }
         }
@@ -840,29 +883,42 @@ impl YouTubeEngine {
             let c = self.cfg.read().await;
             (c.yt_dlp_bin.clone(), c.ffmpeg_bin.clone())
         };
-        let mut yt_dlp = probe_one_binary(&yt_bin, "--version").await;
-        if !yt_dlp.available {
-            yt_dlp = BinaryStatus {
+        let ext_dl = probe_one_binary(&yt_bin, "--version").await;
+        let ext_mux = probe_one_binary(&ff_bin, "-version").await;
+        let engine = build_engine_status(&ext_dl, &ext_mux);
+        let yt_dlp = if ext_dl.available {
+            ext_dl
+        } else {
+            BinaryStatus {
                 available: true,
                 version: Some("monarr-native/0.1 (pure-rust)".into()),
                 bin: "native-rust-innertube".into(),
-            };
-        }
-        let mut ffmpeg = probe_one_binary(&ff_bin, "-version").await;
-        if !ffmpeg.available {
-            ffmpeg = BinaryStatus {
+                builtin: true,
+            }
+        };
+        let ffmpeg = if ext_mux.available {
+            ext_mux
+        } else {
+            BinaryStatus {
                 available: true,
                 version: Some("monarr-native/0.1 (pure-rust)".into()),
                 bin: "native-rust-mp4-remuxer".into(),
-            };
-        }
+                builtin: true,
+            }
+        };
         if let Ok(mut guard) = self.binary_cache.lock() {
             *guard = Some(BinaryProbeCache {
                 checked_at: Utc::now(),
+                engine: engine.clone(),
                 yt_dlp: yt_dlp.clone(),
                 ffmpeg: ffmpeg.clone(),
             });
         }
+        (engine, yt_dlp, ffmpeg)
+    }
+
+    pub async fn probe_binaries(&self) -> (BinaryStatus, BinaryStatus) {
+        let (_, yt_dlp, ffmpeg) = self.probe_engine_and_binaries().await;
         (yt_dlp, ffmpeg)
     }
 
@@ -1240,7 +1296,10 @@ impl YouTubeEngine {
                     .header(reqwest::header::COOKIE, &session.cookie_header)
                     .header(reqwest::header::USER_AGENT, CHROME_UA)
                     .header(reqwest::header::ORIGIN, "https://www.youtube.com")
-                    .header(reqwest::header::REFERER, "https://www.youtube.com/feed/channels")
+                    .header(
+                        reqwest::header::REFERER,
+                        "https://www.youtube.com/feed/channels",
+                    )
                     .header("X-YouTube-Client-Name", "1")
                     .header("X-YouTube-Client-Version", &client_ver)
                     .json(&json!({
@@ -1813,28 +1872,26 @@ impl YouTubeEngine {
         } else {
             format!("https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}")
         };
-        let mut entries_with_idx: Vec<(YouTubeAtomEntry, Option<i32>)> =
-            match self.fetch_atom_entries(&feed_url).await {
-                Ok(list) => list
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, e)| {
-                        let pl_idx = (channel.source_kind == "playlist").then_some((i + 1) as i32);
-                        (e, pl_idx)
-                    })
-                    .collect(),
-                Err(e) => {
-                    let _ = self
-                        .db
-                        .mark_youtube_channel_polled(
-                            &channel.channel_id,
-                            None,
-                            Some(&e.to_string()),
-                        )
-                        .await;
-                    return Err(e);
-                }
-            };
+        let mut entries_with_idx: Vec<(YouTubeAtomEntry, Option<i32>)> = match self
+            .fetch_atom_entries(&feed_url)
+            .await
+        {
+            Ok(list) => list
+                .into_iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    let pl_idx = (channel.source_kind == "playlist").then_some((i + 1) as i32);
+                    (e, pl_idx)
+                })
+                .collect(),
+            Err(e) => {
+                let _ = self
+                    .db
+                    .mark_youtube_channel_polled(&channel.channel_id, None, Some(&e.to_string()))
+                    .await;
+                return Err(e);
+            }
+        };
 
         if let Some(limit) = backfill_limit {
             let capped = limit.clamp(1, 200);
@@ -1844,9 +1901,15 @@ impl YouTubeEngine {
                     .clone()
                     .unwrap_or_else(|| channel.channel_url.clone())
             } else {
-                format!("https://www.youtube.com/channel/{}/videos", channel.channel_id)
+                format!(
+                    "https://www.youtube.com/channel/{}/videos",
+                    channel.channel_id
+                )
             };
-            if let Ok(extra) = self.fetch_backfill_entries_for_url(&source_url, capped).await {
+            if let Ok(extra) = self
+                .fetch_backfill_entries_for_url(&source_url, capped)
+                .await
+            {
                 let mut seen: HashSet<String> = entries_with_idx
                     .iter()
                     .map(|(e, _)| e.video_id.clone())
@@ -1974,19 +2037,18 @@ impl YouTubeEngine {
         validate_http_url(source_url)?;
         if youtube_native_extractor::is_youtube_url(source_url) {
             match youtube_native_extractor::fetch_channel_videos_innertube(
-                &self.http,
-                source_url,
-                limit,
+                &self.http, source_url, limit,
             )
             .await
             {
                 Ok(entries) if !entries.is_empty() => return Ok(entries),
                 Ok(_) | Err(_) => {
-                    if !probe_one_binary(&cfg.yt_dlp_bin, "--version").await.available {
+                    if !probe_one_binary(&cfg.yt_dlp_bin, "--version")
+                        .await
+                        .available
+                    {
                         return youtube_native_extractor::fetch_channel_videos_innertube(
-                            &self.http,
-                            source_url,
-                            limit,
+                            &self.http, source_url, limit,
                         )
                         .await;
                     }
@@ -2332,11 +2394,9 @@ impl YouTubeEngine {
             .map_err(|e| MonarrError::Storage(format!("failed creating staging dir: {e}")))?;
 
         let staged_cookies = self.materialize_cookies_in_staging(&staging_dir).await;
-        let effective_cookies = staged_cookies.as_deref().or_else(|| {
-            cfg.cookies_file
-                .as_deref()
-                .filter(|p| p.exists())
-        });
+        let effective_cookies = staged_cookies
+            .as_deref()
+            .or_else(|| cfg.cookies_file.as_deref().filter(|p| p.exists()));
 
         let output_tpl = staging_dir
             .join("%(id)s.%(ext)s")
@@ -2350,19 +2410,57 @@ impl YouTubeEngine {
             .clone()
             .unwrap_or_else(CancellationToken::new);
 
-        let use_native_extractor = youtube_native_extractor::is_youtube_url(&video.webpage_url)
-            && !probe_one_binary(&cfg.yt_dlp_bin, "--version").await.available;
+        let (engine, _, _) = self.probe_engine_and_binaries().await;
+        let external_fallback_available = engine.downloader.external_fallback.available;
+        let prefer_native = should_prefer_native_youtube_download(
+            &video.webpage_url,
+            &spec,
+            external_fallback_available,
+        );
 
-        let stream_res = if use_native_extractor {
-            let _admission_permit = self.admission.acquire(AdmissionKind::Ytdlp).await?;
-            self.download_single_video_native(
-                video,
-                &spec,
-                &staging_dir,
-                cfg.download_timeout_secs.max(60),
-                cancel,
-            )
-            .await
+        let _admission_permit = self.admission.acquire(AdmissionKind::Ytdlp).await?;
+        let stream_res = if prefer_native {
+            match self
+                .download_single_video_native(
+                    video,
+                    &spec,
+                    &staging_dir,
+                    cfg.download_timeout_secs.max(60),
+                    cancel.clone(),
+                )
+                .await
+            {
+                Ok(meta) => Ok(meta),
+                Err(native_err) if external_fallback_available && !cancel.is_cancelled() => {
+                    tracing::warn!(
+                        video_id = %video.video_id,
+                        error = %native_err,
+                        "built-in stream downloader failed; retrying via external fallback"
+                    );
+                    clean_staging_media_preserving_cookies(&staging_dir, effective_cookies).await;
+                    let args = presets::build_yt_dlp_args_from_spec(
+                        &cfg,
+                        &spec,
+                        &output_tpl,
+                        &video.webpage_url,
+                        effective_cookies,
+                        false,
+                        true,
+                    )?;
+                    let timeout_secs = cfg.download_timeout_secs.max(30);
+                    self.run_yt_dlp_streaming(
+                        &cfg.yt_dlp_bin,
+                        &args,
+                        &video.video_id,
+                        video.channel_id.as_deref(),
+                        &video.title,
+                        timeout_secs,
+                        cancel,
+                    )
+                    .await
+                }
+                Err(native_err) => Err(native_err),
+            }
         } else {
             let args = presets::build_yt_dlp_args_from_spec(
                 &cfg,
@@ -2375,7 +2473,6 @@ impl YouTubeEngine {
             )?;
 
             let timeout_secs = cfg.download_timeout_secs.max(30);
-            let _admission_permit = self.admission.acquire(AdmissionKind::Ytdlp).await?;
             self.run_yt_dlp_streaming(
                 &cfg.yt_dlp_bin,
                 &args,
@@ -2416,7 +2513,7 @@ impl YouTubeEngine {
         let Some(src_file) = produced_file else {
             let _ = tokio::fs::remove_dir_all(&staging_dir).await;
             self.db
-                .mark_youtube_video_skipped(&video.video_id, "filtered_by_yt_dlp")
+                .mark_youtube_video_skipped(&video.video_id, "filtered_by_rules")
                 .await?;
             return Ok(DownloadOutcome::Skipped);
         };
@@ -2618,9 +2715,7 @@ impl YouTubeEngine {
                 let fetched_any = self
                     .fetch_channel_sidecar_artwork(&catalog_item_id, ch, &sidecars)
                     .await;
-                if !fetched_any
-                    && (ch.thumbnail_url.is_some() || ch.fanart_url.is_some())
-                {
+                if !fetched_any && (ch.thumbnail_url.is_some() || ch.fanart_url.is_some()) {
                     post_jobs.push(build_postprocess_job_row(
                         &catalog_item_id,
                         Some(&media_file_id),
@@ -2941,7 +3036,8 @@ impl YouTubeEngine {
                     |dl, tot| {
                         if last_emit.elapsed() >= Duration::from_secs(1) {
                             last_emit = Instant::now();
-                            let pct = tot.map(|t| ((dl as f64 / t as f64) * 98.0).clamp(0.0, 98.0) as f32);
+                            let pct = tot
+                                .map(|t| ((dl as f64 / t as f64) * 98.0).clamp(0.0, 98.0) as f32);
                             self.emit_progress_event(
                                 "youtube",
                                 &video.video_id,
@@ -2989,7 +3085,8 @@ impl YouTubeEngine {
                     |dl, tot| {
                         if last_emit.elapsed() >= Duration::from_secs(1) {
                             last_emit = Instant::now();
-                            let pct = tot.map(|t| ((dl as f64 / t as f64) * 95.0).clamp(0.0, 95.0) as f32);
+                            let pct = tot
+                                .map(|t| ((dl as f64 / t as f64) * 95.0).clamp(0.0, 95.0) as f32);
                             self.emit_progress_event(
                                 "youtube",
                                 &video.video_id,
@@ -3012,7 +3109,9 @@ impl YouTubeEngine {
                     youtube_native_muxer::remux_single_mp4(&src_p, &dst_p)
                 })
                 .await
-                .map_err(|e| MonarrError::Internal(format!("native m4a remux join failed: {e}")))??;
+                .map_err(|e| {
+                    MonarrError::Internal(format!("native m4a remux join failed: {e}"))
+                })??;
                 let _ = tokio::fs::remove_file(&raw_tmp).await;
                 Ok(Some(PrintedYtDlpMeta {
                     title: Some(meta.title),
@@ -3066,7 +3165,7 @@ impl YouTubeEngine {
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     MonarrError::Config(format!(
-                        "yt-dlp binary '{yt_dlp_bin}' not found in PATH; install yt-dlp or configure [arr.feeds].yt_dlp_bin"
+                        "Optional external fallback downloader '{yt_dlp_bin}' was not found in PATH; standard YouTube downloads use the built-in stream engine, or configure [arr.feeds].yt_dlp_bin for external fallback/non-YouTube URLs"
                     ))
                 } else {
                     MonarrError::Network(format!("yt-dlp: failed spawning yt-dlp: {e}"))
@@ -3093,9 +3192,10 @@ impl YouTubeEngine {
                 if n == 0 {
                     break;
                 }
-                let line = String::from_utf8_lossy(&buf[..buf.len().min(MAX_YTDLP_STDOUT_LINE_BYTES)])
-                    .trim()
-                    .to_string();
+                let line =
+                    String::from_utf8_lossy(&buf[..buf.len().min(MAX_YTDLP_STDOUT_LINE_BYTES)])
+                        .trim()
+                        .to_string();
                 buf.clear();
                 if line.is_empty() {
                     continue;
@@ -3130,9 +3230,10 @@ impl YouTubeEngine {
                 if n == 0 {
                     break;
                 }
-                let line = String::from_utf8_lossy(&buf[..buf.len().min(MAX_YTDLP_STDOUT_LINE_BYTES)])
-                    .trim()
-                    .to_string();
+                let line =
+                    String::from_utf8_lossy(&buf[..buf.len().min(MAX_YTDLP_STDOUT_LINE_BYTES)])
+                        .trim()
+                        .to_string();
                 buf.clear();
                 if line.is_empty() {
                     continue;
@@ -3166,7 +3267,9 @@ impl YouTubeEngine {
                         } else {
                             "downloading"
                         };
-                        let pct = total.map(|t| ((dl_bytes as f64 / t as f64) * 100.0).clamp(0.0, 100.0) as f32);
+                        let pct = total.map(|t| {
+                            ((dl_bytes as f64 / t as f64) * 100.0).clamp(0.0, 100.0) as f32
+                        });
                         let stage_changed = stage != last_stage;
                         if stage_changed || last_emit.elapsed() >= Duration::from_secs(1) {
                             last_stage = stage.to_string();
@@ -3824,6 +3927,85 @@ fn redact_account(acct: &YouTubeOAuthAccountRow) -> Value {
     })
 }
 
+fn build_engine_status(ext_dl: &BinaryStatus, ext_mux: &BinaryStatus) -> YouTubeEngineStatus {
+    let mode = if ext_dl.available || ext_mux.available {
+        "builtin_with_fallback"
+    } else {
+        "builtin"
+    };
+    let summary = match (ext_dl.available, ext_mux.available) {
+        (true, true) => {
+            "Built-in stream downloader & MP4/M4A remuxer ready (optional external fallback tools also available)."
+        }
+        (true, false) | (false, true) => {
+            "Built-in stream downloader & MP4/M4A remuxer ready (optional external fallback partially available)."
+        }
+        (false, false) => "Built-in stream downloader & MP4/M4A remuxer ready.",
+    };
+
+    YouTubeEngineStatus {
+        ready: true,
+        mode: mode.to_string(),
+        downloader: EngineComponentStatus {
+            ready: true,
+            builtin: true,
+            name: "Built-in Stream Downloader".to_string(),
+            version: "monarr-native/0.1".to_string(),
+            external_fallback: EngineFallbackStatus {
+                available: ext_dl.available,
+                version: ext_dl.version.clone(),
+            },
+        },
+        muxer: EngineComponentStatus {
+            ready: true,
+            builtin: true,
+            name: "Built-in MP4/M4A Remuxer".to_string(),
+            version: "monarr-native/0.1".to_string(),
+            external_fallback: EngineFallbackStatus {
+                available: ext_mux.available,
+                version: ext_mux.version.clone(),
+            },
+        },
+        summary: summary.to_string(),
+    }
+}
+
+fn should_prefer_native_youtube_download(
+    webpage_url: &str,
+    spec: &presets::ResolvedDownloadSpec,
+    external_fallback_available: bool,
+) -> bool {
+    if !youtube_native_extractor::is_youtube_url(webpage_url) {
+        return false;
+    }
+    if !external_fallback_available {
+        return true;
+    }
+    spec.extra_yt_dlp_args.is_empty()
+        && spec
+            .custom_format_selector
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        && !spec.sponsorblock_mode.eq_ignore_ascii_case("remove")
+}
+
+async fn clean_staging_media_preserving_cookies(staging_dir: &Path, keep_file: Option<&Path>) {
+    let Ok(mut entries) = tokio::fs::read_dir(staging_dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let p = entry.path();
+        if keep_file.is_some_and(|k| k == p) {
+            continue;
+        }
+        if p.is_dir() {
+            let _ = tokio::fs::remove_dir_all(&p).await;
+        } else {
+            let _ = tokio::fs::remove_file(&p).await;
+        }
+    }
+}
+
 async fn probe_one_binary(bin: &str, flag: &str) -> BinaryStatus {
     match Command::new(bin).arg(flag).output().await {
         Ok(out) if out.status.success() => {
@@ -3837,12 +4019,14 @@ async fn probe_one_binary(bin: &str, flag: &str) -> BinaryStatus {
                 available: true,
                 version: Some(line),
                 bin: bin.to_string(),
+                builtin: false,
             }
         }
         _ => BinaryStatus {
             available: false,
             version: None,
             bin: bin.to_string(),
+            builtin: false,
         },
     }
 }
@@ -4147,11 +4331,7 @@ fn parse_takeout_opml(xml: &str) -> Result<Vec<OAuthSubscriptionInput>> {
                 }
             }
             Ok(Event::Eof) => break,
-            Err(e) => {
-                return Err(MonarrError::Parse(format!(
-                    "invalid Takeout OPML XML: {e}"
-                )))
-            }
+            Err(e) => return Err(MonarrError::Parse(format!("invalid Takeout OPML XML: {e}"))),
             _ => {}
         }
         buf.clear();
@@ -4237,7 +4417,11 @@ fn parse_takeout_csv(raw: &str) -> Result<Vec<OAuthSubscriptionInput>> {
                 id_idx = Some(i);
             } else if lc == "channel url" || lc == "channel_url" || lc == "url" {
                 url_idx = Some(i);
-            } else if lc == "channel title" || lc == "channel_title" || lc == "title" || lc == "name" {
+            } else if lc == "channel title"
+                || lc == "channel_title"
+                || lc == "title"
+                || lc == "name"
+            {
                 title_idx = Some(i);
             }
         }
@@ -4840,11 +5024,7 @@ fn parse_monarr_meta_line(raw: &str) -> Option<PrintedYtDlpMeta> {
     })
 }
 
-async fn run_bounded_yt_dlp_json(
-    bin: &str,
-    args: &[&str],
-    timeout_secs: u64,
-) -> Result<Vec<u8>> {
+async fn run_bounded_yt_dlp_json(bin: &str, args: &[&str], timeout_secs: u64) -> Result<Vec<u8>> {
     const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
     let mut child = Command::new(bin)
         .args(args)
@@ -4981,14 +5161,14 @@ async fn move_sidecar_subtitles(staging_dir: &Path, dest_video_path: &Path) -> R
         if ext_low != "vtt" && ext_low != "srt" {
             continue;
         }
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let lang = stem
             .rsplit('.')
             .next()
-            .filter(|l| (2..=5).contains(&l.len()) && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+            .filter(|l| {
+                (2..=5).contains(&l.len())
+                    && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            })
             .unwrap_or("en")
             .to_ascii_lowercase();
         let iso2 = lang.split('-').next().unwrap_or(&lang);
@@ -5069,9 +5249,7 @@ fn validate_cookie_columns(cols: &[&str], line_no: usize) -> Result<()> {
     let secure = cols[3].trim();
     let expiry = cols[4].trim();
     let name = cols[5].trim();
-    if domain.is_empty()
-        || domain.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
+    if domain.is_empty() || domain.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(MonarrError::Config(format!(
             "cookies.txt line {line_no}: invalid domain"
         )));
@@ -5210,9 +5388,7 @@ pub async fn remove_file_if_within_root(root: &Path, target: &Path) -> Result<bo
                     continue;
                 }
                 let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if fname.starts_with(stem)
-                    && (fname.ends_with(".vtt") || fname.ends_with(".srt"))
-                {
+                if fname.starts_with(stem) && (fname.ends_with(".vtt") || fname.ends_with(".srt")) {
                     let _ = tokio::fs::remove_file(&p).await;
                 }
             }
@@ -5307,11 +5483,12 @@ fn extract_channel_from_html(html: &str, handle: Option<String>) -> Option<Resol
         .and_then(|r| r.captures(html))
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string());
-    let fanart_url = Regex::new(r#""banner"\s*:\s*\{\s*"thumbnails"\s*:\s*\[\s*\{\s*"url"\s*:\s*"([^"]+)""#)
-        .ok()
-        .and_then(|r| r.captures(html))
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string());
+    let fanart_url =
+        Regex::new(r#""banner"\s*:\s*\{\s*"thumbnails"\s*:\s*\[\s*\{\s*"url"\s*:\s*"([^"]+)""#)
+            .ok()
+            .and_then(|r| r.captures(html))
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string());
     Some(ResolvedChannel {
         channel_url: format!("https://www.youtube.com/channel/{cid}"),
         channel_id: cid,
@@ -5414,7 +5591,9 @@ pub mod presets {
                 output_root: cfg.root_path.clone(),
                 folder_template: "{channel}".to_string(),
                 season_folder_template: "Season {year}".to_string(),
-                filename_template: "{channel} - S{year}E{month_padded}{day_padded} - {file_title} [{uid}]".to_string(),
+                filename_template:
+                    "{channel} - S{year}E{month_padded}{day_padded} - {file_title} [{uid}]"
+                        .to_string(),
                 episode_numbering_mode: "date_mmdd".to_string(),
                 quality: cfg.default_quality.clone(),
                 video_codec: cfg.default_video_codec.clone(),
@@ -5936,7 +6115,10 @@ pub mod presets {
         Ok(out)
     }
 
-    pub fn render_output_path(spec: &ResolvedDownloadSpec, ctx: &TemplateContext) -> Result<PathBuf> {
+    pub fn render_output_path(
+        spec: &ResolvedDownloadSpec,
+        ctx: &TemplateContext,
+    ) -> Result<PathBuf> {
         validate_template_string(&spec.folder_template)?;
         validate_template_string(&spec.season_folder_template)?;
         validate_template_string(&spec.filename_template)?;
@@ -5966,10 +6148,7 @@ pub mod presets {
         };
         path.push(full_filename);
 
-        if path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
+        if path.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(MonarrError::Policy(
                 "rendered output path contains parent traversal".into(),
             ));
@@ -6022,8 +6201,7 @@ pub mod presets {
         }
         let norm_target = std::fs::canonicalize(root).unwrap_or_else(|_| normalize_lexical(root));
         for base in &allowed {
-            let norm_base =
-                std::fs::canonicalize(base).unwrap_or_else(|_| normalize_lexical(base));
+            let norm_base = std::fs::canonicalize(base).unwrap_or_else(|_| normalize_lexical(base));
             if norm_target == norm_base || norm_target.starts_with(&norm_base) {
                 return Ok(root.to_path_buf());
             }
@@ -6151,11 +6329,11 @@ pub mod presets {
         ];
         for arg in args {
             let trimmed = arg.trim();
-            if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(|c| c.is_control())
+            if trimmed.is_empty()
+                || trimmed.contains('\0')
+                || trimmed.chars().any(|c| c.is_control())
             {
-                return Err(MonarrError::Policy(
-                    "invalid extra yt-dlp argument".into(),
-                ));
+                return Err(MonarrError::Policy("invalid extra yt-dlp argument".into()));
             }
             if trimmed.starts_with('-') {
                 let flag_name = trimmed.split('=').next().unwrap_or(trimmed);
@@ -6183,7 +6361,10 @@ pub mod presets {
             }
         }
         let q_norm = spec.quality.trim().to_ascii_lowercase();
-        if matches!(q_norm.as_str(), "audio" | "audio-only" | "mp3" | "m4a" | "opus" | "flac") {
+        if matches!(
+            q_norm.as_str(),
+            "audio" | "audio-only" | "mp3" | "m4a" | "opus" | "flac"
+        ) {
             return Ok("bestaudio/best".to_string());
         }
         let vcodec_filter = match spec.video_codec.trim().to_ascii_lowercase().as_str() {
@@ -6247,7 +6428,10 @@ pub mod presets {
             args.push("--progress-template".to_string());
             args.push("download:MONARR_PROG|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s".to_string());
             args.push("--progress-template".to_string());
-            args.push("postprocess:MONARR_POST|%(progress.status)s|%(progress.postprocessor)s".to_string());
+            args.push(
+                "postprocess:MONARR_POST|%(progress.status)s|%(progress.postprocessor)s"
+                    .to_string(),
+            );
             args.push("--print".to_string());
             args.push("after_move:MONARR_META|%(title,id,duration,vcodec,acodec,width,height,fps,tbr,asr,audio_channels,language,upload_date,description)j".to_string());
         } else {
@@ -6468,7 +6652,15 @@ pub mod ytdl_sub_import {
             .replace("{episode_title_sanitized}", "{sanitized_title}")
     }
 
-    fn parse_ytdl_format_string(fmt: &str) -> (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>) {
+    fn parse_ytdl_format_string(
+        fmt: &str,
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) {
         let lower = fmt.to_ascii_lowercase();
         let quality = if lower.contains("bestaudio") && !lower.contains("bestvideo") {
             Some("audio".into())
@@ -6540,10 +6732,7 @@ pub mod ytdl_sub_import {
         preset_name_to_id.insert("kids tv | 720p".into(), "preset-kids-tv-720p-h264".into());
         preset_name_to_id.insert("audio".into(), "preset-audio-podcast".into());
 
-        if let Some(presets_map) = cfg_val
-            .get("presets")
-            .and_then(|v| v.as_mapping())
-        {
+        if let Some(presets_map) = cfg_val.get("presets").and_then(|v| v.as_mapping()) {
             for (k, v) in presets_map {
                 let Some(pname) = k.as_str() else {
                     continue;
@@ -6559,16 +6748,13 @@ pub mod ytdl_sub_import {
 
                 // Parent preset inheritance (`preset: "Parent"` or `preset: ["A", "B"]`)
                 if let Some(pfield) = v.get("preset") {
-                    let parent_name = pfield
-                        .as_str()
-                        .map(str::to_string)
-                        .or_else(|| {
-                            pfield
-                                .as_sequence()
-                                .and_then(|s| s.last())
-                                .and_then(|x| x.as_str())
-                                .map(str::to_string)
-                        });
+                    let parent_name = pfield.as_str().map(str::to_string).or_else(|| {
+                        pfield
+                            .as_sequence()
+                            .and_then(|s| s.last())
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string)
+                    });
                     if let Some(pn) = parent_name {
                         let low = pn.trim().to_ascii_lowercase();
                         if low.contains("kids") || low.contains("720") {
@@ -6803,7 +6989,8 @@ pub mod ytdl_sub_import {
                     .or_else(|| extract_channel_id_from_url(&source_input))
                     .unwrap_or_else(|| {
                         let digest = Sha256::digest(source_input.as_bytes());
-                        let h: String = digest.iter().take(10).map(|b| format!("{b:02x}")).collect();
+                        let h: String =
+                            digest.iter().take(10).map(|b| format!("{b:02x}")).collect();
                         format!("ytdlsub-{h}")
                     });
                 bundle.channels.push(ImportedChannelSpec {
@@ -6834,7 +7021,9 @@ pub mod ytdl_sub_import {
                     let ov_root = m
                         .get(serde_yaml_ng::Value::String("overrides".into()))
                         .and_then(|x| x.as_mapping())
-                        .and_then(|ov| ov.get(serde_yaml_ng::Value::String("tv_show_directory".into())))
+                        .and_then(|ov| {
+                            ov.get(serde_yaml_ng::Value::String("tv_show_directory".into()))
+                        })
                         .and_then(|x| x.as_str())
                         .map(str::to_string)
                         .or(inherited_root);
@@ -6844,7 +7033,8 @@ pub mod ytdl_sub_import {
                         .or_else(|| extract_channel_id_from_url(&url_v))
                         .unwrap_or_else(|| {
                             let digest = Sha256::digest(url_v.as_bytes());
-                            let h: String = digest.iter().take(10).map(|b| format!("{b:02x}")).collect();
+                            let h: String =
+                                digest.iter().take(10).map(|b| format!("{b:02x}")).collect();
                             format!("ytdlsub-{h}")
                         });
                     bundle.channels.push(ImportedChannelSpec {
@@ -6908,8 +7098,8 @@ pub mod ytdl_sub_import {
         if !root.exists() {
             return Ok(scan);
         }
-        let uid_re = Regex::new(r"\[([A-Za-z0-9_-]{11})\]\.([A-Za-z0-9]{2,5})$")
-            .expect("valid uid regex");
+        let uid_re =
+            Regex::new(r"\[([A-Za-z0-9_-]{11})\]\.([A-Za-z0-9]{2,5})$").expect("valid uid regex");
         let se_re = Regex::new(r"[sS](\d{2,4})[\.\s]?[eE](\d{2,4})").expect("valid S/E regex");
 
         let mut stack = vec![root.to_path_buf()];
@@ -7079,7 +7269,8 @@ pub mod ytdl_sub_import {
                 ch.channel_id.clone(),
             );
             if ch.is_playlist {
-                let pl_id = extract_playlist_id(&ch.source_input).unwrap_or_else(|| ch.channel_id.clone());
+                let pl_id =
+                    extract_playlist_id(&ch.source_input).unwrap_or_else(|| ch.channel_id.clone());
                 db.upsert_manual_youtube_playlist(
                     &ch.channel_id,
                     &pl_id,
@@ -7532,10 +7723,19 @@ mod tests {
             playlist_title: None,
         };
         let vars = ctx.evaluate_variables();
-        assert_eq!(vars.get("subscription_name").map(String::as_str), Some("Ms Rachel"));
+        assert_eq!(
+            vars.get("subscription_name").map(String::as_str),
+            Some("Ms Rachel")
+        );
         assert_eq!(vars.get("upload_year").map(String::as_str), Some("2026"));
-        assert_eq!(vars.get("upload_month_padded").map(String::as_str), Some("04"));
-        assert_eq!(vars.get("upload_day_padded").map(String::as_str), Some("15"));
+        assert_eq!(
+            vars.get("upload_month_padded").map(String::as_str),
+            Some("04")
+        );
+        assert_eq!(
+            vars.get("upload_day_padded").map(String::as_str),
+            Some("15")
+        );
         assert_eq!(
             vars.get("upload_date_standardized").map(String::as_str),
             Some("2026-04-15")
@@ -7568,7 +7768,9 @@ mod tests {
         ));
         assert!(args.contains(&"--merge-output-format".to_string()));
         assert!(args.contains(&"mp4".to_string()));
-        assert!(args.iter().any(|a| a.starts_with("after_move:MONARR_META|")));
+        assert!(args
+            .iter()
+            .any(|a| a.starts_with("after_move:MONARR_META|")));
 
         // Audio podcast preset supports m4a/opus/flac/mp3
         let audio_chain = presets::builtin_preset_chain("preset-audio-podcast");
@@ -7649,10 +7851,8 @@ presets:
         assert!(ep_nfo.contains("<episode>415</episode>"));
         assert!(ep_nfo.contains("<thumb>ep1-thumb.jpg</thumb>"));
 
-        let sidecars = presets::plan_artwork_paths(
-            Path::new("/data/Library/kids/tv/Ms Rachel"),
-            &out_path,
-        );
+        let sidecars =
+            presets::plan_artwork_paths(Path::new("/data/Library/kids/tv/Ms Rachel"), &out_path);
         assert!(sidecars.poster.ends_with("poster.jpg"));
         assert!(sidecars.fanart.ends_with("fanart.jpg"));
         assert!(sidecars
@@ -7672,8 +7872,14 @@ presets:
         assert!(!clean.contains('\r'));
 
         assert!(validate_and_sanitize_netscape_cookies("not a cookie file").is_err());
-        assert!(validate_and_sanitize_netscape_cookies(".youtube.com\tBAD\t/\tTRUE\t123\tA\tB").is_err());
-        assert!(validate_and_sanitize_netscape_cookies(".youtube.com\tTRUE\t/\tTRUE\tnotnum\tA\tB").is_err());
+        assert!(
+            validate_and_sanitize_netscape_cookies(".youtube.com\tBAD\t/\tTRUE\t123\tA\tB")
+                .is_err()
+        );
+        assert!(validate_and_sanitize_netscape_cookies(
+            ".youtube.com\tTRUE\t/\tTRUE\tnotnum\tA\tB"
+        )
+        .is_err());
 
         let db = Database::open_in_memory().unwrap();
         let engine = YouTubeEngine::with_vault(
@@ -7910,11 +8116,9 @@ Plex TV Show by Date:
         assert_eq!(gp.video_codec.as_deref(), Some("avc1"));
         assert_eq!(gp.audio_format.as_deref(), Some("m4a"));
         assert_eq!(gp.container.as_deref(), Some("mp4"));
-        assert!(bundle
-            .channels
-            .iter()
-            .all(|c| c.output_root.as_deref() == Some("/data/Library/kids/tv")
-                && c.channel_id.starts_with("UC")));
+        assert!(bundle.channels.iter().all(|c| c.output_root.as_deref()
+            == Some("/data/Library/kids/tv")
+            && c.channel_id.starts_with("UC")));
     }
 
     #[cfg(unix)]
@@ -7980,7 +8184,7 @@ echo 'MONARR_META|{"title":"Mock Episode","id":"dQw4w9WgXcQ","duration":125.0,"v
             channel_id: Some("UC_MOCK".into()),
             extractor: "youtube".into(),
             title: "Mock Episode".into(),
-            webpage_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+            webpage_url: "https://media.example.test/watch?v=dQw4w9WgXcQ".into(),
             status: "queued".into(),
             ..Default::default()
         })
@@ -8009,7 +8213,12 @@ echo 'MONARR_META|{"title":"Mock Episode","id":"dQw4w9WgXcQ","duration":125.0,"v
                 MonarrEvent::FeedDownloadProgress { item_id, .. } if item_id == "dQw4w9WgXcQ" => {
                     saw_progress = true;
                 }
-                MonarrEvent::FileImported { kind: MediaKind::ChannelFeed, season: Some(2026), episode: Some(415), .. } => {
+                MonarrEvent::FileImported {
+                    kind: MediaKind::ChannelFeed,
+                    season: Some(2026),
+                    episode: Some(415),
+                    ..
+                } => {
                     saw_imported = true;
                 }
                 _ => {}
@@ -8031,7 +8240,10 @@ echo 'MONARR_META|{"title":"Mock Episode","id":"dQw4w9WgXcQ","duration":125.0,"v
         let parsed_web = parse_google_oauth_client_json(web_json).unwrap();
         assert_eq!(parsed_web.client_type, "web");
         assert_eq!(parsed_web.client_id, "123-web.apps.googleusercontent.com");
-        assert_eq!(parsed_web.client_secret.as_deref(), Some("GOCSPX-websecret"));
+        assert_eq!(
+            parsed_web.client_secret.as_deref(),
+            Some("GOCSPX-websecret")
+        );
         assert_eq!(
             parsed_web.suggested_redirect_uri.as_deref(),
             Some("http://localhost:8787/api/v1/youtube/oauth/callback")
@@ -8054,13 +8266,17 @@ echo 'MONARR_META|{"title":"Mock Episode","id":"dQw4w9WgXcQ","duration":125.0,"v
             }
         }"#;
         assert_eq!(
-            parse_google_oauth_client_json(desktop_json).unwrap().client_type,
+            parse_google_oauth_client_json(desktop_json)
+                .unwrap()
+                .client_type,
             "installed"
         );
 
         let flat_json = r#"{"client_id":"flat-id"}"#;
         assert_eq!(
-            parse_google_oauth_client_json(flat_json).unwrap().client_type,
+            parse_google_oauth_client_json(flat_json)
+                .unwrap()
+                .client_type,
             "unknown"
         );
         assert!(parse_google_oauth_client_json(r#"{"web":{}}"#).is_err());
@@ -8072,14 +8288,14 @@ echo 'MONARR_META|{"title":"Mock Episode","id":"dQw4w9WgXcQ","duration":125.0,"v
             diagnose_google_oauth_error("device", "invalid_client", "Invalid client type", true);
         assert!(dev_mismatch.contains("TVs and Limited Input devices"));
 
-        let missing_sec = diagnose_google_oauth_error("web", "invalid_client", "Unauthorized", false);
+        let missing_sec =
+            diagnose_google_oauth_error("web", "invalid_client", "Unauthorized", false);
         assert!(missing_sec.contains("Client Secret"));
 
         let test_user = diagnose_google_oauth_error("web", "access_denied", "Access blocked", true);
         assert!(test_user.contains("Test users"));
 
-        let redir =
-            diagnose_google_oauth_error("web", "redirect_uri_mismatch", "Mismatch", true);
+        let redir = diagnose_google_oauth_error("web", "redirect_uri_mismatch", "Mismatch", true);
         assert!(redir.contains("Authorized redirect URIs"));
     }
 
@@ -8110,7 +8326,9 @@ echo 'MONARR_META|{"title":"Mock Episode","id":"dQw4w9WgXcQ","duration":125.0,"v
         assert_eq!(opml_parsed[0].channel_id, "UCHnyfMqiRRG1u-2MsSQLbXA");
         assert_eq!(opml_parsed[0].title, "Veritasium");
 
-        assert!(parse_youtube_takeout_subscriptions("Channel Id,Channel Url,Channel Title\n").is_err());
+        assert!(
+            parse_youtube_takeout_subscriptions("Channel Id,Channel Url,Channel Title\n").is_err()
+        );
     }
 
     #[test]
@@ -8145,5 +8363,113 @@ echo 'MONARR_META|{"title":"Mock Episode","id":"dQw4w9WgXcQ","duration":125.0,"v
             Some("https://yt3.ggpht.com/a=s176")
         );
         assert_eq!(next.as_deref(), Some("CONT_123"));
+    }
+
+    #[test]
+    fn build_engine_status_reports_builtin_ready_with_and_without_external_fallback() {
+        let missing = BinaryStatus {
+            available: false,
+            version: None,
+            bin: "yt-dlp".into(),
+            builtin: false,
+        };
+        let missing_mux = BinaryStatus {
+            available: false,
+            version: None,
+            bin: "ffmpeg".into(),
+            builtin: false,
+        };
+        let builtin_only = build_engine_status(&missing, &missing_mux);
+        assert!(builtin_only.ready);
+        assert_eq!(builtin_only.mode, "builtin");
+        assert!(builtin_only.downloader.ready);
+        assert!(builtin_only.downloader.builtin);
+        assert!(builtin_only.muxer.ready);
+        assert!(builtin_only.muxer.builtin);
+        assert!(!builtin_only.downloader.external_fallback.available);
+        assert!(!builtin_only.muxer.external_fallback.available);
+        assert!(!builtin_only
+            .downloader
+            .name
+            .to_lowercase()
+            .contains("yt-dlp"));
+        assert!(!builtin_only.muxer.name.to_lowercase().contains("ffmpeg"));
+        assert!(!builtin_only.summary.to_lowercase().contains("yt-dlp"));
+        assert!(!builtin_only.summary.to_lowercase().contains("ffmpeg"));
+
+        let present_dl = BinaryStatus {
+            available: true,
+            version: Some("2026.01.01".into()),
+            bin: "yt-dlp".into(),
+            builtin: false,
+        };
+        let with_fallback = build_engine_status(&present_dl, &missing_mux);
+        assert!(with_fallback.ready);
+        assert_eq!(with_fallback.mode, "builtin_with_fallback");
+        assert!(with_fallback.downloader.external_fallback.available);
+        assert_eq!(
+            with_fallback
+                .downloader
+                .external_fallback
+                .version
+                .as_deref(),
+            Some("2026.01.01")
+        );
+        assert!(!with_fallback.muxer.external_fallback.available);
+    }
+
+    #[test]
+    fn should_prefer_native_youtube_download_prioritizes_builtin_engine() {
+        let cfg = FeedsDomainConfig::default();
+        let base_spec = presets::ResolvedDownloadSpec::resolve(&cfg, &[], None);
+
+        // Standard YouTube URL prefers built-in engine even when external fallback exists.
+        assert!(should_prefer_native_youtube_download(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            &base_spec,
+            true,
+        ));
+        assert!(should_prefer_native_youtube_download(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            &base_spec,
+            false,
+        ));
+
+        // Non-YouTube URLs always defer to external downloader.
+        assert!(!should_prefer_native_youtube_download(
+            "https://vimeo.com/123456",
+            &base_spec,
+            true,
+        ));
+
+        // External-only preset options defer only when external fallback is available.
+        let mut with_extra = base_spec.clone();
+        with_extra.extra_yt_dlp_args = vec!["--limit-rate".into(), "2M".into()];
+        assert!(!should_prefer_native_youtube_download(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            &with_extra,
+            true,
+        ));
+        assert!(should_prefer_native_youtube_download(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            &with_extra,
+            false,
+        ));
+
+        let mut with_custom_fmt = base_spec.clone();
+        with_custom_fmt.custom_format_selector = Some("bestvideo+bestaudio".into());
+        assert!(!should_prefer_native_youtube_download(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            &with_custom_fmt,
+            true,
+        ));
+
+        let mut with_sponsorblock = base_spec;
+        with_sponsorblock.sponsorblock_mode = "remove".into();
+        assert!(!should_prefer_native_youtube_download(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            &with_sponsorblock,
+            true,
+        ));
     }
 }

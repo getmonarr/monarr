@@ -24,6 +24,7 @@ members = [
     "crates/monarr-mcp",
     "bin/monarr",
 ]
+exclude = ["crates/monarr-ui"]
 
 [workspace.package]
 version = "0.1.0"
