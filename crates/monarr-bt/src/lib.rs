@@ -968,25 +968,34 @@ impl NativeBtEngine {
         self.telemetry_snapshot().await
     }
 
-    /// Gracefully flush `event=stopped` announces to trackers for all active torrents on shutdown.
+    /// Gracefully flush `event=stopped` announces (and any parked BEP-27 stops, including on
+    /// paused or errored torrents) to trackers on shutdown.
     pub async fn flush_stopped_announces(&self) {
-        let active: Vec<Arc<TorrentRuntimeEntry>> = {
+        self.coordinator.begin_shutdown();
+        let port = self.coordinator.effective_listen_port();
+        let to_flush: Vec<(Arc<TorrentRuntimeEntry>, bool)> = {
             let guard = self.entries.read().await;
             guard
                 .values()
-                .filter(|e| {
-                    matches!(
+                .filter_map(|e| {
+                    let active = matches!(
                         e.current_state(),
                         TransferState::Downloading | TransferState::Seeding | TransferState::Queued
-                    )
+                    );
+                    let has_parked = e.tracker.lock().is_ok_and(|tr| !tr.parked_stops.is_empty());
+                    (active || has_parked).then(|| (Arc::clone(e), active))
                 })
-                .cloned()
                 .collect()
         };
-        for entry in active {
-            self.coordinator.stop_swarm(&entry, true).await;
-            let status = entry.tracker_status.lock().ok().and_then(|g| g.clone());
+        for (entry, is_active) in to_flush {
+            if is_active {
+                self.coordinator.stop_swarm(&entry, true).await;
+            }
             let meta = entry.metainfo_arc();
+            self.coordinator
+                .deliver_parked_stops(&entry, &meta, port, None)
+                .await;
+            let status = entry.tracker_status.lock().ok().and_then(|g| g.clone());
             info!(
                 info_hash = %meta.info_hash_v1_hex,
                 status = ?status,
@@ -2308,6 +2317,9 @@ impl TransferBackend for NativeBtEngine {
                 entry.advance_lifecycle_epoch();
                 if let Ok(mut st) = entry.state.lock() {
                     *st = TransferState::Paused;
+                    if let Ok(mut df) = entry.disk_fault.lock() {
+                        df.clear_stop(false);
+                    }
                 }
                 self.coordinator.stop_swarm_detached(&entry, true);
                 let resume_dir = self.cfg.resume_dir.clone();
@@ -2349,6 +2361,9 @@ impl TransferBackend for NativeBtEngine {
                     } else {
                         TransferState::Downloading
                     };
+                    if let Ok(mut df) = entry.disk_fault.lock() {
+                        df.clear_stop(true);
+                    }
                 }
                 self.coordinator.start_swarm(Arc::clone(&entry)).await;
                 let resume_dir = self.cfg.resume_dir.clone();
@@ -2373,6 +2388,9 @@ impl TransferBackend for NativeBtEngine {
                 );
                 if let Ok(mut st) = entry.state.lock() {
                     *st = TransferState::Checking;
+                    if let Ok(mut df) = entry.disk_fault.lock() {
+                        df.clear_stop(false);
+                    }
                 }
                 if was_active {
                     self.coordinator.stop_swarm_detached(&entry, false);
@@ -2598,6 +2616,7 @@ impl Module for NativeBtEngine {
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => {
+                    self.coordinator.begin_shutdown();
                     self.coordinator.stop_dht();
                     self.flush_stopped_announces().await;
                     let final_snap = self.telemetry_snapshot().await;

@@ -90,22 +90,33 @@ pub fn classify_disk_fault(err: &MonarrError) -> DiskFaultKind {
     }
 }
 
-/// Whether `save_root` can take new data right now: it (or its nearest existing ancestor)
-/// accepts a file create+remove and has at least `need_bytes` free.
+/// Whether `save_root` itself is an existing non-symlink directory that accepts a file
+/// create+write+remove and has at least `need_bytes` free.
 pub fn probe_storage_writable(save_root: &Path, need_bytes: u64) -> Result<()> {
-    std::fs::create_dir_all(save_root)?;
-    let probe = save_root.join(format!(".monarr-write-probe-{}", std::process::id()));
-    let res = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&probe)
-        .and_then(|mut f| {
-            use std::io::Write;
-            f.write_all(b"probe")
-        });
+    static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let meta = std::fs::symlink_metadata(save_root)?;
+    if !meta.is_dir() {
+        return Err(MonarrError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "save root '{}' is not an existing directory",
+                save_root.display()
+            ),
+        )));
+    }
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = save_root.join(format!(".monarr-write-probe-{}-{seq}", std::process::id()));
+    let write_res = {
+        use std::io::Write;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)?;
+        f.write_all(b"probe")
+    };
     let _ = std::fs::remove_file(&probe);
-    res?;
+    write_res?;
     let avail = available_disk_bytes(save_root)?;
     if avail < need_bytes {
         return Err(MonarrError::Io(std::io::Error::new(
@@ -2383,5 +2394,55 @@ mod tests {
         );
         assert!(probe_storage_writable(dir.path(), 1).is_ok());
         assert!(probe_storage_writable(dir.path(), u64::MAX).is_err());
+    }
+
+    #[test]
+    fn probe_storage_writable_rejects_missing_dir_without_creating_it() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("vanished_mount/subdir");
+        let err = probe_storage_writable(&missing, 1).unwrap_err();
+        assert_eq!(classify_disk_fault(&err), DiskFaultKind::Gone);
+        assert!(!dir.path().join("vanished_mount").exists());
+        assert!(!missing.exists());
+
+        // Also reject a regular file passed as save_root.
+        let file_root = dir.path().join("not_a_dir");
+        std::fs::write(&file_root, b"x").unwrap();
+        let err = probe_storage_writable(&file_root, 1).unwrap_err();
+        assert_eq!(classify_disk_fault(&err), DiskFaultKind::Gone);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_storage_writable_rejects_symlink_save_root() {
+        let dir = tempdir().unwrap();
+        let real_target = dir.path().join("real_target");
+        std::fs::create_dir(&real_target).unwrap();
+        let symlink_root = dir.path().join("symlink_root");
+        std::os::unix::fs::symlink(&real_target, &symlink_root).unwrap();
+
+        let err = probe_storage_writable(&symlink_root, 1).unwrap_err();
+        assert_eq!(classify_disk_fault(&err), DiskFaultKind::Gone);
+        assert_eq!(std::fs::read_dir(&real_target).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn probe_storage_writable_succeeds_across_16_concurrent_threads() {
+        let dir = tempdir().unwrap();
+        let root = Arc::new(dir.path().to_path_buf());
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let r = Arc::clone(&root);
+                std::thread::spawn(move || {
+                    for _ in 0..8 {
+                        probe_storage_writable(&r, 1).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(std::fs::read_dir(root.as_ref()).unwrap().count(), 0);
     }
 }

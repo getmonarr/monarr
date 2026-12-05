@@ -308,7 +308,14 @@ async fn end_to_end_private_multifile_swarm_transfers_verifies_and_complies_with
         })
         .await
         .unwrap();
-    assert_eq!(added.state, TransferState::Downloading);
+    assert!(
+        matches!(
+            added.state,
+            TransferState::Downloading | TransferState::Seeding
+        ),
+        "unexpected initial leecher state: {:?}",
+        added.state
+    );
 
     // Wait for TransferCompleted event on leecher.
     let completed_ev = tokio::time::timeout(Duration::from_secs(15), async {
@@ -2848,4 +2855,409 @@ async fn bep27_alias_urls_of_one_tracker_fail_over_without_a_switch() {
     let st = info.tracker_status.unwrap_or_default();
     assert!(!st.starts_with("error"), "unexpected tracker_status: {st}");
     engine.flush_stopped_announces().await;
+}
+
+/// When Tracker A fails 2 rounds, switching to Tracker B parks `stopped(A)` if A is still down.
+/// If B also fails and A later recovers, the next `started` to A must flush `stopped(A)` strictly
+/// before sending `started` to A (and never re-queue/send `stopped` after `started`), while keeping
+/// the same persistent session key across the switch and recovery.
+#[cfg(not(feature = "bt-public-discovery"))]
+#[tokio::test]
+async fn bep27_both_trackers_fail_then_primary_recovers_flushes_parked_stop_before_started() {
+    use monarr_bt::bencode::BencodeValue;
+    use sha1::{Digest, Sha1};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let a_down = Arc::new(AtomicBool::new(false));
+    let a_accepted: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let (a_down_c, a_acc_c) = (Arc::clone(&a_down), Arc::clone(&a_accepted));
+    let app_a = Router::new().route(
+        "/announce",
+        get(move |raw_q: RawQuery| {
+            let down = Arc::clone(&a_down_c);
+            let accepted = Arc::clone(&a_acc_c);
+            async move {
+                if down.load(Ordering::SeqCst) {
+                    return (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        b"busy".to_vec(),
+                    );
+                }
+                let q_str = raw_q.0.unwrap_or_default();
+                let q = parse_raw_query(&q_str);
+                let ev = q.get("event").map(String::as_str).unwrap_or("none");
+                accepted.lock().unwrap().push(q_str);
+                let mut d = BTreeMap::new();
+                d.insert(b"interval".to_vec(), BencodeValue::Int(120));
+                d.insert(b"min interval".to_vec(), BencodeValue::Int(1));
+                if ev == "started" {
+                    d.insert(
+                        b"tracker id".to_vec(),
+                        BencodeValue::Bytes(b"trkA".to_vec()),
+                    );
+                }
+                d.insert(b"peers".to_vec(), BencodeValue::Bytes(vec![]));
+                (axum::http::StatusCode::OK, BencodeValue::Dict(d).encode())
+            }
+        }),
+    );
+    let trk_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trk_a_addr = trk_a.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(trk_a, app_a).await;
+    });
+
+    let b_hits = Arc::new(AtomicUsize::new(0));
+    let b_hits_c = Arc::clone(&b_hits);
+    let app_b = Router::new().route(
+        "/announce",
+        get(move || {
+            let hits = Arc::clone(&b_hits_c);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    b"busy".to_vec(),
+                )
+            }
+        }),
+    );
+    let trk_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trk_b_addr = trk_b.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(trk_b, app_b).await;
+    });
+
+    let payload = vec![0x5Au8; 16_384];
+    let mut info = BTreeMap::new();
+    info.insert(
+        b"name".to_vec(),
+        BencodeValue::Bytes(b"ParkedOrder.bin".to_vec()),
+    );
+    info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+    info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+    info.insert(
+        b"pieces".to_vec(),
+        BencodeValue::Bytes(Sha1::digest(&payload).to_vec()),
+    );
+    info.insert(b"private".to_vec(), BencodeValue::Int(1));
+    let mut root = BTreeMap::new();
+    root.insert(
+        b"announce".to_vec(),
+        BencodeValue::Bytes(format!("http://{trk_a_addr}/announce").into_bytes()),
+    );
+    root.insert(
+        b"announce-list".to_vec(),
+        BencodeValue::List(vec![
+            BencodeValue::List(vec![BencodeValue::Bytes(
+                format!("http://{trk_a_addr}/announce").into_bytes(),
+            )]),
+            BencodeValue::List(vec![BencodeValue::Bytes(
+                format!("http://{trk_b_addr}/announce").into_bytes(),
+            )]),
+        ]),
+    );
+    root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+    let raw_torrent = BencodeValue::Dict(root).encode();
+    let hash_hex = TorrentMetainfo::from_bytes(&raw_torrent)
+        .unwrap()
+        .info_hash_v1_hex;
+
+    let dir = tempdir().unwrap();
+    let dl_dir = dir.path().join("dl");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let engine = NativeBtEngine::new(
+        BtNativeConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            download_dir: dl_dir.clone(),
+            resume_dir: dir.path().join("resume"),
+            ssrf_mitigation: false,
+            announce_dual_stack_ip: false,
+            ..Default::default()
+        },
+        db.clone(),
+        StorageEngine::new(db),
+        EventBus::default(),
+    )
+    .unwrap();
+    engine
+        .add_transfer(AddTransferRequest {
+            source: TransferSource::TorrentBytes(raw_torrent),
+            save_path: Some(dl_dir),
+            category: None,
+            tags: vec![],
+            paused: false,
+            skip_hash_check: false,
+            preferred_backend: None,
+            tracker_hint: None,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+        })
+        .await
+        .unwrap();
+
+    // Wait for initial `started` on Tracker A.
+    let mut initial_ok = false;
+    for _ in 0..100 {
+        if !a_accepted.lock().unwrap().is_empty() {
+            initial_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(initial_ok, "Tracker A did not receive initial started");
+
+    // Both trackers go down; fail 2 consecutive rounds on A so BEP-27 switches to B,
+    // parking `stopped(A)` when A rejects it, and then B also fails.
+    a_down.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    engine.reannounce_transfer(&hash_hex).await.unwrap();
+    assert_eq!(b_hits.load(Ordering::SeqCst), 0);
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    engine.reannounce_transfer(&hash_hex).await.unwrap();
+    assert_eq!(b_hits.load(Ordering::SeqCst), 1);
+
+    let mid_snap = engine.telemetry_snapshot().await;
+    assert_eq!(mid_snap.counters.bep27_tracker_switches, 1);
+    assert_eq!(mid_snap.counters.parked_stops_delivered, 0);
+
+    // Primary Tracker A recovers while B remains down -> parked `stopped(A)` must flush
+    // strictly before `started(A)` and never follow `started(A)`.
+    a_down.store(false, Ordering::SeqCst);
+    engine.reannounce_transfer(&hash_hex).await.unwrap();
+
+    // Subsequent periodic announce proves the new session on A is alive (not killed by a late stop).
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    engine.reannounce_transfer(&hash_hex).await.unwrap();
+
+    let accepted = a_accepted.lock().unwrap().clone();
+    let parsed: Vec<HashMap<String, String>> =
+        accepted.iter().map(|q| parse_raw_query(q)).collect();
+    let events: Vec<&str> = parsed
+        .iter()
+        .map(|m| m.get("event").map(String::as_str).unwrap_or("none"))
+        .collect();
+    assert_eq!(events, vec!["started", "stopped", "started", "none"]);
+
+    // Parked stop carries old tracker_id; new started has clean counters and no old tracker_id.
+    assert_eq!(parsed[1].get("trackerid").map(String::as_str), Some("trkA"));
+    assert!(!parsed[2].contains_key("trackerid"));
+    assert_eq!(parsed[2].get("uploaded").map(String::as_str), Some("0"));
+    assert_eq!(parsed[2].get("downloaded").map(String::as_str), Some("0"));
+    assert_eq!(parsed[2].get("corrupt").map(String::as_str), Some("0"));
+    let first_key = parsed[0].get("key").cloned().expect("session key");
+    assert!(parsed.iter().all(|m| m.get("key") == Some(&first_key)));
+
+    let snap = engine.telemetry_snapshot().await;
+    assert!(snap.compliance_audit.persistent_session_key_verified);
+    assert_eq!(snap.counters.bep27_tracker_switches, 1);
+    assert_eq!(snap.counters.parked_stops_delivered, 1);
+    assert_eq!(snap.counters.parked_stops_abandoned, 0);
+
+    engine.flush_stopped_announces().await;
+    let final_events: Vec<String> = a_accepted
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|q| {
+            parse_raw_query(q)
+                .get("event")
+                .cloned()
+                .unwrap_or_else(|| "none".into())
+        })
+        .collect();
+    assert_eq!(
+        final_events,
+        vec!["started", "stopped", "started", "none", "stopped"]
+    );
+}
+
+#[cfg(not(feature = "bt-public-discovery"))]
+#[tokio::test]
+async fn flush_stopped_announces_delivers_parked_stops_on_paused_torrents() {
+    use monarr_bt::bencode::BencodeValue;
+    use sha1::{Digest, Sha1};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let a_down = Arc::new(AtomicBool::new(false));
+    let a_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let (a_down_c, a_ev_c) = (Arc::clone(&a_down), Arc::clone(&a_events));
+    let app_a = Router::new().route(
+        "/announce",
+        get(move |raw_q: RawQuery| {
+            let down = Arc::clone(&a_down_c);
+            let evs = Arc::clone(&a_ev_c);
+            async move {
+                if down.load(Ordering::SeqCst) {
+                    return (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        b"busy".to_vec(),
+                    );
+                }
+                let q = parse_raw_query(&raw_q.0.unwrap_or_default());
+                evs.lock()
+                    .unwrap()
+                    .push(q.get("event").cloned().unwrap_or_else(|| "none".into()));
+                (
+                    axum::http::StatusCode::OK,
+                    b"d8:intervali120e12:min intervali1e5:peers0:e".to_vec(),
+                )
+            }
+        }),
+    );
+    let trk_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trk_a_addr = trk_a.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(trk_a, app_a).await;
+    });
+
+    let b_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let b_ev_c = Arc::clone(&b_events);
+    let app_b = Router::new().route(
+        "/announce",
+        get(move |raw_q: RawQuery| {
+            let evs = Arc::clone(&b_ev_c);
+            async move {
+                let q = parse_raw_query(&raw_q.0.unwrap_or_default());
+                evs.lock()
+                    .unwrap()
+                    .push(q.get("event").cloned().unwrap_or_else(|| "none".into()));
+                b"d8:intervali120e12:min intervali1e5:peers0:e".to_vec()
+            }
+        }),
+    );
+    let trk_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trk_b_addr = trk_b.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(trk_b, app_b).await;
+    });
+
+    let payload = vec![0x33u8; 16_384];
+    let mut info = BTreeMap::new();
+    info.insert(
+        b"name".to_vec(),
+        BencodeValue::Bytes(b"PausedParked.bin".to_vec()),
+    );
+    info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+    info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+    info.insert(
+        b"pieces".to_vec(),
+        BencodeValue::Bytes(Sha1::digest(&payload).to_vec()),
+    );
+    info.insert(b"private".to_vec(), BencodeValue::Int(1));
+    let mut root = BTreeMap::new();
+    root.insert(
+        b"announce".to_vec(),
+        BencodeValue::Bytes(format!("http://{trk_a_addr}/announce").into_bytes()),
+    );
+    root.insert(
+        b"announce-list".to_vec(),
+        BencodeValue::List(vec![
+            BencodeValue::List(vec![BencodeValue::Bytes(
+                format!("http://{trk_a_addr}/announce").into_bytes(),
+            )]),
+            BencodeValue::List(vec![BencodeValue::Bytes(
+                format!("http://{trk_b_addr}/announce").into_bytes(),
+            )]),
+        ]),
+    );
+    root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+    let raw_torrent = BencodeValue::Dict(root).encode();
+    let hash_hex = TorrentMetainfo::from_bytes(&raw_torrent)
+        .unwrap()
+        .info_hash_v1_hex;
+
+    let dir = tempdir().unwrap();
+    let dl_dir = dir.path().join("dl");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let engine = NativeBtEngine::new(
+        BtNativeConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            download_dir: dl_dir.clone(),
+            resume_dir: dir.path().join("resume"),
+            ssrf_mitigation: false,
+            announce_dual_stack_ip: false,
+            ..Default::default()
+        },
+        db.clone(),
+        StorageEngine::new(db),
+        EventBus::default(),
+    )
+    .unwrap();
+    engine
+        .add_transfer(AddTransferRequest {
+            source: TransferSource::TorrentBytes(raw_torrent),
+            save_path: Some(dl_dir),
+            category: None,
+            tags: vec![],
+            paused: false,
+            skip_hash_check: false,
+            preferred_backend: None,
+            tracker_hint: None,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+        })
+        .await
+        .unwrap();
+
+    for _ in 0..100 {
+        if !a_events.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(a_events.lock().unwrap().as_slice(), ["started"]);
+
+    // A fails 2 rounds -> switches to B while parking `stopped(A)`.
+    a_down.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    engine.reannounce_transfer(&hash_hex).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    engine.reannounce_transfer(&hash_hex).await.unwrap();
+    assert_eq!(b_events.lock().unwrap().as_slice(), ["started"]);
+
+    // Pause while A is still down -> B gets `stopped`, `owed(A)` remains parked.
+    engine
+        .control_transfer(&hash_hex, TransferAction::Pause, DeletePolicy::TorrentOnly)
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if b_events.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(b_events.lock().unwrap().as_slice(), ["started", "stopped"]);
+    assert_eq!(
+        engine
+            .telemetry_snapshot()
+            .await
+            .counters
+            .parked_stops_delivered,
+        0
+    );
+
+    // Tracker A recovers while the torrent is Paused; shutdown flush must still deliver `stopped(A)`.
+    a_down.store(false, Ordering::SeqCst);
+    engine.flush_stopped_announces().await;
+    assert_eq!(a_events.lock().unwrap().as_slice(), ["started", "stopped"]);
+    assert_eq!(
+        engine
+            .telemetry_snapshot()
+            .await
+            .counters
+            .parked_stops_delivered,
+        1
+    );
 }

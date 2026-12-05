@@ -1,6 +1,6 @@
 use crate::share_limits::{
-    evaluate_share_limit_for_transfer, has_protected_tag_or_category, matches_unregistered_status,
-    resolve_tracker_policy, CleanupDisposition,
+    self, evaluate_share_limit_for_transfer, has_protected_tag_or_category,
+    matches_unregistered_status, resolve_tracker_policy, CleanupDisposition,
 };
 use crate::store::{AutomationRuleRecord, GuardianRuleSet, GuardianStore, ProtectedInodeContext};
 use chrono::{DateTime, Utc};
@@ -190,6 +190,9 @@ pub fn plan_transfer_tags_and_category(
         .as_deref()
         .is_some_and(|s| s.eq_ignore_ascii_case("missingFiles"));
     let is_dead_tracker = t.tracker_status.as_deref().is_some_and(|s| {
+        if share_limits::is_dormant_tracker_status(s) {
+            return false;
+        }
         let low = s.to_ascii_lowercase();
         matches_unregistered_status(s, cfg)
             || low.contains("dead")
@@ -770,4 +773,100 @@ pub async fn remove_transfer_with_verified_cleanup(
         )
         .await?;
     Ok(file_paths.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration as ChronoDuration;
+    use monarr_core::TransferBackendKind;
+    use std::path::PathBuf;
+
+    fn sample_transfer(
+        status: Option<&str>,
+        added_days_ago: i64,
+        now: DateTime<Utc>,
+    ) -> TransferInfo {
+        let added_at = now - ChronoDuration::days(added_days_ago);
+        TransferInfo {
+            id: "tag1".into(),
+            info_hash: "tag1".into(),
+            name: "Show.S01E01".into(),
+            backend: TransferBackendKind::NativeBt,
+            state: TransferState::Seeding,
+            is_private: true,
+            tracker_domain: Some("tracker.example".into()),
+            tracker_status: status.map(ToOwned::to_owned),
+            category: Some("tv-sonarr".into()),
+            tags: vec![],
+            save_path: PathBuf::from("/dl"),
+            total_bytes: 1_000_000,
+            downloaded_bytes: 1_000_000,
+            uploaded_bytes: 1_000_000,
+            download_rate_bps: 0,
+            upload_rate_bps: 0,
+            progress: 1.0,
+            ratio: 1.0,
+            seed_time_secs: u64::try_from(added_days_ago).unwrap_or(0) * 86_400,
+            added_at,
+            completed_at: Some(added_at),
+            files: vec![],
+            last_activity_at: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+            inactive_seeding_time_limit_mins: None,
+            client_state: None,
+        }
+    }
+
+    #[test]
+    fn dormant_outage_status_gets_neither_unregistered_nor_issue_tag() {
+        let now = Utc::now();
+        let cfg = GuardianConfig::default();
+        let rules = GuardianRuleSet::default();
+        let inode_ctx = ProtectedInodeContext::default();
+
+        for status in [
+            "dormant (tracker outage suspected, retrying): Unregistered torrent",
+            "dormant (retrying): torrent not found",
+        ] {
+            let t = sample_transfer(Some(status), 10, now);
+            let plan = plan_transfer_tags_and_category(&t, &cfg, &rules, &inode_ctx, 3600, now);
+            assert!(
+                !plan
+                    .effective_tags
+                    .iter()
+                    .any(|tag| tag.eq_ignore_ascii_case("unregistered")),
+                "unexpected unregistered tag for status '{status}': {:?}",
+                plan.effective_tags
+            );
+            assert!(
+                !plan
+                    .effective_tags
+                    .iter()
+                    .any(|tag| tag.eq_ignore_ascii_case("issue")),
+                "unexpected issue tag for status '{status}': {:?}",
+                plan.effective_tags
+            );
+        }
+    }
+
+    #[test]
+    fn stopped_permanent_unregistered_gets_unregistered_and_issue_tags() {
+        let now = Utc::now();
+        let cfg = GuardianConfig::default();
+        let rules = GuardianRuleSet::default();
+        let inode_ctx = ProtectedInodeContext::default();
+
+        let t = sample_transfer(Some("stopped (permanent): Unregistered torrent"), 10, now);
+        let plan = plan_transfer_tags_and_category(&t, &cfg, &rules, &inode_ctx, 3600, now);
+        assert!(plan
+            .add_tags
+            .iter()
+            .any(|tag| tag.eq_ignore_ascii_case("unregistered")));
+        assert!(plan
+            .add_tags
+            .iter()
+            .any(|tag| tag.eq_ignore_ascii_case("issue")));
+    }
 }

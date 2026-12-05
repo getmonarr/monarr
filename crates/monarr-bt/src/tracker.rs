@@ -174,6 +174,17 @@ pub struct ParkedStop {
     pub attempts: u32,
 }
 
+/// Result of attempting to deliver one parked `stopped` announce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParkedStopOutcome {
+    Delivered,
+    PermanentReject,
+    Retryable,
+}
+
+/// Maximum number of parked `stopped` entries retained per torrent.
+pub const PARKED_STOPS_MAX: usize = 8;
+
 /// Snapshot of how the *other* torrents on one tracker host are doing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TrackerHostHealth {
@@ -288,6 +299,7 @@ pub struct TrackerSession {
     pub min_interval_secs: u64,
     pub consecutive_failures: u32,
     pub last_announce_at: Option<Instant>,
+    pub last_ok_instant: Option<Instant>,
     pub next_announce_at: Option<Instant>,
     pub tier_index: usize,
     pub recent_announces: VecDeque<AnnounceTelemetryRecord>,
@@ -321,6 +333,7 @@ impl TrackerSession {
             min_interval_secs: 60,
             consecutive_failures: 0,
             last_announce_at: None,
+            last_ok_instant: None,
             next_announce_at: None,
             tier_index: 0,
             recent_announces: VecDeque::with_capacity(20),
@@ -506,6 +519,18 @@ impl TrackerSession {
         })
     }
 
+    /// Park a `stopped` owed to a tracker we switched away from, deduplicating/replacing any
+    /// existing entry for the same tracker identity and keeping at most `PARKED_STOPS_MAX` items.
+    pub fn push_parked_stop(&mut self, owed: ParkedStop) {
+        let id = tracker_identity(&owed.announce_url);
+        self.parked_stops
+            .retain(|p| tracker_identity(&p.announce_url) != id);
+        self.parked_stops.push(owed);
+        while self.parked_stops.len() > PARKED_STOPS_MAX {
+            self.parked_stops.remove(0);
+        }
+    }
+
     fn push_telemetry(&mut self, rec: AnnounceTelemetryRecord) {
         while self.recent_announces.len() >= 20 {
             self.recent_announces.pop_front();
@@ -528,6 +553,7 @@ impl TrackerSession {
         }
         self.consecutive_failures = 0;
         self.last_announce_at = Some(now);
+        self.last_ok_instant = Some(now);
         self.ever_announced_ok = true;
         self.first_failure_at = None;
         self.registration_failing = false;
@@ -1096,6 +1122,7 @@ pub fn classify_fatal_failure_reason(
     const FATAL_PATTERNS: &[&str] = &[
         "unregistered torrent",
         "torrent not registered",
+        "torrent not found",
         "torrent has been deleted",
         "torrent deleted",
         "torrent banned",
@@ -2338,6 +2365,122 @@ mod tests {
         assert_eq!(
             classify_fatal_failure_reason("", Some(410)),
             TrackerRetryDirective::Never
+        );
+    }
+
+    #[test]
+    fn torrent_not_found_follows_registration_grace_and_dormant() {
+        let not_found = TrackerFailure {
+            reason: "Torrent not found".into(),
+            retry: classify_fatal_failure_reason("Torrent not found", Some(200)),
+            http_status: Some(200),
+            tracker_directed: false,
+        };
+        assert_eq!(not_found.retry, TrackerRetryDirective::Never);
+
+        let url = "https://priv.tracker/announce".to_string();
+        let t0 = Instant::now();
+
+        // Fresh never-acknowledged session: "torrent not found" enters registration grace.
+        let mut fresh = TrackerSession::new(false);
+        let p = fresh
+            .plan_announce(AnnounceEvent::Started, 1024, false, t0, true)
+            .unwrap();
+        let d0 = fresh.effective_retry_directive(&not_found, t0, TrackerHostHealth::default());
+        assert_eq!(d0, TrackerRetryDirective::AfterSecs(5));
+        fresh.commit_announce_failure_with_directive(
+            &url,
+            &p,
+            "Torrent not found",
+            d0,
+            std::slice::from_ref(&url),
+            1,
+            t0,
+        );
+        assert!(fresh.dead_urls.is_empty());
+        assert!(fresh.registration_failing);
+        // After grace expires, fresh session gives up permanently.
+        assert_eq!(
+            fresh.effective_retry_directive(
+                &not_found,
+                t0 + Duration::from_secs(REGISTRATION_GRACE_SECS),
+                TrackerHostHealth::default(),
+            ),
+            TrackerRetryDirective::Never
+        );
+
+        // Previously acknowledged session: "torrent not found" goes dormant instead of dying.
+        let mut acked = TrackerSession::new(true);
+        let ok = AnnounceResponse {
+            interval: 1800,
+            min_interval: Some(60),
+            complete: Some(1),
+            incomplete: Some(0),
+            peers: Vec::new(),
+            warning_message: None,
+            tracker_id: None,
+        };
+        let p0 = acked
+            .plan_announce(AnnounceEvent::Started, 0, true, t0, true)
+            .unwrap();
+        acked.commit_announce_success(&url, &p0, &ok, 5, t0);
+        assert_eq!(acked.last_ok_instant, Some(t0));
+        let outage = TrackerHostHealth {
+            healthy: 0,
+            registration_failing: 3,
+        };
+        assert_eq!(
+            acked.effective_retry_directive(&not_found, t0 + Duration::from_secs(60), outage),
+            TrackerRetryDirective::Dormant
+        );
+    }
+
+    #[test]
+    fn push_parked_stop_deduplicates_by_identity_and_bounds_at_eight() {
+        let mut s = TrackerSession::new(false);
+        let make = |url: &str, uploaded: u64| ParkedStop {
+            announce_url: url.to_string(),
+            uploaded,
+            downloaded: 0,
+            corrupt: 0,
+            left: 0,
+            key: "AAAABBBB".to_string(),
+            tracker_id: None,
+            attempts: 0,
+        };
+
+        // Scheme/port aliases share tracker_identity and replace the older entry.
+        s.push_parked_stop(make("http://tracker.example:2710/announce", 100));
+        s.push_parked_stop(make("https://tracker.example/announce", 250));
+        assert_eq!(s.parked_stops.len(), 1);
+        assert_eq!(s.parked_stops[0].uploaded, 250);
+        assert_eq!(
+            s.parked_stops[0].announce_url,
+            "https://tracker.example/announce"
+        );
+
+        // Distinct trackers beyond 8 evict the oldest entries.
+        for i in 1..=10u64 {
+            s.push_parked_stop(make(&format!("https://t{i}.example/announce"), i));
+        }
+        assert_eq!(s.parked_stops.len(), 8);
+        let urls: Vec<&str> = s
+            .parked_stops
+            .iter()
+            .map(|p| p.announce_url.as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://t3.example/announce",
+                "https://t4.example/announce",
+                "https://t5.example/announce",
+                "https://t6.example/announce",
+                "https://t7.example/announce",
+                "https://t8.example/announce",
+                "https://t9.example/announce",
+                "https://t10.example/announce",
+            ]
         );
     }
 }

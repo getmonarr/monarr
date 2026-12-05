@@ -342,7 +342,20 @@ pub fn evaluate_transfer_safety_with_rules(
     }
 }
 
+/// Returns `true` when `status` reflects a `monarr-bt` dormant/retrying tracker status
+/// (for example `"dormant (tracker outage suspected, retrying): ..."`), which must not be
+/// treated as permanently unregistered.
+pub fn is_dormant_tracker_status(status: &str) -> bool {
+    status
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("dormant (")
+}
+
 pub fn matches_unregistered_status(status: &str, cfg: &GuardianConfig) -> bool {
+    if is_dormant_tracker_status(status) {
+        return false;
+    }
     let s_low = status.to_ascii_lowercase();
     cfg.unregistered_patterns
         .iter()
@@ -400,6 +413,19 @@ pub fn classify_transfer_with_rules(
             "keep",
             false,
         );
+    }
+
+    if let Some(ref status) = t.tracker_status {
+        if is_dormant_tracker_status(status) {
+            return make_entry(
+                GuardianClassification::PendingReannounce,
+                format!(
+                    "tracker status is dormant/retrying ('{status}'); waiting for tracker recovery"
+                ),
+                "wait_tracker_outage",
+                false,
+            );
+        }
     }
 
     if cfg.prune_unregistered {
@@ -816,5 +842,110 @@ pub(crate) fn category_to_media_kind(category: Option<&str>) -> MediaKind {
         c if c.contains("comic") => MediaKind::Comic,
         c if c.contains("manga") => MediaKind::Manga,
         _ => MediaKind::Tv,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration as ChronoDuration;
+    use monarr_core::TransferBackendKind;
+    use std::path::PathBuf;
+
+    fn sample_transfer_with_status(
+        status: Option<&str>,
+        added_days_ago: i64,
+        now: DateTime<Utc>,
+    ) -> TransferInfo {
+        let added_at = now - ChronoDuration::days(added_days_ago);
+        TransferInfo {
+            id: "hash-dormant".into(),
+            info_hash: "hash-dormant".into(),
+            name: "Show.S01E01".into(),
+            backend: TransferBackendKind::NativeBt,
+            state: TransferState::Seeding,
+            is_private: true,
+            tracker_domain: Some("tracker.example".into()),
+            tracker_status: status.map(ToOwned::to_owned),
+            category: Some("tv-sonarr".into()),
+            tags: vec![],
+            save_path: PathBuf::from("/dl"),
+            total_bytes: 1_000_000,
+            downloaded_bytes: 1_000_000,
+            uploaded_bytes: 1_500_000,
+            download_rate_bps: 0,
+            upload_rate_bps: 0,
+            progress: 1.0,
+            ratio: 1.5,
+            seed_time_secs: u64::try_from(added_days_ago).unwrap_or(0) * 86_400,
+            added_at,
+            completed_at: Some(added_at),
+            files: vec![],
+            last_activity_at: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+            inactive_seeding_time_limit_mins: None,
+            client_state: None,
+        }
+    }
+
+    #[test]
+    fn dormant_outage_status_is_pending_reannounce_not_unregistered() {
+        let now = Utc::now();
+        let cfg = GuardianConfig::default();
+        let rules = GuardianRuleSet::default();
+        let status = "dormant (tracker outage suspected, retrying): Unregistered torrent";
+
+        assert!(is_dormant_tracker_status(status));
+        assert!(is_dormant_tracker_status(
+            "  DORMANT (retrying): torrent not found"
+        ));
+        assert!(!matches_unregistered_status(status, &cfg));
+
+        let t = sample_transfer_with_status(Some(status), 10, now);
+        let classified = classify_transfer_with_rules(
+            &t,
+            &cfg,
+            &rules,
+            Some(now - ChronoDuration::days(10)),
+            now,
+        );
+        assert_eq!(
+            classified.entry.classification,
+            GuardianClassification::PendingReannounce
+        );
+        assert_eq!(classified.entry.recommended_action, "wait_tracker_outage");
+        assert!(!classified.is_unregistered);
+        assert!(classified
+            .entry
+            .reason
+            .to_ascii_lowercase()
+            .contains("dormant"));
+    }
+
+    #[test]
+    fn stopped_permanent_unregistered_matches_and_classifies_unregistered() {
+        let now = Utc::now();
+        let cfg = GuardianConfig::default();
+        let rules = GuardianRuleSet::default();
+        let status = "stopped (permanent): Unregistered torrent";
+
+        assert!(!is_dormant_tracker_status(status));
+        assert!(matches_unregistered_status(status, &cfg));
+
+        let t = sample_transfer_with_status(Some(status), 10, now);
+        let classified = classify_transfer_with_rules(
+            &t,
+            &cfg,
+            &rules,
+            Some(now - ChronoDuration::days(10)),
+            now,
+        );
+        assert_eq!(
+            classified.entry.classification,
+            GuardianClassification::Unregistered
+        );
+        assert_eq!(classified.entry.recommended_action, "remove_unregistered");
+        assert!(classified.is_unregistered);
     }
 }

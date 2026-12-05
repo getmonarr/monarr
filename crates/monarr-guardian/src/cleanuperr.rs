@@ -1,5 +1,6 @@
 use crate::share_limits::{
-    category_to_media_kind, has_protected_tag_or_category, matches_unregistered_status,
+    category_to_media_kind, has_protected_tag_or_category, is_dormant_tracker_status,
+    matches_unregistered_status,
 };
 use crate::store::{
     AtomicBlocklistRequest, CleanuperrAuditRecord, GuardianStore, ProtectedInodeContext,
@@ -606,6 +607,13 @@ struct CleanuperrCandidate<'a> {
     reason: String,
 }
 
+fn normalized_tracker_domain(tr: &TransferInfo) -> Option<String> {
+    tr.tracker_domain
+        .as_deref()
+        .map(|d| d.trim().to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+}
+
 fn evaluate_cleanuperr_candidates<'a>(
     transfers: &'a [TransferInfo],
     cfg: &CleanuperrConfig,
@@ -620,6 +628,34 @@ fn evaluate_cleanuperr_candidates<'a>(
         .map(|t| t.info_hash.trim().to_ascii_lowercase())
         .collect();
     strikes.prune_to_active(&active_hashes);
+
+    // Fleet-wide Unregistered outage protection matching GuardianEngine::audit:
+    // suppress `unregistered_tracker` candidates when a tracker shows a mass unregistered
+    // wave (>= 5 unregistered torrents OR >= 30% across >= 3 torrents on the same domain).
+    let mut domain_totals: HashMap<String, (usize, usize)> = HashMap::new();
+    for tr in transfers {
+        if let Some(d_low) = normalized_tracker_domain(tr) {
+            let counts = domain_totals.entry(d_low).or_insert((0, 0));
+            counts.0 += 1;
+            if tr.tracker_status.as_deref().is_some_and(|s| {
+                !is_dormant_tracker_status(s) && matches_unregistered_status(s, g_cfg)
+            }) {
+                counts.1 += 1;
+            }
+        }
+    }
+    let outage_domains: HashMap<String, (usize, usize)> = domain_totals
+        .into_iter()
+        .filter(|(_, (total, unreg))| {
+            *unreg >= 5 || (*total >= 3 && (*unreg as f64 / *total as f64) >= 0.30)
+        })
+        .collect();
+    if !outage_domains.is_empty() {
+        warn!(
+            domains = ?outage_domains.keys().collect::<Vec<_>>(),
+            "fleet-wide tracker unregistered spike detected in cleanuperr; suppressing unregistered_tracker candidates"
+        );
+    }
 
     let stalled_grace = ChronoDuration::minutes(
         i64::try_from(cfg.stalled_threshold_minutes)
@@ -662,9 +698,16 @@ fn evaluate_cleanuperr_candidates<'a>(
             continue;
         }
 
-        // 3. Unregistered tracker past Cleanuperr unregistered grace.
+        // 3. Unregistered tracker past Cleanuperr unregistered grace (excluding dormant outage
+        // statuses and fleet-wide outage domains).
+        let in_outage_domain =
+            normalized_tracker_domain(tr).is_some_and(|d_low| outage_domains.contains_key(&d_low));
         if let Some(ref status) = tr.tracker_status {
-            if matches_unregistered_status(status, g_cfg) && (now - tr.added_at) >= unreg_grace {
+            if !is_dormant_tracker_status(status)
+                && !in_outage_domain
+                && matches_unregistered_status(status, g_cfg)
+                && (now - tr.added_at) >= unreg_grace
+            {
                 out.push(CleanuperrCandidate {
                     transfer: tr,
                     verdict: "unregistered_tracker".into(),
@@ -878,4 +921,218 @@ async fn quarantine_or_clean_malware(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monarr_core::config::GuardianConfig;
+    use monarr_core::TransferBackendKind;
+
+    fn sample_transfer(
+        hash: &str,
+        backend: TransferBackendKind,
+        domain: Option<&str>,
+        status: Option<&str>,
+        added_days_ago: i64,
+        now: DateTime<Utc>,
+    ) -> TransferInfo {
+        let added_at = now - ChronoDuration::days(added_days_ago);
+        TransferInfo {
+            id: hash.into(),
+            info_hash: hash.into(),
+            name: format!("Release.{hash}"),
+            backend,
+            state: TransferState::Seeding,
+            is_private: true,
+            tracker_domain: domain.map(ToOwned::to_owned),
+            tracker_status: status.map(ToOwned::to_owned),
+            category: Some("tv-sonarr".into()),
+            tags: vec![],
+            save_path: PathBuf::from("/dl"),
+            total_bytes: 1_000_000,
+            downloaded_bytes: 1_000_000,
+            uploaded_bytes: 1_000_000,
+            download_rate_bps: 0,
+            upload_rate_bps: 0,
+            progress: 1.0,
+            ratio: 1.0,
+            seed_time_secs: u64::try_from(added_days_ago).unwrap_or(0) * 86_400,
+            added_at,
+            completed_at: Some(added_at),
+            files: vec![],
+            last_activity_at: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+            inactive_seeding_time_limit_mins: None,
+            client_state: None,
+        }
+    }
+
+    #[test]
+    fn dormant_outage_torrent_produces_zero_cleanuperr_candidates() {
+        let now = Utc::now();
+        let tr = sample_transfer(
+            "dormant1",
+            TransferBackendKind::NativeBt,
+            Some("tracker.example"),
+            Some("dormant (tracker outage suspected, retrying): Unregistered torrent"),
+            10,
+            now,
+        );
+        let cfg = CleanuperrConfig::default();
+        let pcfg = CleanuperrPolicyConfig::default();
+        let g_cfg = GuardianConfig::default();
+        let inode_ctx = ProtectedInodeContext::default();
+        let mut strikes = StrikeCounter::default();
+
+        let transfers = [tr];
+        let candidates = evaluate_cleanuperr_candidates(
+            &transfers,
+            &cfg,
+            &pcfg,
+            &g_cfg,
+            &inode_ctx,
+            &mut strikes,
+            now,
+        );
+        assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn stopped_permanent_unregistered_flags_single_transfer_past_grace() {
+        let now = Utc::now();
+        let tr = sample_transfer(
+            "perm1",
+            TransferBackendKind::NativeBt,
+            Some("tracker.example"),
+            Some("stopped (permanent): Unregistered torrent"),
+            10,
+            now,
+        );
+        let cfg = CleanuperrConfig::default();
+        let pcfg = CleanuperrPolicyConfig::default();
+        let g_cfg = GuardianConfig::default();
+        let inode_ctx = ProtectedInodeContext::default();
+        let mut strikes = StrikeCounter::default();
+
+        let transfers = [tr];
+        let candidates = evaluate_cleanuperr_candidates(
+            &transfers,
+            &cfg,
+            &pcfg,
+            &g_cfg,
+            &inode_ctx,
+            &mut strikes,
+            now,
+        );
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].verdict, "unregistered_tracker");
+    }
+
+    #[test]
+    fn fleet_outage_suppression_skips_unregistered_tracker_candidates() {
+        let now = Utc::now();
+        let transfers = vec![
+            sample_transfer(
+                "ext1",
+                TransferBackendKind::Qbittorrent,
+                Some("Tracker.Outage.Example"),
+                Some("Unregistered torrent"),
+                10,
+                now,
+            ),
+            sample_transfer(
+                "ext2",
+                TransferBackendKind::Qbittorrent,
+                Some("tracker.outage.example"),
+                Some("Unregistered torrent"),
+                10,
+                now,
+            ),
+            sample_transfer(
+                "ext3",
+                TransferBackendKind::Transmission,
+                Some("tracker.outage.example"),
+                Some("Unregistered torrent"),
+                10,
+                now,
+            ),
+            // Separate healthy domain with 1/1 genuinely unregistered transfer still flags.
+            sample_transfer(
+                "other1",
+                TransferBackendKind::Qbittorrent,
+                Some("single.example"),
+                Some("Unregistered torrent"),
+                10,
+                now,
+            ),
+        ];
+
+        let cfg = CleanuperrConfig::default();
+        let pcfg = CleanuperrPolicyConfig::default();
+        let g_cfg = GuardianConfig::default();
+        let inode_ctx = ProtectedInodeContext::default();
+        let mut strikes = StrikeCounter::default();
+
+        let candidates = evaluate_cleanuperr_candidates(
+            &transfers,
+            &cfg,
+            &pcfg,
+            &g_cfg,
+            &inode_ctx,
+            &mut strikes,
+            now,
+        );
+        let outage_unreg: Vec<_> = candidates
+            .iter()
+            .filter(|c| {
+                c.verdict == "unregistered_tracker" && c.transfer.info_hash.starts_with("ext")
+            })
+            .collect();
+        assert!(outage_unreg.is_empty());
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].transfer.info_hash, "other1");
+        assert_eq!(candidates[0].verdict, "unregistered_tracker");
+    }
+
+    #[test]
+    fn fleet_outage_suppression_triggers_at_five_unregistered_even_under_thirty_percent() {
+        let now = Utc::now();
+        let mut transfers = Vec::new();
+        for i in 0..20 {
+            let status = if i < 5 {
+                Some("Unregistered torrent")
+            } else {
+                None
+            };
+            transfers.push(sample_transfer(
+                &format!("bulk{i}"),
+                TransferBackendKind::Qbittorrent,
+                Some("bulk.example"),
+                status,
+                10,
+                now,
+            ));
+        }
+
+        let cfg = CleanuperrConfig::default();
+        let pcfg = CleanuperrPolicyConfig::default();
+        let g_cfg = GuardianConfig::default();
+        let inode_ctx = ProtectedInodeContext::default();
+        let mut strikes = StrikeCounter::default();
+
+        let candidates = evaluate_cleanuperr_candidates(
+            &transfers,
+            &cfg,
+            &pcfg,
+            &g_cfg,
+            &inode_ctx,
+            &mut strikes,
+            now,
+        );
+        assert!(candidates
+            .iter()
+            .all(|c| c.verdict != "unregistered_tracker"));
+    }
 }

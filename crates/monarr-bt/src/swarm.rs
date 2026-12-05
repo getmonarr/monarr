@@ -86,9 +86,23 @@ pub(crate) struct DiskFaultState {
     pub consecutive: u32,
     /// Set while the torrent is stopped on a storage fault and a recovery probe owns it.
     pub stopped_on: Option<DiskFaultKind>,
+    /// Lifecycle epoch of the fault stop that owns `stopped_on` and its recovery probe.
+    pub owner_epoch: Option<u64>,
     /// Fault stops since the last successful piece write. A disk that fails again right after
     /// a recovery is probed more slowly each time, bounding `stopped`/`started` churn.
     pub recurrences: u32,
+}
+
+impl DiskFaultState {
+    /// Clear active stop/fault state, optionally resetting recurrence backoff.
+    pub(crate) fn clear_stop(&mut self, reset_recurrences: bool) {
+        self.consecutive = 0;
+        self.stopped_on = None;
+        self.owner_epoch = None;
+        if reset_recurrences {
+            self.recurrences = 0;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -937,6 +951,7 @@ pub struct SwarmCoordinator {
     pub metadata_fetch_sem: Arc<tokio::sync::Semaphore>,
     pub mse_req2_index: Arc<std::sync::RwLock<HashMap<[u8; 20], [u8; 20]>>>,
     utp_mux: Arc<Mutex<Option<UtpMux>>>,
+    shutdown_cancel: CancellationToken,
 }
 
 struct DetachedStopGuard {
@@ -1007,7 +1022,13 @@ impl SwarmCoordinator {
             metadata_fetch_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             mse_req2_index: Arc::new(std::sync::RwLock::new(HashMap::new())),
             utp_mux: Arc::new(Mutex::new(None)),
+            shutdown_cancel: CancellationToken::new(),
         }
+    }
+
+    /// Signal background recovery tasks and coordinator workers that engine shutdown has started.
+    pub fn begin_shutdown(&self) {
+        self.shutdown_cancel.cancel();
     }
 
     pub fn register_torrent_index(&self, meta: &TorrentMetainfo) {
@@ -1816,33 +1837,15 @@ impl SwarmCoordinator {
                                 tracker_id: prepared.tracker_id.clone(),
                                 attempts: 0,
                             };
-                            if !self
+                            if self
                                 .send_parked_stop(&meta, port, &mut owed, stop_timeout)
                                 .await
+                                == crate::tracker::ParkedStopOutcome::Retryable
                             {
                                 if let Ok(mut tr) = entry.tracker.lock() {
-                                    tr.parked_stops.push(owed);
+                                    tr.push_parked_stop(owed);
                                 }
                             }
-                        }
-                        // Returning to a tracker that is still owed a `stopped` from an
-                        // earlier session: close that session before opening a new one.
-                        let new_id = tracker_identity(&url);
-                        let earlier: Vec<ParkedStop> = entry
-                            .tracker
-                            .lock()
-                            .map(|mut tr| {
-                                let (same, rest) = std::mem::take(&mut tr.parked_stops)
-                                    .into_iter()
-                                    .partition(|p| tracker_identity(&p.announce_url) == new_id);
-                                tr.parked_stops = rest;
-                                same
-                            })
-                            .unwrap_or_default();
-                        for mut owed in earlier {
-                            let _ = self
-                                .send_parked_stop(&meta, port, &mut owed, stop_timeout)
-                                .await;
                         }
                         self.disconnect_all_peers_and_clear_candidates(entry);
                         if let Ok(mut tr) = entry.tracker.lock() {
@@ -1861,6 +1864,33 @@ impl SwarmCoordinator {
                             key: prepared.key.clone(),
                             tracker_id: None,
                         };
+                    }
+                }
+            }
+
+            // Unconditionally close any earlier parked session on `url`'s tracker before
+            // sending `started`, regardless of whether `prev_active_url` was `Some` or `None`,
+            // and never re-queue after `started` so a stale `stopped` cannot follow `started`.
+            if cur_prepared.event == AnnounceEvent::Started {
+                let target_id = tracker_identity(&url);
+                let earlier: Vec<ParkedStop> = entry
+                    .tracker
+                    .lock()
+                    .map(|mut tr| {
+                        let (same, rest) = std::mem::take(&mut tr.parked_stops)
+                            .into_iter()
+                            .partition(|p| tracker_identity(&p.announce_url) == target_id);
+                        tr.parked_stops = rest;
+                        same
+                    })
+                    .unwrap_or_default();
+                if !earlier.is_empty() {
+                    let stop_timeout =
+                        Duration::from_secs(self.cfg.shutdown_announce_timeout_secs.clamp(1, 3));
+                    for mut owed in earlier {
+                        let _ = self
+                            .send_parked_stop(&meta, port, &mut owed, stop_timeout)
+                            .await;
                     }
                 }
             }
@@ -1976,7 +2006,10 @@ impl SwarmCoordinator {
                             *st = Some(msg.clone());
                         }
                     }
-                    self.deliver_parked_stops(entry, &meta, port).await;
+                    let active_id = (cur_prepared.event != AnnounceEvent::Stopped || stale_stopped)
+                        .then(|| tracker_identity(&url));
+                    self.deliver_parked_stops(entry, &meta, port, active_id.as_deref())
+                        .await;
                     return Some(msg);
                 }
                 Ok(AnnounceOutcome::Failure(fail)) => {
@@ -1984,7 +2017,8 @@ impl SwarmCoordinator {
                     last_directive = fail.retry;
                     // "Not registered" is what a tracker outage looks like from the outside, so
                     // judge it against how this host is treating the rest of the fleet.
-                    let host_health = self.tracker_host_health(entry, &url);
+                    let dormant_since = entry.tracker.lock().ok().and_then(|tr| tr.dormant_since);
+                    let host_health = self.tracker_host_health(entry, &url, dormant_since);
                     let mut first_dormant = false;
                     if let Ok(mut tr) = entry.tracker.lock() {
                         last_directive =
@@ -2098,14 +2132,14 @@ impl SwarmCoordinator {
         Some(err_msg)
     }
 
-    /// Send one owed `stopped`. Returns `true` when the tracker acknowledged it.
+    /// Send one owed `stopped`, distinguishing acknowledgement from permanent rejection.
     async fn send_parked_stop(
         &self,
         meta: &TorrentMetainfo,
         port: u16,
         owed: &mut ParkedStop,
         timeout: Duration,
-    ) -> bool {
+    ) -> crate::tracker::ParkedStopOutcome {
         owed.attempts = owed.attempts.saturating_add(1);
         let params = AnnounceParams {
             announce_url: owed.announce_url.clone(),
@@ -2127,35 +2161,44 @@ impl SwarmCoordinator {
             announce_ipv4: self.cfg.announce_ipv4,
             announce_ipv6: self.cfg.announce_ipv6,
         };
-        let acked = matches!(
-            announce_outcome_with_guard(
-                &self.http,
-                &params,
-                timeout,
-                self.cfg.ssrf_mitigation,
-                self.cfg.bind_interface.as_deref(),
-                self.cfg.proxy_url.as_deref(),
-                &self.cfg.user_agent,
-            )
-            .await,
-            Ok(AnnounceOutcome::Ok(_))
-        );
-        if acked {
-            self.telemetry
-                .parked_stops_delivered
-                .fetch_add(1, Ordering::Relaxed);
+        match announce_outcome_with_guard(
+            &self.http,
+            &params,
+            timeout,
+            self.cfg.ssrf_mitigation,
+            self.cfg.bind_interface.as_deref(),
+            self.cfg.proxy_url.as_deref(),
+            &self.cfg.user_agent,
+        )
+        .await
+        {
+            Ok(AnnounceOutcome::Ok(_)) => {
+                self.telemetry
+                    .parked_stops_delivered
+                    .fetch_add(1, Ordering::Relaxed);
+                crate::tracker::ParkedStopOutcome::Delivered
+            }
+            Ok(AnnounceOutcome::Failure(fail)) if fail.retry == TrackerRetryDirective::Never => {
+                self.telemetry
+                    .parked_stops_abandoned
+                    .fetch_add(1, Ordering::Relaxed);
+                crate::tracker::ParkedStopOutcome::PermanentReject
+            }
+            Ok(AnnounceOutcome::Failure(_)) | Err(_) => {
+                crate::tracker::ParkedStopOutcome::Retryable
+            }
         }
-        acked
     }
 
-    /// After a successful announce, retry each owed `stopped` once. This runs at most once per
-    /// announce interval and gives up after `PARKED_STOP_MAX_ATTEMPTS`, so an old tracker that
-    /// never returns is not polled forever.
-    async fn deliver_parked_stops(
+    /// After a successful announce (or on shutdown when `active_identity` is `None`), retry
+    /// each owed `stopped` once. Skips/drops entries matching `active_identity`, retires
+    /// permanent rejections immediately, and stops retryable ones after `PARKED_STOP_MAX_ATTEMPTS`.
+    pub(crate) async fn deliver_parked_stops(
         &self,
         entry: &Arc<TorrentRuntimeEntry>,
         meta: &TorrentMetainfo,
         port: u16,
+        active_identity: Option<&str>,
     ) {
         let owed: Vec<ParkedStop> = entry
             .tracker
@@ -2168,32 +2211,45 @@ impl SwarmCoordinator {
         let timeout = Duration::from_secs(self.cfg.shutdown_announce_timeout_secs.clamp(1, 3));
         let mut keep = Vec::new();
         for mut p in owed {
-            if self.send_parked_stop(meta, port, &mut p, timeout).await {
+            if active_identity.is_some_and(|act| tracker_identity(&p.announce_url) == act) {
                 continue;
             }
-            if p.attempts < PARKED_STOP_MAX_ATTEMPTS {
-                keep.push(p);
-            } else {
-                self.telemetry
-                    .parked_stops_abandoned
-                    .fetch_add(1, Ordering::Relaxed);
+            match self.send_parked_stop(meta, port, &mut p, timeout).await {
+                crate::tracker::ParkedStopOutcome::Delivered
+                | crate::tracker::ParkedStopOutcome::PermanentReject => {}
+                crate::tracker::ParkedStopOutcome::Retryable => {
+                    if p.attempts < PARKED_STOP_MAX_ATTEMPTS {
+                        keep.push(p);
+                    } else {
+                        self.telemetry
+                            .parked_stops_abandoned
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
         }
         if !keep.is_empty() {
             if let Ok(mut tr) = entry.tracker.lock() {
-                keep.append(&mut tr.parked_stops);
-                tr.parked_stops = keep;
+                let newer = std::mem::take(&mut tr.parked_stops);
+                for p in keep {
+                    tr.push_parked_stop(p);
+                }
+                for p in newer {
+                    tr.push_parked_stop(p);
+                }
             }
         }
     }
 
     /// How the other torrents announcing to `url`'s host are doing right now. Returns an
     /// empty (inconclusive) snapshot when the torrent table is momentarily write-locked, which
-    /// errs toward keeping a session alive.
+    /// errs toward keeping a session alive. Siblings only count as healthy when their last
+    /// successful announce is at least as recent as `dormant_since`.
     fn tracker_host_health(
         &self,
         entry: &Arc<TorrentRuntimeEntry>,
         url: &str,
+        dormant_since: Option<Instant>,
     ) -> TrackerHostHealth {
         let mut health = TrackerHostHealth::default();
         let Some(host) = url::Url::parse(url)
@@ -2217,7 +2273,11 @@ impl SwarmCoordinator {
             if tr.last_announce_host() != Some(host.as_str()) {
                 continue;
             }
-            if tr.last_announce_ok() {
+            if tr.last_announce_ok()
+                && tr
+                    .last_ok_instant
+                    .is_some_and(|t| dormant_since.is_none_or(|ds| t >= ds))
+            {
                 health.healthy += 1;
             } else if tr.registration_failing {
                 health.registration_failing += 1;
@@ -4951,6 +5011,18 @@ impl SwarmCoordinator {
         true
     }
 
+    fn invalidate_entry_disk_state(&self, entry: &TorrentRuntimeEntry) {
+        let meta = entry.metainfo_arc();
+        let map = entry.piece_map_arc();
+        let paths: Vec<PathBuf> = map
+            .files
+            .iter()
+            .filter(|f| !f.is_padding)
+            .map(|f| f.path.clone())
+            .collect();
+        self.disk.invalidate_torrent(&meta.info_hash_v1, &paths);
+    }
+
     /// A verified piece could not be written. Nothing was counted as downloaded, so tracker
     /// stats stay honest, but every retry re-downloads a piece from the swarm. A hard fault
     /// (full, denied, missing) or `MAX_TRANSIENT_DISK_FAULTS` failures in a row therefore stop
@@ -4960,6 +5032,9 @@ impl SwarmCoordinator {
         entry: &Arc<TorrentRuntimeEntry>,
         err: &monarr_core::MonarrError,
     ) {
+        if entry.current_state() != TransferState::Downloading {
+            return;
+        }
         let kind = classify_disk_fault(err);
         {
             let Ok(mut df) = entry.disk_fault.lock() else {
@@ -4973,6 +5048,7 @@ impl SwarmCoordinator {
                 return;
             }
             df.stopped_on = Some(kind);
+            df.owner_epoch = None;
             df.recurrences = df.recurrences.saturating_add(1);
         }
         let status = format!(
@@ -4982,41 +5058,63 @@ impl SwarmCoordinator {
         );
         if !self.stop_on_local_fault(entry, "disk_fault_auto_stop", status) {
             if let Ok(mut df) = entry.disk_fault.lock() {
-                df.stopped_on = None;
+                if df.owner_epoch.is_none() {
+                    df.stopped_on = None;
+                    df.owner_epoch = None;
+                }
             }
             return;
         }
+        let fault_epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
+        let owned = entry.disk_fault.lock().is_ok_and(|mut df| {
+            if df.stopped_on.is_some()
+                && df.owner_epoch.is_none()
+                && entry.lifecycle_epoch.load(Ordering::Acquire) == fault_epoch
+            {
+                df.owner_epoch = Some(fault_epoch);
+                true
+            } else {
+                false
+            }
+        });
         self.telemetry
             .disk_fault_stops
             .fetch_add(1, Ordering::Relaxed);
-        self.spawn_disk_fault_recovery(entry);
+        self.invalidate_entry_disk_state(entry);
+        if owned {
+            self.spawn_disk_fault_recovery(entry, fault_epoch);
+        }
     }
 
     /// Probe storage with backoff while the torrent sits in `Error` on a disk fault and resume
     /// it when writes work again. Gives up silently if anything else changes the torrent's
-    /// lifecycle (user pause/remove/resume), so it never fights an operator decision.
-    fn spawn_disk_fault_recovery(&self, entry: &Arc<TorrentRuntimeEntry>) {
+    /// lifecycle (user pause/remove/resume) or shutdown begins, so it never fights an operator
+    /// decision or wipes newer fault state.
+    fn spawn_disk_fault_recovery(&self, entry: &Arc<TorrentRuntimeEntry>, fault_epoch: u64) {
+        if self.shutdown_cancel.is_cancelled() {
+            return;
+        }
         let coord = self.clone();
         let entry = Arc::clone(entry);
-        let fault_epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
         tokio::spawn(async move {
             let recurrences = entry.disk_fault.lock().map_or(1, |df| df.recurrences);
             let mut delay = DISK_FAULT_PROBE_BASE
                 .saturating_mul(1u32 << recurrences.saturating_sub(1).min(8))
                 .min(DISK_FAULT_PROBE_MAX);
             loop {
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    biased;
+                    _ = coord.shutdown_cancel.cancelled() => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
                 delay = (delay * 2).min(DISK_FAULT_PROBE_MAX);
-                let still_ours = entry.lifecycle_epoch.load(Ordering::Acquire) == fault_epoch
+                let still_ours = !coord.shutdown_cancel.is_cancelled()
+                    && entry.lifecycle_epoch.load(Ordering::Acquire) == fault_epoch
                     && entry.current_state() == TransferState::Error
-                    && entry
-                        .disk_fault
-                        .lock()
-                        .is_ok_and(|df| df.stopped_on.is_some());
+                    && entry.disk_fault.lock().is_ok_and(|df| {
+                        df.stopped_on.is_some() && df.owner_epoch == Some(fault_epoch)
+                    });
                 if !still_ours {
-                    if let Ok(mut df) = entry.disk_fault.lock() {
-                        *df = DiskFaultState::default();
-                    }
                     return;
                 }
                 if entry.files_deleted.read().is_ok_and(|g| *g) {
@@ -5040,24 +5138,32 @@ impl SwarmCoordinator {
                 if !matches!(probe, Ok(Ok(()))) {
                     continue;
                 }
+                if coord.shutdown_cancel.is_cancelled() {
+                    return;
+                }
                 // Re-check under the state lock: an operator may have acted during the probe.
-                let resumed = entry.state.lock().is_ok_and(|mut st| {
-                    if *st == TransferState::Error
+                let resumed_epoch = entry.state.lock().ok().and_then(|mut st| {
+                    if !coord.shutdown_cancel.is_cancelled()
+                        && !entry.files_deleted.read().is_ok_and(|g| *g)
+                        && *st == TransferState::Error
                         && entry.lifecycle_epoch.load(Ordering::Acquire) == fault_epoch
                     {
                         *st = TransferState::Downloading;
-                        true
+                        let next_epoch = entry.advance_lifecycle_epoch();
+                        if let Ok(mut df) = entry.disk_fault.lock() {
+                            if df.owner_epoch == Some(fault_epoch) {
+                                df.clear_stop(false);
+                            }
+                        }
+                        Some(next_epoch)
                     } else {
-                        false
+                        None
                     }
                 });
-                if let Ok(mut df) = entry.disk_fault.lock() {
-                    df.consecutive = 0;
-                    df.stopped_on = None;
-                }
-                if !resumed {
+                let Some(resumed_epoch) = resumed_epoch else {
                     return;
-                }
+                };
+                coord.invalidate_entry_disk_state(&entry);
                 info!(
                     info_hash = %meta.info_hash_v1_hex,
                     "storage recovered; resuming torrent stopped on disk fault"
@@ -5073,7 +5179,36 @@ impl SwarmCoordinator {
                     Some(meta.info_hash_v1_hex.as_str()),
                     "storage writable again; torrent resumed",
                 );
-                coord.start_swarm(Arc::clone(&entry)).await;
+                let announce_delay = entry
+                    .tracker
+                    .lock()
+                    .ok()
+                    .and_then(|tr| {
+                        tr.last_announce_at.map(|last| {
+                            let min_wait = Duration::from_secs(tr.min_interval_secs);
+                            min_wait.saturating_sub(Instant::now().saturating_duration_since(last))
+                        })
+                    })
+                    .unwrap_or(Duration::ZERO);
+                coord
+                    .start_swarm_with_delay(Arc::clone(&entry), announce_delay)
+                    .await;
+                if entry.lifecycle_epoch.load(Ordering::Acquire) == resumed_epoch
+                    && !entry.files_deleted.read().is_ok_and(|g| *g)
+                {
+                    let resume_dir = coord.cfg.resume_dir.clone();
+                    let snapshot = entry.to_compact_state();
+                    let del_gate = Arc::clone(&entry.files_deleted);
+                    tokio::task::spawn_blocking(move || {
+                        let Ok(g) = del_gate.read() else {
+                            return;
+                        };
+                        if *g {
+                            return;
+                        }
+                        let _ = save_compact_state(&resume_dir, &snapshot);
+                    });
+                }
                 return;
             }
         });
@@ -5495,12 +5630,19 @@ mod tests {
         assert_eq!(post_rollover, rolled);
     }
 
-    fn dummy_runtime_entry(dir: &std::path::Path) -> TorrentRuntimeEntry {
-        let piece_hash = [0xABu8; 20];
+    fn dummy_runtime_entry_with_hashes(
+        dir: &std::path::Path,
+        piece_hashes: &[[u8; 20]],
+    ) -> TorrentRuntimeEntry {
+        let piece_count = piece_hashes.len();
+        let pieces: Vec<u8> = piece_hashes
+            .iter()
+            .flat_map(|h| h.iter().copied())
+            .collect();
         let mut info = std::collections::BTreeMap::new();
         info.insert(
             b"length".to_vec(),
-            crate::bencode::BencodeValue::Int(16_384),
+            crate::bencode::BencodeValue::Int((piece_count as i64) * 16_384),
         );
         info.insert(
             b"name".to_vec(),
@@ -5512,7 +5654,7 @@ mod tests {
         );
         info.insert(
             b"pieces".to_vec(),
-            crate::bencode::BencodeValue::Bytes(piece_hash.to_vec()),
+            crate::bencode::BencodeValue::Bytes(pieces),
         );
         let mut root = std::collections::BTreeMap::new();
         root.insert(
@@ -5530,7 +5672,7 @@ mod tests {
             None,
             Vec::new(),
             TransferState::Downloading,
-            Bitfield::new(1),
+            Bitfield::new(piece_count),
             0,
             0,
             0,
@@ -5541,6 +5683,10 @@ mod tests {
             0,
             false,
         )
+    }
+
+    fn dummy_runtime_entry(dir: &std::path::Path) -> TorrentRuntimeEntry {
+        dummy_runtime_entry_with_hashes(dir, &[[0xABu8; 20]])
     }
 
     #[test]
@@ -5699,6 +5845,223 @@ mod tests {
             "dropping guards must remove zeroed IP entries without leaking map memory"
         );
         assert!(coord.try_acquire_inbound_ip_slot(ip).is_some());
+    }
+
+    #[cfg(not(feature = "bt-public-discovery"))]
+    #[tokio::test]
+    async fn send_parked_stop_retires_immediately_on_retry_never_and_410() {
+        use crate::bencode::BencodeValue;
+        use crate::tracker::ParkedStopOutcome;
+        use axum::{http::StatusCode, routing::get, Router};
+        use tokio::net::TcpListener;
+
+        let never_hits = Arc::new(AtomicUsize::new(0));
+        let gone_hits = Arc::new(AtomicUsize::new(0));
+        let ok_hits = Arc::new(AtomicUsize::new(0));
+        let (never_c, gone_c, ok_c) = (
+            Arc::clone(&never_hits),
+            Arc::clone(&gone_hits),
+            Arc::clone(&ok_hits),
+        );
+
+        let app = Router::new()
+            .route(
+                "/never",
+                get(move || {
+                    let h = Arc::clone(&never_c);
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        let mut d = BTreeMap::new();
+                        d.insert(
+                            b"failure reason".to_vec(),
+                            BencodeValue::Bytes(b"Unregistered torrent".to_vec()),
+                        );
+                        d.insert(b"retry in".to_vec(), BencodeValue::Bytes(b"never".to_vec()));
+                        (StatusCode::OK, BencodeValue::Dict(d).encode())
+                    }
+                }),
+            )
+            .route(
+                "/gone",
+                get(move || {
+                    let h = Arc::clone(&gone_c);
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::GONE, b"gone".to_vec())
+                    }
+                }),
+            )
+            .route(
+                "/ok",
+                get(move || {
+                    let h = Arc::clone(&ok_c);
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, b"d8:intervali120e5:peers0:e".to_vec())
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let entry = Arc::new(dummy_runtime_entry(dir.path()));
+        let meta = entry.metainfo_arc();
+        let coord = SwarmCoordinator::new(
+            BtNativeConfig {
+                ssrf_mitigation: false,
+                announce_dual_stack_ip: false,
+                ..Default::default()
+            },
+            [0u8; 20],
+            Client::builder().no_proxy().build().unwrap(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let never_url = format!("http://{addr}/never");
+        let gone_url = format!("http://{addr}/gone");
+        let ok_url = format!("http://{addr}/ok");
+        let make_owed = |url: &str| ParkedStop {
+            announce_url: url.to_string(),
+            uploaded: 512,
+            downloaded: 0,
+            corrupt: 0,
+            left: 0,
+            key: "11223344".to_string(),
+            tracker_id: None,
+            attempts: 0,
+        };
+
+        let mut owed_never = make_owed(&never_url);
+        let out_never = coord
+            .send_parked_stop(&meta, 6881, &mut owed_never, Duration::from_secs(2))
+            .await;
+        assert_eq!(out_never, ParkedStopOutcome::PermanentReject);
+        assert_eq!(owed_never.attempts, 1);
+
+        let mut owed_gone = make_owed(&gone_url);
+        let out_gone = coord
+            .send_parked_stop(&meta, 6881, &mut owed_gone, Duration::from_secs(2))
+            .await;
+        assert_eq!(out_gone, ParkedStopOutcome::PermanentReject);
+        assert_eq!(owed_gone.attempts, 1);
+        assert_eq!(
+            coord
+                .telemetry
+                .parked_stops_abandoned
+                .load(Ordering::Relaxed),
+            2
+        );
+
+        // deliver_parked_stops retires permanent rejections on the first pass and drops any
+        // parked stop matching active_identity without hitting that tracker.
+        {
+            let mut tr = entry.tracker.lock().unwrap();
+            tr.push_parked_stop(make_owed(&never_url));
+            tr.push_parked_stop(make_owed(&gone_url));
+            tr.push_parked_stop(make_owed(&ok_url));
+        }
+        let active_id = tracker_identity(&ok_url);
+        coord
+            .deliver_parked_stops(&entry, &meta, 6881, Some(active_id.as_str()))
+            .await;
+        assert!(entry.tracker.lock().unwrap().parked_stops.is_empty());
+        assert_eq!(never_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(gone_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(ok_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            coord
+                .telemetry
+                .parked_stops_abandoned
+                .load(Ordering::Relaxed),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn tracker_host_health_ignores_stale_sibling_before_dormant_since() {
+        use crate::tracker::AnnounceResponse;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = Arc::new(dummy_runtime_entry(dir.path()));
+        let sibling = Arc::new(dummy_runtime_entry(dir.path()));
+        let url = "http://127.0.0.1:9999/announce";
+        let ok_resp = AnnounceResponse {
+            interval: 1800,
+            min_interval: Some(60),
+            complete: Some(1),
+            incomplete: Some(0),
+            peers: Vec::new(),
+            warning_message: None,
+            tracker_id: None,
+        };
+
+        let t_ok = Instant::now();
+        {
+            let mut tr = sibling.tracker.lock().unwrap();
+            let p = tr
+                .plan_announce(AnnounceEvent::Started, 0, true, t_ok, true)
+                .unwrap();
+            tr.commit_announce_success(url, &p, &ok_resp, 5, t_ok);
+        }
+
+        let entries = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+        {
+            let mut g = entries.write().await;
+            g.insert("aa".repeat(20), Arc::clone(&target));
+            g.insert("bb".repeat(20), Arc::clone(&sibling));
+        }
+        let coord = SwarmCoordinator::new(
+            BtNativeConfig::default(),
+            [0u8; 20],
+            Client::new(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            entries,
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // Without dormant_since, the sibling counts as healthy.
+        assert_eq!(coord.tracker_host_health(&target, url, None).healthy, 1);
+
+        // With dormant_since newer than sibling.last_ok_instant, stale sibling is ignored.
+        let dormant_since = t_ok + Duration::from_secs(10);
+        assert_eq!(
+            coord
+                .tracker_host_health(&target, url, Some(dormant_since))
+                .healthy,
+            0
+        );
+
+        // Once sibling succeeds at/after dormant_since, it counts as healthy again.
+        let t_fresh = t_ok + Duration::from_secs(20);
+        {
+            let mut tr = sibling.tracker.lock().unwrap();
+            let p = tr
+                .plan_announce(AnnounceEvent::None, 0, true, t_fresh, true)
+                .unwrap();
+            tr.commit_announce_success(url, &p, &ok_resp, 5, t_fresh);
+        }
+        assert_eq!(
+            coord
+                .tracker_host_health(&target, url, Some(dormant_since))
+                .healthy,
+            1
+        );
     }
 
     #[tokio::test]
@@ -6252,6 +6615,7 @@ mod tests {
 
         // "Remount": the save location becomes a writable directory again.
         std::fs::remove_file(&blocker).unwrap();
+        std::fs::create_dir_all(blocker.join("dl")).unwrap();
         let mut resumed = false;
         for _ in 0..100 {
             if entry.current_state() == TransferState::Downloading {
@@ -6269,6 +6633,7 @@ mod tests {
             1
         );
         assert!(entry.disk_fault.lock().unwrap().stopped_on.is_none());
+        assert!(entry.disk_fault.lock().unwrap().owner_epoch.is_none());
         assert!(coord
             .telemetry
             .recent_security_events_snapshot()
@@ -6277,6 +6642,399 @@ mod tests {
 
         // An operator pause during a fault is never overridden by the probe.
         std::fs::write(&blocker, b"x").unwrap_or(());
+        coord.begin_shutdown();
+        SwarmCoordinator::cancel_swarm_and_peers(&entry);
+        coord.drain_detached_stops(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn manual_resume_after_disk_fault_re_stops_immediately_if_still_broken() {
+        use monarr_core::{DeletePolicy, TransferAction, TransferBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("mount");
+        std::fs::write(&blocker, b"x").unwrap();
+        let dl_dir = blocker.join("dl");
+
+        let db = monarr_db::Database::open_in_memory().unwrap();
+        let storage = monarr_storage::StorageEngine::new(db.clone());
+        let cfg = BtNativeConfig {
+            download_dir: dl_dir.clone(),
+            resume_dir: dir.path().join("resume"),
+            min_free_disk_gib: 0.0,
+            ssrf_mitigation: false,
+            ..Default::default()
+        };
+        let engine = crate::NativeBtEngine::new(cfg, db, storage, EventBus::default()).unwrap();
+        let entry = Arc::new(dummy_runtime_entry(&dl_dir));
+        let info_hash = entry.metainfo_arc().info_hash_v1_hex.clone();
+        engine
+            .entries
+            .write()
+            .await
+            .insert(info_hash.clone(), Arc::clone(&entry));
+
+        let epoch1 = entry.lifecycle_epoch.load(Ordering::Acquire);
+        engine
+            .coordinator
+            .finish_piece_write(
+                &entry,
+                0,
+                16_384,
+                vec![],
+                epoch1,
+                Err(monarr_core::MonarrError::Io(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "simulated ENOSPC 1",
+                ))),
+            )
+            .await;
+        assert_eq!(entry.current_state(), TransferState::Error);
+        let fault_epoch_1 = entry.lifecycle_epoch.load(Ordering::Acquire);
+        {
+            let df = entry.disk_fault.lock().unwrap();
+            assert_eq!(df.stopped_on, Some(DiskFaultKind::Full));
+            assert_eq!(df.owner_epoch, Some(fault_epoch_1));
+            assert_eq!(df.recurrences, 1);
+        }
+
+        // Manual Resume clears disk_fault (including recurrences) and sets Downloading.
+        engine
+            .control_transfer(
+                &info_hash,
+                TransferAction::Resume,
+                DeletePolicy::TorrentOnly,
+            )
+            .await
+            .unwrap();
+        assert_eq!(entry.current_state(), TransferState::Downloading);
+        {
+            let df = entry.disk_fault.lock().unwrap();
+            assert_eq!(df.consecutive, 0);
+            assert!(df.stopped_on.is_none());
+            assert!(df.owner_epoch.is_none());
+            assert_eq!(df.recurrences, 0);
+        }
+
+        // If storage is still broken, the next piece write fault re-stops immediately.
+        let resume_epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
+        assert!(resume_epoch > fault_epoch_1);
+        engine
+            .coordinator
+            .finish_piece_write(
+                &entry,
+                0,
+                16_384,
+                vec![],
+                resume_epoch,
+                Err(monarr_core::MonarrError::Io(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "simulated ENOSPC 2",
+                ))),
+            )
+            .await;
+        assert_eq!(entry.current_state(), TransferState::Error);
+        assert_eq!(
+            engine
+                .coordinator
+                .telemetry
+                .disk_fault_stops
+                .load(Ordering::Relaxed),
+            2
+        );
+        let fault_epoch_2 = entry.lifecycle_epoch.load(Ordering::Acquire);
+        assert!(fault_epoch_2 > resume_epoch);
+        {
+            let df = entry.disk_fault.lock().unwrap();
+            assert_eq!(df.stopped_on, Some(DiskFaultKind::Full));
+            assert_eq!(df.owner_epoch, Some(fault_epoch_2));
+            assert_eq!(df.recurrences, 1);
+        }
+
+        // Manual Pause also clears disk_fault stop state cleanly.
+        engine
+            .control_transfer(&info_hash, TransferAction::Pause, DeletePolicy::TorrentOnly)
+            .await
+            .unwrap();
+        assert_eq!(entry.current_state(), TransferState::Paused);
+        {
+            let df = entry.disk_fault.lock().unwrap();
+            assert_eq!(df.consecutive, 0);
+            assert!(df.stopped_on.is_none());
+            assert!(df.owner_epoch.is_none());
+        }
+
+        // Manual Recheck also clears disk_fault stop state cleanly.
+        {
+            let mut df = entry.disk_fault.lock().unwrap();
+            df.consecutive = 2;
+            df.stopped_on = Some(DiskFaultKind::Transient);
+            df.owner_epoch = Some(999);
+        }
+        engine
+            .control_transfer(
+                &info_hash,
+                TransferAction::Recheck,
+                DeletePolicy::TorrentOnly,
+            )
+            .await
+            .unwrap();
+        {
+            let df = entry.disk_fault.lock().unwrap();
+            assert_eq!(df.consecutive, 0);
+            assert!(df.stopped_on.is_none());
+            assert!(df.owner_epoch.is_none());
+        }
+
+        engine.coordinator.begin_shutdown();
+        SwarmCoordinator::cancel_swarm_and_peers(&entry);
+        engine
+            .coordinator
+            .drain_detached_stops(Duration::from_secs(2))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn stale_recovery_probe_cannot_wipe_newer_fault_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("mount");
+        std::fs::write(&blocker, b"x").unwrap();
+        let entry = Arc::new(dummy_runtime_entry(&blocker.join("dl")));
+        let coord = fault_test_coordinator(dir.path());
+
+        let epoch0 = entry.lifecycle_epoch.load(Ordering::Acquire);
+        coord
+            .finish_piece_write(
+                &entry,
+                0,
+                16_384,
+                vec![],
+                epoch0,
+                Err(monarr_core::MonarrError::Io(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "fault 1",
+                ))),
+            )
+            .await;
+        assert_eq!(entry.current_state(), TransferState::Error);
+        let fault_epoch_1 = entry.lifecycle_epoch.load(Ordering::Acquire);
+
+        // Simulate manual resume + an immediate second fault with distinct fault kind.
+        let resume_epoch = entry.advance_lifecycle_epoch();
+        if let Ok(mut st) = entry.state.lock() {
+            *st = TransferState::Downloading;
+            entry.disk_fault.lock().unwrap().clear_stop(true);
+        }
+        coord
+            .finish_piece_write(
+                &entry,
+                0,
+                16_384,
+                vec![],
+                resume_epoch,
+                Err(monarr_core::MonarrError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "fault 2",
+                ))),
+            )
+            .await;
+        let fault_epoch_2 = entry.lifecycle_epoch.load(Ordering::Acquire);
+        assert!(fault_epoch_2 > fault_epoch_1);
+
+        // Explicitly spawn an extra stale probe against fault_epoch_1 while fault_epoch_2 owns it.
+        coord.spawn_disk_fault_recovery(&entry, fault_epoch_1);
+
+        // Let stale probes wake up (> DISK_FAULT_PROBE_BASE = 50ms); fault 2 state must stay intact.
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        assert_eq!(entry.current_state(), TransferState::Error);
+        assert_eq!(
+            coord
+                .telemetry
+                .disk_fault_recoveries
+                .load(Ordering::Relaxed),
+            0
+        );
+        {
+            let df = entry.disk_fault.lock().unwrap();
+            assert_eq!(df.stopped_on, Some(DiskFaultKind::Denied));
+            assert_eq!(df.owner_epoch, Some(fault_epoch_2));
+            assert_eq!(df.recurrences, 1);
+        }
+
+        // Now heal storage; the live fault_epoch_2 probe must still recover cleanly.
+        std::fs::remove_file(&blocker).unwrap();
+        std::fs::create_dir_all(blocker.join("dl")).unwrap();
+        let mut resumed = false;
+        for _ in 0..100 {
+            if entry.current_state() == TransferState::Downloading {
+                resumed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(resumed, "active fault_epoch_2 probe failed to recover");
+        assert_eq!(
+            coord
+                .telemetry
+                .disk_fault_recoveries
+                .load(Ordering::Relaxed),
+            1
+        );
+        {
+            let df = entry.disk_fault.lock().unwrap();
+            assert!(df.stopped_on.is_none());
+            assert!(df.owner_epoch.is_none());
+        }
+
+        coord.begin_shutdown();
+        SwarmCoordinator::cancel_swarm_and_peers(&entry);
+        coord.drain_detached_stops(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_disk_fault_recovery_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let save_dir = dir.path().join("dl");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let entry = Arc::new(dummy_runtime_entry(&save_dir));
+        let epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
+        let coord = fault_test_coordinator(dir.path());
+
+        coord
+            .finish_piece_write(
+                &entry,
+                0,
+                16_384,
+                vec![],
+                epoch,
+                Err(monarr_core::MonarrError::Io(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "simulated transient ENOSPC",
+                ))),
+            )
+            .await;
+        assert_eq!(entry.current_state(), TransferState::Error);
+        let fault_epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
+
+        // Even though save_dir is writable, begin_shutdown cancels the probe before it fires.
+        coord.begin_shutdown();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(entry.current_state(), TransferState::Error);
+        assert_eq!(
+            coord
+                .telemetry
+                .disk_fault_recoveries
+                .load(Ordering::Relaxed),
+            0
+        );
+        {
+            let df = entry.disk_fault.lock().unwrap();
+            assert_eq!(df.stopped_on, Some(DiskFaultKind::Full));
+            assert_eq!(df.owner_epoch, Some(fault_epoch));
+        }
+
+        coord.drain_detached_stops(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn disk_fault_evicts_stale_fd_and_cache_and_saves_state_on_recovery() {
+        use sha1::{Digest, Sha1};
+
+        let dir = tempfile::tempdir().unwrap();
+        let save_dir = dir.path().join("dl");
+        std::fs::create_dir_all(&save_dir).unwrap();
+        let piece0: Vec<u8> = (0..16_384usize).map(|i| (i % 251) as u8).collect();
+        let piece1: Vec<u8> = (0..16_384usize).map(|i| ((i + 7) % 241) as u8).collect();
+        let h0: [u8; 20] = Sha1::digest(&piece0).into();
+        let h1: [u8; 20] = Sha1::digest(&piece1).into();
+        let entry = Arc::new(dummy_runtime_entry_with_hashes(&save_dir, &[h0, h1]));
+        let epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
+        let coord = fault_test_coordinator(dir.path());
+        let meta = entry.metainfo_arc();
+        let map = entry.piece_map_arc();
+        coord
+            .disk
+            .write_verified_piece(meta.info_hash_v1, Arc::clone(&map), 0, piece0.clone())
+            .await
+            .unwrap();
+        let cached = coord
+            .disk
+            .read_block(meta.info_hash_v1, Arc::clone(&map), 0, 0, 16_384)
+            .await
+            .unwrap();
+        assert_eq!(cached.as_ref(), &piece0[..]);
+        assert!(coord.disk.cache_stats().entry_count > 0);
+
+        // Unlink the underlying file while FileHandlePool holds an open writable FD to it.
+        let file_path = save_dir.join("sample.bin");
+        std::fs::remove_file(&file_path).unwrap();
+        assert!(!file_path.exists());
+
+        coord
+            .finish_piece_write(
+                &entry,
+                1,
+                16_384,
+                vec![],
+                epoch,
+                Err(monarr_core::MonarrError::Io(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "simulated disk fault",
+                ))),
+            )
+            .await;
+        assert_eq!(entry.current_state(), TransferState::Error);
+        // Cached blocks and stale FDs were evicted on fault stop.
+        assert_eq!(coord.disk.cache_stats().entry_count, 0);
+
+        // Wait for recovery probe to resume the torrent.
+        let mut resumed = false;
+        for _ in 0..100 {
+            if entry.current_state() == TransferState::Downloading {
+                resumed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(resumed, "torrent did not recover");
+        assert_eq!(
+            coord
+                .telemetry
+                .disk_fault_recoveries
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        // Compact state must be saved asynchronously on recovery.
+        let mut saved_downloading = false;
+        for _ in 0..40 {
+            if let Ok(states) = crate::resume::load_all_states(&coord.cfg.resume_dir) {
+                if states.iter().any(|(_, st)| {
+                    st.info_hash == meta.info_hash_v1_hex && st.state == TransferState::Downloading
+                }) {
+                    saved_downloading = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            saved_downloading,
+            "compact resume state not saved on recovery"
+        );
+
+        // Writing piece 1 after recovery must recreate sample.bin rather than writing to the old unlinked FD.
+        coord
+            .disk
+            .write_verified_piece(meta.info_hash_v1, map, 1, piece1.clone())
+            .await
+            .unwrap();
+        assert!(file_path.exists());
+        let written = std::fs::read(&file_path).unwrap();
+        assert_eq!(&written[16_384..], &piece1[..]);
+
+        coord.begin_shutdown();
         SwarmCoordinator::cancel_swarm_and_peers(&entry);
         coord.drain_detached_stops(Duration::from_secs(2)).await;
     }
