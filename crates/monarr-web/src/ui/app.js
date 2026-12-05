@@ -1079,6 +1079,24 @@
   return [];
  }
 
+ async function isModuleAvailable(moduleId) {
+  let list = state.modules.list.length ? state.modules.list : (state.overview.modules || []);
+  if (!list.length) {
+   try {
+    const mods = await apiGetDeduped('/api/v1/modules');
+    list = extractModuleList(mods);
+    if (list.length) {
+     state.modules.list = list;
+     state.overview.modules = list;
+    }
+   } catch (_) {}
+  }
+  if (!list.length) return false;
+  const mod = list.find(m => m.id === moduleId);
+  if (!mod) return false;
+  return mod.compiled !== false && (mod.state === 'running' || mod.enabled === true);
+ }
+
  function syncStatusPillTooltip(modules) {
   const pillBtn = document.getElementById('status-pill');
   if (!pillBtn) return;
@@ -12490,6 +12508,7 @@
  };
  async function loadOpsTab() {
   try {
+   const notifReady = await isModuleAvailable('notifications');
    const [hygRules, hygEvents, ppJobs, retRules, retQueue, notifs, deliveries] = await Promise.all([
     apiJson('/api/v1/hygiene/rules').catch(() => []),
     apiJson('/api/v1/hygiene/events').catch(() => []),
@@ -12497,7 +12516,7 @@
     apiJson('/api/v1/retention/rules').catch(() => []),
     apiJson('/api/v1/retention/queue').catch(() => []),
     apiJson('/api/v1/notifications').catch(() => []),
-    apiJson('/api/v1/notifications/deliveries').catch(() => []),
+    notifReady ? apiJson('/api/v1/notifications/deliveries').catch(() => []) : Promise.resolve([]),
    ]);
    const hygArr = Array.isArray(hygRules) ? hygRules : (hygRules?.rules || []);
    const hygEvtArr = Array.isArray(hygEvents) ? hygEvents : (hygEvents?.events || []);
@@ -21737,6 +21756,16 @@
      )
     );
    } else if (sub === 'notifications') {
+    const notifReady = await isModuleAvailable('notifications');
+    if (!notifReady) {
+     body.replaceChildren(
+      el('div', { class: 'row', style: 'margin-bottom:8px;flex-wrap:wrap;gap:6px;' },
+       el('strong', { class: 'small', text: 'Notification Channels (0)' })
+      ),
+      el('div', { class: 'empty-state', text: 'Notifications module is not compiled or not running in this build.' })
+     );
+     return;
+    }
     const [chRes, delRes] = await Promise.all([
      apiJson('/api/v1/notifications/channels').catch(() => ({ channels: [] })),
      apiJson('/api/v1/notifications/deliveries?limit=30').catch(() => ({ deliveries: [] })),
