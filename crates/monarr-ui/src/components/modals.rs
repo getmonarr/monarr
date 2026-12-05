@@ -1,6 +1,6 @@
 use crate::api::{
-    api_delete, api_get, api_patch, api_post, arr_field, b_field, fmt_bytes, i_field, s_field,
-    url_encode,
+    api_delete, api_get, api_patch, api_post, arr_field, b_field, fmt_bytes, i_field,
+    item_fanart_url, item_poster_url, s_field, url_encode,
 };
 use crate::components::icons::{Icon, IconKind};
 use crate::components::primitives::{SensitiveText, StatusBadge, StructuredData};
@@ -71,9 +71,19 @@ fn DetailDrawer() -> impl IntoView {
                 let display_title = if title.is_empty() { item_id.clone() } else { title.clone() };
                 let kind = s_field(&item, &["kind"]).to_string();
                 let year = i_field(&item, &["year"]);
-                let poster = s_field(&item, &["signed_artwork_url", "poster_url", "artwork_url"]).to_string();
-                let fanart = s_field(&item, &["fanart_url", "backdrop_url"]).to_string();
-                let path = s_field(&item, &["root_path", "path"]).to_string();
+                let poster = item_poster_url(&item);
+                let fanart = item_fanart_url(&item);
+                let path = {
+                    let p = s_field(&item, &["root_path", "path"]);
+                    if !p.is_empty() {
+                        p.to_string()
+                    } else {
+                        item.get("metadata_json")
+                            .map(|m| s_field(m, &["root_folder_path", "path"]))
+                            .unwrap_or("")
+                            .to_string()
+                    }
+                };
                 let monitored = b_field(&item, &["monitored"]);
 
                 let ext_ids = arr_field(&data, &["external_ids"]).to_vec();

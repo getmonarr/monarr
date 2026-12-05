@@ -174,6 +174,7 @@ pub fn TvNagBanner() -> impl IntoView {
         <Show when=move || first_alert().is_some()>
             {move || {
                 let a = first_alert().unwrap();
+                let alert_id = s_field(&a, &["id"]).to_string();
                 let title = s_field(&a, &["title", "kind"]).to_string();
                 let msg = s_field(&a, &["message", "summary"]).to_string();
                 let pr_url = s_field(&a, &["pr_url", "url"]).to_string();
@@ -193,10 +194,26 @@ pub fn TvNagBanner() -> impl IntoView {
                                 class="btn xs primary"
                                 type="button"
                                 on:click=move |_| {
+                                    let aid = alert_id.clone();
                                     spawn_local(async move {
-                                        let _ = crate::api::api_post("/api/v1/assistant/tv-alerts/clear", serde_json::json!({})).await;
-                                        app.tv_alerts.set(Vec::new());
-                                        app.toast("ok", "Alerts cleared");
+                                        let ep = if aid.is_empty() {
+                                            "/api/v1/tv-alerts/clear-all".to_string()
+                                        } else {
+                                            format!("/api/v1/tv-alerts/{}/clear", crate::api::url_encode(&aid))
+                                        };
+                                        match crate::api::api_post(&ep, serde_json::json!({})).await {
+                                            Ok(_) => {
+                                                if aid.is_empty() {
+                                                    app.tv_alerts.set(Vec::new());
+                                                } else {
+                                                    app.tv_alerts.update(|list| {
+                                                        list.retain(|item| s_field(item, &["id"]) != aid);
+                                                    });
+                                                }
+                                                app.toast("ok", "Alert cleared");
+                                            }
+                                            Err(e) => app.toast("danger", format!("Failed to clear alert: {e}")),
+                                        }
                                     });
                                 }
                             >

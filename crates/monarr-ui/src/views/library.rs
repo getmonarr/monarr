@@ -1,5 +1,6 @@
 use crate::api::{
-    api_get, api_post, api_put, arr_field, b_field, f_field, i_field, s_field, url_encode,
+    api_get, api_post, api_put, arr_field, b_field, i_field, item_completion_pct, item_poster_url,
+    s_field, url_encode,
 };
 use crate::components::icons::{Icon, IconKind};
 use crate::components::primitives::{
@@ -331,7 +332,7 @@ fn CatalogWorkspace(kind: &'static str) -> impl IntoView {
                                                 let yr = i_field(&it, &["year"]);
                                                 let mon = b_field(&it, &["monitored"]);
                                                 let qp = s_field(&it, &["quality_profile"]).to_string();
-                                                let pct = f_field(&it, &["completion_pct", "percent_complete"]);
+                                                let pct = item_completion_pct(&it);
                                                 let id_c = id.clone();
                                                 view! {
                                                     <tr class="clickable" on:click=move |_| app.detail_target.set(Some(DetailTarget { item_id: id_c.clone(), initial_tab: "overview".to_string() }))>
@@ -355,9 +356,9 @@ fn CatalogWorkspace(kind: &'static str) -> impl IntoView {
                                         let id = s_field(&it, &["id"]).to_string();
                                         let title = s_field(&it, &["title"]).to_string();
                                         let yr = i_field(&it, &["year"]);
-                                        let poster = s_field(&it, &["signed_artwork_url", "poster_url", "artwork_url"]).to_string();
+                                        let poster = item_poster_url(&it);
                                         let mon = b_field(&it, &["monitored"]);
-                                        let pct = f_field(&it, &["completion_pct", "percent_complete"]).clamp(0.0, 100.0);
+                                        let pct = item_completion_pct(&it);
                                         let is_sel = selected.get().contains(&id);
                                         let id_open = id.clone();
                                         let id_chk = id.clone();

@@ -426,6 +426,64 @@ pub fn arr_field<'a>(v: &'a Value, keys: &[&str]) -> &'a [Value] {
     &[]
 }
 
+pub fn item_poster_url(v: &Value) -> String {
+    let top = s_field(v, &["signed_artwork_url", "poster_url", "artwork_url"]);
+    if !top.is_empty() {
+        return top.to_string();
+    }
+    v.get("metadata_json")
+        .map(|m| {
+            s_field(
+                m,
+                &[
+                    "signed_poster_url",
+                    "signed_artwork_url",
+                    "poster_url",
+                    "artwork_url",
+                ],
+            )
+            .to_string()
+        })
+        .unwrap_or_default()
+}
+
+pub fn item_fanart_url(v: &Value) -> String {
+    let top = s_field(v, &["signed_fanart_url", "fanart_url", "backdrop_url"]);
+    if !top.is_empty() {
+        return top.to_string();
+    }
+    v.get("metadata_json")
+        .map(|m| s_field(m, &["signed_fanart_url", "fanart_url", "backdrop_url"]).to_string())
+        .unwrap_or_default()
+}
+
+pub fn item_completion_pct(v: &Value) -> f64 {
+    for k in &["completion_pct", "percent_complete", "percent_of_episodes"] {
+        if let Some(n) = v.get(*k).and_then(|x| x.as_f64()) {
+            return n.clamp(0.0, 100.0);
+        }
+    }
+    if let Some(meta) = v.get("metadata_json") {
+        for k in &["percent_of_episodes", "completion_pct", "percent_complete"] {
+            if let Some(n) = meta.get(*k).and_then(|x| x.as_f64()) {
+                return n.clamp(0.0, 100.0);
+            }
+        }
+        let ep_total = f_field(meta, &["episode_count"]);
+        let ep_files = f_field(meta, &["episode_file_count"]);
+        if ep_total > 0.0 {
+            return ((ep_files / ep_total) * 100.0).clamp(0.0, 100.0);
+        }
+        if b_field(meta, &["has_file"]) {
+            return 100.0;
+        }
+    }
+    if s_field(v, &["availability_state"]) == "on_disk" {
+        return 100.0;
+    }
+    0.0
+}
+
 pub fn fmt_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     if bytes < 1024 {

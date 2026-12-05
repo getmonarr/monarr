@@ -142,8 +142,8 @@ fn GuardianWorkspace() -> impl IntoView {
                                         <div class="card-title">"Pending Prune Proposals"</div>
                                         <div class="card-sub">"Monarr never auto-deletes without explicit approval"</div>
                                     </div>
-                                    <div class="flex">
-                                        <select class="input-sm" on:change=move |ev| delete_policy.set(event_target_value(&ev))>
+                                    <div class="flex wrap" style="min-width:0;max-width:100%;">
+                                        <select class="input-sm" style="max-width:100%;min-width:0;" on:change=move |ev| delete_policy.set(event_target_value(&ev))>
                                             <option value="safe_hardlink">"safe_hardlink (preserve shared library inodes)"</option>
                                             <option value="torrent_only">"torrent_only (keep disk files)"</option>
                                         </select>
@@ -303,7 +303,13 @@ fn GuardianWorkspace() -> impl IntoView {
                             <button class="btn sm primary" type="button" on:click=move |_| {
                                 let h = btn_xseed_hashes.get_untracked();
                                 spawn_local(async move {
-                                    match api_post("/api/v1/guardian/btn-crossseed-scan", json!({ "hashes": h })).await {
+                                    let hashes: Vec<String> = h
+                                        .split(|c: char| c == ',' || c.is_whitespace())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string)
+                                        .collect();
+                                    match api_post("/api/v1/crossseed/btn-hashes", json!({ "hashes": hashes })).await {
                                         Ok(v) => btn_xseed_out.set(v),
                                         Err(e) => app.toast("danger", e.to_string()),
                                     }
