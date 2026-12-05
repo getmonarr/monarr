@@ -1,4 +1,4 @@
-use crate::{check_auth, err_status, json_err, WebAppState, WebReadCache};
+use crate::{check_auth, json_err, monarr_err_response, WebAppState, WebReadCache};
 use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::extract::{Extension, Query, State};
@@ -8,7 +8,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use monarr_core::config::{MonarrConfig, WebConfig};
 use monarr_core::{
-    redact_url_secrets, AddTransferRequest, DeletePolicy, MonarrError, Result, TransferAction,
+    redact_url_secrets, AddTransferRequest, DeletePolicy, Result, TransferAction,
     TransferContentLayout, TransferInfo, TransferSource, TransferState,
 };
 use serde::{Deserialize, Serialize};
@@ -754,7 +754,7 @@ async fn qbit_torrents_info(
     }
     let cached = match cache.get_transfers(&st).await {
         Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
 
     let wanted_hashes: Option<Vec<String>> = q.hashes.as_ref().and_then(|hashes| {
@@ -1479,7 +1479,7 @@ async fn qbit_torrents_add(
             .await
         {
             Ok(i) => i,
-            Err(e) => return json_err(err_status(&e), e.to_string()),
+            Err(e) => return monarr_err_response(&e),
         };
 
         if !post_tune.is_empty() {
@@ -1515,7 +1515,7 @@ async fn resolve_hashes_spec(
         let list = cache
             .get_transfers(st)
             .await
-            .map_err(|e| json_err(err_status(&e), e.to_string()))?;
+            .map_err(|e| monarr_err_response(&e))?;
         return Ok(list.iter().map(|t| t.info_hash.clone()).collect());
     }
     let hashes: Vec<String> = trimmed
@@ -1566,7 +1566,7 @@ async fn apply_qbit_control(
     };
     for h in hashes {
         if let Err(e) = st.control.control_transfer(&h, action, policy).await {
-            return json_err(err_status(&e), e.to_string());
+            return monarr_err_response(&e);
         }
     }
     cache.invalidate_transfers().await;
@@ -1755,10 +1755,10 @@ async fn qbit_torrents_files(
                 .collect();
             Json(Value::Array(out)).into_response()
         }
-        Err(MonarrError::ModuleUnavailable(_)) => {
+        Err(e) if e.is_module_unavailable() => {
             let list = match cache.get_transfers(&st).await {
                 Ok(v) => v,
-                Err(e) => return json_err(err_status(&e), e.to_string()),
+                Err(e) => return monarr_err_response(&e),
             };
             let Some(t) = list
                 .iter()
@@ -1792,7 +1792,7 @@ async fn qbit_torrents_files(
                 .collect();
             Json(Value::Array(out)).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1812,7 +1812,7 @@ async fn qbit_torrents_webseeds(
     };
     let list = match cache.get_transfers(&st).await {
         Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     if !list.iter().any(|t| t.info_hash.eq_ignore_ascii_case(&hash)) {
         return json_err(StatusCode::NOT_FOUND, format!("torrent '{hash}' not found"));
@@ -1838,13 +1838,13 @@ async fn qbit_torrents_piece_states(
     if let Some(ref b) = bridge.0 {
         match b.piece_states(&hash).await {
             Ok(states) => return Json(json!(states)).into_response(),
-            Err(MonarrError::ModuleUnavailable(_)) => {}
-            Err(e) => return json_err(err_status(&e), e.to_string()),
+            Err(e) if e.is_module_unavailable() => {}
+            Err(e) => return monarr_err_response(&e),
         }
     }
     let list = match cache.get_transfers(&st).await {
         Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     if !list.iter().any(|t| t.info_hash.eq_ignore_ascii_case(&hash)) {
         return json_err(StatusCode::NOT_FOUND, format!("torrent '{hash}' not found"));
@@ -1887,7 +1887,7 @@ async fn qbit_torrents_export(
             }
             (StatusCode::OK, resp_headers, bytes).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1936,10 +1936,10 @@ async fn qbit_torrents_trackers(
                 .collect();
             Json(Value::Array(out)).into_response()
         }
-        Err(MonarrError::ModuleUnavailable(_)) => {
+        Err(e) if e.is_module_unavailable() => {
             let list = match cache.get_transfers(&st).await {
                 Ok(v) => v,
-                Err(e) => return json_err(err_status(&e), e.to_string()),
+                Err(e) => return monarr_err_response(&e),
             };
             let Some(t) = list
                 .iter()
@@ -1963,7 +1963,7 @@ async fn qbit_torrents_trackers(
             };
             Json(Value::Array(out)).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2000,10 +2000,10 @@ async fn qbit_torrents_properties(
             let info = detail.get("info").cloned().unwrap_or(Value::Null);
             (info, dl_lim, up_lim, peers)
         }
-        Err(MonarrError::ModuleUnavailable(_)) => {
+        Err(e) if e.is_module_unavailable() => {
             let list = match cache.get_transfers(&st).await {
                 Ok(v) => v,
-                Err(e) => return json_err(err_status(&e), e.to_string()),
+                Err(e) => return monarr_err_response(&e),
             };
             let Some(t) = list
                 .iter()
@@ -2014,7 +2014,7 @@ async fn qbit_torrents_properties(
             let info = serde_json::to_value(t).unwrap_or(Value::Null);
             (info, -1, -1, 0)
         }
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
 
     let save_path = info_val
@@ -2098,7 +2098,7 @@ async fn tune_hashes_with_patch(
 ) -> Response {
     for h in hashes {
         if let Err(e) = st.control.tune_transfer(h, patch.clone()).await {
-            return json_err(err_status(&e), e.to_string());
+            return monarr_err_response(&e);
         }
     }
     cache.invalidate_transfers().await;
@@ -2125,15 +2125,15 @@ async fn qbit_torrents_reannounce(
     if let Some(ref b) = bridge.0 {
         for h in &hashes {
             if let Err(e) = b.reannounce_transfer(h).await {
-                if !matches!(e, MonarrError::ModuleUnavailable(_)) {
-                    return json_err(err_status(&e), e.to_string());
+                if !e.is_module_unavailable() {
+                    return monarr_err_response(&e);
                 }
             }
         }
     } else {
         let list = match cache.get_transfers(&st).await {
             Ok(v) => v,
-            Err(e) => return json_err(err_status(&e), e.to_string()),
+            Err(e) => return monarr_err_response(&e),
         };
         for h in &hashes {
             if !list.iter().any(|t| t.info_hash.eq_ignore_ascii_case(h)) {
@@ -2378,8 +2378,8 @@ async fn upsert_category_common(
     };
     if let Some(ref b) = bridge.0 {
         if let Err(e) = b.upsert_category(dto.clone()).await {
-            if !matches!(e, MonarrError::ModuleUnavailable(_)) {
-                return json_err(err_status(&e), e.to_string());
+            if !e.is_module_unavailable() {
+                return monarr_err_response(&e);
             }
         }
     }
@@ -2438,8 +2438,8 @@ async fn qbit_torrents_remove_categories(
     }
     if let Some(ref b) = bridge.0 {
         if let Err(e) = b.remove_categories(names.clone()).await {
-            if !matches!(e, MonarrError::ModuleUnavailable(_)) {
-                return json_err(err_status(&e), e.to_string());
+            if !e.is_module_unavailable() {
+                return monarr_err_response(&e);
             }
         }
     }
@@ -2493,8 +2493,8 @@ async fn qbit_torrents_create_tags(
     }
     if let Some(ref b) = bridge.0 {
         if let Err(e) = b.create_tags(tags.clone()).await {
-            if !matches!(e, MonarrError::ModuleUnavailable(_)) {
-                return json_err(err_status(&e), e.to_string());
+            if !e.is_module_unavailable() {
+                return monarr_err_response(&e);
             }
         }
     }
@@ -2533,8 +2533,8 @@ async fn qbit_torrents_delete_tags(
     }
     if let Some(ref b) = bridge.0 {
         if let Err(e) = b.delete_tags(tags.clone()).await {
-            if !matches!(e, MonarrError::ModuleUnavailable(_)) {
-                return json_err(err_status(&e), e.to_string());
+            if !e.is_module_unavailable() {
+                return monarr_err_response(&e);
             }
         }
     }
@@ -2608,7 +2608,7 @@ async fn qbit_torrents_file_prio(
             cache.invalidate_transfers().await;
             (StatusCode::OK, "Ok.").into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2640,7 +2640,7 @@ async fn toggle_bool_field(
         let mut obj = serde_json::Map::new();
         obj.insert(field_key.to_string(), json!(!cur));
         if let Err(e) = st.control.tune_transfer(&h, Value::Object(obj)).await {
-            return json_err(err_status(&e), e.to_string());
+            return monarr_err_response(&e);
         }
     }
     cache.invalidate_transfers().await;
@@ -2795,7 +2795,7 @@ async fn qbit_torrents_set_location(
     };
     for h in hashes {
         if let Err(e) = st.control.set_transfer_location(&h, &resolved).await {
-            return json_err(err_status(&e), e.to_string());
+            return monarr_err_response(&e);
         }
     }
     cache.invalidate_transfers().await;
@@ -2934,7 +2934,7 @@ async fn qbit_torrents_add_trackers(
             cache.invalidate_transfers().await;
             (StatusCode::OK, "Ok.").into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2976,7 +2976,7 @@ async fn qbit_torrents_remove_trackers(
             cache.invalidate_transfers().await;
             (StatusCode::OK, "Ok.").into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3018,7 +3018,7 @@ async fn qbit_torrents_edit_tracker(
             cache.invalidate_transfers().await;
             (StatusCode::OK, "Ok.").into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3042,8 +3042,8 @@ async fn apply_queue_op(
     };
     if let Some(ref b) = bridge.0 {
         if let Err(e) = b.set_queue_priority(hashes, op).await {
-            if !matches!(e, MonarrError::ModuleUnavailable(_)) {
-                return json_err(err_status(&e), e.to_string());
+            if !e.is_module_unavailable() {
+                return monarr_err_response(&e);
             }
         }
     }
@@ -3202,8 +3202,8 @@ async fn rename_entry_common(
             b.rename_file(&hash, &old_path, &new_path).await
         };
         if let Err(e) = res {
-            if !matches!(e, MonarrError::ModuleUnavailable(_)) {
-                return json_err(err_status(&e), e.to_string());
+            if !e.is_module_unavailable() {
+                return monarr_err_response(&e);
             }
         }
     }
@@ -3252,7 +3252,7 @@ async fn qbit_sync_maindata(
     }
     let list = match cache.get_transfers(&st).await {
         Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let limits = st
         .control
@@ -3328,8 +3328,8 @@ async fn qbit_sync_torrent_peers(
                 }
             }
         }
-        Err(MonarrError::ModuleUnavailable(_)) => {}
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) if e.is_module_unavailable() => {}
+        Err(e) => return monarr_err_response(&e),
     }
     let rid = q.rid.unwrap_or(0).saturating_add(1);
     Json(json!({
@@ -3451,8 +3451,9 @@ async fn qbit_transfer_set_download_limit(
         .transfer_global_limits(Some(json!({ "download_limit_bps": limit })))
         .await
     {
-        Ok(_) | Err(MonarrError::ModuleUnavailable(_)) => (StatusCode::OK, "Ok.").into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Ok(_) => (StatusCode::OK, "Ok.").into_response(),
+        Err(e) if e.is_module_unavailable() => (StatusCode::OK, "Ok.").into_response(),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3474,8 +3475,9 @@ async fn qbit_transfer_set_upload_limit(
         .transfer_global_limits(Some(json!({ "upload_limit_bps": limit })))
         .await
     {
-        Ok(_) | Err(MonarrError::ModuleUnavailable(_)) => (StatusCode::OK, "Ok.").into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Ok(_) => (StatusCode::OK, "Ok.").into_response(),
+        Err(e) if e.is_module_unavailable() => (StatusCode::OK, "Ok.").into_response(),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3499,8 +3501,9 @@ async fn qbit_transfer_toggle_speed_limits_mode(
         .transfer_global_limits(Some(json!({ "alt_speed_enabled": !cur })))
         .await
     {
-        Ok(_) | Err(MonarrError::ModuleUnavailable(_)) => (StatusCode::OK, "Ok.").into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Ok(_) => (StatusCode::OK, "Ok.").into_response(),
+        Err(e) if e.is_module_unavailable() => (StatusCode::OK, "Ok.").into_response(),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3526,8 +3529,9 @@ async fn qbit_transfer_ban_peers(
         return json_err(StatusCode::BAD_REQUEST, "missing 'peers'");
     }
     match st.control.ban_transfer_peers(peers).await {
-        Ok(_) | Err(MonarrError::ModuleUnavailable(_)) => (StatusCode::OK, "Ok.").into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Ok(_) => (StatusCode::OK, "Ok.").into_response(),
+        Err(e) if e.is_module_unavailable() => (StatusCode::OK, "Ok.").into_response(),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3700,7 +3704,7 @@ mod tests {
     use axum::http::Request;
     use chrono::Utc;
     use monarr_core::{
-        ModuleDescriptor, ModuleId, SecretString, TransferBackendKind, TransferFile,
+        ModuleDescriptor, ModuleId, MonarrError, SecretString, TransferBackendKind, TransferFile,
         TransferFilePriority,
     };
     use monarr_kernel::control::ControlPlane;

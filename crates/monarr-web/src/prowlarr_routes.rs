@@ -1,7 +1,9 @@
 //! Prowlarr v1 REST compatibility routes, Torznab XML proxy routes, and
 //! native indexer telemetry/circuit/edit endpoints (Parity 03).
 
-use crate::{check_auth, err_status, json_control_result, json_err, WebAppState};
+use crate::{
+    check_auth, err_status, json_control_result, json_err, monarr_err_response, WebAppState,
+};
 use axum::extract::{Extension, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -309,7 +311,7 @@ async fn torznab_indexer_download(
             }
             (StatusCode::OK, resp_headers, bytes).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -541,7 +543,7 @@ async fn prowlarr_indexers_list(
             let mapped: Vec<Value> = arr.iter().map(map_indexer_to_prowlarr).collect();
             Json(Value::Array(mapped)).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -637,7 +639,7 @@ async fn prowlarr_indexers_upsert(
             let ix = v.get("indexer").unwrap_or(&v);
             (StatusCode::CREATED, Json(map_indexer_to_prowlarr(ix))).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -660,16 +662,16 @@ async fn prowlarr_indexer_update(
         .await
     {
         Ok(v) => Json(map_indexer_to_prowlarr(&v)).into_response(),
-        Err(monarr_core::MonarrError::ModuleUnavailable(_)) => {
+        Err(e) if e.is_module_unavailable() => {
             let req = prowlarr_body_to_native_req(&body, Some(&resolved));
             match st.control.upsert_native_indexer(req).await {
                 Ok(v) => {
                     Json(map_indexer_to_prowlarr(v.get("indexer").unwrap_or(&v))).into_response()
                 }
-                Err(e) => json_err(err_status(&e), e.to_string()),
+                Err(e) => monarr_err_response(&e),
             }
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -715,7 +717,7 @@ async fn prowlarr_indexer_test_body(
         .unwrap_or(raw_id);
     match st.control.test_indexer(&resolved).await {
         Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -731,7 +733,7 @@ async fn prowlarr_indexer_test_id(
     let resolved = resolve_prowlarr_indexer_id(&st, &id).await.unwrap_or(id);
     match st.control.test_indexer(&resolved).await {
         Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -787,10 +789,10 @@ async fn prowlarr_indexer_stats(
     }
     match st.control.indexer_telemetry_summary().await {
         Ok(v) => Json(v).into_response(),
-        Err(monarr_core::MonarrError::ModuleUnavailable(_)) => {
+        Err(e) if e.is_module_unavailable() => {
             Json(json!({ "indexers": [], "userAgents": [], "hosts": [] })).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -887,7 +889,7 @@ async fn prowlarr_search(
                 .collect();
             Json(Value::Array(out)).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 

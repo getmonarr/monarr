@@ -41,6 +41,7 @@ impl MonarrConfig {
         let raw = std::fs::read_to_string(path).map_err(|e| {
             MonarrError::Config(format!("failed to read config '{}': {e}", path.display()))
         })?;
+        warn_deprecated_toml_keys(&raw);
         toml::from_str(&raw).map_err(|e| {
             MonarrError::Config(format!("failed to parse TOML '{}': {e}", path.display()))
         })
@@ -90,9 +91,10 @@ impl MonarrConfig {
     /// Any field whose value is `"[REDACTED]"` is preserved from the existing config so
     /// round-tripping a redacted view never clobbers stored secrets.
     pub fn apply_json_patch(&mut self, patch: &serde_json::Value) -> Result<()> {
+        let normalized_patch = normalize_config_patch_module_aliases(patch);
         let mut current =
             serde_json::to_value(&*self).map_err(|e| MonarrError::Config(e.to_string()))?;
-        merge_json_preserving_redacted(&mut current, patch);
+        merge_json_preserving_redacted(&mut current, &normalized_patch);
         // Preserve existing secrets where serialized value was `[REDACTED]`.
         let prev = self.clone();
         let mut updated: MonarrConfig = serde_json::from_value(current)
@@ -101,6 +103,85 @@ impl MonarrConfig {
         *self = updated;
         Ok(())
     }
+}
+
+/// Canonicalize kebab-case module aliases (`"cross-seed"` -> `"crossseed"`,
+/// `"media-server"` -> `"mediaserver"`) inside a JSON config patch's `modules` object
+/// BEFORE merging so serde never encounters duplicate fields and persisted
+/// `runtime:config_overlay` remains rollback-safe for `monarr.prev`.
+pub fn normalize_config_patch_module_aliases(patch: &serde_json::Value) -> serde_json::Value {
+    let mut out = patch.clone();
+    if let Some(modules) = out.get_mut("modules").and_then(|v| v.as_object_mut()) {
+        for (alias, canonical) in [("cross-seed", "crossseed"), ("media-server", "mediaserver")] {
+            if let Some(val) = modules.remove(alias) {
+                modules.entry(canonical.to_string()).or_insert(val);
+            }
+        }
+    }
+    out
+}
+
+const KNOWN_MODULES_CONFIG_KEYS: &[&str] = &[
+    "indexers",
+    "bt_native",
+    "bt_external",
+    "usenet",
+    "media_tv",
+    "media_movies",
+    "media_music",
+    "media_books",
+    "media_subtitles",
+    "media_comics",
+    "media_manga",
+    "media_adult",
+    "media_feeds",
+    "hunter",
+    "crossseed",
+    "cross-seed",
+    "guardian",
+    "racer",
+    "unpack",
+    "maker",
+    "transcode",
+    "integrity",
+    "collections",
+    "policy_sync",
+    "requests",
+    "retention",
+    "telemetry",
+    "notifications",
+    "invites",
+    "live_tv",
+    "horizon",
+    "mediaserver",
+    "media-server",
+    "plex",
+    "web",
+    "mcp",
+];
+
+/// Non-fatal helper inspecting raw TOML for unknown or deprecated `[modules]` keys
+/// and emitting a single warning instead of failing config load.
+pub fn warn_deprecated_toml_keys(raw: &str) -> Vec<String> {
+    let Ok(val) = toml::from_str::<toml::Value>(raw) else {
+        return Vec::new();
+    };
+    let mut unknown = Vec::new();
+    if let Some(modules) = val.get("modules").and_then(|v| v.as_table()) {
+        for key in modules.keys() {
+            if !KNOWN_MODULES_CONFIG_KEYS.contains(&key.as_str()) {
+                unknown.push(key.clone());
+            }
+        }
+    }
+    if !unknown.is_empty() {
+        unknown.sort();
+        tracing::warn!(
+            keys = ?unknown,
+            "ignoring unknown or deprecated [modules] keys in config"
+        );
+    }
+    unknown
 }
 
 fn merge_json_preserving_redacted(target: &mut serde_json::Value, patch: &serde_json::Value) {
@@ -380,6 +461,7 @@ pub struct ModulesConfig {
     pub media_adult: bool,
     pub media_feeds: bool,
     pub hunter: bool,
+    #[serde(alias = "cross-seed")]
     pub crossseed: bool,
     pub guardian: bool,
     pub racer: bool,
@@ -396,6 +478,7 @@ pub struct ModulesConfig {
     pub invites: bool,
     pub live_tv: bool,
     pub horizon: bool,
+    #[serde(alias = "media-server")]
     pub mediaserver: bool,
     pub plex: bool,
     pub web: bool,
@@ -3243,5 +3326,86 @@ mod tests {
                 .expose_secret(),
             "ext-wh-token-1"
         );
+    }
+
+    #[test]
+    fn module_id_as_str_matches_serde_kebab_case_and_aliases() {
+        for &id in ModuleId::ALL {
+            let serialized = serde_json::to_value(id).expect("serialize ModuleId");
+            assert_eq!(
+                serialized.as_str(),
+                Some(id.as_str()),
+                "ModuleId::{id:?} as_str() must match serde kebab-case"
+            );
+            assert_eq!(
+                ModuleId::parse(id.as_str()),
+                Some(id),
+                "ModuleId::parse must round-trip canonical as_str()"
+            );
+        }
+        assert_eq!(ModuleId::CrossSeed.as_str(), "cross-seed");
+        assert_eq!(ModuleId::MediaServer.as_str(), "media-server");
+        assert_eq!(ModuleId::parse("crossseed"), Some(ModuleId::CrossSeed));
+        assert_eq!(ModuleId::parse("cross-seed"), Some(ModuleId::CrossSeed));
+        assert_eq!(ModuleId::parse("mediaserver"), Some(ModuleId::MediaServer));
+        assert_eq!(ModuleId::parse("media-server"), Some(ModuleId::MediaServer));
+    }
+
+    #[test]
+    fn modules_config_serde_and_apply_json_patch_accept_kebab_aliases_without_duplicate_field() {
+        let parsed: ModulesConfig = toml::from_str(
+            r#"
+            "cross-seed" = false
+            "media-server" = false
+            "#,
+        )
+        .expect("TOML kebab-case aliases");
+        assert!(!parsed.crossseed);
+        assert!(!parsed.mediaserver);
+
+        let parsed_legacy: ModulesConfig = toml::from_str(
+            r#"
+            crossseed = false
+            mediaserver = false
+            "#,
+        )
+        .expect("TOML legacy keys");
+        assert!(!parsed_legacy.crossseed);
+        assert!(!parsed_legacy.mediaserver);
+
+        let mut cfg = MonarrConfig::default();
+        assert!(cfg.modules.crossseed);
+        assert!(cfg.modules.mediaserver);
+        cfg.apply_json_patch(&serde_json::json!({
+            "modules": {
+                "cross-seed": false,
+                "media-server": false
+            }
+        }))
+        .expect("apply_json_patch must normalize kebab aliases without duplicate field error");
+        assert!(!cfg.modules.crossseed);
+        assert!(!cfg.modules.mediaserver);
+    }
+
+    #[test]
+    fn warn_deprecated_toml_keys_is_non_fatal_and_reports_unknown_keys() {
+        let raw = r#"
+[modules]
+media_tv = true
+"cross-seed" = true
+legacy_removed_mod = false
+future_unknown = true
+"#;
+        let unknown = warn_deprecated_toml_keys(raw);
+        assert_eq!(
+            unknown,
+            vec![
+                "future_unknown".to_string(),
+                "legacy_removed_mod".to_string()
+            ]
+        );
+        let cfg: MonarrConfig = toml::from_str(raw).expect("unknown keys must remain non-fatal");
+        assert!(cfg.modules.media_tv);
+        assert!(cfg.modules.crossseed);
     }
 }

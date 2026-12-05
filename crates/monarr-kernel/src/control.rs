@@ -14,6 +14,16 @@ pub trait ControlPlane: Send + Sync {
     async fn list_modules(&self) -> Vec<ModuleDescriptor>;
     async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor>;
 
+    async fn require_module_enabled(&self, id: ModuleId) -> Result<()> {
+        Err(MonarrError::ModuleNotCompiled(id))
+    }
+    async fn require_any_module_enabled(&self, ids: &[ModuleId]) -> Result<()> {
+        match ids.first() {
+            Some(&first) => Err(MonarrError::ModuleNotCompiled(first)),
+            None => Ok(()),
+        }
+    }
+
     async fn get_redacted_config(&self) -> Result<Value>;
     async fn patch_config(&self, patch: Value) -> Result<Value>;
 
@@ -78,7 +88,7 @@ pub trait ControlPlane: Send + Sync {
     }
 
     async fn crossseed_scan(&self, _torrent_bytes: Vec<u8>, _dry_run: bool) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
     }
 
     async fn guardian_audit(&self) -> Result<Value> {
@@ -104,7 +114,7 @@ pub trait ControlPlane: Send + Sync {
     }
 
     async fn mediaserver_status(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("mediaserver".into()))
+        Err(MonarrError::ModuleUnavailable("media-server".into()))
     }
 
     // ---- Full *arr Ecosystem Operations ----
@@ -862,7 +872,7 @@ pub trait ControlPlane: Send + Sync {
         Err(MonarrError::ModuleUnavailable("indexers".into()))
     }
     async fn crossseed_btn_hashes(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
     }
     async fn globe_snapshot(
         &self,
@@ -1278,25 +1288,25 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn crossseed_status(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
     }
     async fn crossseed_matches(&self, _filter: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
     }
     async fn crossseed_search_scan(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
     }
     async fn crossseed_webhook(&self, _payload: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
     }
     async fn crossseed_announce(&self, _payload: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
     }
     async fn crossseed_plan_season_pack(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
     }
     async fn crossseed_diagnose_links(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
     }
 
     // -------------------------------------------------------------------------

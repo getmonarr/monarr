@@ -2,7 +2,8 @@
 //! requests, media issues, and notification channel REST handlers.
 
 use crate::{
-    check_auth, err_status, json_control_result, json_err, parse_optional_json_body, WebAppState,
+    check_auth, json_control_result, json_err, monarr_err_response, parse_optional_json_body,
+    WebAppState,
     INTERNAL_LAN_BYPASS_HEADER, LAN_BYPASS_NONCE,
 };
 use argon2::password_hash::{PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString};
@@ -738,7 +739,7 @@ async fn api_auth_login(
             (StatusCode::OK, resp_headers, Json(v)).into_response()
         }
         Err(MonarrError::Policy(msg)) => json_err(StatusCode::UNAUTHORIZED, msg),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -795,7 +796,7 @@ async fn api_auth_plex_pin_check(
         .await
     {
         Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let pin_authed = pin_val
         .get("authenticated")
@@ -833,9 +834,9 @@ async fn api_auth_plex_pin_check(
             }
             (StatusCode::OK, resp_headers, Json(pin_val)).into_response()
         }
-        Err(MonarrError::ModuleUnavailable(_)) => Json(pin_val).into_response(),
+        Err(e) if e.is_module_unavailable() => Json(pin_val).into_response(),
         Err(MonarrError::Policy(msg)) => json_err(StatusCode::UNAUTHORIZED, msg),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -864,7 +865,7 @@ async fn api_auth_plex_import_friends(
                 });
             Json(json!({ "ok": true, "imported_count": count, "result": v })).into_response()
         }
-        Err(MonarrError::ModuleUnavailable(_)) => match st.control.plex_sync().await {
+        Err(e) if e.is_module_unavailable() => match st.control.plex_sync().await {
             Ok(v) => {
                 let count = v
                     .get("friends_imported")
@@ -873,9 +874,9 @@ async fn api_auth_plex_import_friends(
                     .unwrap_or(0);
                 Json(json!({ "ok": true, "imported_count": count, "sync": v })).into_response()
             }
-            Err(e) => json_err(err_status(&e), e.to_string()),
+            Err(e) => monarr_err_response(&e),
         },
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -901,7 +902,7 @@ async fn api_users_create(
     }
     match st.control.seerr_create_user(body).await {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -940,10 +941,10 @@ async fn api_auth_invites_list(
     }
     match st.control.seerr_list_invites().await {
         Ok(v) => Json(v).into_response(),
-        Err(MonarrError::ModuleUnavailable(_)) => {
+        Err(e) if e.is_module_unavailable() => {
             json_control_result(st.control.list_invites().await)
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -981,11 +982,11 @@ async fn api_auth_invites_create(
     }
     match st.control.seerr_create_invite(payload.clone()).await {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-        Err(MonarrError::ModuleUnavailable(_)) => match st.control.create_invite(payload).await {
+        Err(e) if e.is_module_unavailable() => match st.control.create_invite(payload).await {
             Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-            Err(e) => json_err(err_status(&e), e.to_string()),
+            Err(e) => monarr_err_response(&e),
         },
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1019,7 +1020,7 @@ pub(crate) async fn redeem_invite_with_cookie(
             attach_session_cookie_from_value(&mut resp_headers, st, headers, &v);
             (StatusCode::OK, resp_headers, Json(v)).into_response()
         }
-        Err(MonarrError::ModuleUnavailable(_)) => {
+        Err(e) if e.is_module_unavailable() => {
             let Some(code) = body.get("code").and_then(Value::as_str) else {
                 return json_err(StatusCode::BAD_REQUEST, "missing 'code'");
             };
@@ -1035,10 +1036,10 @@ pub(crate) async fn redeem_invite_with_cookie(
                     attach_session_cookie_from_value(&mut resp_headers, st, headers, &v);
                     (StatusCode::OK, resp_headers, Json(v)).into_response()
                 }
-                Err(e) => json_err(err_status(&e), e.to_string()),
+                Err(e) => monarr_err_response(&e),
             }
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1062,8 +1063,8 @@ async fn api_requests_quota(
     if let Some(uid) = principal.as_ref().and_then(|p| p.user_id.as_deref()) {
         match st.control.seerr_user_quota(uid).await {
             Ok(v) => return Json(v).into_response(),
-            Err(MonarrError::ModuleUnavailable(_)) => {}
-            Err(e) => return json_err(err_status(&e), e.to_string()),
+            Err(e) if e.is_module_unavailable() => {}
+            Err(e) => return monarr_err_response(&e),
         }
     }
     Json(json!({
@@ -1413,7 +1414,7 @@ async fn api_requests_discover(
         };
         return match st.control.metadata_lookup(kind, query, q.year).await {
             Ok(v) => Json(enrich_discover_value(&st, v, &q, true).await).into_response(),
-            Err(e) => json_err(err_status(&e), e.to_string()),
+            Err(e) => monarr_err_response(&e),
         };
     }
     if q.genre.is_some() || q.year.is_some() || q.page.is_some() || q.sort.is_some() {
@@ -1441,13 +1442,13 @@ async fn api_requests_discover(
     }
     match st.control.movie_discover_recommendations().await {
         Ok(v) => Json(enrich_discover_value(&st, v, &q, true).await).into_response(),
-        Err(MonarrError::ModuleUnavailable(_)) => {
+        Err(e) if e.is_module_unavailable() => {
             match st.control.horizon_recent(json!({ "limit": 30 })).await {
                 Ok(v) => Json(enrich_discover_value(&st, v, &q, true).await).into_response(),
-                Err(e) => json_err(err_status(&e), e.to_string()),
+                Err(e) => monarr_err_response(&e),
             }
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1507,7 +1508,7 @@ async fn api_discover_category(
         "trending" | "popular" | "movies" => {
             match st.control.movie_discover_recommendations().await {
                 Ok(v) => Ok(v),
-                Err(MonarrError::ModuleUnavailable(_)) => {
+                Err(e) if e.is_module_unavailable() => {
                     st.control.horizon_recent(json!({ "limit": 30 })).await
                 }
                 Err(e) => Err(e),
@@ -1525,7 +1526,7 @@ async fn api_discover_category(
     };
     match res {
         Ok(v) => Json(enrich_discover_value(&st, v, &q, true).await).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1548,7 +1549,7 @@ async fn api_discover_detail(
     match st.control.metadata_lookup(&kind, &id, None).await {
         Ok(v) => Json(enrich_discover_value(&st, v, &DiscoverQuery::default(), false).await)
             .into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1586,13 +1587,13 @@ pub(crate) async fn submit_request_normalized(
     if has_user_id {
         match st.control.seerr_submit_rich_request(body.clone()).await {
             Ok(v) => return (StatusCode::CREATED, Json(v)).into_response(),
-            Err(MonarrError::ModuleUnavailable(_)) => {}
-            Err(e) => return json_err(err_status(&e), e.to_string()),
+            Err(e) if e.is_module_unavailable() => {}
+            Err(e) => return monarr_err_response(&e),
         }
     }
     match st.control.submit_request(body).await {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1603,10 +1604,10 @@ pub(crate) async fn approve_request_normalized(
 ) -> Response {
     match st.control.seerr_approve_request_rich(id, opts).await {
         Ok(v) => Json(v).into_response(),
-        Err(MonarrError::ModuleUnavailable(_)) => {
+        Err(e) if e.is_module_unavailable() => {
             json_control_result(st.control.approve_request(id).await)
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1637,8 +1638,8 @@ pub(crate) async fn decline_request_normalized(
             .await
         {
             Ok(v) => return Json(v).into_response(),
-            Err(MonarrError::ModuleUnavailable(_)) | Err(MonarrError::Parse(_)) => {}
-            Err(e) => return json_err(err_status(&e), e.to_string()),
+            Err(e) if e.is_module_unavailable() || matches!(e, MonarrError::Parse(_)) => {}
+            Err(e) => return monarr_err_response(&e),
         }
     }
     json_control_result(st.control.decline_request(id).await)
@@ -1777,7 +1778,7 @@ async fn api_seerr_requests_sync_availability(
         .await
     {
         Ok(v) => Json(v).into_response(),
-        Err(MonarrError::ModuleUnavailable(_)) | Err(MonarrError::Parse(_)) => {
+        Err(e) if e.is_module_unavailable() || matches!(e, MonarrError::Parse(_)) => {
             let plex = st.control.plex_sync().await.ok();
             let reqs = st.control.list_requests().await.ok();
             Json(json!({
@@ -1788,7 +1789,7 @@ async fn api_seerr_requests_sync_availability(
             }))
             .into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1892,7 +1893,7 @@ async fn api_issues_report(
     }
     match st.control.seerr_report_issue(body).await {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 

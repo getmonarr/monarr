@@ -6,7 +6,9 @@ use crate::arr_compat::{
     paginate_arr_response, parse_csv_u64, unauth_response, ApiKeyQuery, ArrCompatDomain,
     ManualImportQuery, PagingQuery, QueueDetailsQuery,
 };
-use crate::{bytes_json_response, err_status, json_err, WebAppState, WebReadCache};
+use crate::{
+    bytes_json_response, err_status, json_err, monarr_err_response, WebAppState, WebReadCache,
+};
 use axum::extract::{Extension, OriginalUri, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -307,7 +309,7 @@ async fn root_folders(
     }
     match st.control.radarr_compat_root_folders().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -398,12 +400,12 @@ async fn movie_list(
     if q.tmdb_id.is_none() {
         return match cache.get_radarr_movies_all_json(&st).await {
             Ok(bytes) => bytes_json_response((*bytes).clone()),
-            Err(e) => json_err(err_status(&e), e.to_string()),
+            Err(e) => monarr_err_response(&e),
         };
     }
     match st.control.radarr_compat_movie_list(q.tmdb_id).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -418,7 +420,7 @@ async fn movie_get(
     }
     match st.control.radarr_compat_movie_get(id).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -437,7 +439,7 @@ async fn movie_add(
             cache.invalidate_library_and_wanted().await;
             (StatusCode::CREATED, Json(v)).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -457,7 +459,7 @@ async fn movie_update(
             cache.invalidate_library_and_wanted().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -482,7 +484,7 @@ async fn movie_update_body(
             cache.invalidate_library_and_wanted().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -509,7 +511,7 @@ async fn movie_delete(
             cache.invalidate_library_and_wanted().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -528,7 +530,7 @@ async fn movie_lookup(
         .await
     {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -550,7 +552,7 @@ async fn movie_file_list(
         .await
     {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -572,7 +574,7 @@ async fn movie_file_get(
             Some(mf) => Json(mf).into_response(),
             None => json_err(StatusCode::NOT_FOUND, format!("moviefile {id} not found")),
         },
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -591,7 +593,7 @@ async fn movie_file_delete(
             cache.invalidate_library_and_wanted().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -605,7 +607,7 @@ async fn collection_list(
     }
     match st.control.radarr_compat_collections().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -621,7 +623,7 @@ async fn collection_update(
     }
     match st.control.radarr_compat_collection_update(id, body).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -635,7 +637,7 @@ async fn exclusions_list(
     }
     match st.control.radarr_compat_exclusions_list().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -650,7 +652,7 @@ async fn exclusion_add(
     }
     match st.control.radarr_compat_exclusion_add(body).await {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -665,7 +667,7 @@ async fn exclusion_delete(
     }
     match st.control.radarr_compat_exclusion_delete(id).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -706,7 +708,7 @@ async fn release_push(
     }
     match st.control.radarr_compat_release_push(body).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -722,7 +724,7 @@ async fn queue_list(
     let (page, page_size) = normalize_paging(&q, 20);
     match cache.get_radarr_queue(&st).await {
         Ok(v) => Json(paginate_arr_response((*v).clone(), page, page_size)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -824,7 +826,7 @@ async fn history_list(
     let fetch_limit = page.saturating_mul(page_size).min(5000);
     match st.control.radarr_compat_history(fetch_limit).await {
         Ok(v) => Json(paginate_arr_response(v, page, page_size)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -840,7 +842,7 @@ async fn wanted_missing(
     let fetch_limit = page.saturating_mul(page_size).min(5000);
     match st.control.radarr_compat_wanted(false, fetch_limit).await {
         Ok(v) => Json(paginate_arr_response(v, page, page_size)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -856,7 +858,7 @@ async fn wanted_cutoff(
     let fetch_limit = page.saturating_mul(page_size).min(5000);
     match st.control.radarr_compat_wanted(true, fetch_limit).await {
         Ok(v) => Json(paginate_arr_response(v, page, page_size)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -870,7 +872,7 @@ async fn calendar_list(
     }
     match st.control.radarr_compat_calendar(q.start, q.end).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1009,7 +1011,7 @@ async fn quality_profile_get(
                 ),
             }
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1040,7 +1042,7 @@ async fn quality_profile_create(
             .await;
             (StatusCode::CREATED, Json(dto)).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1077,12 +1079,17 @@ async fn resolve_radarr_qp_id(
                 ))
             }
         }
-        Ok(_) | Err(monarr_core::MonarrError::ModuleUnavailable(_)) => Ok(if fallback_prefix {
+        Ok(_) => Ok(if fallback_prefix {
             format!("radarr:{id}")
         } else {
             id.to_string()
         }),
-        Err(e) => Err(json_err(err_status(&e), e.to_string())),
+        Err(e) if e.is_module_unavailable() => Ok(if fallback_prefix {
+            format!("radarr:{id}")
+        } else {
+            id.to_string()
+        }),
+        Err(e) => Err(monarr_err_response(&e)),
     }
 }
 
@@ -1128,7 +1135,7 @@ async fn quality_profile_update(
             .await;
             Json(dto).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1208,7 +1215,7 @@ async fn quality_definition_update(
             cache.invalidate_arr_compat().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1245,7 +1252,7 @@ async fn custom_format_get(
                 ),
             }
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1283,7 +1290,7 @@ async fn custom_format_create(
             let dto = crate::sonarr_compat::normalize_custom_format_dto(&v, 1, MediaKind::Movie);
             (StatusCode::CREATED, Json(dto)).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1328,7 +1335,7 @@ async fn custom_format_update(
             let dto = crate::sonarr_compat::normalize_custom_format_dto(&v, id, MediaKind::Movie);
             Json(dto).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1352,7 +1359,7 @@ async fn custom_format_delete(
             cache.invalidate_arr_compat().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1396,7 +1403,7 @@ async fn movie_editor_put(
             .await
         {
             Ok(v) => updated.push(v),
-            Err(e) => return json_err(err_status(&e), e.to_string()),
+            Err(e) => return monarr_err_response(&e),
         }
     }
     cache.invalidate_library_and_wanted().await;
@@ -1438,7 +1445,7 @@ async fn movie_editor_delete(
             .radarr_compat_movie_delete(*id, delete_files, add_exclusion)
             .await
         {
-            return json_err(err_status(&e), e.to_string());
+            return monarr_err_response(&e);
         }
     }
     cache.invalidate_library_and_wanted().await;
@@ -1466,7 +1473,7 @@ async fn collection_get(
             }
         }
         Ok(_) => json_err(StatusCode::NOT_FOUND, format!("collection {id} not found")),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1561,8 +1568,8 @@ async fn importlist_list(
                 .collect();
             Json(Value::Array(mapped)).into_response()
         }
-        Err(monarr_core::MonarrError::ModuleUnavailable(_)) => Json(json!([])).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) if e.is_module_unavailable() => Json(json!([])).into_response(),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1578,7 +1585,7 @@ async fn importlist_create(
     let req = radarr_import_list_body_to_req(&body, None);
     match st.control.upsert_import_list(req).await {
         Ok(v) => (StatusCode::CREATED, Json(import_list_row_to_radarr(0, &v))).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1609,7 +1616,7 @@ async fn importlist_get(
                 None => json_err(StatusCode::NOT_FOUND, format!("importlist {id} not found")),
             }
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1629,7 +1636,7 @@ async fn importlist_update(
     let req = radarr_import_list_body_to_req(&body, Some(resolved));
     match st.control.upsert_import_list(req).await {
         Ok(v) => Json(import_list_row_to_radarr(0, &v)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1647,7 +1654,7 @@ async fn importlist_delete(
     };
     match st.control.delete_import_list(&resolved).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1667,7 +1674,7 @@ async fn importlist_sync_all(
             .or_else(|| v.as_array())
             .cloned()
             .unwrap_or_default(),
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let mut synced = Vec::new();
     for l in lists {
@@ -1694,7 +1701,7 @@ async fn release_search(
     };
     let movie_val = match st.control.radarr_compat_movie_get(movie_id).await {
         Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let item_id = resolve_monarr_movie_id(&movie_val, movie_id);
     let rep = match st
@@ -1703,7 +1710,7 @@ async fn release_search(
         .await
     {
         Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let mut out = Vec::new();
     for (idx, r) in rep
@@ -1791,7 +1798,7 @@ async fn release_grab(
     };
     let movie_val = match st.control.radarr_compat_movie_get(movie_id).await {
         Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let item_id = resolve_monarr_movie_id(&movie_val, movie_id);
     let cand = if let Some(c) = body.get("candidate") {
@@ -1823,7 +1830,7 @@ async fn release_grab(
             cache.invalidate_transfers().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1840,12 +1847,12 @@ async fn rename_preview(
     };
     let movie_val = match st.control.radarr_compat_movie_get(movie_id).await {
         Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let item_id = resolve_monarr_movie_id(&movie_val, movie_id);
     let preview = match st.control.rename_preview(&item_id).await {
         Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let compat_files = st
         .control
@@ -1970,7 +1977,7 @@ async fn queue_delete(
     }
     let queue_val = match st.control.radarr_compat_queue().await {
         Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let records = queue_val
         .get("records")
@@ -2015,7 +2022,7 @@ async fn queue_bulk_delete(
     }
     let queue_val = match st.control.radarr_compat_queue().await {
         Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let records = queue_val
         .get("records")
@@ -2070,7 +2077,7 @@ async fn blocklist_list(
     let rows = match st.control.blocklist_list(None).await {
         Ok(Value::Array(arr)) => arr,
         Ok(_) => Vec::new(),
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let mapped: Vec<Value> = rows.iter().map(map_blocklist_row_to_radarr).collect();
     let total = mapped.len();
@@ -2113,7 +2120,7 @@ async fn blocklist_delete(
     let rows = match st.control.blocklist_list(None).await {
         Ok(Value::Array(arr)) => arr,
         Ok(_) => Vec::new(),
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let Some(uuid) = resolve_blocklist_uuid(&rows, &id) else {
         return json_err(
@@ -2123,7 +2130,7 @@ async fn blocklist_delete(
     };
     match st.control.blocklist_remove(&uuid).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2156,13 +2163,13 @@ async fn blocklist_bulk_delete(
     let rows = match st.control.blocklist_list(None).await {
         Ok(Value::Array(arr)) => arr,
         Ok(_) => Vec::new(),
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let mut deleted = 0usize;
     for raw in ids {
         if let Some(uuid) = resolve_blocklist_uuid(&rows, &raw) {
             if let Err(e) = st.control.blocklist_remove(&uuid).await {
-                return json_err(err_status(&e), e.to_string());
+                return monarr_err_response(&e);
             }
             deleted += 1;
         }

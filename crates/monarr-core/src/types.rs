@@ -99,7 +99,7 @@ impl ModuleId {
             Self::MediaAdult => "media-adult",
             Self::MediaFeeds => "media-feeds",
             Self::Hunter => "hunter",
-            Self::CrossSeed => "crossseed",
+            Self::CrossSeed => "cross-seed",
             Self::Guardian => "guardian",
             Self::Racer => "racer",
             Self::Unpack => "unpack",
@@ -115,7 +115,7 @@ impl ModuleId {
             Self::Invites => "invites",
             Self::LiveTv => "live-tv",
             Self::Horizon => "horizon",
-            Self::MediaServer => "mediaserver",
+            Self::MediaServer => "media-server",
             Self::Plex => "plex",
             Self::Web => "web",
             Self::Mcp => "mcp",
@@ -168,7 +168,7 @@ impl ModuleId {
             "invites" | "wizarr" => Some(Self::Invites),
             "live-tv" | "live_tv" | "dispatcharr" | "tunarr" => Some(Self::LiveTv),
             "horizon" => Some(Self::Horizon),
-            "mediaserver" | "media-server" | "stream" => Some(Self::MediaServer),
+            "mediaserver" | "media-server" | "media_server" | "stream" => Some(Self::MediaServer),
             "plex" | "pms" => Some(Self::Plex),
             "web" | "ui" => Some(Self::Web),
             "mcp" => Some(Self::Mcp),
@@ -219,6 +219,16 @@ impl fmt::Display for ModuleId {
         f.write_str(self.as_str())
     }
 }
+
+/// Canonical set of modules whose background/queue operations write or consume `postprocess_jobs`.
+pub const POSTPROCESS_CAPABLE_MODULES: &[ModuleId] = &[
+    ModuleId::MediaSubtitles,
+    ModuleId::MediaFeeds,
+    ModuleId::Collections,
+    ModuleId::MediaServer,
+    ModuleId::Transcode,
+    ModuleId::Integrity,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

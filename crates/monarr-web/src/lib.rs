@@ -1656,7 +1656,9 @@ pub(crate) fn err_status(e: &MonarrError) -> StatusCode {
     match e {
         MonarrError::Policy(_) => StatusCode::FORBIDDEN,
         MonarrError::NotFound(_) => StatusCode::NOT_FOUND,
-        MonarrError::ModuleUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        MonarrError::ModuleDisabled(_)
+        | MonarrError::ModuleNotCompiled(_)
+        | MonarrError::ModuleUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         MonarrError::Network(_) | MonarrError::Indexer { .. } | MonarrError::Transfer { .. } => {
             StatusCode::BAD_GATEWAY
         }
@@ -1667,6 +1669,36 @@ pub(crate) fn err_status(e: &MonarrError) -> StatusCode {
         MonarrError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
         MonarrError::Parse(_) | MonarrError::Config(_) => StatusCode::BAD_REQUEST,
     }
+}
+
+pub(crate) fn monarr_err_response(e: &MonarrError) -> Response {
+    if let Some((module_opt, reason)) = e.module_unavailable_info() {
+        let state = reason.as_str();
+        let code = reason.error_code();
+        let module_str = module_opt
+            .map(|m| m.as_str().to_string())
+            .or_else(|| match e {
+                MonarrError::ModuleUnavailable(raw) => Some(raw.clone()),
+                _ => None,
+            });
+        let body = json!({
+            "error": e.to_string(),
+            "code": code,
+            "module": module_str,
+            "state": state,
+        });
+        let mut resp = (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("x-monarr-module-unavailable"),
+            HeaderValue::from_static("1"),
+        );
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("x-monarr-module-state"),
+            HeaderValue::from_static(state),
+        );
+        return resp;
+    }
+    json_err(err_status(e), e.to_string())
 }
 
 fn transfer_state_str(s: TransferState) -> &'static str {
@@ -2323,6 +2355,7 @@ async fn api_web_telemetry_client_error(
     let lower = body.message.to_ascii_lowercase();
     if lower.contains("503")
         && (lower.contains("disabled or unavailable")
+            || lower.contains("is disabled")
             || lower.contains("not compiled")
             || lower.contains("module unavailable"))
     {
@@ -2481,6 +2514,7 @@ pub(crate) fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
     let lower = msg.to_ascii_lowercase();
     let is_module_disabled = status == StatusCode::SERVICE_UNAVAILABLE
         && (lower.contains("disabled or unavailable")
+            || lower.contains("is disabled")
             || lower.contains("not compiled")
             || lower.contains("module unavailable"));
     let mut resp = (status, Json(json!({ "error": msg }))).into_response();
@@ -2488,6 +2522,15 @@ pub(crate) fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
         resp.headers_mut().insert(
             header::HeaderName::from_static("x-monarr-module-unavailable"),
             HeaderValue::from_static("1"),
+        );
+        let state = if lower.contains("not compiled") {
+            "not_compiled"
+        } else {
+            "disabled"
+        };
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("x-monarr-module-state"),
+            HeaderValue::from_static(state),
         );
     }
     resp
@@ -2503,7 +2546,7 @@ async fn api_status(
     }
     match cache.get_status_json(&st).await {
         Ok(bytes) => bytes_json_response((*bytes).clone()),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2513,7 +2556,7 @@ async fn api_cutover_readiness(State(st): State<WebAppState>, headers: HeaderMap
     }
     match st.control.cutover_readiness().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2546,7 +2589,7 @@ async fn api_module_toggle(
             cache.invalidate_status().await;
             Json(desc).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2556,7 +2599,7 @@ async fn api_config_get(State(st): State<WebAppState>, headers: HeaderMap) -> Re
     }
     match st.control.get_redacted_config().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2641,7 +2684,7 @@ async fn api_config_patch(
             cache.invalidate_status().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2651,7 +2694,7 @@ async fn api_indexers_list(State(st): State<WebAppState>, headers: HeaderMap) ->
     }
     match st.control.list_indexers().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2694,7 +2737,7 @@ async fn api_indexers_sync(State(st): State<WebAppState>, headers: HeaderMap) ->
     }
     match st.control.sync_indexers().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2708,9 +2751,11 @@ async fn api_indexer_test(
     }
     match st.control.test_indexer(&id).await {
         Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
-        Err(e @ MonarrError::NotFound(_))
-        | Err(e @ MonarrError::Policy(_))
-        | Err(e @ MonarrError::ModuleUnavailable(_)) => json_err(err_status(&e), e.to_string()),
+        Err(e) if matches!(e, MonarrError::NotFound(_) | MonarrError::Policy(_))
+            || e.is_module_unavailable() =>
+        {
+            monarr_err_response(&e)
+        }
         Err(e) => Json(json!({ "ok": false, "error": e.to_string() })).into_response(),
     }
 }
@@ -2734,7 +2779,7 @@ async fn api_search(
             cache_and_redact_search_urls(&mut v);
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2779,13 +2824,13 @@ async fn api_transfers_list(
     if !has_filters && !has_paging {
         return match cache.get_transfers_full_json(&st).await {
             Ok(bytes) => bytes_json_response((*bytes).clone()),
-            Err(e) => json_err(err_status(&e), e.to_string()),
+            Err(e) => monarr_err_response(&e),
         };
     }
 
     let list = match cache.get_transfers(&st).await {
         Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
 
     let matched: Vec<&TransferInfo> = list
@@ -2912,7 +2957,7 @@ async fn api_transfer_add(
             cache.invalidate_transfers().await;
             (StatusCode::CREATED, Json(info)).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2943,7 +2988,7 @@ async fn api_transfer_control(
             cache.invalidate_transfers().await;
             Json(json!({ "ok": true })).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2957,7 +3002,7 @@ async fn api_transfer_inspect(
     }
     match st.control.inspect_transfer(&hash).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2972,7 +3017,7 @@ async fn api_transfer_tune(
     }
     match st.control.tune_transfer(&hash, patch).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2994,7 +3039,7 @@ async fn api_transfer_location(
     };
     match st.control.set_transfer_location(&hash, path).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3024,7 +3069,7 @@ async fn api_transfer_file_priority(
         .await
     {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3039,7 +3084,7 @@ async fn api_transfer_bindings(
     }
     match st.control.bind_transfer_files(&hash, body).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3067,7 +3112,7 @@ async fn api_library_node_priority(
         .await
     {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3082,7 +3127,7 @@ async fn api_transfer_trackers(
     }
     match st.control.edit_transfer_trackers(&hash, body).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3100,7 +3145,7 @@ async fn api_transfer_ban_peers(
         .unwrap_or_default();
     match st.control.ban_transfer_peers(peers).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3110,7 +3155,7 @@ async fn api_transfer_limits_get(State(st): State<WebAppState>, headers: HeaderM
     }
     match st.control.transfer_global_limits(None).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3124,7 +3169,7 @@ async fn api_transfer_limits_set(
     }
     match st.control.transfer_global_limits(Some(body)).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3134,7 +3179,7 @@ async fn api_transfer_routing_get(State(st): State<WebAppState>, headers: Header
     }
     match st.control.transfer_routing_status().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3144,7 +3189,7 @@ async fn api_bt_telemetry(State(st): State<WebAppState>, headers: HeaderMap) -> 
     }
     match st.control.bt_native_telemetry().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3154,7 +3199,7 @@ async fn api_bt_telemetry_windows(State(st): State<WebAppState>, headers: Header
     }
     match st.control.bt_native_telemetry_windows().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3164,7 +3209,7 @@ async fn api_bt_dials_get(State(st): State<WebAppState>, headers: HeaderMap) -> 
     }
     match st.control.bt_native_dials_get().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3178,7 +3223,7 @@ async fn api_bt_dials_patch(
     }
     match st.control.bt_native_dials_patch(body).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3188,7 +3233,7 @@ async fn api_bt_dials_commit(State(st): State<WebAppState>, headers: HeaderMap) 
     }
     match st.control.bt_native_dials_commit().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3198,7 +3243,7 @@ async fn api_bt_dials_rollback(State(st): State<WebAppState>, headers: HeaderMap
     }
     match st.control.bt_native_dials_rollback().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3218,7 +3263,7 @@ async fn api_bt_strict_mode_set(
     };
     match st.control.bt_native_set_strict_mode(enabled).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3232,7 +3277,7 @@ async fn api_transfer_routing_set(
     }
     match st.control.update_transfer_route(body).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3246,7 +3291,7 @@ async fn api_transfer_migrate(
     }
     match st.control.migrate_transfers(body).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3297,13 +3342,13 @@ async fn api_library_list(
     if kind.is_none() && q_needle.is_none() && avail_filter.is_none() && !has_paging {
         return match cache.get_library_full_json(&st).await {
             Ok(bytes) => bytes_json_response((*bytes).clone()),
-            Err(e) => json_err(err_status(&e), e.to_string()),
+            Err(e) => monarr_err_response(&e),
         };
     }
 
     let items = match cache.get_library_all(&st).await {
         Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let now = chrono::Utc::now();
     let matched: Vec<&CatalogItem> = items
@@ -3407,7 +3452,7 @@ async fn api_library_add(
             sanitize_unsigned_artwork_urls(&mut val);
             (StatusCode::CREATED, Json(val)).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3429,7 +3474,7 @@ async fn api_library_discover(
             cache.invalidate_library_and_wanted().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3439,7 +3484,7 @@ async fn api_arr_discover(State(st): State<WebAppState>, headers: HeaderMap) -> 
     }
     match st.control.discover_local_arr().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3461,7 +3506,7 @@ async fn api_arr_port(
             cache.invalidate_library_and_wanted().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3520,7 +3565,7 @@ async fn api_transition_shadow(
             cache.invalidate_library_and_wanted().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3549,7 +3594,7 @@ async fn api_transition_cutover(
             cache.invalidate_library_and_wanted().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3571,7 +3616,7 @@ async fn api_transition_rollback(
             cache.invalidate_library_and_wanted().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3588,7 +3633,7 @@ fn json_control_result(res: Result<Value>) -> Response {
             sanitize_unsigned_artwork_urls(&mut v);
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3623,7 +3668,7 @@ async fn api_calendar(
         .await
     {
         Ok(bytes) => bytes_json_response((*bytes).clone()),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -3991,7 +4036,7 @@ async fn api_movie_update(
         .movie_update_patch(&id, Value::Object(patch))
         .await
     {
-        Err(MonarrError::ModuleUnavailable(_)) => {
+        Err(e) if e.is_module_unavailable() => {
             st.control.movie_update(&id, monitored, qp_i64).await
         }
         other => other,
@@ -4059,7 +4104,7 @@ async fn api_movies_collection_update(
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let res = match st.control.update_movie_collection(&id, body).await {
-        Err(MonarrError::ModuleUnavailable(_)) => {
+        Err(e) if e.is_module_unavailable() => {
             st.control.movie_collection_update(&id, monitored).await
         }
         other => other,
@@ -4208,12 +4253,12 @@ where
             .await
         {
             Ok(bytes) => bytes_json_response((*bytes).clone()),
-            Err(e) => json_err(err_status(&e), e.to_string()),
+            Err(e) => monarr_err_response(&e),
         };
     }
     match fetch_cached().await {
         Ok(val) => paginate_wanted_value(&val, params, q_str.as_deref()),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -4358,7 +4403,7 @@ async fn api_activity_queue(
     }
     match cache.get_activity_queue_json(&st).await {
         Ok(bytes) => bytes_json_response((*bytes).clone()),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -4631,7 +4676,7 @@ async fn api_guardian_audit(
     }
     match cache.get_guardian_audit_json(&st).await {
         Ok(bytes) => bytes_json_response((*bytes).clone()),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -4661,7 +4706,7 @@ async fn api_guardian_prune(
             }
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -4797,7 +4842,7 @@ async fn api_mediaserver_status(State(st): State<WebAppState>, headers: HeaderMa
     }
     match st.control.mediaserver_status().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -4953,7 +4998,7 @@ async fn api_plex_artwork_signed(
             bytes,
         )
             .into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5045,7 +5090,7 @@ async fn api_ecosystem(State(st): State<WebAppState>, headers: HeaderMap) -> Res
     }
     match st.control.ecosystem_overview().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5059,7 +5104,7 @@ async fn api_library_provenance(
     }
     match st.control.library_item_provenance(&id).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5082,7 +5127,7 @@ async fn api_library_search(
             cache_and_redact_search_urls(&mut v);
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5103,7 +5148,7 @@ async fn api_library_grab(
             cache.invalidate_library_and_wanted().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5117,7 +5162,7 @@ async fn api_library_nodes(
     }
     match st.control.library_item_nodes(&id).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5136,7 +5181,7 @@ async fn api_library_node_add(
             cache.invalidate_library_and_wanted().await;
             (StatusCode::CREATED, Json(v)).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5155,7 +5200,7 @@ async fn api_library_external_id_add(
             cache.invalidate_library_and_wanted().await;
             (StatusCode::CREATED, Json(v)).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5182,7 +5227,7 @@ async fn api_transfer_blocklist(
             cache.invalidate_transfers().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5204,7 +5249,7 @@ async fn api_hunt_run(
         .unwrap_or(false);
     match st.control.run_hunt_cycle(exec).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5226,7 +5271,7 @@ async fn api_hygiene_evaluate(
         .unwrap_or(true);
     match st.control.evaluate_queue_hygiene(dry_run).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5248,7 +5293,7 @@ async fn api_subtitles_scan(
         .unwrap_or(true);
     match st.control.scan_subtitles(dry_run).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5267,7 +5312,7 @@ async fn api_transcode_plan(
     let dry_run = payload.get("dry_run").and_then(|v| v.as_bool());
     match st.control.plan_transcode(dry_run).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5281,7 +5326,7 @@ async fn api_transcode_execute(
     }
     match st.control.execute_transcode_job(body).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5325,7 +5370,7 @@ async fn api_integrity_scan(
     };
     match res {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5335,7 +5380,7 @@ async fn api_collections(State(st): State<WebAppState>, headers: HeaderMap) -> R
     }
     match st.control.evaluate_collections().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5352,7 +5397,7 @@ async fn api_collections_sync_plex(
         Err(resp) => return resp,
     };
     let res = match st.control.kometa_sync_plex(payload.clone()).await {
-        Err(MonarrError::ModuleUnavailable(_)) => {
+        Err(e) if e.is_module_unavailable() => {
             st.control.sync_collections_to_plex(payload).await
         }
         other => other,
@@ -5366,7 +5411,7 @@ async fn api_policy_bundles(State(st): State<WebAppState>, headers: HeaderMap) -
     }
     match st.control.list_policy_bundles().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5384,7 +5429,7 @@ async fn api_policy_sync(
     let dry_run = body.get("dry_run").and_then(|v| v.as_bool());
     match st.control.sync_policy_bundle(bundle_id, dry_run).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5394,7 +5439,7 @@ async fn api_requests_list(State(st): State<WebAppState>, headers: HeaderMap) ->
     }
     match st.control.list_requests().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5471,7 +5516,7 @@ async fn api_retention_evaluate(
     let dry_run = payload.get("dry_run").and_then(|v| v.as_bool());
     match st.control.evaluate_retention(min_days, dry_run).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5542,7 +5587,7 @@ async fn api_telemetry_summary(State(st): State<WebAppState>, headers: HeaderMap
     }
     match st.control.telemetry_summary().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5556,7 +5601,7 @@ async fn api_telemetry_record(
     }
     match st.control.record_watch_event(body).await {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5565,7 +5610,7 @@ async fn api_notifications_list(State(st): State<WebAppState>, headers: HeaderMa
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let res = match st.control.notification_list_channels().await {
-        Err(MonarrError::ModuleUnavailable(_)) => st.control.notification_history().await,
+        Err(e) if e.is_module_unavailable() => st.control.notification_history().await,
         other => other,
     };
     json_control_result(res)
@@ -5585,7 +5630,7 @@ async fn api_notifications_test(
     };
     match st.control.send_test_notification(payload).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5595,7 +5640,7 @@ async fn api_invites_list(State(st): State<WebAppState>, headers: HeaderMap) -> 
     }
     match st.control.list_invites().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5613,7 +5658,7 @@ async fn api_invites_create(
     };
     match st.control.create_invite(payload).await {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5639,7 +5684,7 @@ async fn api_livetv_import_m3u(
     };
     match st.control.livetv_import_m3u(m3u).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5649,7 +5694,7 @@ async fn api_livetv_channels(State(st): State<WebAppState>, headers: HeaderMap) 
     }
     match st.control.list_live_channels().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5663,7 +5708,7 @@ async fn api_livetv_channel_upsert(
     }
     match st.control.upsert_live_channel(body).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5673,7 +5718,7 @@ async fn api_storage_stats(State(st): State<WebAppState>, headers: HeaderMap) ->
     }
     match st.control.storage_stats().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5691,7 +5736,7 @@ async fn api_storage_scan(
     };
     match st.control.storage_scan(payload).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5706,7 +5751,7 @@ async fn api_livetv_m3u(State(st): State<WebAppState>, headers: HeaderMap) -> Re
             body,
         )
             .into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5721,7 +5766,7 @@ async fn api_livetv_xmltv(State(st): State<WebAppState>, headers: HeaderMap) -> 
             body,
         )
             .into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5731,7 +5776,7 @@ async fn api_horizon_status(State(st): State<WebAppState>, headers: HeaderMap) -
     }
     match st.control.horizon_status().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5789,7 +5834,7 @@ async fn api_horizon_track_title(
     }
     match st.control.horizon_track_title(&id).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5808,7 +5853,7 @@ async fn api_horizon_set_title_state(
         .unwrap_or("ignored");
     match st.control.horizon_set_title_state(&id, state).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5831,7 +5876,7 @@ async fn api_horizon_next(
     });
     match st.control.horizon_next(query).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5850,7 +5895,7 @@ async fn api_horizon_conflicts(
         .await
     {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5865,7 +5910,7 @@ async fn api_horizon_audit(
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     match st.control.horizon_audit(limit).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5888,7 +5933,7 @@ async fn api_horizon_sync(
     });
     match st.control.horizon_sync(sources).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5918,7 +5963,7 @@ async fn api_horizon_curate(
         .map(str::to_string);
     match st.control.horizon_curate(dry_run, limit, backend).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5933,7 +5978,7 @@ async fn api_horizon_resolve_conflict(
     }
     match st.control.horizon_resolve_conflict(&id, body).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5943,7 +5988,7 @@ async fn api_email_status(State(st): State<WebAppState>, headers: HeaderMap) -> 
     }
     match st.control.email_status().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5953,7 +5998,7 @@ async fn api_racer_status(State(st): State<WebAppState>, headers: HeaderMap) -> 
     }
     match st.control.racer_status().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -5992,7 +6037,7 @@ async fn api_tv_release_metrics(State(st): State<WebAppState>, headers: HeaderMa
     }
     match st.control.tv_release_metrics().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6006,7 +6051,7 @@ async fn api_email_config(
     }
     match st.control.email_configure(body).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6020,7 +6065,7 @@ async fn api_email_provision(
     }
     match st.control.email_provision_muddlemail(body).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6030,7 +6075,7 @@ async fn api_email_test(State(st): State<WebAppState>, headers: HeaderMap) -> Re
     }
     match st.control.email_test().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6044,7 +6089,7 @@ async fn api_email_send(
     }
     match st.control.email_send(body).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6058,7 +6103,7 @@ async fn api_onboarding_status(
     }
     match cache.get_onboarding_status_json(&st).await {
         Ok(bytes) => bytes_json_response((*bytes).clone()),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6076,7 +6121,7 @@ async fn api_onboarding_irc_bridge(
             cache.invalidate_status().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6094,7 +6139,7 @@ async fn api_onboarding_provision_irc_bridge(
             cache.invalidate_status().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6107,7 +6152,7 @@ async fn api_onboarding_test_summary(
     }
     match st.control.onboarding_test_summary().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6163,7 +6208,7 @@ async fn api_youtube_status(State(st): State<WebAppState>, headers: HeaderMap) -
     }
     match st.control.youtube_status().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6177,7 +6222,7 @@ async fn api_youtube_oauth_config(
     }
     match st.control.youtube_oauth_config_save(body).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6190,7 +6235,7 @@ async fn api_youtube_oauth_device_start(
     }
     match st.control.youtube_oauth_device_start().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6208,7 +6253,7 @@ async fn api_youtube_oauth_device_poll(
         .unwrap_or("");
     match st.control.youtube_oauth_device_poll(device_code).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6334,7 +6379,7 @@ async fn api_youtube_oauth_web_start(
         .await
     {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6415,7 +6460,7 @@ async fn api_youtube_oauth_disconnect(
         .and_then(Value::as_str);
     match st.control.youtube_oauth_disconnect(account_id).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6428,7 +6473,7 @@ async fn api_youtube_sync_subscriptions(
     }
     match st.control.youtube_sync_subscriptions().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6449,7 +6494,7 @@ async fn api_youtube_channels_list(
     });
     match st.control.youtube_channels_list(query).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6463,7 +6508,7 @@ async fn api_youtube_channel_add(
     }
     match st.control.youtube_channel_add(body).await {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6477,7 +6522,7 @@ async fn api_youtube_channels_bulk_select(
     }
     match st.control.youtube_channels_bulk_select(body).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6492,7 +6537,7 @@ async fn api_youtube_channel_update(
     }
     match st.control.youtube_channel_update(&id, body).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6506,7 +6551,7 @@ async fn api_youtube_channel_delete(
     }
     match st.control.youtube_channel_delete(&id).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6522,7 +6567,7 @@ async fn api_youtube_channel_poll_one(
     let backfill = body.and_then(|b| b.0.backfill_limit);
     match st.control.youtube_channel_poll(Some(&id), backfill).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6532,7 +6577,7 @@ async fn api_youtube_poll_all(State(st): State<WebAppState>, headers: HeaderMap)
     }
     match st.control.youtube_channel_poll(None, None).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6553,7 +6598,7 @@ async fn api_youtube_videos_list(
     });
     match st.control.youtube_videos_list(query).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6567,7 +6612,7 @@ async fn api_youtube_grab(
     }
     match st.control.youtube_video_grab(body).await {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6583,7 +6628,7 @@ async fn api_youtube_video_action(
     let action = body.get("action").and_then(Value::as_str).unwrap_or("");
     match st.control.youtube_video_action(&id, action).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -6602,7 +6647,7 @@ async fn api_youtube_queue_run(
         .map(|n| n as usize);
     match st.control.youtube_process_queue(max_items).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -16488,6 +16533,88 @@ mod tests {
             1,
             "typed list and pre-serialized JSON must share one ControlPlane fetch"
         );
+    }
+
+    #[tokio::test]
+    async fn monarr_err_response_emits_typed_headers_and_json_contract() {
+        use axum::body::to_bytes;
+
+        let disabled_resp = monarr_err_response(&MonarrError::ModuleDisabled(ModuleId::Horizon));
+        assert_eq!(disabled_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            disabled_resp
+                .headers()
+                .get("x-monarr-module-unavailable")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(
+            disabled_resp
+                .headers()
+                .get("x-monarr-module-state")
+                .and_then(|v| v.to_str().ok()),
+            Some("disabled")
+        );
+        let body = to_bytes(disabled_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["code"], json!("module_disabled"));
+        assert_eq!(v["module"], json!("horizon"));
+        assert_eq!(v["state"], json!("disabled"));
+        assert!(v["error"].as_str().unwrap().contains("is disabled"));
+
+        let not_compiled_resp =
+            monarr_err_response(&MonarrError::ModuleNotCompiled(ModuleId::MediaServer));
+        assert_eq!(not_compiled_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            not_compiled_resp
+                .headers()
+                .get("x-monarr-module-unavailable")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(
+            not_compiled_resp
+                .headers()
+                .get("x-monarr-module-state")
+                .and_then(|v| v.to_str().ok()),
+            Some("not_compiled")
+        );
+        let body = to_bytes(not_compiled_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["code"], json!("module_not_compiled"));
+        assert_eq!(v["module"], json!("media-server"));
+        assert_eq!(v["state"], json!("not_compiled"));
+
+        // Fallback json_err also recognizes "is disabled" for 503 responses.
+        let fallback_resp = json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "module 'cross-seed' is disabled",
+        );
+        assert_eq!(
+            fallback_resp
+                .headers()
+                .get("x-monarr-module-unavailable")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(
+            fallback_resp
+                .headers()
+                .get("x-monarr-module-state")
+                .and_then(|v| v.to_str().ok()),
+            Some("disabled")
+        );
+
+        let policy_resp = monarr_err_response(&MonarrError::Policy("cannot disable web".into()));
+        assert_eq!(policy_resp.status(), StatusCode::FORBIDDEN);
+        assert!(policy_resp
+            .headers()
+            .get("x-monarr-module-unavailable")
+            .is_none());
     }
 }
 

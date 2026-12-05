@@ -45,8 +45,6 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-#[cfg(all(feature = "bt-external", not(feature = "guardian")))]
-use monarr_arr::lifecycle::cleanuperr::CleanuperrEngine;
 #[cfg(feature = "live-tv")]
 use monarr_arr::ops::dispatcharr::LiveTvEngine;
 #[cfg(feature = "retention")]
@@ -191,6 +189,7 @@ pub struct MonarrRuntime {
     pub vault: SecretVault,
     pub storage: StorageEngine,
     pub artwork_store: Arc<monarr_storage::ArtworkStore>,
+    pub events: EventBus,
     pub registry: ModuleRegistry,
     pub globe: Arc<crate::globe::GlobeService>,
     pub irc_bridge_telemetry: Arc<std::sync::Mutex<IrcBridgeTelemetry>>,
@@ -264,6 +263,7 @@ pub struct MonarrRuntime {
     #[cfg(feature = "notifications")]
     pub notifiarr: NotificationsEngine,
     #[cfg(feature = "invites")]
+    #[allow(dead_code)] // Retired in Phase 2; invite ControlPlane routes now delegate to auth_service.
     pub wizarr: InvitesEngine,
     #[cfg(feature = "live-tv")]
     pub dispatcharr: LiveTvEngine,
@@ -1357,6 +1357,7 @@ impl MonarrRuntime {
             vault,
             storage,
             artwork_store,
+            events: events.clone(),
             registry: registry.clone(),
             globe,
             irc_bridge_telemetry,
@@ -1680,6 +1681,8 @@ impl MonarrRuntime {
             );
             let maint_db = runtime.db.clone();
             let maint_tel = runtime.telemetry_db.clone();
+            let maint_cfg = Arc::clone(&runtime.config);
+            let last_watch_prune = Arc::new(std::sync::atomic::AtomicI64::new(0));
             let retain_days = cfg.globe.history_hourly_retention_days.max(1) as i64;
             let maint_cadence = if runtime.memory_budget.constrained_256m {
                 std::time::Duration::from_secs(4 * 3600)
@@ -1698,10 +1701,32 @@ impl MonarrRuntime {
                 move || {
                     let maint_db = maint_db.clone();
                     let maint_tel = maint_tel.clone();
+                    let maint_cfg = Arc::clone(&maint_cfg);
+                    let last_watch_prune = Arc::clone(&last_watch_prune);
                     async move {
                         let _ = maint_tel.flush().await;
                         if let Err(err) = maint_tel.prune_older_than(retain_days).await {
                             warn!(error = %err, "periodic telemetry_db prune failed");
+                        }
+                        let now = chrono::Utc::now();
+                        let last_ts = last_watch_prune.load(std::sync::atomic::Ordering::Relaxed);
+                        if last_ts == 0 || (now.timestamp() - last_ts) >= 24 * 3600 {
+                            let watch_retain_days = {
+                                let c = maint_cfg.read().await;
+                                i64::from(c.arr.telemetry.retain_days.max(1))
+                            };
+                            let cutoff = now - chrono::Duration::days(watch_retain_days);
+                            match maint_db.prune_watch_events_older_than(cutoff).await {
+                                Ok(_) => {
+                                    last_watch_prune.store(
+                                        now.timestamp(),
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                }
+                                Err(err) => {
+                                    warn!(error = %err, "periodic watch_events prune failed");
+                                }
+                            }
                         }
                         if let Err(err) = maint_db
                             .with_conn(|c| {
@@ -1721,7 +1746,7 @@ impl MonarrRuntime {
         let email_cfg_handle = Arc::clone(&runtime.config);
         let email_db = runtime.db.clone();
         #[cfg(feature = "notifications")]
-        let email_notifiarr = runtime.notifiarr.clone();
+        let email_registry = runtime.registry.clone();
         tokio::spawn(async move {
             let mut rx = email_events.subscribe();
             let mut alert_gate = EmailAlertGate::load_from_db(&email_db).await;
@@ -1874,9 +1899,9 @@ impl MonarrRuntime {
                                     }
                                 }
 
-                                // Avoid duplicate SMTP send when NotificationsEngine already handles email channels.
+                                // Avoid duplicate SMTP send when NotificationsEngine is enabled as sole alert dispatcher.
                                 #[cfg(feature = "notifications")]
-                                if notifications_email_channel_active(&cfg_snapshot, &email_notifiarr).await {
+                                if email_registry.is_enabled_sync(ModuleId::Notifications) {
                                     continue;
                                 }
 
@@ -1927,7 +1952,7 @@ impl MonarrRuntime {
                                 }
                                 let cfg_snap = email_cfg_handle.read().await.clone();
                                 #[cfg(feature = "notifications")]
-                                if notifications_email_channel_active(&cfg_snap, &email_notifiarr).await {
+                                if email_registry.is_enabled_sync(ModuleId::Notifications) {
                                     continue;
                                 }
                                 let email_cfg = cfg_snap.email;
@@ -2859,6 +2884,59 @@ impl PortLocalArrRequest {
     }
 }
 
+#[cfg(feature = "requests")]
+impl MonarrRuntime {
+    async fn consume_invite_code_via_auth_service(
+        &self,
+        code: &str,
+    ) -> Result<monarr_arr::ops::seerr::auth::UserInviteRecord> {
+        let trimmed = code.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(MonarrError::Parse("invite code must not be empty".into()));
+        }
+        let now = chrono::Utc::now();
+        let now_s = now.to_rfc3339();
+        let code_for_tx = trimmed.clone();
+        let changed = self
+            .db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(monarr_db::rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let updated = tx
+                    .execute(
+                        "UPDATE user_invites
+                         SET uses = uses + 1
+                         WHERE code = ?1
+                           AND uses < max_uses
+                           AND (expires_at IS NULL OR expires_at > ?2)",
+                        monarr_db::rusqlite::params![code_for_tx, now_s],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(updated)
+            })
+            .await?;
+
+        let existing = self.auth_service.get_invite_by_code(&trimmed).await?;
+        if changed == 0 {
+            return match existing {
+                None => Err(MonarrError::NotFound(format!(
+                    "invite code '{trimmed}' not found"
+                ))),
+                Some(inv) if inv.expires_at.is_some_and(|e| e <= now) => {
+                    Err(MonarrError::Policy("invite code has expired".into()))
+                }
+                Some(_) => Err(MonarrError::Policy(
+                    "invite code max uses exhausted".into(),
+                )),
+            };
+        }
+        existing.ok_or_else(|| MonarrError::NotFound(format!("invite code '{trimmed}' not found")))
+    }
+}
+
 #[async_trait]
 impl ControlPlane for MonarrRuntime {
     async fn status_json(&self) -> Result<Value> {
@@ -2882,6 +2960,17 @@ impl ControlPlane for MonarrRuntime {
             .await
             .unwrap_or_else(|_| "unknown".into());
 
+        let postprocess_worker_compiled = cfg!(any(
+            feature = "mediaserver",
+            feature = "media-subtitles",
+            feature = "media-feeds",
+            feature = "collections"
+        ));
+        let postprocess_available = postprocess_worker_compiled
+            && monarr_core::POSTPROCESS_CAPABLE_MODULES
+                .iter()
+                .any(|&id| self.registry.is_enabled_sync(id));
+
         #[allow(unused_mut)]
         let mut status = json!({
             "instance_name": instance_name,
@@ -2894,6 +2983,7 @@ impl ControlPlane for MonarrRuntime {
             "indexed_inodes": inode_stats.total_files,
             "inode_stats": inode_stats,
             "runtime_mutations_locked": lock_runtime_mutations,
+            "postprocess_available": postprocess_available,
         });
 
         #[cfg(any(
@@ -2913,6 +3003,14 @@ impl ControlPlane for MonarrRuntime {
 
     async fn list_modules(&self) -> Vec<ModuleDescriptor> {
         self.registry.list().await
+    }
+
+    async fn require_module_enabled(&self, id: ModuleId) -> Result<()> {
+        self.registry.require_enabled(id)
+    }
+
+    async fn require_any_module_enabled(&self, ids: &[ModuleId]) -> Result<()> {
+        self.registry.require_any_enabled(ids)
     }
 
     async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
@@ -5039,48 +5137,14 @@ impl ControlPlane for MonarrRuntime {
         }))
     }
 
-    #[cfg(feature = "bt-external")]
+    #[cfg(feature = "guardian")]
     async fn evaluate_queue_hygiene(&self, dry_run: bool) -> Result<Value> {
-        #[cfg(feature = "guardian")]
-        {
-            if !dry_run {
-                self.ensure_mutations_allowed("evaluate_queue_hygiene")
-                    .await?;
-            }
-            let sum = self.cleanuperr_runner.run_once(Some(dry_run)).await?;
-            serde_json::to_value(sum).map_err(|e| MonarrError::Internal(e.to_string()))
+        if !dry_run {
+            self.ensure_mutations_allowed("evaluate_queue_hygiene")
+                .await?;
         }
-        #[cfg(not(feature = "guardian"))]
-        {
-            let transfers = self.transfers.list_transfers().await?;
-            let mut bindings = Vec::new();
-            for t in &transfers {
-                if let Ok(found) = self.db.find_transfer_bindings_by_hash(&t.info_hash).await {
-                    bindings.extend(found);
-                }
-            }
-            let engine = CleanuperrEngine::default();
-            let rep = engine.evaluate(&transfers, &bindings, dry_run);
-            let allowed_categories = {
-                let cfg = self.config.read().await;
-                cfg.clients
-                    .qbittorrent
-                    .as_ref()
-                    .map(|q| q.allowed_write_categories.clone())
-                    .unwrap_or_default()
-            };
-            let execution_plan = engine.build_execution_plan(&rep, &allowed_categories);
-            let mut val =
-                serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))?;
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert(
-                    "execution_plan".to_string(),
-                    serde_json::to_value(execution_plan)
-                        .map_err(|e| MonarrError::Internal(e.to_string()))?,
-                );
-            }
-            Ok(val)
-        }
+        let sum = self.cleanuperr_runner.run_once(Some(dry_run)).await?;
+        serde_json::to_value(sum).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(feature = "media-subtitles")]
@@ -5564,7 +5628,6 @@ impl ControlPlane for MonarrRuntime {
         self.maintainerr.execute_due_queue(dry_run).await
     }
 
-    #[cfg(feature = "telemetry")]
     async fn record_watch_event(&self, req: Value) -> Result<Value> {
         let catalog_item_id = req
             .get("catalog_item_id")
@@ -5590,24 +5653,53 @@ impl ControlPlane for MonarrRuntime {
             .get("completed")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let ev = self
-            .tautulli
-            .record_watch_event(
-                catalog_item_id,
-                media_file_id,
-                profile_name,
-                position_secs,
-                duration_secs,
-                completed,
-            )
-            .await?;
+        let ev = monarr_core::WatchTelemetryEvent {
+            id: uuid::Uuid::new_v4().to_string(),
+            catalog_item_id: catalog_item_id.to_string(),
+            media_file_id: media_file_id.to_string(),
+            profile_name: profile_name.to_string(),
+            position_secs,
+            duration_secs,
+            completed,
+            watched_at: chrono::Utc::now(),
+        };
+        self.db.insert_watch_event(&ev).await?;
+        self.events.publish(monarr_core::MonarrEvent::WatchEventRecorded {
+            catalog_item_id: ev.catalog_item_id.clone(),
+            media_file_id: ev.media_file_id.clone(),
+            profile_name: ev.profile_name.clone(),
+            completed: ev.completed,
+            at: ev.watched_at,
+        });
         serde_json::to_value(ev).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(feature = "telemetry")]
     async fn telemetry_summary(&self) -> Result<Value> {
-        let s = self.tautulli.summary().await?;
-        serde_json::to_value(s).map_err(|e| MonarrError::Internal(e.to_string()))
+        let agg = self.db.watch_telemetry_summary(50).await?;
+        let top_users: Vec<Value> = agg
+            .top_users
+            .into_iter()
+            .map(|(profile_name, plays)| json!({ "profile_name": profile_name, "plays": plays }))
+            .collect();
+        let top_items: Vec<Value> = agg
+            .top_items
+            .into_iter()
+            .map(|(catalog_item_id, title, plays)| {
+                json!({
+                    "catalog_item_id": catalog_item_id,
+                    "title": title,
+                    "plays": plays,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "total_events": agg.total_events,
+            "completed_plays": agg.completed_plays,
+            "unique_items_watched": agg.unique_items_watched,
+            "top_users": top_users,
+            "top_items": top_items,
+            "recent_events": agg.recent_events,
+        }))
     }
 
     #[cfg(feature = "notifications")]
@@ -5642,39 +5734,83 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(res).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(feature = "invites")]
+    #[cfg(feature = "requests")]
     async fn list_invites(&self) -> Result<Value> {
-        let list = self.wizarr.list_invites().await?;
+        let list = self.auth_service.list_invites().await?;
         serde_json::to_value(list).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(feature = "invites")]
+    #[cfg(feature = "requests")]
     async fn create_invite(&self, req: Value) -> Result<Value> {
         self.ensure_mutations_allowed("create_invite").await?;
-        let created_by = req
-            .get("created_by")
+        let default_expiry_hours = {
+            let cfg = self.config.read().await;
+            cfg.arr.invites.default_expiry_hours.max(1)
+        };
+        let created_by_label = req
+            .get("created_by_label")
+            .or_else(|| req.get("created_by"))
             .and_then(|v| v.as_str())
-            .unwrap_or("admin");
+            .unwrap_or("admin")
+            .to_string();
+        let created_by_user_id = req
+            .get("created_by_user_id")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        let assigned_role = req
+            .get("assigned_role")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let movie_quota_limit = req
+            .get("movie_quota_limit")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok());
+        let tv_quota_limit = req
+            .get("tv_quota_limit")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok());
+        let allow_4k_requests = req
+            .get("allow_4k_requests")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let max_uses = req
             .get("max_uses")
             .and_then(|v| v.as_u64())
             .and_then(|v| u32::try_from(v).ok());
-        let expiry_hours = req.get("expiry_hours").and_then(|v| v.as_u64());
+        let expiry_hours = Some(
+            req.get("expiry_hours")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(default_expiry_hours),
+        );
+        let note = req
+            .get("note")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
         let inv = self
-            .wizarr
-            .create_invite(created_by, max_uses, expiry_hours)
+            .auth_service
+            .create_invite(monarr_arr::ops::seerr::auth::CreateInviteInput {
+                created_by_user_id,
+                created_by_label,
+                assigned_role,
+                movie_quota_limit,
+                tv_quota_limit,
+                allow_4k_requests,
+                max_uses,
+                expiry_hours,
+                note,
+            })
             .await?;
         serde_json::to_value(inv).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(feature = "invites")]
+    #[cfg(feature = "requests")]
     async fn redeem_invite(&self, code: &str) -> Result<Value> {
         self.ensure_mutations_allowed("redeem_invite").await?;
-        let inv = self.wizarr.redeem_invite(code).await?;
+        let inv = self.consume_invite_code_via_auth_service(code).await?;
         serde_json::to_value(inv).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(feature = "invites")]
+    #[cfg(feature = "requests")]
     async fn redeem_invite_with_user(
         &self,
         code: &str,
@@ -5683,18 +5819,22 @@ impl ControlPlane for MonarrRuntime {
     ) -> Result<Value> {
         self.ensure_mutations_allowed("redeem_invite_with_user")
             .await?;
+        let inv = self.consume_invite_code_via_auth_service(code).await?;
         match (
             username.map(str::trim).filter(|s| !s.is_empty()),
             email.map(str::trim).filter(|s| !s.is_empty()),
         ) {
             (Some(u), Some(e)) => {
-                let res = self.wizarr.redeem_invite_for_user(code, u, e).await?;
-                serde_json::to_value(res).map_err(|e| MonarrError::Internal(e.to_string()))
+                let remaining_uses = inv.max_uses.saturating_sub(inv.uses);
+                Ok(json!({
+                    "invite": inv,
+                    "username": u,
+                    "email": e,
+                    "redeemed_at": chrono::Utc::now(),
+                    "remaining_uses": remaining_uses,
+                }))
             }
-            _ => {
-                let inv = self.wizarr.redeem_invite(code).await?;
-                serde_json::to_value(inv).map_err(|e| MonarrError::Internal(e.to_string()))
-            }
+            _ => serde_json::to_value(inv).map_err(|e| MonarrError::Internal(e.to_string())),
         }
     }
 
@@ -13792,6 +13932,11 @@ impl EmailDeliveryAdapter for RuntimeEmailDeliveryAdapter {
         .map(|_| ())
         .map_err(|e| e.to_string())
     }
+
+    async fn auto_email_enabled(&self) -> bool {
+        let cfg = self.config.read().await;
+        cfg.email.enabled && cfg.email.notify_on_events && !cfg.email.notify_to.is_empty()
+    }
 }
 
 #[cfg(all(feature = "collections", feature = "plex"))]
@@ -14305,31 +14450,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= usize::from(*x ^ *y);
     }
     diff == 0
-}
-
-#[cfg(feature = "notifications")]
-async fn notifications_email_channel_active(
-    cfg: &MonarrConfig,
-    notifiarr: &NotificationsEngine,
-) -> bool {
-    if !cfg.modules.is_enabled(ModuleId::Notifications) {
-        return false;
-    }
-    if cfg
-        .arr
-        .notifications
-        .channels
-        .iter()
-        .any(|c| c.enabled && c.kind.eq_ignore_ascii_case("email"))
-    {
-        return true;
-    }
-    notifiarr
-        .list_db_channels()
-        .await
-        .unwrap_or_default()
-        .iter()
-        .any(|c| c.enabled && c.kind.eq_ignore_ascii_case("email"))
 }
 
 #[cfg(any(feature = "requests", feature = "collections"))]
@@ -16338,6 +16458,11 @@ fn is_secret_config_key(key: &str) -> bool {
 }
 
 pub(crate) fn sanitize_config_patch_for_overlay(val: &Value) -> Value {
+    let normalized = monarr_core::normalize_config_patch_module_aliases(val);
+    sanitize_config_patch_for_overlay_inner(&normalized)
+}
+
+fn sanitize_config_patch_for_overlay_inner(val: &Value) -> Value {
     match val {
         Value::Object(map) => {
             let mut out = serde_json::Map::new();
@@ -16345,7 +16470,7 @@ pub(crate) fn sanitize_config_patch_for_overlay(val: &Value) -> Value {
                 if is_secret_config_key(k) || v.as_str() == Some("[REDACTED]") {
                     continue;
                 }
-                let cleaned = sanitize_config_patch_for_overlay(v);
+                let cleaned = sanitize_config_patch_for_overlay_inner(v);
                 if matches!(&cleaned, Value::Object(m) if m.is_empty()) {
                     continue;
                 }
@@ -16353,9 +16478,11 @@ pub(crate) fn sanitize_config_patch_for_overlay(val: &Value) -> Value {
             }
             Value::Object(out)
         }
-        Value::Array(arr) => {
-            Value::Array(arr.iter().map(sanitize_config_patch_for_overlay).collect())
-        }
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(sanitize_config_patch_for_overlay_inner)
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -18088,5 +18215,112 @@ mod tests {
             .expect("fetch original poster");
         assert_eq!(fetched["content_type"], json!("image/jpeg"));
         assert_eq!(fetched["bytes"], json!(fake_jpeg.len()));
+    }
+
+    #[test]
+    fn sanitize_config_patch_normalizes_module_kebab_aliases() {
+        let patch = json!({
+            "modules": {
+                "cross-seed": false,
+                "media-server": true,
+                "guardian": true
+            },
+            "web": {
+                "auth_token": "should-be-stripped"
+            }
+        });
+        let sanitized = sanitize_config_patch_for_overlay(&patch);
+        let mods = sanitized
+            .get("modules")
+            .and_then(Value::as_object)
+            .expect("modules object");
+        assert_eq!(mods.get("crossseed"), Some(&json!(false)));
+        assert_eq!(mods.get("mediaserver"), Some(&json!(true)));
+        assert_eq!(mods.get("guardian"), Some(&json!(true)));
+        assert!(!mods.contains_key("cross-seed"));
+        assert!(!mods.contains_key("media-server"));
+        assert!(sanitized.get("web").is_none());
+    }
+
+    #[tokio::test]
+    async fn phase1_runtime_status_postprocess_telemetry_and_invites_consolidations() {
+        let tmp = TempDirGuard::new("monarr-phase1");
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.0.clone();
+        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        cfg.modules.web = false;
+        cfg.modules.media_subtitles = true;
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+
+        // Additive postprocess_available flag in GET /api/v1/status.
+        let status = rt.status_json().await.expect("status_json");
+        assert_eq!(status["postprocess_available"], json!(true));
+
+        // Seed a catalog item so watch_events FK constraint is satisfied.
+        let now = chrono::Utc::now();
+        rt.db
+            .upsert_catalog_item(&CatalogItem {
+                id: "item-1".to_string(),
+                kind: MediaKind::Movie,
+                title: "Phase 1 Test Movie".to_string(),
+                year: Some(2025),
+                external_id: None,
+                monitored: true,
+                quality_profile: "HD-1080p".to_string(),
+                root_path: std::path::PathBuf::from("/movies"),
+                status: "released".to_string(),
+                metadata_json: json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .expect("seed catalog item");
+
+        // Unconditional DB-backed watch telemetry record + summary.
+        let rec = rt
+            .record_watch_event(json!({
+                "catalog_item_id": "item-1",
+                "media_file_id": "file-1",
+                "profile_name": "alice",
+                "position_secs": 120.0,
+                "duration_secs": 120.0,
+                "completed": true
+            }))
+            .await
+            .expect("record_watch_event");
+        assert_eq!(rec["catalog_item_id"], json!("item-1"));
+        let summary = rt.telemetry_summary().await.expect("telemetry_summary");
+        assert_eq!(summary["total_events"], json!(1));
+        assert_eq!(summary["completed_plays"], json!(1));
+
+        // Invites routed through AuthService under feature = "requests" (live on nas-mediacenter & full).
+        #[cfg(feature = "requests")]
+        {
+            let created = rt
+                .create_invite(json!({
+                    "created_by": "operator",
+                    "max_uses": 1
+                }))
+                .await
+                .expect("create_invite");
+            let code = created["code"].as_str().expect("invite code").to_string();
+            let listed = rt.list_invites().await.expect("list_invites");
+            assert!(listed
+                .as_array()
+                .expect("array")
+                .iter()
+                .any(|i| i["code"].as_str() == Some(code.as_str())));
+
+            let redeemed = rt.redeem_invite(&code).await.expect("redeem_invite");
+            assert_eq!(redeemed["uses"], json!(1));
+            assert!(
+                rt.redeem_invite(&code).await.is_err(),
+                "exhausted invite must fail"
+            );
+        }
+
+        // Web self-kill guard via toggle_module.
+        let web_err = rt.toggle_module(ModuleId::Web, false).await.unwrap_err();
+        assert!(matches!(web_err, MonarrError::Policy(_)));
     }
 }

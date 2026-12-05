@@ -6,6 +6,21 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+/// Lossy deserializer for persisted `Vec<ModuleId>` fields (e.g., SQLite `transition_sessions`
+/// rows) that silently skips unknown or deprecated module IDs instead of failing deserialization.
+pub fn deserialize_module_id_vec_lossy<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<ModuleId>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Vec<Value> = Vec::<Value>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|v| v.as_str().and_then(ModuleId::parse))
+        .collect())
+}
+
 /// All 22 upstream `*arr`, download client, media server, and companion apps
 /// supported by the zero-config transition service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -385,6 +400,7 @@ pub struct DiscoveredApp {
     pub username: Option<String>,
     pub vault_slots: Vec<String>,
     pub auth_status: AuthHarvestStatus,
+    #[serde(default, deserialize_with = "deserialize_module_id_vec_lossy")]
     pub recommended_modules: Vec<ModuleId>,
     pub notes: Vec<String>,
     #[serde(default)]
@@ -669,6 +685,7 @@ pub struct AppCommandRunbook {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransitionPlan {
+    #[serde(default, deserialize_with = "deserialize_module_id_vec_lossy")]
     pub recommended_modules: Vec<ModuleId>,
     pub shadow_config_patch: Value,
     pub native_indexers: Vec<NativeIndexerPlan>,
@@ -811,6 +828,7 @@ impl Default for CutoverRequest {
 pub struct CutoverPatchPlan {
     pub domains: Vec<CutoverDomain>,
     pub config_patch: Value,
+    #[serde(default, deserialize_with = "deserialize_module_id_vec_lossy")]
     pub enable_modules: Vec<ModuleId>,
     pub stop_commands: Vec<AppCommandRunbook>,
     pub proxy_snippets: ProxySnippets,
@@ -829,6 +847,7 @@ pub struct CutoverResult {
     pub dry_run: bool,
     pub snapshot_id: Option<String>,
     pub domains: Vec<CutoverDomain>,
+    #[serde(default, deserialize_with = "deserialize_module_id_vec_lossy")]
     pub enabled_modules: Vec<ModuleId>,
     pub stop_commands: Vec<AppCommandRunbook>,
     pub proxy_snippets: ProxySnippets,
@@ -861,4 +880,66 @@ pub struct MonarrLiveSnapshot {
     pub plex_connected: bool,
     pub sealed_vault_keys: Vec<String>,
     pub tracker_routes: BTreeMap<String, TransferBackendKind>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn lossy_module_id_vec_deserialization_skips_unknown_and_retired_ids() {
+        let plan_json = json!({
+            "recommended_modules": [
+                "media-tv",
+                "unknown-retired-module",
+                "crossseed",
+                "media-server",
+                "removed-future-id"
+            ],
+            "shadow_config_patch": {},
+            "native_indexers": [],
+            "artifacts": {
+                "monarr_toml": "",
+                "docker_compose_yml": "",
+                "caddy_snippet": "",
+                "nginx_snippet": "",
+                "traefik_snippet": "",
+                "stop_commands": [],
+                "rollback_commands": []
+            },
+            "summary_notes": []
+        });
+        let plan: TransitionPlan =
+            serde_json::from_value(plan_json).expect("lossy TransitionPlan deserialization");
+        assert_eq!(
+            plan.recommended_modules,
+            vec![
+                ModuleId::MediaTv,
+                ModuleId::CrossSeed,
+                ModuleId::MediaServer
+            ]
+        );
+
+        let cutover_json = json!({
+            "dry_run": true,
+            "snapshot_id": null,
+            "domains": [],
+            "enabled_modules": ["indexers", "retired_mod_xyz", "mediaserver"],
+            "stop_commands": [],
+            "proxy_snippets": {
+                "caddy": "",
+                "nginx": "",
+                "traefik": ""
+            },
+            "transfer_migration": null,
+            "warnings": []
+        });
+        let cutover: CutoverResult =
+            serde_json::from_value(cutover_json).expect("lossy CutoverResult deserialization");
+        assert_eq!(
+            cutover.enabled_modules,
+            vec![ModuleId::Indexers, ModuleId::MediaServer]
+        );
+    }
 }
