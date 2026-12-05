@@ -112,7 +112,14 @@ use monarr_mcp::McpServer;
 ))]
 use monarr_media::{AddCatalogRequest, AddItemMetadataHints, DiscoverLibraryRequest, MediaManager};
 #[cfg(feature = "mediaserver")]
-use monarr_mediaserver::{MediaServerEngine, PostProcessWorker};
+use monarr_mediaserver::MediaServerEngine;
+#[cfg(any(
+    feature = "mediaserver",
+    feature = "media-subtitles",
+    feature = "media-feeds",
+    feature = "collections"
+))]
+use monarr_mediaserver::PostProcessWorker;
 #[cfg(feature = "plex")]
 use monarr_plex::{PlexAuthClient, PlexEngine};
 #[cfg(feature = "racer")]
@@ -225,7 +232,12 @@ pub struct MonarrRuntime {
     pub cleanuperr_runner: CleanuperrRunner,
     #[cfg(feature = "mediaserver")]
     pub mediaserver: MediaServerEngine,
-    #[cfg(feature = "mediaserver")]
+    #[cfg(any(
+        feature = "mediaserver",
+        feature = "media-subtitles",
+        feature = "media-feeds",
+        feature = "collections"
+    ))]
     pub postprocess_worker: Arc<PostProcessWorker>,
     #[cfg(feature = "plex")]
     pub plex: PlexEngine,
@@ -1245,7 +1257,12 @@ impl MonarrRuntime {
         }
 
         let stream_defer_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        #[cfg(feature = "mediaserver")]
+        #[cfg(any(
+            feature = "mediaserver",
+            feature = "media-subtitles",
+            feature = "media-feeds",
+            feature = "collections"
+        ))]
         let postprocess_worker = {
             let flag = Arc::clone(&stream_defer_flag);
             let worker = Arc::new(
@@ -1380,7 +1397,12 @@ impl MonarrRuntime {
             cleanuperr_runner,
             #[cfg(feature = "mediaserver")]
             mediaserver,
-            #[cfg(feature = "mediaserver")]
+            #[cfg(any(
+                feature = "mediaserver",
+                feature = "media-subtitles",
+                feature = "media-feeds",
+                feature = "collections"
+            ))]
             postprocess_worker,
             #[cfg(feature = "plex")]
             plex,
@@ -1433,7 +1455,12 @@ impl MonarrRuntime {
             });
         }
 
-        #[cfg(feature = "mediaserver")]
+        #[cfg(any(
+            feature = "mediaserver",
+            feature = "media-subtitles",
+            feature = "media-feeds",
+            feature = "collections"
+        ))]
         {
             let worker = Arc::clone(&runtime.postprocess_worker);
             let worker_cancel = runtime.root_cancel.child_token();
@@ -11012,7 +11039,7 @@ impl ControlPlane for MonarrRuntime {
         Ok(json!({ "deleted": deleted, "id": id }))
     }
 
-    #[cfg(feature = "mediaserver")]
+    #[cfg(any(feature = "mediaserver", feature = "media-subtitles"))]
     async fn subtitles_set_item_profile(&self, item_id: &str, profile_id: &str) -> Result<Value> {
         self.ensure_item_mutations_allowed(item_id, "subtitles_set_item_profile")
             .await?;
@@ -11063,7 +11090,7 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(rec).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(feature = "mediaserver")]
+    #[cfg(any(feature = "mediaserver", feature = "media-subtitles"))]
     async fn subtitles_item_tracks(&self, item_id: &str) -> Result<Value> {
         if item_id.starts_with("__wanted__") {
             return self.compute_wanted_subtitle_slots(item_id).await;
@@ -11146,7 +11173,7 @@ impl ControlPlane for MonarrRuntime {
         }))
     }
 
-    #[cfg(feature = "mediaserver")]
+    #[cfg(any(feature = "mediaserver", feature = "media-subtitles"))]
     async fn subtitles_search_item(&self, item_id: &str, file_id: Option<&str>) -> Result<Value> {
         let mut item_opt = if item_id.trim().is_empty() || file_id.is_some_and(|fid| fid == item_id)
         {
@@ -11319,7 +11346,7 @@ impl ControlPlane for MonarrRuntime {
         }))
     }
 
-    #[cfg(feature = "mediaserver")]
+    #[cfg(any(feature = "mediaserver", feature = "media-subtitles"))]
     async fn subtitles_download(&self, req: Value) -> Result<Value> {
         let action = req
             .get("action")
@@ -11370,7 +11397,7 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(job).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(feature = "mediaserver")]
+    #[cfg(any(feature = "mediaserver", feature = "media-subtitles"))]
     async fn subtitles_sync(&self, req: Value) -> Result<Value> {
         self.ensure_mutations_allowed("subtitles_sync").await?;
         let video_path = req
@@ -11457,7 +11484,12 @@ impl ControlPlane for MonarrRuntime {
         Ok(json!({ "count": rows.len(), "items": rows }))
     }
 
-    #[cfg(feature = "mediaserver")]
+    #[cfg(any(
+        feature = "mediaserver",
+        feature = "media-subtitles",
+        feature = "media-feeds",
+        feature = "collections"
+    ))]
     async fn postprocess_list_jobs(&self, status: Option<&str>, limit: usize) -> Result<Value> {
         let jobs = monarr_mediaserver::list_postprocess_jobs_filtered(
             &self.db,
@@ -11471,7 +11503,12 @@ impl ControlPlane for MonarrRuntime {
         Ok(json!({ "count": jobs.len(), "jobs": jobs }))
     }
 
-    #[cfg(feature = "mediaserver")]
+    #[cfg(any(
+        feature = "mediaserver",
+        feature = "media-subtitles",
+        feature = "media-feeds",
+        feature = "collections"
+    ))]
     async fn postprocess_enqueue_job(&self, req: Value) -> Result<Value> {
         let dry_run = req.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
         if !dry_run {
@@ -11513,7 +11550,12 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(job).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(feature = "mediaserver")]
+    #[cfg(any(
+        feature = "mediaserver",
+        feature = "media-subtitles",
+        feature = "media-feeds",
+        feature = "collections"
+    ))]
     async fn postprocess_retry_job(&self, id: &str) -> Result<Value> {
         self.ensure_mutations_allowed("postprocess_retry_job")
             .await?;
@@ -11522,7 +11564,12 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(job).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(feature = "mediaserver")]
+    #[cfg(any(
+        feature = "mediaserver",
+        feature = "media-subtitles",
+        feature = "media-feeds",
+        feature = "collections"
+    ))]
     async fn postprocess_cancel_job(&self, id: &str) -> Result<Value> {
         self.ensure_mutations_allowed("postprocess_cancel_job")
             .await?;
@@ -12452,7 +12499,7 @@ impl ControlPlane for MonarrRuntime {
     }
 }
 
-#[cfg(feature = "mediaserver")]
+#[cfg(any(feature = "mediaserver", feature = "media-subtitles"))]
 fn futures_config_os_key(cfg: &Arc<RwLock<MonarrConfig>>) -> Option<String> {
     cfg.try_read().ok().and_then(|g| {
         g.media
@@ -13953,14 +14000,14 @@ impl monarr_arr::ops::maintainerr::RetentionSafetyChecker for RuntimeRetentionSa
     }
 }
 
-#[cfg(all(feature = "mediaserver", feature = "collections", feature = "plex"))]
+#[cfg(all(feature = "collections", feature = "plex"))]
 struct KometaPostProcessHandler {
     kometa: CollectionsEngine,
     plex: PlexEngine,
     admission: SharedAdmissionController,
 }
 
-#[cfg(all(feature = "mediaserver", feature = "collections", feature = "plex"))]
+#[cfg(all(feature = "collections", feature = "plex"))]
 #[async_trait]
 impl monarr_mediaserver::PostProcessJobHandler for KometaPostProcessHandler {
     fn module_id(&self) -> &'static str {
@@ -14589,7 +14636,7 @@ impl MonarrRuntime {
     }
 }
 
-#[cfg(all(feature = "mediaserver", feature = "media-feeds"))]
+#[cfg(feature = "media-feeds")]
 struct FeedsPostProcessHandler {
     db: Database,
     cfg: Arc<RwLock<MonarrConfig>>,
@@ -14598,7 +14645,7 @@ struct FeedsPostProcessHandler {
     rss_feeds: monarr_arr::domains::feeds::RssFeedEngine,
 }
 
-#[cfg(all(feature = "mediaserver", feature = "media-feeds"))]
+#[cfg(feature = "media-feeds")]
 #[async_trait]
 impl monarr_mediaserver::PostProcessJobHandler for FeedsPostProcessHandler {
     fn module_id(&self) -> &'static str {
@@ -14865,7 +14912,7 @@ impl monarr_mediaserver::PostProcessJobHandler for FeedsPostProcessHandler {
     }
 }
 
-#[cfg(feature = "mediaserver")]
+#[cfg(any(feature = "mediaserver", feature = "media-subtitles"))]
 impl MonarrRuntime {
     async fn resolve_season_episode_for_file(
         &self,
