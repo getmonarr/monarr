@@ -181,6 +181,7 @@ pub async fn api_req(method: &str, path: &str, body: Option<Value>) -> Result<Va
         let is_module_disabled = status == 503
             && (mod_unavail_hdr
                 || lower.contains("disabled or unavailable")
+                || lower.contains("is disabled")
                 || lower.contains("not compiled")
                 || lower.contains("module unavailable"));
         if status >= 500 && !is_module_disabled && !path.contains("/web/telemetry/") {

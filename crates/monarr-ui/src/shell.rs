@@ -3,8 +3,10 @@ use crate::components::cmd_palette::CmdPalette;
 use crate::components::icons::{Icon, IconKind};
 use crate::components::modals::GlobalModals;
 use crate::components::overlays::{DangerConfirmModal, ToastStack, TvNagBanner};
+use crate::components::primitives::StatusBadge;
 use crate::state::{
-    AppState, HelpContext, LibraryTab, OpsTab, PipelineTab, RequestsTab, Route, SettingsTab,
+    parse_module_status, AppState, HelpContext, LibraryTab, ModuleStatus, OpsTab, PipelineTab,
+    RequestsTab, Route, SettingsTab,
 };
 use leptos::prelude::*;
 use serde_json::json;
@@ -31,13 +33,7 @@ pub fn AdminShell(children: Children) -> impl IntoView {
 
     let status_summary = move || {
         let st = app.status.get();
-        let running = app
-            .modules
-            .get()
-            .iter()
-            .filter(|m| b_field(m, &["running", "enabled"]))
-            .count();
-        let total = app.modules.get().len();
+        let (running, compiled, unhealthy, _uncompiled) = app.module_counts();
         let dl = app
             .dl_rate_bps
             .get()
@@ -55,7 +51,7 @@ pub fn AdminShell(children: Children) -> impl IntoView {
                 "read_only",
             ],
         );
-        (running, total, dl, ul, read_only)
+        (running, compiled, unhealthy, dl, ul, read_only)
     };
 
     view! {
@@ -221,7 +217,11 @@ pub fn AdminShell(children: Children) -> impl IntoView {
 
                 <div class="topbar-right">
                     {move || {
-                        let (running, total, dl, ul, read_only) = status_summary();
+                        let (running, compiled, unhealthy, dl, ul, read_only) = status_summary();
+                        let mod_btn_cls = if unhealthy > 0 { "btn sm warning" } else { "btn sm" };
+                        let mod_btn_title = format!(
+                            "{running} running / {compiled} compiled ({unhealthy} unhealthy)"
+                        );
                         view! {
                             {read_only.then(|| view! {
                                 <button
@@ -235,12 +235,12 @@ pub fn AdminShell(children: Children) -> impl IntoView {
                                 <span style="color:var(--warn-fg);">{format!("↑ {}", fmt_speed(ul))}</span>
                             </div>
                             <button
-                                class="btn sm"
+                                class=mod_btn_cls
                                 type="button"
                                 on:click=move |_| app.modules_popover_open.update(|v| *v = !*v)
-                                title="Inspect running modules"
+                                title=mod_btn_title
                             >
-                                {format!("{running}/{total} mod")}
+                                {format!("{running}/{compiled} mod")}
                             </button>
                         }
                     }}
@@ -306,14 +306,56 @@ pub fn AdminShell(children: Children) -> impl IntoView {
                             <button class="btn xs" type="button" on:click=move |_| app.modules_popover_open.set(false)>"Close"</button>
                         </div>
                     </div>
-                    <div class="flex wrap">
-                        {move || app.modules.get().into_iter().map(|m| {
-                            let id = s_field(&m, &["id", "name"]).to_string();
-                            let on = b_field(&m, &["running", "enabled"]);
-                            let cls = if on { "badge ok" } else { "badge" };
-                            view! { <span class=cls>{id}</span> }
-                        }).collect_view()}
-                    </div>
+                    {move || {
+                        let mut compiled_mods = Vec::new();
+                        let mut uncompiled_mods = Vec::new();
+                        for m in app.modules.get() {
+                            let st = parse_module_status(&m);
+                            if st == ModuleStatus::NotCompiled {
+                                uncompiled_mods.push(m);
+                            } else {
+                                compiled_mods.push((m, st));
+                            }
+                        }
+                        view! {
+                            <div class="flex wrap">
+                                {compiled_mods.into_iter().map(|(m, st)| {
+                                    let id = s_field(&m, &["id", "name"]).to_string();
+                                    let err = s_field(&m, &["last_error"]);
+                                    let tip = if err.is_empty() {
+                                        format!("{id}: {}", st.label())
+                                    } else {
+                                        format!("{id}: {} — {err}", st.label())
+                                    };
+                                    view! {
+                                        <span title=tip>
+                                            <StatusBadge tone=st.badge_tone() label=format!("{id} · {}", st.label()) />
+                                        </span>
+                                    }
+                                }).collect_view()}
+                            </div>
+                            {(!uncompiled_mods.is_empty()).then(|| {
+                                let cnt = uncompiled_mods.len();
+                                view! {
+                                    <details class="debug-raw">
+                                        <summary>{format!("Not compiled in this build ({cnt})")}</summary>
+                                        <div class="flex wrap" style="margin-top:8px;">
+                                            {uncompiled_mods.into_iter().map(|m| {
+                                                let id = s_field(&m, &["id", "name"]).to_string();
+                                                let desc = s_field(&m, &["description"]).to_string();
+                                                let tip = if desc.is_empty() {
+                                                    format!("{id}: Not Compiled")
+                                                } else {
+                                                    format!("{id}: Not Compiled — {desc}")
+                                                };
+                                                view! { <span class="badge" title=tip>{format!("{id} · Not Compiled")}</span> }
+                                            }).collect_view()}
+                                        </div>
+                                    </details>
+                                }
+                            })}
+                        }
+                    }}
                 </div>
             </Show>
 

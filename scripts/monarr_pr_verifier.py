@@ -101,7 +101,8 @@ def determine_checks(changed_files):
         elif p.startswith("crates/"):
             parts = p.split("/")
             if len(parts) >= 2:
-                crates.add(parts[1])
+                crate_name = "monarr-web" if parts[1] == "monarr-ui" else parts[1]
+                crates.add(crate_name)
             if p.endswith("crates/monarr-web/src/ui/app.js"):
                 run_web_js = True
         elif p.startswith("bin/monarr/"):

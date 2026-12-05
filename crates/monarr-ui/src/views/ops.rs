@@ -1,5 +1,6 @@
 use crate::api::{
-    api_get, api_post, arr_field, b_field, f_field, i_field, s_field, short_iso_time, url_encode,
+    api_get, api_patch, api_post, arr_field, b_field, f_field, i_field, s_field, short_iso_time,
+    url_encode,
 };
 use crate::components::primitives::{
     EmptyState, KpiCard, SensitiveText, StatusBadge, StructuredData,
@@ -374,17 +375,21 @@ fn AutomationWorkspace() -> impl IntoView {
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
         let notif_ok = app.is_module_running("notifications");
-        let ms_ok = app.is_module_running("media-server");
+        let pp_ok = app.has_postprocess_worker();
         spawn_local(async move {
             if notif_ok {
                 if let Ok(v) = api_get("/api/v1/notifications").await {
                     notifs.set(arr_field(&v, &["channels", "notifications", "items"]).to_vec());
                 }
+            } else {
+                notifs.set(Vec::new());
             }
-            if ms_ok {
+            if pp_ok {
                 if let Ok(v) = api_get("/api/v1/postprocess/jobs").await {
                     jobs.set(arr_field(&v, &["jobs", "items"]).to_vec());
                 }
+            } else {
+                jobs.set(Vec::new());
             }
         });
     });
@@ -458,6 +463,14 @@ fn AutomationWorkspace() -> impl IntoView {
                 <div class="card">
                     <div class="card-title">"Background Post-Process Worker Queue"</div>
                     {move || {
+                        if !app.has_postprocess_worker() {
+                            return view! {
+                                <EmptyState
+                                    title="Post-process worker inactive".to_string()
+                                    detail="Enable media-subtitles, media-feeds, collections, media-server, transcode, or integrity.".to_string()
+                                />
+                            }.into_any();
+                        }
                         let list = jobs.get();
                         if list.is_empty() {
                             return view! { <EmptyState title="No background jobs queued".to_string() /> }.into_any();
@@ -470,7 +483,18 @@ fn AutomationWorkspace() -> impl IntoView {
                             view! {
                                 <div class="subbox row">
                                     <div><strong>{kind}</strong><span class="badge">{st}</span></div>
-                                    <button class="btn xs" type="button" on:click=move |_| { let i = id_r.clone(); spawn_local(async move { let _ = api_post(&format!("/api/v1/postprocess/jobs/{}/retry", url_encode(&i)), json!({})).await; app.trigger_refresh(); }); }>"Retry"</button>
+                                    <button class="btn xs" type="button" on:click=move |_| {
+                                        let i = id_r.clone();
+                                        spawn_local(async move {
+                                            match api_post(&format!("/api/v1/postprocess/jobs/{}/retry", url_encode(&i)), json!({})).await {
+                                                Ok(_) => {
+                                                    app.toast("ok", "Job requeued");
+                                                    app.trigger_refresh();
+                                                }
+                                                Err(e) => app.toast("danger", e.to_string()),
+                                            }
+                                        });
+                                    }>"Retry"</button>
                                 </div>
                             }
                         }).collect_view().into_any()
@@ -604,11 +628,25 @@ fn PlexWorkspace() -> impl IntoView {
                             });
                         }>"Test Connection"</button>
                         <button class="btn sm primary" type="button" on:click=move |_| {
-                            let u = plex_url.get_untracked();
-                            let t = plex_tok.get_untracked();
+                            let u = plex_url.get_untracked().trim().to_string();
+                            let t = plex_tok.get_untracked().trim().to_string();
+                            if u.is_empty() {
+                                app.toast("warn", "Enter a Plex server URL");
+                                return;
+                            }
                             spawn_local(async move {
-                                match api_post("/api/v1/config", json!({ "plex": { "url": u, "token": t } })).await {
-                                    Ok(_) => app.toast("ok", "Plex settings saved"),
+                                if !t.is_empty() {
+                                    if let Err(e) = api_post("/api/v1/secrets", json!({ "key": "plex.token", "value": t })).await {
+                                        app.toast("danger", e.to_string());
+                                        return;
+                                    }
+                                    plex_tok.set(String::new());
+                                }
+                                match api_patch("/api/v1/config", json!({ "plex": { "url": u, "enabled": true } })).await {
+                                    Ok(_) => {
+                                        app.toast("ok", "Plex settings saved");
+                                        app.trigger_refresh();
+                                    }
                                     Err(e) => app.toast("danger", e.to_string()),
                                 }
                             });
