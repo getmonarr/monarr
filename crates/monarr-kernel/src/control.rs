@@ -14,6 +14,16 @@ pub trait ControlPlane: Send + Sync {
     async fn list_modules(&self) -> Vec<ModuleDescriptor>;
     async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor>;
 
+    async fn require_module_enabled(&self, id: ModuleId) -> Result<()> {
+        Err(MonarrError::ModuleNotCompiled(id))
+    }
+    async fn require_any_module_enabled(&self, ids: &[ModuleId]) -> Result<()> {
+        match ids.first() {
+            Some(&first) => Err(MonarrError::ModuleNotCompiled(first)),
+            None => Ok(()),
+        }
+    }
+
     async fn get_redacted_config(&self) -> Result<Value>;
     async fn patch_config(&self, patch: Value) -> Result<Value>;
 
@@ -78,7 +88,7 @@ pub trait ControlPlane: Send + Sync {
     }
 
     async fn crossseed_scan(&self, _torrent_bytes: Vec<u8>, _dry_run: bool) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
     }
 
     async fn guardian_audit(&self) -> Result<Value> {
@@ -104,7 +114,7 @@ pub trait ControlPlane: Send + Sync {
     }
 
     async fn mediaserver_status(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("mediaserver".into()))
+        Err(MonarrError::ModuleUnavailable("media-server".into()))
     }
 
     // ---- Full *arr Ecosystem Operations ----
@@ -862,7 +872,7 @@ pub trait ControlPlane: Send + Sync {
         Err(MonarrError::ModuleUnavailable("indexers".into()))
     }
     async fn crossseed_btn_hashes(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
     }
     async fn globe_snapshot(
         &self,
@@ -1278,25 +1288,25 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn crossseed_status(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
     }
     async fn crossseed_matches(&self, _filter: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
     }
     async fn crossseed_search_scan(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
     }
     async fn crossseed_webhook(&self, _payload: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
     }
     async fn crossseed_announce(&self, _payload: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
     }
     async fn crossseed_plan_season_pack(&self, _req: Value) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
     }
     async fn crossseed_diagnose_links(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("crossseed".into()))
+        Err(MonarrError::ModuleUnavailable("cross-seed".into()))
     }
 
     // -------------------------------------------------------------------------
@@ -1579,5 +1589,169 @@ pub trait ControlPlane: Send + Sync {
     }
     async fn kometa_overlay_reset(&self, _item_id: Option<&str>) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("collections".into()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Parity 13: Dispatcharr Live IPTV, Streaming EPG, Failover & VOD Bridge
+    // -------------------------------------------------------------------------
+
+    async fn livetv_status(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_list_sources(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_upsert_source(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_delete_source(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_sync_source(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_list_stream_profiles(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_upsert_stream_profile(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_delete_stream_profile(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_list_groups(
+        &self,
+        _include_adult: bool,
+        _include_hidden: bool,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_upsert_group(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_delete_group(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_list_channels_page(&self, _query: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_get_channel(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_upsert_channel(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_delete_channel(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_get_channel_streams(&self, _channel_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_set_channel_streams(&self, _channel_id: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_list_streams_page(&self, _query: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_list_channel_profiles(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_upsert_channel_profile(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_delete_channel_profile(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_set_channel_profile_items(
+        &self,
+        _profile_id: &str,
+        _req: Value,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_list_rules(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_upsert_rule(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_delete_rule(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_rules_preview(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_rules_apply(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_list_epg_sources(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_upsert_epg_source(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_delete_epg_source(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_sync_epg_source(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_epg_guide(&self, _query: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_epg_now(&self, _query: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_epg_automatch_preview(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_epg_automatch_apply(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_list_clients(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_upsert_client(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_rotate_client(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_revoke_client(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_delete_client(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_endpoints_preview(
+        &self,
+        _client_id: Option<&str>,
+        _base_url: Option<&str>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_list_sessions(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_session_kick(&self, _session_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_session_failover(&self, _channel_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_session_reconnect(&self, _channel_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_telemetry_snapshot(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_telemetry_subscribe(&self) -> Result<tokio::sync::broadcast::Receiver<Value>> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_vod_mappings(&self, _query: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
+    }
+    async fn livetv_vod_sync(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("live-tv".into()))
     }
 }

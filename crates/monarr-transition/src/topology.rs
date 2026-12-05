@@ -1,11 +1,130 @@
 use crate::types::{
-    DiscoveryReport, HardlinkCheck, HardlinkStatus, MountMapping, PathMappingIssue, TopologyReport,
-    TrackerWhitelistCheck, UpstreamAppKind,
+    DiscoveredApp, DiscoveryReport, HardlinkCheck, HardlinkStatus, HarvestedRemotePathMapping,
+    MountMapping, PathMappingIssue, TopologyReport, TrackerWhitelistCheck, UpstreamAppKind,
 };
 use monarr_core::TransferBackendKind;
 use monarr_storage::StorageEngine;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+
+fn remote_mapping_matches_app(rm: &HarvestedRemotePathMapping, app: &DiscoveredApp) -> bool {
+    let host_low = rm.host.trim().to_ascii_lowercase();
+    if host_low.is_empty() || rm.source_app_id == app.id {
+        return true;
+    }
+    let is_loopback = |s: &str| matches!(s, "127.0.0.1" | "localhost" | "::1");
+    let mut app_hosts: Vec<String> = Vec::new();
+    for raw_u in app.url.iter().chain(app.candidate_urls.iter()) {
+        if let Ok(parsed) = url::Url::parse(raw_u) {
+            if let Some(h) = parsed.host_str() {
+                app_hosts.push(h.to_ascii_lowercase());
+            }
+        }
+    }
+    if let Some(ref cn) = app.container_name {
+        app_hosts.push(cn.trim().to_ascii_lowercase());
+    }
+    if let Some(ref cs) = app.compose_service {
+        app_hosts.push(cs.trim().to_ascii_lowercase());
+    }
+    app_hosts.push(app.id.trim().to_ascii_lowercase());
+    app_hosts.push(app.name.trim().to_ascii_lowercase());
+
+    if app_hosts.iter().any(|h| h == &host_low) {
+        return true;
+    }
+    if is_loopback(&host_low) && app_hosts.iter().any(|h| is_loopback(h)) {
+        return true;
+    }
+    false
+}
+
+fn translate_with_mounts_only(raw: &Path, mounts: &[MountMapping]) -> Option<PathBuf> {
+    let mut best_mount: Option<&MountMapping> = None;
+    let mut best_len = 0usize;
+    for m in mounts {
+        if m.container_path.as_os_str().is_empty() || m.container_path.as_os_str() == "/" {
+            continue;
+        }
+        if raw.starts_with(&m.container_path) {
+            let len = m.container_path.as_os_str().len();
+            if len > best_len {
+                best_len = len;
+                best_mount = Some(m);
+            }
+        }
+    }
+    let m = best_mount?;
+    let rel = raw.strip_prefix(&m.container_path).ok()?;
+    Some(if rel.as_os_str().is_empty() {
+        m.host_path.clone()
+    } else {
+        m.host_path.join(rel)
+    })
+}
+
+fn resolve_download_dir(
+    dd: &Path,
+    app: &DiscoveredApp,
+    all_apps: &[DiscoveredApp],
+    merged_mounts: &[MountMapping],
+    remote_mappings: &[HarvestedRemotePathMapping],
+) -> PathBuf {
+    // 1. If the download client's own container mounts resolve `dd` directly, prefer that exact host path.
+    if let Some(direct) = translate_with_mounts_only(dd, &app.mounts) {
+        return direct;
+    }
+
+    // 2. Apply longest-prefix RemotePathMapping scoped to this client's host, then resolve through the *arr app's mounts.
+    let scoped: Vec<HarvestedRemotePathMapping> = remote_mappings
+        .iter()
+        .filter(|rm| remote_mapping_matches_app(rm, app))
+        .cloned()
+        .collect();
+
+    let mut best_rm: Option<&HarvestedRemotePathMapping> = None;
+    let mut best_rm_len = 0usize;
+    for rm in &scoped {
+        if rm.remote_path.as_os_str().is_empty() || rm.remote_path.as_os_str() == "/" {
+            continue;
+        }
+        if dd.starts_with(&rm.remote_path) {
+            let len = rm.remote_path.as_os_str().len();
+            if len > best_rm_len {
+                best_rm_len = len;
+                best_rm = Some(rm);
+            }
+        }
+    }
+    if let Some(rm) = best_rm {
+        if let Ok(rel) = dd.strip_prefix(&rm.remote_path) {
+            let local_in_arr = if rel.as_os_str().is_empty() {
+                rm.local_path.clone()
+            } else {
+                rm.local_path.join(rel)
+            };
+            let arr_mounts = all_apps
+                .iter()
+                .find(|a| a.id == rm.source_app_id && !a.mounts.is_empty())
+                .map(|a| a.mounts.as_slice())
+                .unwrap_or(merged_mounts);
+            if local_in_arr.exists() && arr_mounts.is_empty() {
+                return local_in_arr;
+            }
+            return translate_with_mounts_only(&local_in_arr, arr_mounts).unwrap_or(local_in_arr);
+        }
+    }
+
+    if app.mounts.is_empty() && dd.exists() {
+        return dd.to_path_buf();
+    }
+    let fallback_mounts = if app.mounts.is_empty() {
+        merged_mounts
+    } else {
+        &app.mounts
+    };
+    translate_with_mounts_only(dd, fallback_mounts).unwrap_or_else(|| dd.to_path_buf())
+}
 
 /// Reconcile container/host paths, verify POSIX same-filesystem hardlinkability,
 /// and enforce strict-whitelist tracker pinning.
@@ -28,7 +147,7 @@ pub fn analyze_topology(discovery: &DiscoveryReport) -> TopologyReport {
         })
         .collect();
 
-    // Resolve root folders per domain
+    // Resolve root folders per domain (never apply download-client RemotePathMappings to library root folders)
     for app in &discovery.apps {
         let app_mounts = if app.mounts.is_empty() {
             &report.merged_mounts
@@ -36,8 +155,11 @@ pub fn analyze_topology(discovery: &DiscoveryReport) -> TopologyReport {
             &app.mounts
         };
         for rf in &app.root_folders {
-            let resolved =
-                translate_container_path(rf, app_mounts, &discovery.ecosystem.remote_path_mappings);
+            let resolved = if app.mounts.is_empty() && rf.exists() {
+                rf.clone()
+            } else {
+                translate_container_path(rf, app_mounts, &[])
+            };
             if !resolved.exists() {
                 report.path_issues.push(PathMappingIssue {
                     app_id: app.id.clone(),
@@ -70,8 +192,13 @@ pub fn analyze_topology(discovery: &DiscoveryReport) -> TopologyReport {
             }
         }
         for dd in &app.download_dirs {
-            let resolved =
-                translate_container_path(dd, app_mounts, &discovery.ecosystem.remote_path_mappings);
+            let resolved = resolve_download_dir(
+                dd,
+                app,
+                &discovery.apps,
+                &report.merged_mounts,
+                &discovery.ecosystem.remote_path_mappings,
+            );
             if !resolved.exists() {
                 report.path_issues.push(PathMappingIssue {
                     app_id: app.id.clone(),
@@ -108,24 +235,77 @@ pub fn analyze_topology(discovery: &DiscoveryReport) -> TopologyReport {
         }
     }
 
-    // Strict-whitelist tracker checks
+    // Strict-whitelist tracker checks (emit canonical announce domains: broadcasthe.net + landof.tv for BTN, passthepopcorn.me for PTP)
+    let has_qbit = discovery
+        .apps
+        .iter()
+        .any(|a| a.kind == UpstreamAppKind::Qbittorrent)
+        || discovery
+            .ecosystem
+            .download_clients
+            .iter()
+            .any(|d| d.kind == UpstreamAppKind::Qbittorrent);
+    let has_transmission = discovery
+        .apps
+        .iter()
+        .any(|a| a.kind == UpstreamAppKind::Transmission)
+        || discovery
+            .ecosystem
+            .download_clients
+            .iter()
+            .any(|d| d.kind == UpstreamAppKind::Transmission);
+    let forced_backend = if has_qbit || !has_transmission {
+        TransferBackendKind::Qbittorrent
+    } else {
+        TransferBackendKind::Transmission
+    };
+
     let mut seen_domains = BTreeSet::new();
     for idx in &discovery.ecosystem.indexers {
-        if let Some(ref dom) = idx.tracker_domain {
+        if !idx.strict_whitelist {
+            continue;
+        }
+        let dom_low = idx
+            .tracker_domain
+            .as_deref()
+            .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase());
+        let is_btn = idx.kind == "btn_json_rpc"
+            || idx.preset_id.as_deref() == Some("btn")
+            || dom_low.as_deref().is_some_and(|d| {
+                d == "broadcasthe.net"
+                    || d.ends_with(".broadcasthe.net")
+                    || d == "landof.tv"
+                    || d.ends_with(".landof.tv")
+            });
+        let is_ptp = idx.kind == "ptp"
+            || idx.preset_id.as_deref() == Some("ptp")
+            || dom_low
+                .as_deref()
+                .is_some_and(|d| d == "passthepopcorn.me" || d.ends_with(".passthepopcorn.me"));
+
+        let domains: Vec<String> = if is_btn {
+            vec!["broadcasthe.net".to_string(), "landof.tv".to_string()]
+        } else if is_ptp {
+            vec!["passthepopcorn.me".to_string()]
+        } else if let Some(d) = dom_low {
+            vec![d]
+        } else {
+            Vec::new()
+        };
+
+        for dom in domains {
             if !seen_domains.insert(dom.clone()) {
                 continue;
             }
-            if idx.strict_whitelist {
-                report.whitelist_checks.push(TrackerWhitelistCheck {
-                    domain: dom.clone(),
-                    indexer_name: idx.name.clone(),
-                    strict_whitelist: true,
-                    forced_backend: TransferBackendKind::Qbittorrent,
-                    reason: format!(
-                        "Strict-whitelist private tracker '{dom}' automatically pinned to external qBittorrent (native_bt blocked by default)"
-                    ),
-                });
-            }
+            report.whitelist_checks.push(TrackerWhitelistCheck {
+                domain: dom.clone(),
+                indexer_name: idx.name.clone(),
+                strict_whitelist: true,
+                forced_backend,
+                reason: format!(
+                    "Strict-whitelist private tracker '{dom}' automatically pinned to external {forced_backend} (native_bt blocked by default)"
+                ),
+            });
         }
     }
 
@@ -170,53 +350,39 @@ pub fn analyze_topology(discovery: &DiscoveryReport) -> TopologyReport {
 pub fn translate_container_path(
     raw: &Path,
     mounts: &[MountMapping],
-    remote_mappings: &[crate::types::HarvestedRemotePathMapping],
+    remote_mappings: &[HarvestedRemotePathMapping],
 ) -> PathBuf {
-    // 1. Check remote path mappings first (e.g. /downloads -> /data/torrents)
-    let mut candidate = raw.to_path_buf();
+    // 1. Find longest-prefix remote path mapping against unmodified `raw`.
+    let mut best_rm: Option<&HarvestedRemotePathMapping> = None;
     let mut best_rm_len = 0usize;
     for rm in remote_mappings {
-        if candidate.starts_with(&rm.remote_path) {
-            let len = rm.remote_path.as_os_str().len();
-            if len > best_rm_len {
-                if let Ok(rel) = candidate.strip_prefix(&rm.remote_path) {
-                    candidate = if rel.as_os_str().is_empty() {
-                        rm.local_path.clone()
-                    } else {
-                        rm.local_path.join(rel)
-                    };
-                    best_rm_len = len;
-                }
-            }
-        }
-    }
-
-    // 2. If it already exists on host directly, keep it unless a Docker mount overrides a container prefix
-    let mut best_mount: Option<&MountMapping> = None;
-    let mut best_len = 0usize;
-    for m in mounts {
-        if m.container_path.as_os_str() == "/" {
+        if rm.remote_path.as_os_str().is_empty() || rm.remote_path.as_os_str() == "/" {
             continue;
         }
-        if candidate.starts_with(&m.container_path) {
-            let len = m.container_path.as_os_str().len();
-            if len > best_len {
-                best_len = len;
-                best_mount = Some(m);
+        if raw.starts_with(&rm.remote_path) {
+            let len = rm.remote_path.as_os_str().len();
+            if len > best_rm_len {
+                best_rm_len = len;
+                best_rm = Some(rm);
             }
         }
     }
-
-    if let Some(m) = best_mount {
-        if let Ok(rel) = candidate.strip_prefix(&m.container_path) {
-            return if rel.as_os_str().is_empty() {
-                m.host_path.clone()
+    let candidate = if let Some(rm) = best_rm {
+        if let Ok(rel) = raw.strip_prefix(&rm.remote_path) {
+            if rel.as_os_str().is_empty() {
+                rm.local_path.clone()
             } else {
-                m.host_path.join(rel)
-            };
+                rm.local_path.join(rel)
+            }
+        } else {
+            raw.to_path_buf()
         }
-    }
-    candidate
+    } else {
+        raw.to_path_buf()
+    };
+
+    // 2. Apply longest-prefix container-to-host Docker mount mapping.
+    translate_with_mounts_only(&candidate, mounts).unwrap_or(candidate)
 }
 
 fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {

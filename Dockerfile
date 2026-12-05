@@ -1,0 +1,332 @@
+# syntax=docker/dockerfile:1
+
+ARG RUST_VERSION=1.88
+
+FROM rust:${RUST_VERSION}-bookworm AS toolchain
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    binaryen \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN rustup target add wasm32-unknown-unknown
+
+# Pin matches wasm-bindgen = "=0.2.130" in crates/monarr-ui/Cargo.toml
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo install --locked wasm-bindgen-cli --version 0.2.130
+
+FROM toolchain AS ui-builder
+
+WORKDIR /src
+
+COPY scripts/build_ui_wasm.sh scripts/build_ui_wasm.sh
+COPY crates/monarr-ui crates/monarr-ui
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,id=monarr-target-wasm,target=/target-wasm \
+    chmod +x scripts/build_ui_wasm.sh \
+    && CARGO_TARGET_DIR=/target-wasm ./scripts/build_ui_wasm.sh
+
+FROM toolchain AS builder
+
+ARG MONARR_FEATURES=full
+ARG MONARR_GIT_SHA=
+ARG MONARR_BUILD_UTC=
+
+WORKDIR /src
+
+COPY Cargo.toml Cargo.lock monarr.example.toml ./
+COPY docs/MCP_AND_API_AGENT_GUIDE.md docs/MCP_AND_API_AGENT_GUIDE.md
+COPY crates crates
+COPY bin bin
+COPY --from=ui-builder /src/crates/monarr-web/src/ui/dist crates/monarr-web/src/ui/dist
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,id=monarr-target-bin,target=/target \
+    sh -eu -c ' \
+      mkdir -p /out; \
+      export CARGO_TARGET_DIR=/target; \
+      if [ -n "${MONARR_GIT_SHA}" ]; then export MONARR_GIT_SHA; else unset MONARR_GIT_SHA; fi; \
+      if [ -n "${MONARR_BUILD_UTC}" ]; then export MONARR_BUILD_UTC; else MONARR_BUILD_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; export MONARR_BUILD_UTC; fi; \
+      if [ -z "${MONARR_FEATURES}" ] || [ "${MONARR_FEATURES}" = "none" ]; then \
+        cargo build --release --locked --no-default-features --bin monarr; \
+      else \
+        cargo build --release --locked --no-default-features --features "${MONARR_FEATURES}" --bin monarr; \
+      fi; \
+      cp /target/release/monarr /out/monarr; \
+      chmod 0755 /out/monarr \
+    '
+
+FROM debian:bookworm-slim AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    gosu \
+    tini \
+    tzdata \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd -g 1000 monarr \
+    && useradd -u 1000 -g 1000 -d /config -s /usr/sbin/nologin -M monarr \
+    && mkdir -p /config /config/staging /data \
+    && chown -R 1000:1000 /config /data
+
+COPY --from=builder --chmod=0755 /out/monarr /usr/local/bin/monarr
+
+RUN cat <<'EOF' > /usr/local/bin/docker-entrypoint.sh
+#!/usr/bin/env sh
+set -eu
+
+PUID="${PUID:-1000}"
+PGID="${PGID:-1000}"
+UMASK="${UMASK:-022}"
+TZ="${TZ:-UTC}"
+
+MONARR_DATA_DIR="${MONARR_DATA_DIR:-/config}"
+MONARR_CONFIG="${MONARR_CONFIG:-/config/monarr.toml}"
+MONARR_BIND="${MONARR_BIND:-0.0.0.0:8787}"
+MONARR_MEDIA_ROOT="${MONARR_MEDIA_ROOT:-/data}"
+
+export HOME="$MONARR_DATA_DIR"
+export MONARR_DATA_DIR
+export MONARR_CONFIG
+export MONARR_BIND
+
+umask "$UMASK"
+
+toml_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+RUN_USER="root"
+if [ "$(id -u)" = "0" ]; then
+  if [ -n "$TZ" ] && [ -e "/usr/share/zoneinfo/$TZ" ]; then
+    ln -snf "/usr/share/zoneinfo/$TZ" /etc/localtime
+    printf '%s\n' "$TZ" > /etc/timezone
+  fi
+
+  if [ "$PUID" = "0" ] && [ "$PGID" = "0" ]; then
+    RUN_USER="root"
+  else
+    RUN_USER="monarr"
+    if [ "$(id -g monarr)" != "$PGID" ]; then
+      groupmod -o -g "$PGID" monarr
+    fi
+    if [ "$(id -u monarr)" != "$PUID" ]; then
+      usermod -o -u "$PUID" -g "$PGID" monarr
+    fi
+    for sock in /var/run/docker.sock /run/docker.sock; do
+      if [ -S "$sock" ]; then
+        SOCK_GID="$(stat -c '%g' "$sock" 2>/dev/null || true)"
+        if [ -n "$SOCK_GID" ] && [ "$SOCK_GID" != "0" ] && [ "$SOCK_GID" != "$PGID" ]; then
+          if ! getent group "$SOCK_GID" >/dev/null 2>&1; then
+            groupadd -o -g "$SOCK_GID" docker_sock >/dev/null 2>&1 || true
+          fi
+          SOCK_GRP="$(getent group "$SOCK_GID" | cut -d: -f1 || true)"
+          if [ -n "$SOCK_GRP" ]; then
+            usermod -aG "$SOCK_GRP" monarr >/dev/null 2>&1 || true
+          fi
+        fi
+      fi
+    done
+  fi
+
+  mkdir -p "$MONARR_DATA_DIR" "$MONARR_DATA_DIR/staging" "$(dirname "$MONARR_CONFIG")"
+  chown "$PUID:$PGID" "$MONARR_DATA_DIR" "$MONARR_DATA_DIR/staging" "$(dirname "$MONARR_CONFIG")" 2>/dev/null || true
+  for db_file in "$MONARR_DATA_DIR"/monarr.db*; do
+    if [ -e "$db_file" ]; then
+      chown "$PUID:$PGID" "$db_file" 2>/dev/null || true
+    fi
+  done
+  if [ -d /data ] && [ "$(stat -c '%u:%g' /data 2>/dev/null || echo '')" = "0:0" ]; then
+    chown "$PUID:$PGID" /data 2>/dev/null || true
+  fi
+fi
+
+if [ "$#" -eq 0 ]; then
+  set -- serve
+fi
+
+if [ "$1" = "monarr" ]; then
+  shift
+  if [ "$#" -eq 0 ]; then
+    set -- serve
+  fi
+fi
+
+IS_MONARR_CMD=0
+SKIP_BOOTSTRAP=0
+case "$1" in
+  -h|--help|-V|--version)
+    IS_MONARR_CMD=1
+    SKIP_BOOTSTRAP=1
+    ;;
+  init-config|explain-release|help)
+    IS_MONARR_CMD=1
+    SKIP_BOOTSTRAP=1
+    ;;
+  -*)
+    IS_MONARR_CMD=1
+    ;;
+  serve|mcp|check|status|transfers|guardian-audit|modules|import-arr|make-torrent|horizon|plex|metadata|bt-route|bt-migrate|secrets|cross-seed-btn-hashes|db|transition|feeds|collections|policy|cross-seed|guardian|worker-render-overlay)
+    IS_MONARR_CMD=1
+    ;;
+esac
+
+if [ "$IS_MONARR_CMD" -eq 1 ] && [ "$SKIP_BOOTSTRAP" -eq 0 ]; then
+  if [ -n "${MONARR_VAULT_KEY_FILE:-}" ] && [ ! -e "$MONARR_VAULT_KEY_FILE" ]; then
+    case "$MONARR_VAULT_KEY_FILE" in
+      "$MONARR_DATA_DIR"/*|/config/*)
+        KEY_DIR="$(dirname "$MONARR_VAULT_KEY_FILE")"
+        mkdir -p "$KEY_DIR"
+        od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$MONARR_VAULT_KEY_FILE"
+        chmod 0600 "$MONARR_VAULT_KEY_FILE"
+        if [ "$(id -u)" = "0" ]; then
+          chown "$PUID:$PGID" "$MONARR_VAULT_KEY_FILE" 2>/dev/null || true
+        fi
+        ;;
+      *)
+        echo "ERROR: MONARR_VAULT_KEY_FILE='$MONARR_VAULT_KEY_FILE' does not exist; mount the key file or clear MONARR_VAULT_KEY_FILE" >&2
+        exit 1
+        ;;
+    esac
+  fi
+
+  HAS_CLI_CONFIG=0
+  for arg in "$@"; do
+    case "$arg" in
+      -c|--config|--config=*) HAS_CLI_CONFIG=1; break ;;
+    esac
+  done
+
+  if [ "$HAS_CLI_CONFIG" -eq 0 ] && [ ! -e "$MONARR_CONFIG" ]; then
+    CFG_DIR="$(dirname "$MONARR_CONFIG")"
+    BOOTSTRAP_CFG="$MONARR_CONFIG"
+    if [ ! -w "$CFG_DIR" ]; then
+      BOOTSTRAP_CFG="/tmp/monarr-bootstrap.toml"
+      export MONARR_CONFIG="$BOOTSTRAP_CFG"
+    fi
+
+    ESC_DATA_DIR="$(toml_escape "$MONARR_DATA_DIR")"
+    ESC_BIND="$(toml_escape "$MONARR_BIND")"
+    ESC_MEDIA_ROOT="$(toml_escape "$MONARR_MEDIA_ROOT")"
+
+    if [ -n "${MONARR_AUTH_TOKEN:-}" ]; then
+      ESC_TOKEN="$(toml_escape "$MONARR_AUTH_TOKEN")"
+      AUTH_LINE="auth_token = \"${ESC_TOKEN}\""
+      CFG_MODE=0600
+    else
+      AUTH_LINE="allow_unauthenticated_non_loopback = true"
+      CFG_MODE=0644
+    fi
+
+    cat > "$BOOTSTRAP_CFG" <<TOML
+# Auto-generated zero-config Monarr configuration (safe defaults).
+# Edit freely or export updated configuration from Settings -> Transition Studio.
+# Note: MONARR_BIND overrides [web].bind_addr for \`monarr serve\` when set.
+
+[general]
+data_dir = "${ESC_DATA_DIR}"
+shutdown_timeout_secs = 15
+
+[web]
+bind_addr = "${ESC_BIND}"
+enable_ui = true
+enable_mcp_http = true
+auth_bypass_local_lan = false
+${AUTH_LINE}
+
+[storage]
+download_roots = ["${ESC_MEDIA_ROOT}/downloads"]
+media_roots = ["${ESC_MEDIA_ROOT}/media"]
+staging_dir = "${ESC_DATA_DIR}/staging"
+
+[bt_native]
+download_dir = "${ESC_MEDIA_ROOT}/downloads/bt"
+resume_dir = "${ESC_DATA_DIR}/bt-resume"
+
+[usenet]
+download_dir = "${ESC_MEDIA_ROOT}/downloads/usenet"
+
+[unpack]
+staging_dir = "${ESC_DATA_DIR}/unpack-staging"
+
+[crossseed]
+link_dir = "${ESC_MEDIA_ROOT}/cross-seeds"
+
+[media]
+tv_root = "${ESC_MEDIA_ROOT}/media/tv"
+movie_root = "${ESC_MEDIA_ROOT}/media/movies"
+music_root = "${ESC_MEDIA_ROOT}/media/music"
+book_root = "${ESC_MEDIA_ROOT}/media/books"
+
+[arr.adult]
+root_path = "${ESC_MEDIA_ROOT}/media/adult"
+
+[arr.comics]
+root_path = "${ESC_MEDIA_ROOT}/media/comics"
+
+[arr.manga]
+root_path = "${ESC_MEDIA_ROOT}/media/manga"
+
+[arr.feeds]
+root_path = "${ESC_MEDIA_ROOT}/media/feeds"
+TOML
+    chmod "$CFG_MODE" "$BOOTSTRAP_CFG"
+    if [ "$(id -u)" = "0" ]; then
+      chown "$PUID:$PGID" "$BOOTSTRAP_CFG" 2>/dev/null || true
+    fi
+  fi
+
+  if [ "$1" = "serve" ] && [ -n "${MONARR_BIND:-}" ]; then
+    HAS_BIND=0
+    for arg in "$@"; do
+      case "$arg" in
+        --bind|--bind=*) HAS_BIND=1; break ;;
+      esac
+    done
+    if [ "$HAS_BIND" -eq 0 ]; then
+      set -- "$@" --bind "$MONARR_BIND"
+    fi
+  fi
+
+  if [ "$(id -u)" = "0" ] && [ "$RUN_USER" != "root" ]; then
+    exec gosu "$RUN_USER" /usr/local/bin/monarr "$@"
+  fi
+  exec /usr/local/bin/monarr "$@"
+fi
+
+exec "$@"
+EOF
+RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
+
+ENV PUID=1000 \
+    PGID=1000 \
+    UMASK=022 \
+    TZ=UTC \
+    HOME=/config \
+    MONARR_DATA_DIR=/config \
+    MONARR_CONFIG=/config/monarr.toml \
+    MONARR_BIND=0.0.0.0:8787 \
+    MONARR_VAULT_KEY_FILE=/config/vault.key \
+    MIMALLOC_PURGE_DELAY=0 \
+    MIMALLOC_PURGE_DECOMMITS=1 \
+    MIMALLOC_ARENA_EAGER_COMMIT=0
+
+WORKDIR /config
+
+EXPOSE 8787
+VOLUME ["/config", "/data"]
+STOPSIGNAL SIGTERM
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD sh -c 'case "${MONARR_BIND:-}" in *:*) port="${MONARR_BIND##*:}" ;; *) port=8787 ;; esac; curl -fsS "http://127.0.0.1:${port:-8787}/api/v1/health" >/dev/null || exit 1'
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
+CMD ["serve"]

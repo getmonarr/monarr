@@ -1,5 +1,5 @@
 use crate::{
-    bytes_json_response, check_auth, check_ws_query_token, err_status, json_err,
+    bytes_json_response, check_auth, check_ws_query_token, json_err, monarr_err_response,
     send_ws_with_timeout, WebAppState, WebReadCache, WebTelemetryState, WsActiveGuard, WsKind,
 };
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -109,7 +109,7 @@ pub(crate) async fn api_globe_status(
     }
     match st.control.globe_status().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -127,7 +127,7 @@ pub(crate) async fn api_globe_snapshot(
         .await
     {
         Ok(bytes) => bytes_json_response(bytes),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -147,7 +147,7 @@ pub(crate) async fn api_globe_history(
         .await
     {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -161,7 +161,7 @@ pub(crate) async fn api_globe_ban_peer(
     }
     match st.control.globe_ban_peer(&body.peer_token).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -186,7 +186,7 @@ pub(crate) async fn api_globe_set_home(
     };
     match res {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -211,7 +211,7 @@ pub(crate) async fn api_globe_download_atlas(
         .unwrap_or_else(|| "city".to_string());
     match st.control.globe_download_atlas_kind(&kind).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -226,7 +226,7 @@ pub(crate) async fn api_globe_geocode(
     let query = q.q.as_deref().unwrap_or("");
     match st.control.globe_geocode(query).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 

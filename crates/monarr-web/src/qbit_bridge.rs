@@ -3,8 +3,8 @@
 
 use crate::qbit_compat::{QbitCategoryDto, QbitCompatBridge, QbitQueueOp};
 use crate::{
-    check_auth, err_status, json_control_result, json_err, parse_optional_json_body, WebAppState,
-    WebReadCache,
+    check_auth, json_control_result, json_err, monarr_err_response, parse_optional_json_body,
+    WebAppState, WebReadCache,
 };
 use async_trait::async_trait;
 use axum::body::Bytes;
@@ -372,7 +372,7 @@ async fn api_transfer_file_prio(
             cache.invalidate_transfers().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -390,7 +390,7 @@ async fn api_transfer_sequential(
             cache.invalidate_transfers().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -408,7 +408,7 @@ async fn api_transfer_first_last(
             cache.invalidate_transfers().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -436,7 +436,7 @@ async fn api_transfer_share_limits(
             cache.invalidate_transfers().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -476,6 +476,6 @@ async fn api_transfer_priority(
             Json(v).into_response()
         }
         Err(MonarrError::Parse(msg)) => json_err(StatusCode::BAD_REQUEST, msg),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }

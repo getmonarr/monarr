@@ -41,6 +41,7 @@ impl MonarrConfig {
         let raw = std::fs::read_to_string(path).map_err(|e| {
             MonarrError::Config(format!("failed to read config '{}': {e}", path.display()))
         })?;
+        warn_deprecated_toml_keys(&raw);
         toml::from_str(&raw).map_err(|e| {
             MonarrError::Config(format!("failed to parse TOML '{}': {e}", path.display()))
         })
@@ -90,9 +91,10 @@ impl MonarrConfig {
     /// Any field whose value is `"[REDACTED]"` is preserved from the existing config so
     /// round-tripping a redacted view never clobbers stored secrets.
     pub fn apply_json_patch(&mut self, patch: &serde_json::Value) -> Result<()> {
+        let normalized_patch = normalize_config_patch_module_aliases(patch);
         let mut current =
             serde_json::to_value(&*self).map_err(|e| MonarrError::Config(e.to_string()))?;
-        merge_json_preserving_redacted(&mut current, patch);
+        merge_json_preserving_redacted(&mut current, &normalized_patch);
         // Preserve existing secrets where serialized value was `[REDACTED]`.
         let prev = self.clone();
         let mut updated: MonarrConfig = serde_json::from_value(current)
@@ -101,6 +103,85 @@ impl MonarrConfig {
         *self = updated;
         Ok(())
     }
+}
+
+/// Canonicalize kebab-case module aliases (`"cross-seed"` -> `"crossseed"`,
+/// `"media-server"` -> `"mediaserver"`) inside a JSON config patch's `modules` object
+/// BEFORE merging so serde never encounters duplicate fields and persisted
+/// `runtime:config_overlay` remains rollback-safe for `monarr.prev`.
+pub fn normalize_config_patch_module_aliases(patch: &serde_json::Value) -> serde_json::Value {
+    let mut out = patch.clone();
+    if let Some(modules) = out.get_mut("modules").and_then(|v| v.as_object_mut()) {
+        for (alias, canonical) in [("cross-seed", "crossseed"), ("media-server", "mediaserver")] {
+            if let Some(val) = modules.remove(alias) {
+                modules.entry(canonical.to_string()).or_insert(val);
+            }
+        }
+    }
+    out
+}
+
+const KNOWN_MODULES_CONFIG_KEYS: &[&str] = &[
+    "indexers",
+    "bt_native",
+    "bt_external",
+    "usenet",
+    "media_tv",
+    "media_movies",
+    "media_music",
+    "media_books",
+    "media_subtitles",
+    "media_comics",
+    "media_manga",
+    "media_adult",
+    "media_feeds",
+    "hunter",
+    "crossseed",
+    "cross-seed",
+    "guardian",
+    "racer",
+    "unpack",
+    "maker",
+    "transcode",
+    "integrity",
+    "collections",
+    "policy_sync",
+    "requests",
+    "retention",
+    "telemetry",
+    "notifications",
+    "invites",
+    "live_tv",
+    "horizon",
+    "mediaserver",
+    "media-server",
+    "plex",
+    "web",
+    "mcp",
+];
+
+/// Non-fatal helper inspecting raw TOML for unknown or deprecated `[modules]` keys
+/// and emitting a single warning instead of failing config load.
+pub fn warn_deprecated_toml_keys(raw: &str) -> Vec<String> {
+    let Ok(val) = toml::from_str::<toml::Value>(raw) else {
+        return Vec::new();
+    };
+    let mut unknown = Vec::new();
+    if let Some(modules) = val.get("modules").and_then(|v| v.as_table()) {
+        for key in modules.keys() {
+            if !KNOWN_MODULES_CONFIG_KEYS.contains(&key.as_str()) {
+                unknown.push(key.clone());
+            }
+        }
+    }
+    if !unknown.is_empty() {
+        unknown.sort();
+        tracing::warn!(
+            keys = ?unknown,
+            "ignoring unknown or deprecated [modules] keys in config"
+        );
+    }
+    unknown
 }
 
 fn merge_json_preserving_redacted(target: &mut serde_json::Value, patch: &serde_json::Value) {
@@ -380,6 +461,7 @@ pub struct ModulesConfig {
     pub media_adult: bool,
     pub media_feeds: bool,
     pub hunter: bool,
+    #[serde(alias = "cross-seed")]
     pub crossseed: bool,
     pub guardian: bool,
     pub racer: bool,
@@ -396,6 +478,7 @@ pub struct ModulesConfig {
     pub invites: bool,
     pub live_tv: bool,
     pub horizon: bool,
+    #[serde(alias = "media-server")]
     pub mediaserver: bool,
     pub plex: bool,
     pub web: bool,
@@ -1871,9 +1954,10 @@ impl Default for MakerConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HwAccelMode {
+    #[default]
     None,
     Vaapi,
     Qsv,
@@ -2266,10 +2350,125 @@ impl Default for InvitesModuleConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LiveTvModuleConfig {
+    /// Default EPG refresh interval in seconds (used when a source does not override).
+    #[serde(default = "default_livetv_epg_refresh_secs")]
     pub epg_refresh_secs: u64,
+    /// Default M3U/Xtream source sync interval in seconds.
+    #[serde(default = "default_livetv_source_refresh_secs")]
+    pub source_refresh_secs: u64,
+    /// Enable HDHomeRun tuner emulation endpoints (`/hdhr/{token}/*`).
+    #[serde(default = "default_true")]
+    pub hdhr_enabled: bool,
+    /// Optional explicit IPv4 `BaseURL` override advertised in HDHR `discover.json` / `lineup.json`.
+    #[serde(default)]
+    pub hdhr_base_url: Option<String>,
+    /// Fail-closed default (`false`): when `true`, permits unauthenticated `/hdhr/*` strictly
+    /// from direct RFC1918/loopback LAN peers without proxy forwarding headers.
+    #[serde(default)]
+    pub hdhr_allow_lan_unauthenticated: bool,
+    /// Opt-in pure-Rust UDP SSDP responder (`239.255.255.250:1900`, default `false`).
+    #[serde(default)]
+    pub hdhr_ssdp_enabled: bool,
+    /// Enable Xtream Codes server compatibility endpoints (`/xc/*`).
+    #[serde(default = "default_true")]
+    pub xc_enabled: bool,
+    /// Maximum concurrent active upstream channels (`256 MiB` container-safe default: `4`).
+    #[serde(default = "default_livetv_max_active_channels")]
+    pub max_active_channels: usize,
+    /// Maximum total concurrent downstream streaming clients across all channels (`256 MiB` safe default: `16`).
+    #[serde(default = "default_livetv_max_total_clients")]
+    pub max_total_clients: usize,
+    /// Bounded broadcast ring buffer capacity in `32 KiB` chunks per active channel (`64` = `<=2 MiB`).
+    #[serde(default = "default_livetv_ring_buffer_chunks")]
+    pub ring_buffer_chunks: usize,
+    /// Grace period in seconds before tearing down an upstream channel after the last client disconnects.
+    #[serde(default = "default_livetv_drain_grace_secs")]
+    pub drain_grace_secs: u64,
+    /// Maximum disk quota in MiB for the `ArtworkStore`-backed channel logo cache.
+    #[serde(default = "default_livetv_logo_cache_max_mb")]
+    pub logo_cache_max_mb: u64,
+    /// Default EPG future retention window in hours (`168` = 7 days).
+    #[serde(default = "default_livetv_retention_future_hours")]
+    pub default_retention_future_hours: u32,
+    /// Default EPG past retention window in hours (`4` hours).
+    #[serde(default = "default_livetv_retention_past_hours")]
+    pub default_retention_past_hours: u32,
+    /// Path or binary name for `ffmpeg` used by `ffmpeg_remux` and `ffmpeg_transcode` profiles.
+    #[serde(default = "default_livetv_ffmpeg_bin")]
+    pub ffmpeg_bin: String,
+    /// Default hardware acceleration backend for `ffmpeg_transcode` live profiles.
+    #[serde(default)]
+    pub hw_accel: HwAccelMode,
+    /// Automatically trigger Plex DVR guide reload after an EPG sync completes.
+    #[serde(default)]
+    pub plex_dvr_reload_on_epg_sync: bool,
+}
+
+fn default_livetv_epg_refresh_secs() -> u64 {
+    21_600
+}
+
+fn default_livetv_source_refresh_secs() -> u64 {
+    43_200
+}
+
+fn default_livetv_max_active_channels() -> usize {
+    4
+}
+
+fn default_livetv_max_total_clients() -> usize {
+    16
+}
+
+fn default_livetv_ring_buffer_chunks() -> usize {
+    64
+}
+
+fn default_livetv_drain_grace_secs() -> u64 {
+    5
+}
+
+fn default_livetv_logo_cache_max_mb() -> u64 {
+    32
+}
+
+fn default_livetv_retention_future_hours() -> u32 {
+    168
+}
+
+fn default_livetv_retention_past_hours() -> u32 {
+    4
+}
+
+fn default_livetv_ffmpeg_bin() -> String {
+    "ffmpeg".to_string()
+}
+
+impl Default for LiveTvModuleConfig {
+    fn default() -> Self {
+        Self {
+            epg_refresh_secs: default_livetv_epg_refresh_secs(),
+            source_refresh_secs: default_livetv_source_refresh_secs(),
+            hdhr_enabled: true,
+            hdhr_base_url: None,
+            hdhr_allow_lan_unauthenticated: false,
+            hdhr_ssdp_enabled: false,
+            xc_enabled: true,
+            max_active_channels: default_livetv_max_active_channels(),
+            max_total_clients: default_livetv_max_total_clients(),
+            ring_buffer_chunks: default_livetv_ring_buffer_chunks(),
+            drain_grace_secs: default_livetv_drain_grace_secs(),
+            logo_cache_max_mb: default_livetv_logo_cache_max_mb(),
+            default_retention_future_hours: default_livetv_retention_future_hours(),
+            default_retention_past_hours: default_livetv_retention_past_hours(),
+            ffmpeg_bin: default_livetv_ffmpeg_bin(),
+            hw_accel: HwAccelMode::None,
+            plex_dvr_reload_on_epg_sync: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3127,5 +3326,86 @@ mod tests {
                 .expose_secret(),
             "ext-wh-token-1"
         );
+    }
+
+    #[test]
+    fn module_id_as_str_matches_serde_kebab_case_and_aliases() {
+        for &id in ModuleId::ALL {
+            let serialized = serde_json::to_value(id).expect("serialize ModuleId");
+            assert_eq!(
+                serialized.as_str(),
+                Some(id.as_str()),
+                "ModuleId::{id:?} as_str() must match serde kebab-case"
+            );
+            assert_eq!(
+                ModuleId::parse(id.as_str()),
+                Some(id),
+                "ModuleId::parse must round-trip canonical as_str()"
+            );
+        }
+        assert_eq!(ModuleId::CrossSeed.as_str(), "cross-seed");
+        assert_eq!(ModuleId::MediaServer.as_str(), "media-server");
+        assert_eq!(ModuleId::parse("crossseed"), Some(ModuleId::CrossSeed));
+        assert_eq!(ModuleId::parse("cross-seed"), Some(ModuleId::CrossSeed));
+        assert_eq!(ModuleId::parse("mediaserver"), Some(ModuleId::MediaServer));
+        assert_eq!(ModuleId::parse("media-server"), Some(ModuleId::MediaServer));
+    }
+
+    #[test]
+    fn modules_config_serde_and_apply_json_patch_accept_kebab_aliases_without_duplicate_field() {
+        let parsed: ModulesConfig = toml::from_str(
+            r#"
+            "cross-seed" = false
+            "media-server" = false
+            "#,
+        )
+        .expect("TOML kebab-case aliases");
+        assert!(!parsed.crossseed);
+        assert!(!parsed.mediaserver);
+
+        let parsed_legacy: ModulesConfig = toml::from_str(
+            r#"
+            crossseed = false
+            mediaserver = false
+            "#,
+        )
+        .expect("TOML legacy keys");
+        assert!(!parsed_legacy.crossseed);
+        assert!(!parsed_legacy.mediaserver);
+
+        let mut cfg = MonarrConfig::default();
+        assert!(cfg.modules.crossseed);
+        assert!(cfg.modules.mediaserver);
+        cfg.apply_json_patch(&serde_json::json!({
+            "modules": {
+                "cross-seed": false,
+                "media-server": false
+            }
+        }))
+        .expect("apply_json_patch must normalize kebab aliases without duplicate field error");
+        assert!(!cfg.modules.crossseed);
+        assert!(!cfg.modules.mediaserver);
+    }
+
+    #[test]
+    fn warn_deprecated_toml_keys_is_non_fatal_and_reports_unknown_keys() {
+        let raw = r#"
+[modules]
+media_tv = true
+"cross-seed" = true
+legacy_removed_mod = false
+future_unknown = true
+"#;
+        let unknown = warn_deprecated_toml_keys(raw);
+        assert_eq!(
+            unknown,
+            vec![
+                "future_unknown".to_string(),
+                "legacy_removed_mod".to_string()
+            ]
+        );
+        let cfg: MonarrConfig = toml::from_str(raw).expect("unknown keys must remain non-fatal");
+        assert!(cfg.modules.media_tv);
+        assert!(cfg.modules.crossseed);
     }
 }

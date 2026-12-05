@@ -1,6 +1,6 @@
 use crate::api::{
-    api_get, api_post, arr_field, b_field, f_field, fmt_speed, format_event_summary, i_field,
-    s_field, schedule_date_str, schedule_detail_str, url_encode,
+    api_get, api_post, arr_field, b_field, f_field, fmt_speed, format_event_summary, get_stored,
+    i_field, s_field, schedule_date_str, schedule_detail_str, set_stored, url_encode,
 };
 use crate::components::icons::{Icon, IconKind};
 use crate::components::primitives::{EmptyState, KpiCard, ScoreBreakdown, StatusBadge};
@@ -13,6 +13,9 @@ use wasm_bindgen_futures::spawn_local;
 pub fn OverviewView() -> impl IntoView {
     let app = expect_context::<AppState>();
     let readiness = RwSignal::new(Value::Null);
+    let transition_status = RwSignal::new(Value::Null);
+    let tx_banner_dismissed =
+        RwSignal::new(get_stored("monarr_tx_banner_dismissed").as_deref() == Some("true"));
     let plex_sessions = RwSignal::new(Vec::<Value>::new());
     let upcoming = RwSignal::new(Vec::<Value>::new());
     let incidents = RwSignal::new(Vec::<Value>::new());
@@ -30,6 +33,9 @@ pub fn OverviewView() -> impl IntoView {
         spawn_local(async move {
             if let Ok(v) = api_get("/api/v1/system/cutover-readiness").await {
                 readiness.set(v);
+            }
+            if let Ok(v) = api_get("/api/v1/transition/status").await {
+                transition_status.set(v);
             }
             if let Ok(v) = api_get("/api/v1/plex/sessions").await {
                 plex_sessions.set(arr_field(&v, &["sessions", "items"]).to_vec());
@@ -145,7 +151,55 @@ pub fn OverviewView() -> impl IntoView {
                 let read_only = b_field(&st, &["runtime_mutations_locked", "mutations_locked", "shadow_read_only", "read_only"]);
                 let (_, _, _, _, pending_prunes) = guardian_stats.get();
                 let pending_prunes = pending_prunes.max(i_field(&st, &["pending_prune_proposals", "guardian_pending"]));
+                let tx = transition_status.get();
+                let tx_phase = s_field(&tx, &["phase"]).to_string();
+                let tx_first_boot = b_field(&tx, &["first_boot_recommended"]);
+                let tx_in_progress = matches!(
+                    tx_phase.as_str(),
+                    "discovered" | "shadow_synced" | "parity_verified" | "cutover_ready"
+                );
+                let show_tx_banner = !tx_banner_dismissed.get() && (tx_first_boot || tx_in_progress);
+                let tx_score = tx.get("parity").map(|p| i_field(p, &["overall_score"])).unwrap_or(0);
                 view! {
+                    {show_tx_banner.then(|| view! {
+                        <div class="banner info">
+                            <div class="flex wrap">
+                                <Icon kind=IconKind::Play size=16 />
+                                {if tx_first_boot {
+                                    view! {
+                                        <span><strong>"First-Boot Setup Ready"</strong>" — auto-discover *arr apps, download clients & Plex into safe Shadow Sync."</span>
+                                    }.into_any()
+                                } else {
+                                    let lbl = if tx_score > 0 {
+                                        format!("{} · {}% parity", tx_phase.replace('_', " "), tx_score)
+                                    } else {
+                                        tx_phase.replace('_', " ")
+                                    };
+                                    view! {
+                                        <span class="flex wrap">
+                                            <strong>"Zero-Config Transition in progress"</strong>
+                                            <StatusBadge tone="accent" label=lbl />
+                                        </span>
+                                    }.into_any()
+                                }}
+                            </div>
+                            <div class="flex wrap">
+                                <button
+                                    class="btn sm primary"
+                                    type="button"
+                                    on:click=move |_| app.navigate(Route::Settings(SettingsTab::Transition))
+                                >"Launch Zero-Config Transition"</button>
+                                <button
+                                    class="btn sm ghost"
+                                    type="button"
+                                    on:click=move |_| {
+                                        set_stored("monarr_tx_banner_dismissed", "true", true);
+                                        tx_banner_dismissed.set(true);
+                                    }
+                                >"Dismiss"</button>
+                            </div>
+                        </div>
+                    })}
                     {read_only.then(|| view! {
                         <div class="banner warn">
                             <div class="flex">

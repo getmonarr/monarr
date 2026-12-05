@@ -1749,7 +1749,10 @@ pub fn all_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "dry_run": { "type": "boolean", "default": true },
-                    "write_config_path": { "type": "string" },
+                    "write_config_path": {
+                        "type": "string",
+                        "description": "Optional relative .toml filename (confined strictly to {data_dir}/transition/exports) to write the generated secret-free monarr.toml."
+                    },
                     "confirm_token": { "type": "string" }
                 }
             }

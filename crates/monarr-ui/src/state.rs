@@ -2,6 +2,87 @@ use crate::api::{get_stored, set_root_dataset, set_stored};
 use leptos::prelude::*;
 use serde_json::Value;
 
+pub const POSTPROCESS_CAPABLE_MODULES: &[&str] = &[
+    "media-subtitles",
+    "media-feeds",
+    "collections",
+    "media-server",
+    "transcode",
+    "integrity",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleStatus {
+    Running,
+    Degraded,
+    Starting,
+    Stopping,
+    Disabled,
+    Failed,
+    NotCompiled,
+}
+
+impl ModuleStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::Degraded => "Degraded",
+            Self::Starting => "Starting",
+            Self::Stopping => "Stopping",
+            Self::Disabled => "Disabled",
+            Self::Failed => "Failed",
+            Self::NotCompiled => "Not Compiled",
+        }
+    }
+
+    pub fn badge_tone(self) -> &'static str {
+        match self {
+            Self::Running => "ok",
+            Self::Degraded | Self::Starting | Self::Stopping => "warn",
+            Self::Disabled => "info",
+            Self::Failed => "danger",
+            Self::NotCompiled => "",
+        }
+    }
+}
+
+pub fn canonical_mod_id(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("crossseed") || trimmed.eq_ignore_ascii_case("cross-seed") {
+        "cross-seed"
+    } else if trimmed.eq_ignore_ascii_case("mediaserver")
+        || trimmed.eq_ignore_ascii_case("media-server")
+    {
+        "media-server"
+    } else {
+        trimmed
+    }
+}
+
+pub fn parse_module_status(m: &Value) -> ModuleStatus {
+    if m.get("compiled").and_then(Value::as_bool) == Some(false) {
+        return ModuleStatus::NotCompiled;
+    }
+    let state = crate::api::s_field(m, &["state"]);
+    match state.to_ascii_lowercase().as_str() {
+        "not_compiled" => ModuleStatus::NotCompiled,
+        "running" => ModuleStatus::Running,
+        "degraded" => ModuleStatus::Degraded,
+        "starting" => ModuleStatus::Starting,
+        "stopping" => ModuleStatus::Stopping,
+        "failed" => ModuleStatus::Failed,
+        "disabled" => ModuleStatus::Disabled,
+        "" => {
+            if crate::api::b_field(m, &["running", "enabled"]) {
+                ModuleStatus::Running
+            } else {
+                ModuleStatus::Disabled
+            }
+        }
+        _ => ModuleStatus::Disabled,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
     Overview,
@@ -53,6 +134,7 @@ pub enum SettingsTab {
     Profiles,
     Vault,
     Setup,
+    Transition,
     System,
 }
 
@@ -96,6 +178,7 @@ impl Route {
                 SettingsTab::Profiles => "/settings/profiles",
                 SettingsTab::Vault => "/settings/vault",
                 SettingsTab::Setup => "/settings/setup",
+                SettingsTab::Transition => "/settings/transition",
                 SettingsTab::System => "/settings/system",
             }
             .to_string(),
@@ -127,7 +210,8 @@ impl Route {
                 "indexers" => Route::Settings(SettingsTab::Indexers),
                 "rules" => Route::Settings(SettingsTab::Profiles),
                 "vault" => Route::Settings(SettingsTab::Vault),
-                "modules" | "transition" => Route::Settings(SettingsTab::Setup),
+                "modules" => Route::Settings(SettingsTab::Setup),
+                "transition" => Route::Settings(SettingsTab::Transition),
                 "config" => Route::Settings(SettingsTab::System),
                 _ => Route::Overview,
             };
@@ -179,6 +263,8 @@ impl Route {
             Route::Settings(SettingsTab::Vault)
         } else if p == "/settings/setup" {
             Route::Settings(SettingsTab::Setup)
+        } else if p == "/settings/transition" {
+            Route::Settings(SettingsTab::Transition)
         } else if p == "/settings/system" {
             Route::Settings(SettingsTab::System)
         } else if p.starts_with("/settings") {
@@ -210,6 +296,7 @@ impl Route {
             Route::Settings(SettingsTab::Profiles) => "Settings · Profiles & Naming",
             Route::Settings(SettingsTab::Vault) => "Settings · Secrets Vault",
             Route::Settings(SettingsTab::Setup) => "Settings · Setup & Modules",
+            Route::Settings(SettingsTab::Transition) => "Settings · Transition Studio",
             Route::Settings(SettingsTab::System) => "Settings · System & MCP",
         }
     }
@@ -440,16 +527,69 @@ impl AppState {
         self.refresh_tick.update(|n| *n += 1);
     }
 
+    pub fn module_status(&self, id: &str) -> ModuleStatus {
+        let target = canonical_mod_id(id);
+        self.modules
+            .get()
+            .iter()
+            .find(|m| {
+                let mid = crate::api::s_field(m, &["id", "name"]);
+                canonical_mod_id(mid).eq_ignore_ascii_case(target)
+            })
+            .map(parse_module_status)
+            .unwrap_or(ModuleStatus::NotCompiled)
+    }
+
     pub fn is_module_running(&self, id: &str) -> bool {
-        self.modules.get().iter().any(|m| {
-            let mid = crate::api::s_field(m, &["id", "name"]);
-            if mid != id {
-                return false;
+        self.module_status(id) == ModuleStatus::Running
+    }
+
+    pub fn is_module_compiled(&self, id: &str) -> bool {
+        self.module_status(id) != ModuleStatus::NotCompiled
+    }
+
+    pub fn module_counts(&self) -> (usize, usize, usize, usize) {
+        let mods = self.modules.get();
+        if mods.is_empty() {
+            let st = self.status.get();
+            let running = crate::api::i_field(&st, &["running_modules"]).max(0) as usize;
+            let compiled = crate::api::i_field(&st, &["compiled_modules"]).max(0) as usize;
+            return (running, compiled, 0, 0);
+        }
+        let mut running = 0usize;
+        let mut compiled = 0usize;
+        let mut unhealthy = 0usize;
+        let mut not_compiled = 0usize;
+        for m in &mods {
+            match parse_module_status(m) {
+                ModuleStatus::NotCompiled => not_compiled += 1,
+                ModuleStatus::Running => {
+                    compiled += 1;
+                    running += 1;
+                }
+                ModuleStatus::Degraded | ModuleStatus::Failed => {
+                    compiled += 1;
+                    unhealthy += 1;
+                }
+                ModuleStatus::Starting | ModuleStatus::Stopping | ModuleStatus::Disabled => {
+                    compiled += 1;
+                }
             }
-            let compiled = m.get("compiled").and_then(|v| v.as_bool()).unwrap_or(true);
-            let running = crate::api::b_field(m, &["running", "enabled"])
-                || crate::api::s_field(m, &["state"]).eq_ignore_ascii_case("running");
-            compiled && running
-        })
+        }
+        (running, compiled, unhealthy, not_compiled)
+    }
+
+    pub fn has_postprocess_worker(&self) -> bool {
+        if let Some(avail) = self
+            .status
+            .get()
+            .get("postprocess_available")
+            .and_then(Value::as_bool)
+        {
+            return avail;
+        }
+        POSTPROCESS_CAPABLE_MODULES
+            .iter()
+            .any(|id| self.is_module_running(id))
     }
 }

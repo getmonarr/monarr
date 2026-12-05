@@ -9,7 +9,7 @@ use crate::arr_compat::{
     paginate_arr_response, parse_csv_u64, parse_episode_monitor_request, unauth_response,
     ApiKeyQuery, ArrCompatDomain, ManualImportQuery, PagingQuery, QueueDetailsQuery,
 };
-use crate::{bytes_json_response, err_status, json_err, WebAppState, WebReadCache};
+use crate::{bytes_json_response, json_err, monarr_err_response, WebAppState, WebReadCache};
 use axum::extract::{Extension, OriginalUri, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -377,7 +377,7 @@ async fn root_folders(
     }
     match st.control.sonarr_compat_root_folders().await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -486,12 +486,12 @@ async fn series_list(
     if q.tvdb_id.is_none() {
         return match cache.get_sonarr_series_all_json(&st).await {
             Ok(bytes) => bytes_json_response((*bytes).clone()),
-            Err(e) => json_err(err_status(&e), e.to_string()),
+            Err(e) => monarr_err_response(&e),
         };
     }
     match st.control.sonarr_compat_series_list(q.tvdb_id).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -506,7 +506,7 @@ async fn series_get(
     }
     match st.control.sonarr_compat_series_get(id).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -525,7 +525,7 @@ async fn series_add(
             cache.invalidate_library_and_wanted().await;
             (StatusCode::CREATED, Json(v)).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -545,7 +545,7 @@ async fn series_update(
             cache.invalidate_library_and_wanted().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -570,7 +570,7 @@ async fn series_update_body(
             cache.invalidate_library_and_wanted().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -597,7 +597,7 @@ async fn series_delete(
             cache.invalidate_library_and_wanted().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -612,7 +612,7 @@ async fn series_lookup(
     let term = q.term.unwrap_or_default();
     match st.control.sonarr_compat_lookup(&term).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -639,7 +639,7 @@ async fn episode_list(
         .await
     {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -661,7 +661,7 @@ async fn episode_get(
             Some(ep) => Json(ep).into_response(),
             None => json_err(StatusCode::NOT_FOUND, format!("episode {id} not found")),
         },
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -681,7 +681,7 @@ async fn episode_update(
             cache.invalidate_library_and_wanted().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -711,7 +711,7 @@ async fn episode_monitor(
                 if !updated.is_empty() {
                     cache.invalidate_library_and_wanted().await;
                 }
-                return json_err(err_status(&e), e.to_string());
+                return monarr_err_response(&e);
             }
         }
     }
@@ -739,7 +739,7 @@ async fn episode_file_list(
         .await
     {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -761,7 +761,7 @@ async fn episode_file_get(
             Some(ef) => Json(ef).into_response(),
             None => json_err(StatusCode::NOT_FOUND, format!("episodefile {id} not found")),
         },
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -780,7 +780,7 @@ async fn episode_file_delete(
             cache.invalidate_library_and_wanted().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -852,7 +852,7 @@ async fn release_push(
     }
     match st.control.sonarr_compat_release_push(body).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -868,7 +868,7 @@ async fn queue_list(
     let (page, page_size) = normalize_paging(&q, 20);
     match cache.get_sonarr_queue(&st).await {
         Ok(v) => Json(paginate_arr_response((*v).clone(), page, page_size)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -992,7 +992,7 @@ async fn sonarr_calendar(
         .await
     {
         Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
 
     let include_series = q.include_series.unwrap_or(false);
@@ -1064,7 +1064,7 @@ async fn history_list(
     let fetch_limit = page.saturating_mul(page_size).min(5000);
     match st.control.sonarr_compat_history(fetch_limit).await {
         Ok(v) => Json(paginate_arr_response(v, page, page_size)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1080,7 +1080,7 @@ async fn wanted_missing(
     let fetch_limit = page.saturating_mul(page_size).min(5000);
     match st.control.sonarr_compat_wanted(false, fetch_limit).await {
         Ok(v) => Json(paginate_arr_response(v, page, page_size)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1096,7 +1096,7 @@ async fn wanted_cutoff(
     let fetch_limit = page.saturating_mul(page_size).min(5000);
     match st.control.sonarr_compat_wanted(true, fetch_limit).await {
         Ok(v) => Json(paginate_arr_response(v, page, page_size)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1140,7 +1140,7 @@ async fn disk_space(
                 .collect();
             Json(Value::Array(disks)).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1272,8 +1272,9 @@ pub(crate) async fn resolve_custom_format_id(
                 ))
             }
         }
-        Ok(_) | Err(monarr_core::MonarrError::ModuleUnavailable(_)) => Ok(id.to_string()),
-        Err(e) => Err(json_err(err_status(&e), e.to_string())),
+        Ok(_) => Ok(id.to_string()),
+        Err(e) if e.is_module_unavailable() => Ok(id.to_string()),
+        Err(e) => Err(monarr_err_response(&e)),
     }
 }
 
@@ -1314,7 +1315,7 @@ async fn quality_profile_get(
                 ),
             }
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1337,7 +1338,7 @@ async fn quality_profile_create(
             let dto = hydrate_and_normalize_quality_profile_v3(&st, MediaKind::Tv, &v, 1).await;
             (StatusCode::CREATED, Json(dto)).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1381,7 +1382,7 @@ async fn quality_profile_update(
             let dto = hydrate_and_normalize_quality_profile_v3(&st, MediaKind::Tv, &v, id).await;
             Json(dto).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1479,7 +1480,7 @@ async fn custom_format_get(
                 ),
             }
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1507,7 +1508,7 @@ async fn custom_format_create(
             let dto = normalize_custom_format_dto(&v, 1, MediaKind::Tv);
             (StatusCode::CREATED, Json(dto)).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1541,7 +1542,7 @@ async fn custom_format_update(
             let dto = normalize_custom_format_dto(&v, id, MediaKind::Tv);
             Json(dto).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1580,7 +1581,7 @@ async fn custom_format_delete(
             cache.invalidate_arr_compat().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1626,7 +1627,7 @@ async fn delay_profiles_list(
                 .collect();
             Json(Value::Array(mapped)).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1655,7 +1656,7 @@ async fn delay_profile_get(
                 ),
             }
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1757,7 +1758,7 @@ async fn delay_profile_create(
             Json(delay_profile_row_to_sonarr(0, &v)),
         )
             .into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1777,7 +1778,7 @@ async fn delay_profile_update(
     let req = sonarr_delay_body_to_req(&body, Some(resolved));
     match st.control.upsert_delay_profile(req).await {
         Ok(v) => Json(delay_profile_row_to_sonarr(0, &v)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1798,7 +1799,7 @@ async fn delay_profile_delete(
     };
     match st.control.delete_delay_profile(&resolved).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1839,7 +1840,7 @@ async fn release_profiles_list(
                 .collect();
             Json(Value::Array(mapped)).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1868,7 +1869,7 @@ async fn release_profile_get(
                 ),
             }
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1929,7 +1930,7 @@ async fn release_profile_create(
             Json(release_profile_row_to_sonarr(0, &v)),
         )
             .into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1949,7 +1950,7 @@ async fn release_profile_update(
     let req = sonarr_release_body_to_req(&body, Some(resolved));
     match st.control.upsert_release_profile(req).await {
         Ok(v) => Json(release_profile_row_to_sonarr(0, &v)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1970,7 +1971,7 @@ async fn release_profile_delete(
     };
     match st.control.delete_release_profile(&resolved).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2008,7 +2009,7 @@ async fn series_editor_update(
                 if !updated.is_empty() {
                     cache.invalidate_library_and_wanted().await;
                 }
-                return json_err(err_status(&e), e.to_string());
+                return monarr_err_response(&e);
             }
         }
     }
@@ -2059,7 +2060,7 @@ async fn series_editor_delete(
                 if !results.is_empty() {
                     cache.invalidate_library_and_wanted().await;
                 }
-                return json_err(err_status(&e), e.to_string());
+                return monarr_err_response(&e);
             }
         }
     }
@@ -2106,11 +2107,11 @@ async fn release_search(
     };
     let series_dto = match st.control.sonarr_compat_series_get(sid).await {
         Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let tv_items = match st.control.list_library(Some(MediaKind::Tv)).await {
         Ok(items) => items,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let dto_path = series_dto.get("path").and_then(Value::as_str);
     let dto_tvdb = series_dto
@@ -2134,7 +2135,7 @@ async fn release_search(
     });
     let report = match st.control.interactive_search(&matched_item.id, req).await {
         Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
 
     let results = report
@@ -2217,7 +2218,7 @@ async fn release_grab(
                             cache.invalidate_transfers().await;
                             Json(v).into_response()
                         }
-                        Err(e) => json_err(err_status(&e), e.to_string()),
+                        Err(e) => monarr_err_response(&e),
                     };
                 }
             }
@@ -2231,7 +2232,7 @@ async fn release_grab(
             cache.invalidate_transfers().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2244,7 +2245,7 @@ async fn remove_queue_record(
     let queue_val = cache
         .get_sonarr_queue(st)
         .await
-        .map_err(|e| json_err(err_status(&e), e.to_string()))?;
+        .map_err(|e| monarr_err_response(&e))?;
     let records = queue_val
         .get("records")
         .and_then(Value::as_array)
@@ -2276,13 +2277,13 @@ async fn remove_queue_record(
         st.control
             .blocklist_transfer(hash, "removed via Sonarr v3 queue delete")
             .await
-            .map_err(|e| json_err(err_status(&e), e.to_string()))?;
+            .map_err(|e| monarr_err_response(&e))?;
     }
     if q.remove_from_client.unwrap_or(true) {
         st.control
             .control_transfer(hash, TransferAction::Remove, DeletePolicy::SafeHardlink)
             .await
-            .map_err(|e| json_err(err_status(&e), e.to_string()))?;
+            .map_err(|e| monarr_err_response(&e))?;
     }
     Ok(())
 }
@@ -2387,7 +2388,7 @@ async fn blocklist_list(
             });
             Json(paginate_arr_response(wrapped, page, page_size)).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2402,7 +2403,7 @@ async fn blocklist_delete(
     }
     let rows = match st.control.blocklist_list(None).await {
         Ok(v) => v.as_array().cloned().unwrap_or_default(),
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let num_id = id.parse::<u64>().ok();
     let matched_internal = rows.into_iter().find_map(|r| {
@@ -2421,7 +2422,7 @@ async fn blocklist_delete(
     };
     match st.control.blocklist_remove(&internal_id).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2441,7 +2442,7 @@ async fn blocklist_bulk_delete(
         .unwrap_or_default();
     let rows = match st.control.blocklist_list(None).await {
         Ok(v) => v.as_array().cloned().unwrap_or_default(),
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let mut removed = 0usize;
     for target in ids {
@@ -2455,7 +2456,7 @@ async fn blocklist_bulk_delete(
         }) {
             match st.control.blocklist_remove(&internal_id).await {
                 Ok(_) => removed += 1,
-                Err(e) => return json_err(err_status(&e), e.to_string()),
+                Err(e) => return monarr_err_response(&e),
             }
         }
     }
@@ -2539,7 +2540,7 @@ async fn import_lists_list(
                 .collect();
             Json(Value::Array(mapped)).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2555,7 +2556,7 @@ async fn import_lists_create(
     let req = sonarr_import_list_body_to_req(&body, None);
     match st.control.upsert_import_list(req).await {
         Ok(v) => (StatusCode::CREATED, Json(import_list_row_to_sonarr(0, &v))).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2586,7 +2587,7 @@ async fn import_list_get(
                 None => json_err(StatusCode::NOT_FOUND, format!("importlist {id} not found")),
             }
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2606,7 +2607,7 @@ async fn import_list_update(
     let req = sonarr_import_list_body_to_req(&body, Some(resolved));
     match st.control.upsert_import_list(req).await {
         Ok(v) => Json(import_list_row_to_sonarr(0, &v)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2624,7 +2625,7 @@ async fn import_list_delete(
     };
     match st.control.delete_import_list(&resolved).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2644,7 +2645,7 @@ async fn import_lists_sync_all(
             .or_else(|| v.as_array())
             .cloned()
             .unwrap_or_default(),
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let mut synced = Vec::new();
     for l in lists {
@@ -2698,7 +2699,7 @@ async fn import_exclusions_list(
                 .collect();
             Json(Value::Array(mapped)).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2719,7 +2720,7 @@ async fn import_exclusions_create(
     });
     match st.control.add_import_exclusion(req).await {
         Ok(v) => (StatusCode::CREATED, Json(exclusion_row_to_sonarr(0, &v))).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2739,7 +2740,7 @@ async fn import_exclusions_delete(
             .or_else(|| v.as_array())
             .cloned()
             .unwrap_or_default(),
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let Some(resolved) = rows.iter().enumerate().find_map(|(idx, r)| {
         let raw = r.get("id").and_then(Value::as_str)?;
@@ -2756,7 +2757,7 @@ async fn import_exclusions_delete(
     };
     match st.control.delete_import_exclusion(&resolved).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -2781,7 +2782,7 @@ async fn import_exclusions_bulk_delete(
             .or_else(|| v.as_array())
             .cloned()
             .unwrap_or_default(),
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let mut deleted = 0usize;
     for target in ids {

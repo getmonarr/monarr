@@ -1658,6 +1658,21 @@ tbody tr:last-child td { border-bottom: none; }
 .step-pill.done {
   border-color: var(--ok-border);
 }
+.step-pill:hover {
+  border-color: var(--border-strong);
+}
+.step-num {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-3);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.domain-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 8px;
+}
 
 .code-block {
   font-family: var(--font-mono);
@@ -2250,7 +2265,7 @@ tbody tr:last-child td { border-bottom: none; }
   .cmd-trigger-text, .cmd-trigger kbd {
     display: none;
   }
-  .rail-item, .btn, .subnav-tab, .seg-btn, .globe-seg-btn, .globe-exit-btn, .globe-act-btn, .cmd-trigger, .chip {
+  .rail-item, .btn, .subnav-tab, .seg-btn, .globe-seg-btn, .globe-exit-btn, .globe-act-btn, .cmd-trigger, .chip, .step-pill, .check-row {
     min-height: 44px;
     height: auto;
   }

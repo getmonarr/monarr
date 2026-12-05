@@ -188,8 +188,8 @@ pub fn StructuredData(
                                     {(!items.is_empty()).then(|| view! {
                                         <div class="stack">
                                             {items.into_iter().take(25).map(|it| {
-                                                let title = s_field(&it, &["name", "title", "path", "url", "release", "reason", "id"]).to_string();
-                                                let sub = s_field(&it, &["status", "state", "detail", "explanation", "tracker", "category"]).to_string();
+                                                let title = s_field(&it, &["app_name", "name", "title", "path", "url", "release", "reason", "id"]).to_string();
+                                                let sub = s_field(&it, &["stop_command", "start_command", "status", "state", "detail", "explanation", "tracker", "category", "domain"]).to_string();
                                                 let line = if !title.is_empty() {
                                                     title
                                                 } else {
@@ -242,8 +242,8 @@ pub fn StructuredData(
             view! {
                 <div class="stack">
                     {items.into_iter().take(40).map(|it| {
-                        let title = s_field(&it, &["name", "title", "path", "release", "url", "id"]).to_string();
-                        let sub = s_field(&it, &["status", "state", "reason", "detail", "tracker"]).to_string();
+                        let title = s_field(&it, &["app_name", "name", "title", "path", "release", "url", "id"]).to_string();
+                        let sub = s_field(&it, &["stop_command", "start_command", "status", "state", "reason", "detail", "tracker", "domain"]).to_string();
                         let line = if !title.is_empty() { title } else { format_scalar(&it) };
                         view! {
                             <div class="subbox row">

@@ -157,6 +157,11 @@ pub fn CmdPalette() -> impl IntoView {
                     Route::Settings(SettingsTab::Setup),
                 ),
                 (
+                    "Settings · Transition Studio",
+                    "g t · 4-Step Zero-Config *arr Migration & Rollback",
+                    Route::Settings(SettingsTab::Transition),
+                ),
+                (
                     "Settings · System & MCP",
                     "Compat Config, /mcp & Telemetry",
                     Route::Settings(SettingsTab::System),
@@ -369,6 +374,7 @@ pub fn CmdPalette() -> impl IntoView {
                                     <tr><td><kbd>"g g"</kbd></td><td>"Swarm Globe"</td></tr>
                                     <tr><td><kbd>"g x"</kbd></td><td>"Operations (HnR Guardian & BTN)"</td></tr>
                                     <tr><td><kbd>"g s"</kbd></td><td>"Settings (Indexers & Scorer)"</td></tr>
+                                    <tr><td><kbd>"g t"</kbd></td><td>"Settings (Transition Studio)"</td></tr>
                                     <tr><td><kbd>"Shift+I"</kbd></td><td>"Toggle Incognito Screenshot Mask"</td></tr>
                                     <tr><td><kbd>"?"</kbd></td><td>"Toggle Shortcuts Help"</td></tr>
                                 </tbody>

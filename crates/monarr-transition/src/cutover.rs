@@ -1,18 +1,39 @@
-use crate::plan::{build_proxy_snippets, build_runbooks, module_config_key};
-use crate::types::{
-    CutoverDomain, CutoverPatchPlan, CutoverRequest, DiscoveryReport, ModuleId, UpstreamAppKind,
+use crate::plan::{
+    build_proxy_snippets, build_runbooks, module_config_key, preferred_default_backend,
 };
+use crate::types::{
+    CutoverDomain, CutoverOptions, CutoverPatchPlan, CutoverRequest, DiscoveryReport, ModuleId,
+    UpstreamAppKind,
+};
+use monarr_core::TransferBackendKind;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Build a progressive, per-domain cutover patch and exact stop commands ONLY for
 /// the upstream apps owned by the selected cutover domains.
 pub fn build_cutover_patch(discovery: &DiscoveryReport, req: &CutoverRequest) -> CutoverPatchPlan {
+    build_cutover_patch_with_options(discovery, req, &CutoverOptions::default())
+}
+
+/// Build a progressive, per-domain cutover patch aware of compiled binary feature flags
+/// (e.g. `nas-mediacenter` without `bt-native`).
+pub fn build_cutover_patch_with_options(
+    discovery: &DiscoveryReport,
+    req: &CutoverRequest,
+    opts: &CutoverOptions,
+) -> CutoverPatchPlan {
     let domains: Vec<CutoverDomain> = if req.domains.is_empty() {
         infer_domains_from_discovery(discovery, req.enable_compat_shims)
     } else {
         req.domains.clone()
     };
+
+    let bt_native_compiled = opts.bt_native_compiled
+        && opts
+            .compiled_modules
+            .as_ref()
+            .is_none_or(|m| m.contains(&ModuleId::BtNative));
+    let default_backend = preferred_default_backend(discovery, bt_native_compiled);
 
     let mut patch = Map::new();
     let mut modules_obj = Map::new();
@@ -86,19 +107,78 @@ pub fn build_cutover_patch(discovery: &DiscoveryReport, req: &CutoverRequest) ->
                 enable_modules.insert(ModuleId::Guardian);
                 modules_obj.insert(module_config_key(ModuleId::BtExternal).into(), json!(true));
                 modules_obj.insert(module_config_key(ModuleId::Guardian).into(), json!(true));
-                if discovery
+                if !bt_native_compiled {
+                    clients_obj.insert("default_backend".into(), json!(default_backend));
+                }
+                let has_qbit_url = discovery
                     .apps
                     .iter()
-                    .any(|a| a.kind == UpstreamAppKind::Qbittorrent)
-                {
+                    .any(|a| a.kind == UpstreamAppKind::Qbittorrent && a.url.is_some())
+                    || discovery
+                        .ecosystem
+                        .download_clients
+                        .iter()
+                        .any(|d| d.kind == UpstreamAppKind::Qbittorrent && !d.url.is_empty());
+                if has_qbit_url {
                     clients_obj.insert("qbittorrent".into(), json!({ "read_only": false }));
                 }
-                if discovery
+                let has_tr_url = discovery
                     .apps
                     .iter()
-                    .any(|a| a.kind == UpstreamAppKind::Transmission)
-                {
+                    .any(|a| a.kind == UpstreamAppKind::Transmission && a.url.is_some())
+                    || discovery
+                        .ecosystem
+                        .download_clients
+                        .iter()
+                        .any(|d| d.kind == UpstreamAppKind::Transmission && !d.url.is_empty());
+                if has_tr_url {
                     clients_obj.insert("transmission".into(), json!({ "read_only": false }));
+                }
+                // Preserve strict-whitelist tracker routes during Transfers cutover
+                let ext_backend = if has_qbit_url || !has_tr_url {
+                    TransferBackendKind::Qbittorrent
+                } else {
+                    TransferBackendKind::Transmission
+                };
+                let mut routes: BTreeMap<String, TransferBackendKind> = BTreeMap::new();
+                for idx in &discovery.ecosystem.indexers {
+                    if !idx.strict_whitelist {
+                        continue;
+                    }
+                    let dom_low = idx
+                        .tracker_domain
+                        .as_deref()
+                        .map(|d| d.trim().trim_end_matches('.').to_ascii_lowercase());
+                    if idx.kind == "btn_json_rpc"
+                        || idx.preset_id.as_deref() == Some("btn")
+                        || dom_low.as_deref().is_some_and(|d| {
+                            d == "broadcasthe.net"
+                                || d.ends_with(".broadcasthe.net")
+                                || d == "landof.tv"
+                                || d.ends_with(".landof.tv")
+                        })
+                    {
+                        routes.insert("broadcasthe.net".into(), ext_backend);
+                        routes.insert("landof.tv".into(), ext_backend);
+                    } else if idx.kind == "ptp"
+                        || idx.preset_id.as_deref() == Some("ptp")
+                        || dom_low.as_deref().is_some_and(|d| {
+                            d == "passthepopcorn.me" || d.ends_with(".passthepopcorn.me")
+                        })
+                    {
+                        routes.insert("passthepopcorn.me".into(), ext_backend);
+                    } else if let Some(d) = dom_low {
+                        routes.insert(d, ext_backend);
+                    }
+                }
+                if !routes.is_empty() {
+                    clients_obj.insert("tracker_routes".into(), json!(routes));
+                }
+                if req.migrate_non_whitelist_transfers && !bt_native_compiled {
+                    warnings.push(
+                        "Non-whitelist transfer migration to native_bt skipped because 'bt-native' is not compiled in this build; external BitTorrent client remains active."
+                            .into(),
+                    );
                 }
             }
             CutoverDomain::CompatShims => {
@@ -141,6 +221,29 @@ pub fn build_cutover_patch(discovery: &DiscoveryReport, req: &CutoverRequest) ->
         }
     }
 
+    let mut skipped_modules = Vec::new();
+    if let Some(ref compiled) = opts.compiled_modules {
+        enable_modules.retain(|m| {
+            if compiled.contains(m) {
+                true
+            } else {
+                modules_obj.remove(module_config_key(*m));
+                skipped_modules.push(*m);
+                false
+            }
+        });
+    } else if !bt_native_compiled && enable_modules.remove(&ModuleId::BtNative) {
+        modules_obj.remove(module_config_key(ModuleId::BtNative));
+        skipped_modules.push(ModuleId::BtNative);
+    }
+    if !skipped_modules.is_empty() {
+        let names: Vec<&str> = skipped_modules.iter().map(ModuleId::as_str).collect();
+        warnings.push(format!(
+            "Skipped enabling uncompiled modules in this build profile: {}",
+            names.join(", ")
+        ));
+    }
+
     if !modules_obj.is_empty() {
         patch.insert("modules".into(), Value::Object(modules_obj));
     }
@@ -175,6 +278,8 @@ pub fn build_cutover_patch(discovery: &DiscoveryReport, req: &CutoverRequest) ->
         domains,
         config_patch: Value::Object(patch),
         enable_modules: enable_modules.into_iter().collect(),
+        skipped_modules,
+        default_backend: Some(default_backend),
         stop_commands,
         proxy_snippets: build_proxy_snippets(),
         warnings,

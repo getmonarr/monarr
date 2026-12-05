@@ -1,0 +1,41 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>monarr</Name>
+  <Repository>ghcr.io/monarr/monarr:latest</Repository>
+  <Registry>https://ghcr.io/monarr/monarr</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/monarr/monarr/issues</Support>
+  <Project>https://github.com/monarr/monarr</Project>
+  <Overview>Monarr is a single-binary, modular Rust control plane consolidating the *arr media stack, indexer aggregation, dual-mode BitTorrent (native Rust engine + external client adapters for strict-whitelist private trackers), Usenet/NZB, cross-seeding, HnR/hardlink guardianship, Horizon schedule radar, built-in media server, zero-Node.js embedded Web UI, MCP server, and Zero-Config Transition Studio.</Overview>
+  <Category>MediaApp:Video MediaApp:Music MediaApp:Books Downloaders:</Category>
+  <WebUI>http://[IP]:[PORT:8787]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/monarr/monarr/main/docker/unraid/my-monarr.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/monarr/monarr/main/docs/assets/monarr-icon.png</Icon>
+  <ExtraParams>--stop-timeout=25 --add-host=host.docker.internal:host-gateway</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DateInstalled/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires/>
+  <Config Name="WebUI &amp; API Port" Target="8787" Default="8787" Mode="tcp" Description="Monarr Web UI, REST/WS API, HTTP MCP (/mcp), and *arr compatibility shims." Type="Port" Display="always" Required="true" Mask="false">8787</Config>
+  <Config Name="Config &amp; Database Directory" Target="/config" Default="/mnt/user/appdata/monarr" Mode="rw" Description="Persistent Monarr configuration (monarr.toml), SQLite database (monarr.db), and AES-256-GCM vault key." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/monarr</Config>
+  <Config Name="Media &amp; Downloads Root" Target="/data" Default="/mnt/user/data" Mode="rw" Description="TRaSH-compatible unified root containing downloads and media libraries on one filesystem for atomic hardlinks." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/data</Config>
+  <Config Name="Existing *arr AppData Discovery (Read-Only)" Target="/mnt/user/appdata" Default="/mnt/user/appdata" Mode="ro" Description="Optional read-only mount of your Unraid appdata share so Transition Studio can auto-discover Sonarr, Radarr, Prowlarr, qBittorrent, Plex, etc. Clear to disable filesystem discovery." Type="Path" Display="always" Required="false" Mask="false">/mnt/user/appdata</Config>
+  <Config Name="Unraid Docker Templates (Read-Only)" Target="/boot/config/plugins/dockerMan/templates-user" Default="/boot/config/plugins/dockerMan/templates-user" Mode="ro" Description="Optional read-only mount of Unraid user container templates for Transition Studio path and port discovery." Type="Path" Display="advanced" Required="false" Mask="false">/boot/config/plugins/dockerMan/templates-user</Config>
+  <Config Name="Docker Socket (Read-Only)" Target="/var/run/docker.sock" Default="/var/run/docker.sock" Mode="ro" Description="Optional read-only Docker socket for Transition Studio container auto-discovery. Clear to disable Docker socket inspection." Type="Path" Display="advanced" Required="false" Mask="false">/var/run/docker.sock</Config>
+  <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User ID for file ownership (Unraid default: 99 for nobody)." Type="Variable" Display="advanced" Required="true" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group ID for file ownership (Unraid default: 100 for users)." Type="Variable" Display="advanced" Required="true" Mask="false">100</Config>
+  <Config Name="UMASK" Target="UMASK" Default="022" Mode="" Description="Default file mode creation mask." Type="Variable" Display="advanced" Required="false" Mask="false">022</Config>
+  <Config Name="Timezone" Target="TZ" Default="UTC" Mode="" Description="IANA timezone (e.g. America/New_York, Europe/London)." Type="Variable" Display="always" Required="false" Mask="false">UTC</Config>
+  <Config Name="MONARR_DATA_DIR" Target="MONARR_DATA_DIR" Default="/config" Mode="" Description="Directory holding Monarr SQLite database and runtime state." Type="Variable" Display="advanced" Required="true" Mask="false">/config</Config>
+  <Config Name="MONARR_CONFIG" Target="MONARR_CONFIG" Default="/config/monarr.toml" Mode="" Description="Path to monarr.toml (auto-created with zero-config safe defaults on first boot if absent)." Type="Variable" Display="advanced" Required="true" Mask="false">/config/monarr.toml</Config>
+  <Config Name="MONARR_BIND" Target="MONARR_BIND" Default="0.0.0.0:8787" Mode="" Description="Web server listen address inside the container." Type="Variable" Display="advanced" Required="true" Mask="false">0.0.0.0:8787</Config>
+  <Config Name="MONARR_VAULT_KEY_FILE" Target="MONARR_VAULT_KEY_FILE" Default="/config/vault.key" Mode="" Description="Path to the 256-bit AES-GCM SecretVault master key file (auto-generated with 0600 permissions inside /config if absent)." Type="Variable" Display="advanced" Required="true" Mask="false">/config/vault.key</Config>
+  <Config Name="MIMALLOC_PURGE_DELAY" Target="MIMALLOC_PURGE_DELAY" Default="0" Mode="" Description="Memory allocator purge delay tuning for bounded RSS." Type="Variable" Display="advanced" Required="false" Mask="false">0</Config>
+  <Config Name="MIMALLOC_PURGE_DECOMMITS" Target="MIMALLOC_PURGE_DECOMMITS" Default="1" Mode="" Description="Return purged memory pages immediately to the OS." Type="Variable" Display="advanced" Required="false" Mask="false">1</Config>
+  <Config Name="MIMALLOC_ARENA_EAGER_COMMIT" Target="MIMALLOC_ARENA_EAGER_COMMIT" Default="0" Mode="" Description="Disable eager memory arena commit to minimize container RSS." Type="Variable" Display="advanced" Required="false" Mask="false">0</Config>
+</Container>

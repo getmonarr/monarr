@@ -1,5 +1,6 @@
 use crate::api::{
-    api_delete, api_get, api_patch, api_post, arr_field, b_field, i_field, s_field, url_encode,
+    api_delete, api_get, api_patch, api_post, arr_field, b_field, copy_to_clipboard, i_field,
+    s_field, url_encode,
 };
 use crate::components::primitives::{EmptyState, SensitiveText, StatusBadge};
 use crate::state::{AppState, RequestsTab, Route};
@@ -55,18 +56,22 @@ pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
         let admin = app.auth.get().is_admin;
-        let inv_ok = app.is_module_running("invites");
+        let inv_ok = app.is_module_compiled("requests");
         let notif_ok = app.is_module_running("notifications");
         spawn_local(async move {
             if admin && inv_ok {
                 if let Ok(v) = api_get("/api/v1/auth/invites").await {
                     invites.set(arr_field(&v, &["invites", "items"]).to_vec());
                 }
+            } else {
+                invites.set(Vec::new());
             }
             if admin && notif_ok {
                 if let Ok(v) = api_get("/api/v1/notifications/channels").await {
                     notifs.set(arr_field(&v, &["channels", "items"]).to_vec());
                 }
+            } else {
+                notifs.set(Vec::new());
             }
         });
     });
@@ -291,23 +296,77 @@ pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
                                 <button
                                     class="btn sm primary"
                                     type="button"
-                                    disabled=move || !app.is_module_running("invites")
-                                    title=move || if app.is_module_running("invites") { "Create invite link" } else { "Disabled: invites module not active in this build" }
-                                    on:click=move |_| { spawn_local(async move { let _ = api_post("/api/v1/invites", json!({ "role": "requester", "max_uses": 5 })).await; app.toast("ok", "Created invite"); app.trigger_refresh(); }); }
+                                    disabled=move || !app.is_module_compiled("requests")
+                                    title=move || if app.is_module_compiled("requests") { "Create invite link" } else { "Disabled: requests/auth invites not compiled in this build" }
+                                    on:click=move |_| {
+                                        spawn_local(async move {
+                                            match api_post("/api/v1/auth/invites", json!({ "assigned_role": "requester", "max_uses": 5 })).await {
+                                                Ok(_) => {
+                                                    app.toast("ok", "Created invite");
+                                                    app.trigger_refresh();
+                                                }
+                                                Err(e) => app.toast("danger", e.to_string()),
+                                            }
+                                        });
+                                    }
                                 >"+ Create Invite"</button>
                             </div>
                             {move || {
-                                if !app.is_module_running("invites") {
-                                    return view! { <EmptyState title="Invites module disabled in this build".to_string() /> }.into_any();
+                                if !app.is_module_compiled("requests") {
+                                    return view! { <EmptyState title="Invites not compiled in this build".to_string() /> }.into_any();
                                 }
-                                invites.get().into_iter().map(|inv| {
+                                let list = invites.get();
+                                if list.is_empty() {
+                                    return view! {
+                                        <EmptyState
+                                            title="No active invite links".to_string()
+                                            detail="Create an invite link to onboard family or friends.".to_string()
+                                        />
+                                    }.into_any();
+                                }
+                                list.into_iter().map(|inv| {
                                     let code = s_field(&inv, &["code", "token"]).to_string();
                                     let id = s_field(&inv, &["id"]).to_string();
+                                    let role = s_field(&inv, &["assigned_role", "role"]).to_string();
+                                    let uses = i_field(&inv, &["uses", "used_count", "use_count"]);
+                                    let max_uses = i_field(&inv, &["max_uses"]);
+                                    let code_copy = code.clone();
                                     let id_d = id.clone();
+                                    let meta = if max_uses > 0 {
+                                        if role.is_empty() {
+                                            format!("{uses}/{max_uses} uses")
+                                        } else {
+                                            format!("{role} · {uses}/{max_uses} uses")
+                                        }
+                                    } else if !role.is_empty() {
+                                        role
+                                    } else {
+                                        String::new()
+                                    };
                                     view! {
                                         <div class="subbox row">
-                                            <span class="mono sensitive-text">{code}</span>
-                                            <button class="btn xs danger" type="button" on:click=move |_| { let i = id_d.clone(); spawn_local(async move { let _ = api_delete(&format!("/api/v1/auth/invites/{}", url_encode(&i))).await; app.trigger_refresh(); }); }>"Revoke"</button>
+                                            <div style="min-width:0;">
+                                                <span class="mono sensitive-text">{code}</span>
+                                                {(!meta.is_empty()).then(|| view! { <div class="field-hint">{meta}</div> })}
+                                            </div>
+                                            <div class="flex">
+                                                <button class="btn xs" type="button" on:click=move |_| {
+                                                    copy_to_clipboard(&code_copy);
+                                                    app.toast("ok", "Invite code copied");
+                                                }>"Copy Code"</button>
+                                                <button class="btn xs danger" type="button" on:click=move |_| {
+                                                    let i = id_d.clone();
+                                                    spawn_local(async move {
+                                                        match api_delete(&format!("/api/v1/auth/invites/{}", url_encode(&i))).await {
+                                                            Ok(_) => {
+                                                                app.toast("ok", "Invite revoked");
+                                                                app.trigger_refresh();
+                                                            }
+                                                            Err(e) => app.toast("danger", e.to_string()),
+                                                        }
+                                                    });
+                                                }>"Revoke"</button>
+                                            </div>
                                         </div>
                                     }
                                 }).collect_view().into_any()

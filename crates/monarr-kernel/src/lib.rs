@@ -1,5 +1,6 @@
 pub mod admission;
 pub mod control;
+pub mod ffmpeg;
 pub mod http;
 pub mod memory;
 pub mod scheduler;
@@ -8,9 +9,15 @@ pub use admission::{
     AdmissionKind, AdmissionPermit, AdmissionSnapshot, AdmissionTier, SharedAdmissionController,
 };
 pub use control::ControlPlane;
+pub use ffmpeg::{
+    build_live_remux_args, build_live_transcode_hls_args, build_live_transcode_ts_args,
+    hwaccel_h264_encoder, hwaccel_input_args, is_valid_hls_segment_name, normalize_audio_codec,
+    parse_hwaccel_override, redact_ffmpeg_argv, validate_hls_segment_name,
+};
 pub use http::{
-    redact_error, redact_url, retry_with_backoff, validate_http_url, HostRateLimiter,
-    HttpClientPool, SharedHttpPool,
+    is_restricted_ip, redact_error, redact_url, retry_with_backoff, send_with_ssrf_redirects,
+    validate_http_url, HostRateLimiter, HttpClientPool, SharedHttpPool, SsrfValidatingResolver,
+    MAX_SSRF_REDIRECT_HOPS,
 };
 pub use memory::{
     BoundedRing, ContainerMemoryBudget, LruCache, MemoryBudget, MemoryPressureLevel,
@@ -24,9 +31,10 @@ use monarr_core::{
 };
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -198,12 +206,23 @@ struct RegisteredModule {
     last_error: Option<String>,
     cancel: Option<CancellationToken>,
     task: Option<JoinHandle<()>>,
+    generation: u64,
+}
+
+#[inline]
+fn module_bit(id: ModuleId) -> u64 {
+    let idx = id as u32;
+    debug_assert!(idx < 64, "ModuleId discriminant exceeds 64-bit bitset");
+    1u64.checked_shl(idx).unwrap_or(0)
 }
 
 /// Manages lifecycle and runtime enable/disable toggling for every compiled module.
 #[derive(Clone)]
 pub struct ModuleRegistry {
     modules: Arc<RwLock<BTreeMap<ModuleId, RegisteredModule>>>,
+    compiled_bits: Arc<AtomicU64>,
+    enabled_bits: Arc<AtomicU64>,
+    toggle_lock: Arc<AsyncMutex<()>>,
     events: EventBus,
     root_cancel: CancellationToken,
 }
@@ -212,6 +231,9 @@ impl ModuleRegistry {
     pub fn new(events: EventBus, root_cancel: CancellationToken) -> Self {
         Self {
             modules: Arc::new(RwLock::new(BTreeMap::new())),
+            compiled_bits: Arc::new(AtomicU64::new(0)),
+            enabled_bits: Arc::new(AtomicU64::new(0)),
+            toggle_lock: Arc::new(AsyncMutex::new(())),
             events,
             root_cancel,
         }
@@ -219,6 +241,7 @@ impl ModuleRegistry {
 
     pub async fn register(&self, module: Arc<dyn Module>, enabled: bool) {
         let id = module.id();
+        let bit = module_bit(id);
         let state = if enabled {
             ModuleState::Starting
         } else {
@@ -234,16 +257,56 @@ impl ModuleRegistry {
                 last_error: None,
                 cancel: None,
                 task: None,
+                generation: 0,
             },
         );
+        self.compiled_bits.fetch_or(bit, Ordering::SeqCst);
+        if enabled {
+            self.enabled_bits.fetch_or(bit, Ordering::SeqCst);
+        } else {
+            self.enabled_bits.fetch_and(!bit, Ordering::SeqCst);
+        }
+    }
+
+    pub fn is_compiled_sync(&self, id: ModuleId) -> bool {
+        (self.compiled_bits.load(Ordering::Acquire) & module_bit(id)) != 0
+    }
+
+    pub fn is_enabled_sync(&self, id: ModuleId) -> bool {
+        (self.enabled_bits.load(Ordering::Acquire) & module_bit(id)) != 0
+    }
+
+    pub fn require_enabled(&self, id: ModuleId) -> Result<()> {
+        if self.is_enabled_sync(id) {
+            Ok(())
+        } else if self.is_compiled_sync(id) {
+            Err(MonarrError::ModuleDisabled(id))
+        } else {
+            Err(MonarrError::ModuleNotCompiled(id))
+        }
+    }
+
+    pub fn require_any_enabled(&self, ids: &[ModuleId]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut first_compiled: Option<ModuleId> = None;
+        for &id in ids {
+            if self.is_enabled_sync(id) {
+                return Ok(());
+            }
+            if first_compiled.is_none() && self.is_compiled_sync(id) {
+                first_compiled = Some(id);
+            }
+        }
+        match first_compiled {
+            Some(id) => Err(MonarrError::ModuleDisabled(id)),
+            None => Err(MonarrError::ModuleNotCompiled(ids[0])),
+        }
     }
 
     pub async fn is_enabled(&self, id: ModuleId) -> bool {
-        self.modules
-            .read()
-            .await
-            .get(&id)
-            .is_some_and(|e| e.enabled)
+        self.is_enabled_sync(id)
     }
 
     pub async fn start_enabled(&self) {
@@ -260,17 +323,29 @@ impl ModuleRegistry {
     }
 
     pub async fn set_enabled(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+        if id == ModuleId::Web && !enabled {
+            return Err(MonarrError::Policy(
+                "cannot disable core 'web' module at runtime; stop the daemon or set [modules] web = false before boot".into(),
+            ));
+        }
+
+        let _toggle_guard = self.toggle_lock.lock().await;
+        let bit = module_bit(id);
         let mut map = self.modules.write().await;
-        let entry = map.get_mut(&id).ok_or_else(|| {
-            MonarrError::ModuleUnavailable(format!("{id} is not compiled in this binary"))
-        })?;
+        let entry = map
+            .get_mut(&id)
+            .ok_or(MonarrError::ModuleNotCompiled(id))?;
 
         entry.enabled = enabled;
         if enabled {
+            self.enabled_bits.fetch_or(bit, Ordering::SeqCst);
             if entry.task.as_ref().is_some_and(|h| !h.is_finished()) {
                 return Ok(Self::describe_entry(id, entry));
             }
+            entry.generation = entry.generation.wrapping_add(1);
+            let my_gen = entry.generation;
             let child_cancel = self.root_cancel.child_token();
+            let child_cancel_check = child_cancel.clone();
             let module = Arc::clone(&entry.module);
             let modules_ref = Arc::clone(&self.modules);
             let events = self.events.clone();
@@ -289,22 +364,42 @@ impl ModuleRegistry {
                 info!(module = %id, "starting module");
                 match module.run(child_cancel).await {
                     Ok(()) => {
-                        info!(module = %id, "module stopped cleanly");
                         let mut m = modules_ref.write().await;
                         if let Some(reg) = m.get_mut(&id) {
-                            reg.state = if reg.enabled {
-                                ModuleState::Stopping
+                            if reg.generation != my_gen {
+                                return;
+                            }
+                            if reg.enabled && !child_cancel_check.is_cancelled() {
+                                warn!(module = %id, "module exited cleanly before cancellation; marking degraded");
+                                reg.state = ModuleState::Degraded;
+                                events.publish(MonarrEvent::ModuleStateChanged {
+                                    module: id,
+                                    state: ModuleState::Degraded,
+                                    detail: Some(
+                                        "module exited unexpectedly before cancellation".into(),
+                                    ),
+                                    at: Utc::now(),
+                                });
+                            } else if reg.enabled {
+                                info!(module = %id, "module stopped cleanly");
+                                reg.state = ModuleState::Stopping;
                             } else {
-                                ModuleState::Disabled
-                            };
+                                info!(module = %id, "module stopped cleanly");
+                                reg.state = ModuleState::Disabled;
+                            }
                         }
                     }
                     Err(e) => {
                         error!(module = %id, error = %e, "module exited with error");
                         let mut m = modules_ref.write().await;
                         if let Some(reg) = m.get_mut(&id) {
+                            if reg.generation != my_gen {
+                                return;
+                            }
                             reg.state = ModuleState::Failed;
                             reg.last_error = Some(e.to_string());
+                        } else {
+                            return;
                         }
                         events.publish(MonarrEvent::ModuleStateChanged {
                             module: id,
@@ -317,12 +412,21 @@ impl ModuleRegistry {
             });
             entry.task = Some(handle);
         } else {
+            self.enabled_bits.fetch_and(!bit, Ordering::SeqCst);
+            entry.generation = entry.generation.wrapping_add(1);
             if let Some(tok) = entry.cancel.take() {
                 tok.cancel();
             }
-            if let Some(handle) = entry.task.take() {
+            if let Some(mut handle) = entry.task.take() {
                 drop(map);
-                let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+                if tokio::time::timeout(Duration::from_secs(5), &mut handle)
+                    .await
+                    .is_err()
+                {
+                    warn!(module = %id, "module did not stop within 5s timeout; aborting task");
+                    handle.abort();
+                    let _ = handle.await;
+                }
                 let mut map = self.modules.write().await;
                 if let Some(entry) = map.get_mut(&id) {
                     entry.state = ModuleState::Disabled;
@@ -334,7 +438,7 @@ impl ModuleRegistry {
                     });
                     return Ok(Self::describe_entry(id, entry));
                 }
-                return Err(MonarrError::ModuleUnavailable(id.to_string()));
+                return Err(MonarrError::ModuleNotCompiled(id));
             }
             entry.state = ModuleState::Disabled;
             self.events.publish(MonarrEvent::ModuleStateChanged {
@@ -369,15 +473,23 @@ impl ModuleRegistry {
 
     pub async fn shutdown_all(&self, timeout: Duration) {
         self.root_cancel.cancel();
+        let _toggle_guard = self.toggle_lock.lock().await;
+        self.enabled_bits.store(0, Ordering::SeqCst);
         let handles: Vec<(ModuleId, JoinHandle<()>)> = {
             let mut map = self.modules.write().await;
             map.iter_mut()
-                .filter_map(|(id, reg)| reg.task.take().map(|h| (*id, h)))
+                .filter_map(|(id, reg)| {
+                    reg.enabled = false;
+                    reg.generation = reg.generation.wrapping_add(1);
+                    reg.task.take().map(|h| (*id, h))
+                })
                 .collect()
         };
-        for (id, h) in handles {
-            if tokio::time::timeout(timeout, h).await.is_err() {
-                warn!(module = %id, "module did not finish within shutdown timeout");
+        for (id, mut h) in handles {
+            if tokio::time::timeout(timeout, &mut h).await.is_err() {
+                warn!(module = %id, "module did not finish within shutdown timeout; aborting");
+                h.abort();
+                let _ = h.await;
             }
         }
     }
@@ -491,5 +603,166 @@ mod tests {
         assert!(cb.check_ready().is_err());
         cb.record_success();
         assert!(cb.check_ready().is_ok());
+    }
+
+    struct CountingModule {
+        id: ModuleId,
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+        stop_delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl Module for CountingModule {
+        fn id(&self) -> ModuleId {
+            self.id
+        }
+        fn display_name(&self) -> &'static str {
+            "Counting Test Module"
+        }
+        fn description(&self) -> &'static str {
+            "Tracks active concurrent executions"
+        }
+        async fn run(&self, cancel: CancellationToken) -> Result<()> {
+            let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(cur, Ordering::SeqCst);
+            cancel.cancelled().await;
+            if !self.stop_delay.is_zero() {
+                tokio::time::sleep(self.stop_delay).await;
+            }
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct EarlyExitModule {
+        id: ModuleId,
+    }
+
+    #[async_trait::async_trait]
+    impl Module for EarlyExitModule {
+        fn id(&self) -> ModuleId {
+            self.id
+        }
+        fn display_name(&self) -> &'static str {
+            "Early Exit"
+        }
+        fn description(&self) -> &'static str {
+            "Exits Ok(()) immediately without cancellation"
+        }
+        async fn run(&self, _cancel: CancellationToken) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_forbids_disabling_web_module_at_runtime() {
+        let cancel = CancellationToken::new();
+        let reg = ModuleRegistry::new(EventBus::default(), cancel);
+        let web_mod = Arc::new(CountingModule {
+            id: ModuleId::Web,
+            active: Arc::new(AtomicUsize::new(0)),
+            max_active: Arc::new(AtomicUsize::new(0)),
+            stop_delay: Duration::ZERO,
+        });
+        reg.register(web_mod, true).await;
+        reg.set_enabled(ModuleId::Web, true).await.unwrap();
+
+        let err = reg.set_enabled(ModuleId::Web, false).await.unwrap_err();
+        assert!(
+            matches!(err, MonarrError::Policy(_)),
+            "disabling web must fail with MonarrError::Policy, got {err:?}"
+        );
+        assert!(reg.is_enabled_sync(ModuleId::Web));
+        reg.shutdown_all(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test]
+    async fn registry_concurrent_toggle_no_duplicate_tasks_and_stale_exit_cannot_clobber() {
+        let cancel = CancellationToken::new();
+        let reg = ModuleRegistry::new(EventBus::default(), cancel);
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let m = Arc::new(CountingModule {
+            id: ModuleId::Horizon,
+            active: Arc::clone(&active),
+            max_active: Arc::clone(&max_active),
+            stop_delay: Duration::from_millis(25),
+        });
+        reg.register(m, false).await;
+        assert!(reg.is_compiled_sync(ModuleId::Horizon));
+        assert!(!reg.is_enabled_sync(ModuleId::Horizon));
+        assert!(matches!(
+            reg.require_enabled(ModuleId::Horizon),
+            Err(MonarrError::ModuleDisabled(ModuleId::Horizon))
+        ));
+        assert!(matches!(
+            reg.require_enabled(ModuleId::Transcode),
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Transcode))
+        ));
+        assert!(matches!(
+            reg.require_any_enabled(&[ModuleId::Transcode, ModuleId::Horizon]),
+            Err(MonarrError::ModuleDisabled(ModuleId::Horizon))
+        ));
+
+        reg.set_enabled(ModuleId::Horizon, true).await.unwrap();
+        assert!(reg.require_enabled(ModuleId::Horizon).is_ok());
+
+        // Spawn concurrent disable/enable toggles; toggle_lock + generation guard must prevent
+        // duplicate concurrent runs.
+        let r1 = reg.clone();
+        let r2 = reg.clone();
+        let r3 = reg.clone();
+        let (a, b, c) = tokio::join!(
+            tokio::spawn(async move { r1.set_enabled(ModuleId::Horizon, false).await }),
+            tokio::spawn(async move { r2.set_enabled(ModuleId::Horizon, true).await }),
+            tokio::spawn(async move { r3.set_enabled(ModuleId::Horizon, true).await }),
+        );
+        a.unwrap().unwrap();
+        b.unwrap().unwrap();
+        c.unwrap().unwrap();
+
+        // Ensure final enabled state is Running with at most 1 concurrent run ever observed.
+        let desc = reg.set_enabled(ModuleId::Horizon, true).await.unwrap();
+        assert_eq!(desc.state, ModuleState::Running);
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "concurrent toggles must never spawn duplicate module tasks"
+        );
+
+        let stopped = reg.set_enabled(ModuleId::Horizon, false).await.unwrap();
+        assert_eq!(stopped.state, ModuleState::Disabled);
+        assert!(!reg.is_enabled_sync(ModuleId::Horizon));
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn registry_marks_unexpected_early_exit_as_degraded() {
+        let cancel = CancellationToken::new();
+        let reg = ModuleRegistry::new(EventBus::default(), cancel);
+        reg.register(
+            Arc::new(EarlyExitModule {
+                id: ModuleId::Racer,
+            }),
+            false,
+        )
+        .await;
+        reg.set_enabled(ModuleId::Racer, true).await.unwrap();
+
+        for _ in 0..40 {
+            let state = reg
+                .list()
+                .await
+                .into_iter()
+                .find(|d| d.id == ModuleId::Racer)
+                .unwrap()
+                .state;
+            if state == ModuleState::Degraded {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("module exiting Ok(()) before cancellation must transition to ModuleState::Degraded");
     }
 }

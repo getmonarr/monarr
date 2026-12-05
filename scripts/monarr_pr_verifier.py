@@ -19,6 +19,7 @@ Never uses hosted CI and runs Cargo strictly on Mac (never on the NAS).
 
 import argparse
 import fcntl
+import gzip
 import json
 import os
 import shlex
@@ -84,12 +85,98 @@ def run_cmd(cmd, cwd=None, timeout=600, env=None):
 
 SHARED_CORE_CRATES = frozenset({"monarr-kernel", "monarr-core", "monarr-db"})
 SHARED_DOWNSTREAM_CRATES = ("monarr-web",)
+WASM_UI_GZ_CAP_BYTES = 1_048_576
+WASM_DIST_DIR_REL = os.path.join("crates", "monarr-web", "src", "ui", "dist")
+WASM_DIST_ASSET_NAMES = (
+    "monarr_ui_bg.wasm",
+    "monarr_ui.js",
+    "monarr_ui.css",
+    "monarr_boot.js",
+)
+_WASM_CAP_CHECK_PY = (
+    "import gzip, os, sys; "
+    f"d = {WASM_DIST_DIR_REL!r}; "
+    f"names = {WASM_DIST_ASSET_NAMES!r}; "
+    f"limit = {WASM_UI_GZ_CAP_BYTES}; "
+    "missing = [n for n in names if not os.path.isfile(os.path.join(d, n))]; "
+    "assert not missing, f'missing dist files: {missing}'; "
+    "sizes = {n: len(gzip.compress(open(os.path.join(d, n), 'rb').read(), 9)) for n in names}; "
+    "total = sum(sizes.values()); "
+    "print('WASM_GZ_TOTAL', total, sizes); "
+    "sys.exit(0 if total <= limit else 1)"
+)
+
+
+def _merged_no_proxy(existing):
+    parts = [p.strip() for p in (existing or "").split(",") if p.strip()]
+    for host in ("127.0.0.1", "localhost"):
+        if host not in parts:
+            parts.append(host)
+    return ",".join(parts)
+
+
+def build_subprocess_env(repo_dir=None, is_wasm=False, preserve_target_dir=False):
+    env = os.environ.copy()
+    no_proxy = _merged_no_proxy(env.get("NO_PROXY") or env.get("no_proxy"))
+    env["NO_PROXY"] = no_proxy
+    env["no_proxy"] = no_proxy
+    if preserve_target_dir and env.get("CARGO_TARGET_DIR"):
+        if is_wasm:
+            wasm_override = env.get("CARGO_WASM_TARGET_DIR")
+            if wasm_override:
+                env["CARGO_TARGET_DIR"] = wasm_override
+            else:
+                sibling_wasm = os.path.join(os.path.dirname(env["CARGO_TARGET_DIR"]), "target-wasm")
+                if os.path.isdir(sibling_wasm):
+                    env["CARGO_TARGET_DIR"] = sibling_wasm
+    elif repo_dir:
+        target_name = "target-wasm" if is_wasm else "target"
+        env["CARGO_TARGET_DIR"] = os.path.join(repo_dir, target_name)
+    return env
+
+
+def _is_wasm_cmd(cmd):
+    joined = " ".join(cmd)
+    return (
+        "wasm32-unknown-unknown" in joined
+        or "build_ui_wasm.sh" in joined
+        or "crates/monarr-ui/Cargo.toml" in joined
+    )
+
+
+def check_wasm_dist_gzip_cap(dist_dir=WASM_DIST_DIR_REL, limit_bytes=WASM_UI_GZ_CAP_BYTES):
+    missing = []
+    breakdown = {}
+    total = 0
+    for name in WASM_DIST_ASSET_NAMES:
+        path = os.path.join(dist_dir, name)
+        if not os.path.isfile(path):
+            missing.append(path)
+            continue
+        with open(path, "rb") as fh:
+            gz_size = len(gzip.compress(fh.read(), compresslevel=9))
+        breakdown[name] = gz_size
+        total += gz_size
+    if missing:
+        raise RuntimeError(f"Missing WASM UI dist file(s): {', '.join(missing)}")
+    if total > limit_bytes:
+        raise RuntimeError(
+            f"WASM UI gzipped bundle {total} B exceeds {limit_bytes} B limit ({breakdown})"
+        )
+    return total, breakdown
 
 
 def determine_checks(changed_files):
     crates = set()
-    run_web_js = False
+    run_globe_js = False
+    run_ui_wasm_build = False
+    run_ui_dist_checks = False
+    run_transition_checks = False
+    run_transition_web_tests = False
+    run_nas_feature_check = False
     run_assistant_py = False
+    run_verifier_py = False
+    run_unraid_xml = False
     root_touched = False
 
     for path in changed_files:
@@ -98,14 +185,34 @@ def determine_checks(changed_files):
             continue
         if p == "Cargo.toml" or p == "Cargo.lock":
             root_touched = True
+            run_nas_feature_check = True
+        elif p == "scripts/build_ui_wasm.sh":
+            run_ui_wasm_build = True
+            run_ui_dist_checks = True
+        elif p == "scripts/monarr_pr_verifier.py":
+            run_verifier_py = True
+        elif p == "docker/unraid/my-monarr.xml":
+            run_unraid_xml = True
+        elif p.startswith("crates/monarr-ui/"):
+            run_ui_wasm_build = True
+            run_ui_dist_checks = True
         elif p.startswith("crates/"):
             parts = p.split("/")
-            if len(parts) >= 2:
+            if len(parts) >= 2 and parts[1] != "monarr-ui":
                 crates.add(parts[1])
-            if p.endswith("crates/monarr-web/src/ui/app.js"):
-                run_web_js = True
+                run_nas_feature_check = True
+            if p.startswith("crates/monarr-transition/") or p.startswith("crates/monarr-db/"):
+                run_transition_checks = True
+            if p == "crates/monarr-web/src/ui/globe.js":
+                run_globe_js = True
+            if p.startswith("crates/monarr-web/src/ui/dist/") or p.startswith("crates/monarr-web/src/ui/"):
+                run_ui_dist_checks = True
         elif p.startswith("bin/monarr/"):
             crates.add("monarr-bin")
+            run_nas_feature_check = True
+            if p == "bin/monarr/src/transition.rs":
+                run_transition_checks = True
+                run_transition_web_tests = True
         elif p.startswith("docker/assistant/"):
             run_assistant_py = True
 
@@ -121,12 +228,64 @@ def determine_checks(changed_files):
     if run_assistant_py:
         add_cmd(
             "python unittest",
-            ["python3", "-m", "unittest", "discover", "-s", "docker/assistant", "-p", "test_*.py", "-v"],
+            [sys.executable, "-m", "unittest", "discover", "-s", "docker/assistant", "-p", "test_*.py", "-v"],
         )
-    if run_web_js:
-        add_cmd("node --check app.js", ["node", "--check", "crates/monarr-web/src/ui/app.js"])
+    if run_verifier_py:
+        add_cmd(
+            "python py_compile monarr_pr_verifier.py",
+            [sys.executable, "-m", "py_compile", "scripts/monarr_pr_verifier.py"],
+        )
+    if run_unraid_xml:
+        add_cmd(
+            "validate unraid XML",
+            [sys.executable, "-c", "import xml.etree.ElementTree as ET; ET.parse('docker/unraid/my-monarr.xml')"],
+        )
+    if run_globe_js:
+        add_cmd("node --check globe.js", ["node", "--check", "crates/monarr-web/src/ui/globe.js"])
+    if run_ui_dist_checks:
+        add_cmd(
+            "cargo clippy monarr-ui (wasm32)",
+            [
+                "cargo",
+                "clippy",
+                "--manifest-path",
+                "crates/monarr-ui/Cargo.toml",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        )
+    if run_ui_wasm_build:
+        add_cmd("build WASM UI dist", ["bash", "scripts/build_ui_wasm.sh"])
+    if run_ui_dist_checks:
+        add_cmd("verify WASM dist gzip cap <= 1048576 B", [sys.executable, "-c", _WASM_CAP_CHECK_PY])
+        add_cmd(
+            "cargo test -p monarr-web (WASM/CSP invariants)",
+            ["cargo", "test", "-p", "monarr-web", "--lib", "wasm_ui_bundle_and_csp_invariants_hold"],
+        )
+        add_cmd(
+            "cargo test -p monarr-web (SPA/asset routes)",
+            ["cargo", "test", "-p", "monarr-web", "--lib", "wasm_spa_routes_and_assets_serve_with_gzip_etag_and_csp"],
+        )
 
-    cargo_packages = sorted(c for c in crates if c != "monarr-bin")
+    if run_transition_checks:
+        add_cmd(
+            "cargo clippy -p monarr-transition",
+            ["cargo", "clippy", "-p", "monarr-transition", "--all-targets", "--", "-D", "warnings"],
+        )
+        add_cmd("cargo test -p monarr-transition", ["cargo", "test", "-p", "monarr-transition"])
+    if run_transition_web_tests:
+        add_cmd(
+            "cargo test -p monarr-web (transition)",
+            ["cargo", "test", "-p", "monarr-web", "--lib", "transition"],
+        )
+
+    cargo_packages = sorted(
+        c for c in crates if c not in ("monarr-bin", "monarr-ui", "monarr-transition")
+    )
     shared_core_touched = bool(crates & SHARED_CORE_CRATES)
 
     if root_touched or "monarr-bin" in crates:
@@ -139,6 +298,24 @@ def determine_checks(changed_files):
         add_cmd("cargo test --bin monarr", ["cargo", "test", "--bin", "monarr"])
     elif "monarr-bin" in crates:
         add_cmd("cargo test --bin monarr", ["cargo", "test", "--bin", "monarr"])
+
+    if run_nas_feature_check:
+        add_cmd(
+            "cargo clippy monarr (nas-mediacenter)",
+            [
+                "cargo",
+                "clippy",
+                "-p",
+                "monarr",
+                "--no-default-features",
+                "--features",
+                "nas-mediacenter",
+                "--bins",
+                "--",
+                "-D",
+                "warnings",
+            ],
+        )
 
     if not commands:
         add_cmd("cargo check --workspace", ["cargo", "check", "--workspace"])
@@ -193,12 +370,10 @@ def verify_incident(repo_dir, monarr_url, api_key, inc, auto_merge=False):
         tests_run = []
         logs = []
         all_ok = True
-        env_patch = os.environ.copy()
-        env_patch["NO_PROXY"] = "127.0.0.1,localhost"
-        env_patch["CARGO_TARGET_DIR"] = os.path.join(repo_dir, "target")
 
         for label, cmd in checks:
             tests_run.append(label)
+            env_patch = build_subprocess_env(repo_dir, is_wasm=_is_wasm_cmd(cmd))
             rc, out, err = run_cmd(cmd, cwd=wt_dir, env=env_patch, timeout=600)
             logs.append(f"$ {' '.join(cmd)} -> rc={rc}\n{out[-1200:]}\n{err[-800:]}")
             if rc != 0:
@@ -420,12 +595,11 @@ def deploy_monarr_to_nas(repo_dir, wt_dir, target_sha, nas_host, monarr_url, api
     if rc_sr != 0 or rc_vv != 0 or not os.path.isfile(rust_lld):
         raise RuntimeError(f"Could not locate rust-lld at {rust_lld}")
 
-    build_env = os.environ.copy()
+    build_env = build_subprocess_env(repo_dir, is_wasm=False)
     build_env["CC_x86_64_unknown_linux_musl"] = zig_cc
     build_env["AR_x86_64_unknown_linux_musl"] = zig_ar
     build_env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER"] = rust_lld
     build_env["RUSTFLAGS"] = "-C linker-flavor=ld.lld -C target-feature=+crt-static"
-    build_env["CARGO_TARGET_DIR"] = os.path.join(repo_dir, "target")
     build_env["MONARR_GIT_SHA"] = target_sha[:12]
     build_env["MONARR_BUILD_UTC"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -642,7 +816,41 @@ def poll_once(repo_dir, monarr_url, api_key, auto_merge=False, auto_deploy=False
         maybe_auto_deploy(repo_dir, monarr_url, api_key, nas_host)
 
 
+def detect_local_changed_files(repo_dir):
+    rc, status_out, _ = run_cmd(["git", "status", "--porcelain"], cwd=repo_dir, timeout=15)
+    files = []
+    if rc == 0 and status_out.strip():
+        for line in status_out.splitlines():
+            entry = line[3:].strip()
+            if " -> " in entry:
+                entry = entry.split(" -> ", 1)[1].strip()
+            if entry:
+                files.append(entry)
+    if not files:
+        rc_h, diff_out, _ = run_cmd(["git", "show", "--pretty=", "--name-only", "HEAD"], cwd=repo_dir, timeout=15)
+        if rc_h == 0:
+            files = [ln.strip() for ln in diff_out.splitlines() if ln.strip()]
+    return files
+
+
+def run_local_checks(repo_dir, changed_files=None):
+    files = changed_files if changed_files else detect_local_changed_files(repo_dir)
+    checks = determine_checks(files)
+    log_json("info", "local_checks_start", repo_dir=repo_dir, files=files, check_count=len(checks))
+    for label, cmd in checks:
+        env_patch = build_subprocess_env(repo_dir, is_wasm=_is_wasm_cmd(cmd), preserve_target_dir=True)
+        rc, out, err = run_cmd(cmd, cwd=repo_dir, env=env_patch, timeout=600)
+        log_json("info" if rc == 0 else "error", "local_check_result", label=label, rc=rc)
+        if rc != 0:
+            sys.stderr.write(out[-2000:] + err[-2000:])
+            return 1
+    return 0
+
+
 def main():
+    os.environ["NO_PROXY"] = _merged_no_proxy(os.environ.get("NO_PROXY") or os.environ.get("no_proxy"))
+    os.environ["no_proxy"] = os.environ["NO_PROXY"]
+
     parser = argparse.ArgumentParser(description="Zero-HIL Mac verifier, auto-merger & NAS deployer for Monarr Assistant PRs")
     parser.add_argument("--monarr-url", default=os.environ.get("MONARR_URL", "http://192.168.1.100:8787"))
     parser.add_argument("--api-key", default=os.environ.get("MONARR_API_KEY", ""))
@@ -655,7 +863,19 @@ def main():
     parser.add_argument("--lock-file", default="/tmp/monarr_pr_verifier.lock")
     parser.add_argument("--interval", type=int, default=45)
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--verify-local", action="store_true", help="Run determine_checks against local repo without contacting NAS/assistant")
+    parser.add_argument("--changed-file", action="append", dest="changed_files", default=[], help="Explicit changed file path(s) for --verify-local")
+    parser.add_argument("--check-wasm-cap", action="store_true", help="Validate crates/monarr-web/src/ui/dist gzipped total <= 1048576 B")
     args = parser.parse_args()
+
+    if args.check_wasm_cap:
+        dist_dir = os.path.join(args.repo_dir, WASM_DIST_DIR_REL)
+        total, breakdown = check_wasm_dist_gzip_cap(dist_dir)
+        log_json("info", "wasm_cap_ok", total_bytes=total, limit_bytes=WASM_UI_GZ_CAP_BYTES, breakdown=breakdown)
+        return 0
+
+    if args.verify_local:
+        return run_local_checks(args.repo_dir, changed_files=args.changed_files or None)
 
     lock_fh = open(args.lock_file, "w", encoding="utf-8")
     try:

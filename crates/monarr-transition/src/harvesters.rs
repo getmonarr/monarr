@@ -9,7 +9,7 @@ use monarr_core::{MonarrError, Result, SecretString};
 use regex::Regex;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use tempfile::TempDir;
@@ -171,6 +171,155 @@ fn sanitize_slot_fragment(raw: &str) -> String {
     }
 }
 
+fn bounded_slot_fragment(raw: &str, max_len: usize) -> String {
+    let base = sanitize_slot_fragment(raw);
+    if base.len() <= max_len {
+        return base;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in raw.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let suffix = format!("{:08x}", (hash ^ (hash >> 32)) as u32);
+    let prefix_budget = max_len.saturating_sub(suffix.len() + 1);
+    let prefix = base
+        .get(..prefix_budget)
+        .unwrap_or(&base)
+        .trim_end_matches('-');
+    if prefix.is_empty() {
+        suffix
+    } else {
+        format!("{prefix}-{suffix}")
+    }
+}
+
+fn is_secret_param_name(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "apikey"
+            | "api_key"
+            | "key"
+            | "passkey"
+            | "torrentpass"
+            | "torrent_pass"
+            | "authkey"
+            | "token"
+            | "x-plex-token"
+            | "password"
+            | "pass"
+            | "secret"
+            | "cookie"
+            | "cookies"
+            | "rsskey"
+            | "rss_key"
+            | "pid"
+            | "auth"
+            | "session"
+            | "pin"
+            | "2fa"
+            | "totp"
+            | "otp"
+    ) || low.contains("password")
+        || low.contains("passkey")
+        || low.contains("secret")
+        || low.contains("apikey")
+        || low.contains("api_key")
+        || low.contains("token")
+        || low.contains("cookie")
+        || low.contains("authkey")
+        || low.contains("rsskey")
+        || low.contains("rss_key")
+}
+
+/// Remove userinfo (`user:pass@`) and secret query parameters from a URL before persisting
+/// into `discovery_json`, `native_indexers`, or artifacts.
+pub fn scrub_url_secrets(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        let had_trailing_slash = trimmed.split('?').next().is_some_and(|p| p.ends_with('/'));
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        let kept_pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| !is_secret_param_name(k))
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        if kept_pairs.is_empty() {
+            parsed.set_query(None);
+        } else {
+            let mut qp = parsed.query_pairs_mut();
+            qp.clear();
+            for (k, v) in kept_pairs {
+                qp.append_pair(&k, &v);
+            }
+        }
+        let out = parsed.to_string();
+        if !had_trailing_slash && parsed.path() == "/" && out.ends_with('/') {
+            return out.trim_end_matches('/').to_string();
+        }
+        return out;
+    }
+
+    static USERINFO_RE: OnceLock<Regex> = OnceLock::new();
+    let ui_re = USERINFO_RE
+        .get_or_init(|| Regex::new(r"(?i)(https?://)[^/@\s]+@").expect("valid userinfo regex"));
+    let no_ui = ui_re.replace_all(trimmed, "$1");
+    static QUERY_SEC_RE: OnceLock<Regex> = OnceLock::new();
+    let qs_re = QUERY_SEC_RE.get_or_init(|| {
+        Regex::new(r"(?i)([?&])(apikey|api_key|passkey|torrent_pass|torrentpass|authkey|token|x-plex-token|password|pass|secret|cookie|rsskey|rss_key|pid)=[^&#]*")
+            .expect("valid query secret regex")
+    });
+    let cleaned = qs_re.replace_all(&no_ui, "$1");
+    cleaned
+        .replace("?&", "?")
+        .replace("&&", "&")
+        .trim_end_matches(['?', '&'])
+        .to_string()
+}
+
+fn canonical_strict_tracker_domain(host: Option<&str>, kind: &str) -> Option<String> {
+    if let Some(h) = host {
+        let low = h.trim().trim_end_matches('.').to_ascii_lowercase();
+        if low == "broadcasthe.net" || low.ends_with(".broadcasthe.net") {
+            return Some("broadcasthe.net".to_string());
+        }
+        if low == "landof.tv" || low.ends_with(".landof.tv") {
+            return Some("landof.tv".to_string());
+        }
+        if low == "passthepopcorn.me" || low.ends_with(".passthepopcorn.me") {
+            return Some("passthepopcorn.me".to_string());
+        }
+        if !low.is_empty() {
+            return Some(low);
+        }
+    }
+    match kind {
+        "btn_json_rpc" => Some("broadcasthe.net".to_string()),
+        "ptp" => Some("passthepopcorn.me".to_string()),
+        _ => None,
+    }
+}
+
+fn table_columns(conn: &Connection, table: &str) -> BTreeSet<String> {
+    let mut cols = BTreeSet::new();
+    if !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return cols;
+    }
+    if let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
+            for col in rows.flatten() {
+                cols.insert(col.trim().to_ascii_lowercase());
+            }
+        }
+    }
+    cols
+}
+
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     let mut reader = quick_xml::Reader::from_str(xml);
     reader.config_mut().trim_text(true);
@@ -235,7 +384,7 @@ fn harvest_servarr(
                 app.name = inst;
             }
             if let Some(key) = extract_xml_tag(&raw, "ApiKey") {
-                let slot = format!("arr_sync.{}.api_key", sanitize_slot_fragment(&app.id));
+                let slot = format!("arr_sync.{}.api_key", bounded_slot_fragment(&app.id, 60));
                 push_secret(
                     out,
                     app,
@@ -375,184 +524,470 @@ fn harvest_servarr_db(
         out.ecosystem.custom_format_count += usize::try_from(cnt).unwrap_or(0);
     }
 
-    // Indexers (unredacted Settings JSON!)
-    if let Ok(mut stmt) =
-        conn.prepare("SELECT Id, Name, Implementation, Settings, Enable, Priority FROM Indexers")
+    // Prowlarr AppProfiles (sync/search profile flags & minimum seeders)
+    let mut app_profile_enabled: HashMap<i64, bool> = HashMap::new();
+    let ap_cols = table_columns(conn, "AppProfiles");
+    if ap_cols.contains("id") && ap_cols.contains("name") {
+        let rss_expr = if ap_cols.contains("enablerss") {
+            "COALESCE(EnableRss, 1)"
+        } else {
+            "1"
+        };
+        let auto_expr = if ap_cols.contains("enableautomaticsearch") {
+            "COALESCE(EnableAutomaticSearch, 1)"
+        } else {
+            "1"
+        };
+        let inter_expr = if ap_cols.contains("enableinteractivesearch") {
+            "COALESCE(EnableInteractiveSearch, 1)"
+        } else {
+            "1"
+        };
+        let min_seed_expr = if ap_cols.contains("minimumseeders") {
+            "COALESCE(MinimumSeeders, 1)"
+        } else {
+            "1"
+        };
+        let sql = format!(
+            "SELECT Id, Name, {rss_expr}, {auto_expr}, {inter_expr}, {min_seed_expr} FROM AppProfiles"
+        );
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2).unwrap_or(1) != 0,
+                    r.get::<_, i64>(3).unwrap_or(1) != 0,
+                    r.get::<_, i64>(4).unwrap_or(1) != 0,
+                    r.get::<_, i64>(5).unwrap_or(1),
+                ))
+            }) {
+                let mut profiles = Vec::new();
+                for (ap_id, ap_name, rss, auto_s, inter_s, min_seeders) in rows.flatten() {
+                    let active = rss || auto_s || inter_s;
+                    app_profile_enabled.insert(ap_id, active);
+                    profiles.push(serde_json::json!({
+                        "id": ap_id,
+                        "name": ap_name,
+                        "enable_rss": rss,
+                        "enable_automatic_search": auto_s,
+                        "enable_interactive_search": inter_s,
+                        "minimum_seeders": min_seeders,
+                    }));
+                }
+                if !profiles.is_empty() {
+                    app.metadata.insert(
+                        "prowlarr_app_profiles_count".into(),
+                        Value::from(profiles.len()),
+                    );
+                    app.metadata
+                        .insert("prowlarr_app_profiles".into(), Value::Array(profiles));
+                }
+            }
+        }
+    }
+
+    // Prowlarr Applications (cross-enriches Sonarr/Radarr/Lidarr/Readarr/Whisparr URLs & API keys)
+    let app_cols = table_columns(conn, "Applications");
+    if app_cols.contains("name")
+        && app_cols.contains("implementation")
+        && app_cols.contains("settings")
     {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, i64>(4).unwrap_or(1) != 0,
-                r.get::<_, i32>(5).unwrap_or(25),
-            ))
-        }) {
-            for (idx_id, name, imp, settings_raw, enabled, priority) in rows.flatten() {
-                if let Some(hi) = parse_servarr_indexer(
-                    app,
-                    idx_id,
-                    &name,
-                    &imp,
-                    &settings_raw,
-                    enabled,
-                    priority,
-                    out,
-                ) {
-                    out.ecosystem.indexers.push(hi);
+        let sync_expr = if app_cols.contains("synclevel") {
+            "COALESCE(SyncLevel, '')"
+        } else {
+            "''"
+        };
+        let sql = format!("SELECT Name, Implementation, Settings, {sync_expr} FROM Applications");
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3).unwrap_or_default(),
+                ))
+            }) {
+                let mut app_summaries = Vec::new();
+                for (app_name, imp, settings_raw, sync_level) in rows.flatten() {
+                    let Ok(s) = serde_json::from_str::<Value>(&settings_raw) else {
+                        continue;
+                    };
+                    let target_kind = infer_app_kind(&imp).or_else(|| infer_app_kind(&app_name));
+                    let raw_base_url = json_str(&s, &["baseUrl", "BaseUrl", "url", "Url"]);
+                    let clean_base_url = raw_base_url
+                        .as_deref()
+                        .map(scrub_url_secrets)
+                        .filter(|u| !u.is_empty());
+                    let api_key = json_str(&s, &["apiKey", "ApiKey"]);
+
+                    app_summaries.push(serde_json::json!({
+                        "name": app_name,
+                        "implementation": imp,
+                        "kind": target_kind.map(|k| k.as_str()),
+                        "url": clean_base_url,
+                        "sync_level": (!sync_level.is_empty()).then_some(sync_level),
+                    }));
+
+                    if let (Some(kind), Some(ak)) = (target_kind, api_key) {
+                        cross.push(CrossSecretHint {
+                            kind,
+                            url: clean_base_url,
+                            username: None,
+                            secret_field: "api_key".into(),
+                            secret_value: Some(SecretString::new(ak)),
+                            discovered_from: app.id.clone(),
+                        });
+                    }
+                }
+                if !app_summaries.is_empty() {
+                    app.metadata.insert(
+                        "prowlarr_applications_count".into(),
+                        Value::from(app_summaries.len()),
+                    );
+                    app.metadata
+                        .insert("prowlarr_applications".into(), Value::Array(app_summaries));
+                }
+            }
+        }
+    }
+
+    // Indexers (probe PRAGMA table_info(Indexers) across Prowlarr Enable vs Sonarr/Radarr EnableRss/EnableAutomaticSearch/EnableInteractiveSearch)
+    let idx_cols = table_columns(conn, "Indexers");
+    if idx_cols.contains("name")
+        && idx_cols.contains("implementation")
+        && idx_cols.contains("settings")
+    {
+        let id_expr = if idx_cols.contains("id") {
+            "Id"
+        } else {
+            "rowid"
+        };
+        let mut enable_parts = Vec::new();
+        if idx_cols.contains("enablerss") {
+            enable_parts.push("COALESCE(EnableRss, 0) != 0");
+        }
+        if idx_cols.contains("enableautomaticsearch") {
+            enable_parts.push("COALESCE(EnableAutomaticSearch, 0) != 0");
+        }
+        if idx_cols.contains("enableinteractivesearch") {
+            enable_parts.push("COALESCE(EnableInteractiveSearch, 0) != 0");
+        }
+        let enable_expr = if idx_cols.contains("enable") {
+            "CASE WHEN COALESCE(Enable, 1) != 0 THEN 1 ELSE 0 END".to_string()
+        } else if !enable_parts.is_empty() {
+            format!(
+                "CASE WHEN ({}) THEN 1 ELSE 0 END",
+                enable_parts.join(" OR ")
+            )
+        } else {
+            "1".to_string()
+        };
+        let priority_expr = if idx_cols.contains("priority") {
+            "COALESCE(Priority, 25)"
+        } else {
+            "25"
+        };
+        let profile_expr = if idx_cols.contains("appprofileid") {
+            "COALESCE(AppProfileId, 0)"
+        } else {
+            "0"
+        };
+        let sql = format!(
+            "SELECT {id_expr}, Name, Implementation, Settings, {enable_expr}, {priority_expr}, {profile_expr} FROM Indexers"
+        );
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4).unwrap_or(1) != 0,
+                    r.get::<_, i32>(5).unwrap_or(25),
+                    r.get::<_, i64>(6).unwrap_or(0),
+                ))
+            }) {
+                for (idx_id, name, imp, settings_raw, row_enabled, priority, profile_id) in
+                    rows.flatten()
+                {
+                    let profile_active = app_profile_enabled
+                        .get(&profile_id)
+                        .copied()
+                        .unwrap_or(true);
+                    let enabled = row_enabled && profile_active;
+                    if let Some(hi) = parse_servarr_indexer(
+                        app,
+                        idx_id,
+                        &name,
+                        &imp,
+                        &settings_raw,
+                        enabled,
+                        priority,
+                        out,
+                    ) {
+                        out.ecosystem.indexers.push(hi);
+                    }
                 }
             }
         }
     }
 
     // DownloadClients (discovers qBit/Transmission/SABnzbd/NZBGet credentials!)
-    if let Ok(mut stmt) =
-        conn.prepare("SELECT Name, Implementation, Settings, Enable FROM DownloadClients")
+    let dc_cols = table_columns(conn, "DownloadClients");
+    if dc_cols.contains("name")
+        && dc_cols.contains("implementation")
+        && dc_cols.contains("settings")
     {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3).unwrap_or(1) != 0,
-            ))
-        }) {
-            for (name, imp, settings_raw, enabled) in rows.flatten() {
-                if !enabled {
-                    continue;
-                }
-                let Ok(s) = serde_json::from_str::<Value>(&settings_raw) else {
-                    continue;
-                };
-                let Some(client_kind) = infer_app_kind(&imp).or_else(|| infer_app_kind(&name))
-                else {
-                    continue;
-                };
-                let host = json_str(&s, &["host", "Host"]).unwrap_or_else(|| "127.0.0.1".into());
-                let port =
-                    json_u16(&s, &["port", "Port"]).unwrap_or_else(|| client_kind.default_port());
-                let use_ssl = s
-                    .get("useSsl")
-                    .or_else(|| s.get("UseSsl"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let scheme = if use_ssl { "https" } else { "http" };
-                let url_base = json_str(&s, &["urlBase", "UrlBase"])
-                    .map(|u| format!("/{}", u.trim_matches('/')))
-                    .filter(|u| u != "/");
-                let url = format!(
-                    "{scheme}://{host}:{port}{}",
-                    url_base.as_deref().unwrap_or("")
-                );
-                let username = json_str(&s, &["username", "Username"]);
-                let category = json_str(
-                    &s,
-                    &[
-                        "tvCategory",
-                        "movieCategory",
-                        "musicCategory",
-                        "bookCategory",
-                        "category",
-                    ],
-                );
-                let password = json_str(&s, &["password", "Password"]);
-                let api_key = json_str(&s, &["apiKey", "ApiKey"]);
-
-                let slot_base = sanitize_slot_fragment(client_kind.as_str());
-                let pw_slot = password.as_deref().map(|pw| {
-                    let k = format!("clients.{slot_base}.password");
-                    push_secret(
-                        out,
-                        app,
-                        k.clone(),
-                        format!("{} Password", client_kind.display_name()),
-                        "password",
-                        pw,
-                    );
-                    k
-                });
-                let key_slot = api_key.as_deref().map(|ak| {
-                    let k = format!("arr_sync.{slot_base}.api_key");
-                    push_secret(
-                        out,
-                        app,
-                        k.clone(),
-                        format!("{} API Key", client_kind.display_name()),
-                        "api_key",
-                        ak,
-                    );
-                    k
-                });
-
-                out.ecosystem
-                    .download_clients
-                    .push(HarvestedDownloadClient {
-                        source_app_id: app.id.clone(),
-                        kind: client_kind,
-                        name: name.clone(),
-                        url: url.clone(),
-                        username: username.clone(),
-                        category,
-                        password_slot: pw_slot,
-                        api_key_slot: key_slot,
-                    });
-
-                if let Some(secret_val) = password.or(api_key) {
-                    let field = if matches!(client_kind, UpstreamAppKind::Sabnzbd) {
-                        "api_key"
-                    } else {
-                        "password"
+        let dc_enable_expr = if dc_cols.contains("enable") {
+            "COALESCE(Enable, 1)"
+        } else {
+            "1"
+        };
+        let dc_sql =
+            format!("SELECT Name, Implementation, Settings, {dc_enable_expr} FROM DownloadClients");
+        if let Ok(mut stmt) = conn.prepare(&dc_sql) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3).unwrap_or(1) != 0,
+                ))
+            }) {
+                for (name, imp, settings_raw, enabled) in rows.flatten() {
+                    if !enabled {
+                        continue;
+                    }
+                    let Ok(s) = serde_json::from_str::<Value>(&settings_raw) else {
+                        continue;
                     };
-                    cross.push(CrossSecretHint {
-                        kind: client_kind,
-                        url: Some(url),
-                        username,
-                        secret_field: field.into(),
-                        secret_value: Some(SecretString::new(secret_val)),
-                        discovered_from: app.id.clone(),
+                    let Some(client_kind) = infer_app_kind(&imp).or_else(|| infer_app_kind(&name))
+                    else {
+                        continue;
+                    };
+                    let host =
+                        json_str(&s, &["host", "Host"]).unwrap_or_else(|| "127.0.0.1".into());
+                    let port = json_u16(&s, &["port", "Port"])
+                        .unwrap_or_else(|| client_kind.default_port());
+                    let use_ssl = s
+                        .get("useSsl")
+                        .or_else(|| s.get("UseSsl"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let scheme = if use_ssl { "https" } else { "http" };
+                    let url_base = json_str(&s, &["urlBase", "UrlBase"])
+                        .map(|u| format!("/{}", u.trim_matches('/')))
+                        .filter(|u| u != "/");
+                    let url = scrub_url_secrets(&format!(
+                        "{scheme}://{host}:{port}{}",
+                        url_base.as_deref().unwrap_or("")
+                    ));
+                    let username = json_str(&s, &["username", "Username"]);
+                    let category = json_str(
+                        &s,
+                        &[
+                            "tvCategory",
+                            "movieCategory",
+                            "musicCategory",
+                            "bookCategory",
+                            "category",
+                        ],
+                    );
+                    let password = json_str(&s, &["password", "Password"]);
+                    let api_key = json_str(&s, &["apiKey", "ApiKey"]);
+
+                    let slot_base = bounded_slot_fragment(client_kind.as_str(), 60);
+                    let pw_slot = password.as_deref().map(|pw| {
+                        let k = format!("clients.{slot_base}.password");
+                        push_secret(
+                            out,
+                            app,
+                            k.clone(),
+                            format!("{} Password", client_kind.display_name()),
+                            "password",
+                            pw,
+                        );
+                        k
                     });
+                    let key_slot = api_key.as_deref().map(|ak| {
+                        let k = format!("arr_sync.{slot_base}.api_key");
+                        push_secret(
+                            out,
+                            app,
+                            k.clone(),
+                            format!("{} API Key", client_kind.display_name()),
+                            "api_key",
+                            ak,
+                        );
+                        k
+                    });
+
+                    out.ecosystem
+                        .download_clients
+                        .push(HarvestedDownloadClient {
+                            source_app_id: app.id.clone(),
+                            kind: client_kind,
+                            name: name.clone(),
+                            url: url.clone(),
+                            username: username.clone(),
+                            category,
+                            password_slot: pw_slot,
+                            api_key_slot: key_slot,
+                        });
+
+                    if let Some(secret_val) = password.or(api_key) {
+                        let field = if matches!(client_kind, UpstreamAppKind::Sabnzbd) {
+                            "api_key"
+                        } else {
+                            "password"
+                        };
+                        cross.push(CrossSecretHint {
+                            kind: client_kind,
+                            url: Some(url),
+                            username,
+                            secret_field: field.into(),
+                            secret_value: Some(SecretString::new(secret_val)),
+                            discovered_from: app.id.clone(),
+                        });
+                    }
                 }
             }
         }
     }
 
     // Notifications
-    if let Ok(mut stmt) = conn.prepare("SELECT Name, Implementation, Settings FROM Notifications") {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        }) {
-            for (name, imp, settings_raw) in rows.flatten() {
-                out.ecosystem.notifications.push(HarvestedNotification {
-                    source_app_id: app.id.clone(),
-                    name: name.clone(),
-                    implementation: imp.clone(),
-                    enabled: true,
-                });
-                if let Ok(s) = serde_json::from_str::<Value>(&settings_raw) {
-                    if imp.to_ascii_lowercase().contains("plex") {
-                        if let Some(tok) = json_str(&s, &["authToken", "AuthToken"]) {
-                            let host = json_str(&s, &["host", "Host"])
-                                .unwrap_or_else(|| "127.0.0.1".into());
-                            let port = json_u16(&s, &["port", "Port"]).unwrap_or(32400);
-                            cross.push(CrossSecretHint {
-                                kind: UpstreamAppKind::Plex,
-                                url: Some(format!("http://{host}:{port}")),
-                                username: None,
-                                secret_field: "token".into(),
-                                secret_value: Some(SecretString::new(tok)),
-                                discovered_from: app.id.clone(),
-                            });
+    let notif_cols = table_columns(conn, "Notifications");
+    if notif_cols.contains("name")
+        && notif_cols.contains("implementation")
+        && notif_cols.contains("settings")
+    {
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT Name, Implementation, Settings FROM Notifications")
+        {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for (name, imp, settings_raw) in rows.flatten() {
+                    out.ecosystem.notifications.push(HarvestedNotification {
+                        source_app_id: app.id.clone(),
+                        name: name.clone(),
+                        implementation: imp.clone(),
+                        enabled: true,
+                    });
+                    if let Ok(s) = serde_json::from_str::<Value>(&settings_raw) {
+                        if imp.to_ascii_lowercase().contains("plex") {
+                            if let Some(tok) = json_str(&s, &["authToken", "AuthToken"]) {
+                                let host = json_str(&s, &["host", "Host"])
+                                    .unwrap_or_else(|| "127.0.0.1".into());
+                                let port = json_u16(&s, &["port", "Port"]).unwrap_or(32400);
+                                cross.push(CrossSecretHint {
+                                    kind: UpstreamAppKind::Plex,
+                                    url: Some(format!("http://{host}:{port}")),
+                                    username: None,
+                                    secret_field: "token".into(),
+                                    secret_value: Some(SecretString::new(tok)),
+                                    discovered_from: app.id.clone(),
+                                });
+                            }
                         }
                     }
                 }
             }
         }
     }
+}
+
+fn value_to_param_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Array(arr) => {
+            let parts: Vec<String> = arr.iter().filter_map(value_to_param_string).collect();
+            (!parts.is_empty()).then(|| parts.join(","))
+        }
+        _ => None,
+    }
+}
+
+fn extract_extra_field_entries(settings: &Value) -> Vec<(String, Value)> {
+    let mut entries = Vec::new();
+    for container_key in [
+        "extraFields",
+        "ExtraFields",
+        "extraFieldData",
+        "ExtraFieldData",
+    ] {
+        let Some(raw_extra) = settings.get(container_key) else {
+            continue;
+        };
+        match raw_extra {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    entries.push((k.clone(), v.clone()));
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    let key = item
+                        .get("name")
+                        .or_else(|| item.get("Name"))
+                        .or_else(|| item.get("id"))
+                        .or_else(|| item.get("Id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let (Some(k), Some(v)) =
+                        (key, item.get("value").or_else(|| item.get("Value")))
+                    {
+                        entries.push((k.to_string(), v.clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    entries
+}
+
+fn load_custom_cardigann_yaml(config_dir: Option<&Path>, def_name: &str) -> Option<String> {
+    let dir = config_dir?;
+    let trimmed = def_name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return None;
+    }
+    let custom_dir = dir.join("Definitions").join("Custom");
+    let candidates = [
+        custom_dir.join(format!("{trimmed}.yml")),
+        custom_dir.join(format!("{trimmed}.yaml")),
+        custom_dir.join(trimmed),
+    ];
+    for path in candidates {
+        if path.is_file() {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if meta.len() <= 128 * 1024 {
+                    if let Ok(raw) = std::fs::read_to_string(&path) {
+                        if !raw.trim().is_empty() {
+                            return Some(raw);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -567,7 +1002,32 @@ fn parse_servarr_indexer(
     out: &mut HarvestOutput,
 ) -> Option<HarvestedIndexer> {
     let settings: Value = serde_json::from_str(settings_raw).ok()?;
-    let base_url = json_str(&settings, &["baseUrl", "BaseUrl", "url", "Url"]).unwrap_or_default();
+    let extra_entries = extract_extra_field_entries(&settings);
+    let definition_file = json_str(
+        &settings,
+        &[
+            "definitionFile",
+            "DefinitionFile",
+            "definitionName",
+            "DefinitionName",
+            "definition",
+            "Definition",
+        ],
+    );
+
+    let mut base_url =
+        json_str(&settings, &["baseUrl", "BaseUrl", "url", "Url"]).unwrap_or_default();
+    if base_url.is_empty() {
+        for (k, v) in &extra_entries {
+            let kl = k.trim().to_ascii_lowercase();
+            if matches!(kl.as_str(), "baseurl" | "base_url" | "url" | "sitelink") {
+                if let Some(s) = value_to_param_string(v) {
+                    base_url = s;
+                    break;
+                }
+            }
+        }
+    }
     let api_path = json_str(&settings, &["apiPath", "ApiPath"]).unwrap_or_default();
     let full_url = if !api_path.is_empty() && !base_url.ends_with(&api_path) && !base_url.is_empty()
     {
@@ -580,37 +1040,160 @@ fn parse_servarr_indexer(
         base_url.clone()
     };
 
-    let mut combined_hint = format!("{name} {imp} {full_url}").to_ascii_lowercase();
-    if let Some(extra) = settings.get("extraFields") {
+    let mut combined_hint =
+        format!("{name} {imp} {}", scrub_url_secrets(&full_url)).to_ascii_lowercase();
+    if let Some(ref def) = definition_file {
         combined_hint.push(' ');
-        combined_hint.push_str(&extra.to_string().to_ascii_lowercase());
+        combined_hint.push_str(&def.to_ascii_lowercase());
+    }
+    for (k, v) in &extra_entries {
+        if !is_secret_param_name(k) {
+            combined_hint.push(' ');
+            combined_hint.push_str(&k.to_ascii_lowercase());
+            if let Some(sv) = value_to_param_string(v) {
+                combined_hint.push(' ');
+                combined_hint.push_str(&scrub_url_secrets(&sv).to_ascii_lowercase());
+            }
+        }
     }
 
     let (kind, preset_id, privacy, default_url, max_qph) =
         detect_native_indexer_type(&combined_hint, imp);
-    let effective_url = if full_url.is_empty() {
+    let raw_effective_url = if full_url.is_empty() {
         default_url.unwrap_or_default()
     } else {
         full_url
     };
+    if raw_effective_url.is_empty() {
+        return None;
+    }
+
+    let mut api_key_val = json_str(&settings, &["apiKey", "ApiKey", "key", "Key"]);
+    let mut api_user_val = json_str(&settings, &["apiUser", "ApiUser", "user", "User"]);
+    let mut passkey_val = json_str(
+        &settings,
+        &[
+            "passkey",
+            "Passkey",
+            "torrentPass",
+            "torrent_pass",
+            "authkey",
+        ],
+    );
+    let mut cookie_val = json_str(&settings, &["cookie", "Cookie"]);
+    let mut extra_secret_slots: BTreeMap<String, String> = BTreeMap::new();
+    let mut extra_params = BTreeMap::new();
+
+    if let Ok(parsed_url) = url::Url::parse(raw_effective_url.trim()) {
+        if !parsed_url.username().is_empty() && api_user_val.is_none() {
+            api_user_val = Some(parsed_url.username().to_string());
+        }
+        if let Some(pw) = parsed_url.password() {
+            if !pw.is_empty() && passkey_val.is_none() {
+                passkey_val = Some(pw.to_string());
+            }
+        }
+        for (qk, qv) in parsed_url.query_pairs() {
+            let qv_t = qv.trim();
+            if qv_t.is_empty() {
+                continue;
+            }
+            let ql = qk.trim().to_ascii_lowercase();
+            if matches!(ql.as_str(), "apikey" | "api_key" | "key" | "token")
+                && api_key_val.is_none()
+            {
+                api_key_val = Some(qv_t.to_string());
+            } else if matches!(
+                ql.as_str(),
+                "passkey" | "torrent_pass" | "torrentpass" | "authkey"
+            ) && passkey_val.is_none()
+            {
+                passkey_val = Some(qv_t.to_string());
+            }
+        }
+    }
+
+    for (k, v) in extra_entries {
+        let Some(val_str) = value_to_param_string(&v) else {
+            continue;
+        };
+        let key_trim = k.trim();
+        let kl = key_trim.to_ascii_lowercase();
+        if matches!(kl.as_str(), "baseurl" | "base_url" | "url" | "sitelink") {
+            continue;
+        }
+        if matches!(kl.as_str(), "apikey" | "api_key" | "key" | "token" | "pid") {
+            if api_key_val.is_none() {
+                api_key_val = Some(val_str);
+            } else {
+                extra_secret_slots.insert(key_trim.to_string(), val_str);
+            }
+        } else if matches!(
+            kl.as_str(),
+            "apiuser" | "api_user" | "username" | "user" | "login"
+        ) {
+            if api_user_val.is_none() {
+                api_user_val = Some(val_str);
+            } else {
+                extra_secret_slots.insert(key_trim.to_string(), val_str);
+            }
+        } else if matches!(
+            kl.as_str(),
+            "passkey"
+                | "torrentpass"
+                | "torrent_pass"
+                | "authkey"
+                | "rsskey"
+                | "rss_key"
+                | "password"
+        ) {
+            if passkey_val.is_none() {
+                passkey_val = Some(val_str);
+            } else {
+                extra_secret_slots.insert(key_trim.to_string(), val_str);
+            }
+        } else if matches!(kl.as_str(), "cookie" | "cookies") {
+            if cookie_val.is_none() {
+                cookie_val = Some(val_str);
+            } else {
+                extra_secret_slots.insert(key_trim.to_string(), val_str);
+            }
+        } else if is_secret_param_name(key_trim) {
+            extra_secret_slots.insert(key_trim.to_string(), val_str);
+        } else {
+            extra_params.insert(key_trim.to_string(), val_str);
+        }
+    }
+
+    if let Some(ref def_file) = definition_file {
+        extra_params
+            .entry("definition".to_string())
+            .or_insert_with(|| def_file.clone());
+        if let Some(yaml) = load_custom_cardigann_yaml(app.config_dir.as_deref(), def_file) {
+            extra_params
+                .entry("cardigann_yaml".to_string())
+                .or_insert(yaml);
+        }
+    }
+
+    let effective_url = scrub_url_secrets(&raw_effective_url);
     if effective_url.is_empty() {
         return None;
     }
 
-    let tracker_domain = url::Url::parse(&effective_url)
+    let raw_host = url::Url::parse(&effective_url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
-    let strict_wl = tracker_domain
-        .as_deref()
-        .is_some_and(is_strict_whitelist_domain)
+    let tracker_domain = canonical_strict_tracker_domain(raw_host.as_deref(), kind);
+    let strict_wl = raw_host.as_deref().is_some_and(is_strict_whitelist_domain)
+        || tracker_domain
+            .as_deref()
+            .is_some_and(is_strict_whitelist_domain)
         || kind == "btn_json_rpc"
         || kind == "ptp";
 
-    let slug = sanitize_slot_fragment(&format!("{}-{}-{idx_id}", app.id, name));
-    let api_key_val = json_str(&settings, &["apiKey", "ApiKey", "key", "Key"]);
-    let api_user_val = json_str(&settings, &["apiUser", "ApiUser", "user", "User"]);
-    let passkey_val = json_str(&settings, &["passkey", "Passkey", "torrentPass", "authkey"]);
-    let cookie_val = json_str(&settings, &["cookie", "Cookie"]);
+    // Bounded slug guarantees `native_idx.{slug}.<field>` stays strictly <= 96 chars for Vault.
+    let slug = bounded_slot_fragment(&format!("{}-{}-{idx_id}", app.id, name), 60);
 
     let api_key_slot = api_key_val.as_deref().map(|v| {
         let slot = format!("native_idx.{slug}.api_key");
@@ -660,6 +1243,18 @@ fn parse_servarr_indexer(
         );
         slot
     });
+    for (field_name, secret_val) in extra_secret_slots {
+        let field_slug = bounded_slot_fragment(&field_name, 20);
+        let slot = format!("native_idx.{slug}.{field_slug}");
+        push_secret(
+            out,
+            app,
+            slot,
+            format!("{name} {field_name}"),
+            &field_slug,
+            &secret_val,
+        );
+    }
 
     let cats = settings
         .get("categories")
@@ -690,7 +1285,7 @@ fn parse_servarr_indexer(
         api_user_slot,
         passkey_slot,
         cookie_slot,
-        extra_params: BTreeMap::new(),
+        extra_params,
     })
 }
 
@@ -704,7 +1299,7 @@ fn detect_native_indexer_type(
     Option<String>,
     Option<u32>,
 ) {
-    if hint.contains("broadcasthe") || hint.contains("btn") {
+    if hint.contains("broadcasthe") || hint.contains("landof.tv") || hint.contains("btn") {
         return (
             "btn_json_rpc",
             Some("btn"),
@@ -795,7 +1390,7 @@ fn harvest_jackett(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                     push_secret(
                         out,
                         app,
-                        format!("arr_sync.{}.api_key", sanitize_slot_fragment(&app.id)),
+                        format!("arr_sync.{}.api_key", bounded_slot_fragment(&app.id, 60)),
                         "Jackett API Key".into(),
                         "api_key",
                         k,
@@ -818,8 +1413,8 @@ fn harvest_jackett(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                                 .and_then(|s| s.to_str())
                                 .unwrap_or("jackett")
                                 .to_string();
-                            let slug = sanitize_slot_fragment(&format!("jackett-{name}"));
-                            let url = arr
+                            let slug = bounded_slot_fragment(&format!("jackett-{name}"), 60);
+                            let raw_url = arr
                                 .as_array()
                                 .and_then(|items| {
                                     items.iter().find_map(|entry| {
@@ -836,18 +1431,25 @@ fn harvest_jackett(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                                     })
                                 })
                                 .unwrap_or_default();
+                            let url = scrub_url_secrets(&raw_url);
                             if !url.is_empty() {
                                 let (kind, preset_id, privacy, _, max_qph) =
                                     detect_native_indexer_type(
                                         &format!("{name} {url}").to_ascii_lowercase(),
                                         "Torznab",
                                     );
-                                let tracker_domain = url::Url::parse(&url)
+                                let raw_host = url::Url::parse(&url)
                                     .ok()
                                     .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
-                                let strict_wl = tracker_domain
-                                    .as_deref()
-                                    .is_some_and(is_strict_whitelist_domain);
+                                let tracker_domain =
+                                    canonical_strict_tracker_domain(raw_host.as_deref(), kind);
+                                let strict_wl =
+                                    raw_host.as_deref().is_some_and(is_strict_whitelist_domain)
+                                        || tracker_domain
+                                            .as_deref()
+                                            .is_some_and(is_strict_whitelist_domain)
+                                        || kind == "btn_json_rpc"
+                                        || kind == "ptp";
                                 out.ecosystem.indexers.push(HarvestedIndexer {
                                     id: format!("tx-{slug}"),
                                     source_app_id: app.id.clone(),
@@ -938,7 +1540,7 @@ fn harvest_bazarr(
                     push_secret(
                         out,
                         app,
-                        format!("arr_sync.{}.api_key", sanitize_slot_fragment(&app.id)),
+                        format!("arr_sync.{}.api_key", bounded_slot_fragment(&app.id, 60)),
                         "Bazarr API Key".into(),
                         "api_key",
                         &val,
@@ -1209,7 +1811,7 @@ fn harvest_sabnzbd(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         if let Some(h) = host.take() {
             if *enabled && !h.is_empty() {
                 let slot = pass.take().map(|pw| {
-                    let k = format!("usenet.{}.password", sanitize_slot_fragment(&h));
+                    let k = format!("usenet.{}.password", bounded_slot_fragment(&h, 60));
                     push_secret(
                         out,
                         app,
@@ -1312,7 +1914,7 @@ fn harvest_sabnzbd(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                     push_secret(
                         out,
                         app,
-                        "arr_sync.sabnzbd.api_key".into(),
+                        format!("arr_sync.{}.api_key", bounded_slot_fragment(&app.id, 60)),
                         "SABnzbd API Key".into(),
                         "api_key",
                         val,
@@ -1416,7 +2018,7 @@ fn harvest_nzbget(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                 push_secret(
                     out,
                     app,
-                    "clients.nzbget.password".into(),
+                    format!("clients.{}.password", bounded_slot_fragment(&app.id, 60)),
                     "NZBGet Control Password".into(),
                     "password",
                     val,
@@ -1461,7 +2063,7 @@ fn harvest_nzbget(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
             continue;
         };
         let slot = srv.pass.map(|pw| {
-            let k = format!("usenet.{}.password", sanitize_slot_fragment(&host));
+            let k = format!("usenet.{}.password", bounded_slot_fragment(&host, 60));
             push_secret(
                 out,
                 app,
@@ -1633,7 +2235,7 @@ fn harvest_seerr(
                     push_secret(
                         out,
                         app,
-                        format!("arr_sync.{}.api_key", sanitize_slot_fragment(&app.id)),
+                        format!("arr_sync.{}.api_key", bounded_slot_fragment(&app.id, 60)),
                         format!("{} API Key", app.name),
                         "api_key",
                         ak,
@@ -1729,57 +2331,164 @@ fn harvest_autobrr(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
     if let Some(dp) = db_path {
         app.db_file = Some(dp.clone());
         if let Ok(Some((_tmp, conn))) = open_sqlite_snapshot(&dp) {
-            if let Ok(mut stmt) = conn
-                .prepare("SELECT id, name, server, port, tls, nick, pass, enabled FROM irc_network")
-            {
-                if let Ok(rows) = stmt.query_map([], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, i64>(4).unwrap_or(1) != 0,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, Option<String>>(6)?,
-                        r.get::<_, i64>(7).unwrap_or(1) != 0,
-                    ))
-                }) {
-                    for (net_id, name, server, port, tls, nick, pass, enabled) in rows.flatten() {
-                        let mut channels = Vec::new();
-                        if let Ok(mut cstmt) = conn.prepare(
-                            "SELECT name FROM irc_channel WHERE network_id = ?1 AND enabled = 1",
-                        ) {
-                            if let Ok(crows) = cstmt.query_map([net_id], |r| r.get::<_, String>(0))
-                            {
-                                channels.extend(crows.flatten());
-                            }
-                        }
-                        let slug = sanitize_slot_fragment(&name);
-                        let nickserv_slot = pass.as_deref().filter(|p| !p.is_empty()).map(|p| {
-                            let k = format!("racer.{slug}.nickserv_password");
-                            push_secret(
-                                out,
-                                app,
-                                k.clone(),
-                                format!("IRC ({name}) NickServ Password"),
-                                "nickserv_password",
-                                p,
-                            );
-                            k
-                        });
-                        out.ecosystem.irc_networks.push(HarvestedIrcNetwork {
-                            source_app_id: app.id.clone(),
+            let cols = table_columns(&conn, "irc_network");
+            if cols.contains("id") && cols.contains("name") && cols.contains("server") {
+                let pass_expr = if cols.contains("pass") {
+                    "pass"
+                } else {
+                    "NULL"
+                };
+                let mech_expr = if cols.contains("auth_mechanism") {
+                    "auth_mechanism"
+                } else {
+                    "NULL"
+                };
+                let account_expr = if cols.contains("auth_account") {
+                    "auth_account"
+                } else {
+                    "NULL"
+                };
+                let auth_pw_expr = if cols.contains("auth_password") {
+                    "auth_password"
+                } else {
+                    "NULL"
+                };
+                let port_expr = if cols.contains("port") {
+                    "COALESCE(port, 6697)"
+                } else {
+                    "6697"
+                };
+                let tls_expr = if cols.contains("tls") {
+                    "COALESCE(tls, 1)"
+                } else {
+                    "1"
+                };
+                let nick_expr = if cols.contains("nick") {
+                    "COALESCE(nick, '')"
+                } else {
+                    "''"
+                };
+                let enabled_expr = if cols.contains("enabled") {
+                    "COALESCE(enabled, 1)"
+                } else {
+                    "1"
+                };
+                let sql = format!(
+                    "SELECT id, name, server, {port_expr}, {tls_expr}, {nick_expr}, {pass_expr}, {mech_expr}, {account_expr}, {auth_pw_expr}, {enabled_expr} FROM irc_network"
+                );
+                if let Ok(mut stmt) = conn.prepare(&sql) {
+                    if let Ok(rows) = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4).unwrap_or(1) != 0,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                            r.get::<_, Option<String>>(7)?,
+                            r.get::<_, Option<String>>(8)?,
+                            r.get::<_, Option<String>>(9)?,
+                            r.get::<_, i64>(10).unwrap_or(1) != 0,
+                        ))
+                    }) {
+                        for (
+                            net_id,
                             name,
                             server,
-                            port: u16::try_from(port).unwrap_or(6697),
+                            port,
                             tls,
                             nick,
-                            channels,
+                            pass,
+                            auth_mechanism,
+                            auth_account,
+                            auth_password,
                             enabled,
-                            nickserv_password_slot: nickserv_slot,
-                            sasl_password_slot: None,
-                        });
-                        app.auth_status = AuthHarvestStatus::HarvestedFromDb;
+                        ) in rows.flatten()
+                        {
+                            let mut channels = Vec::new();
+                            if let Ok(mut cstmt) = conn.prepare(
+                                "SELECT name FROM irc_channel WHERE network_id = ?1 AND enabled = 1",
+                            ) {
+                                if let Ok(crows) =
+                                    cstmt.query_map([net_id], |r| r.get::<_, String>(0))
+                                {
+                                    channels.extend(crows.flatten());
+                                }
+                            }
+                            let slug = bounded_slot_fragment(&name, 60);
+                            let mech = auth_mechanism
+                                .as_deref()
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase();
+                            let clean_pass = pass
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|p| !p.is_empty())
+                                .map(ToOwned::to_owned);
+                            let clean_auth_pw = auth_password
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|p| !p.is_empty())
+                                .map(ToOwned::to_owned);
+                            let sasl_username = auth_account
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned);
+
+                            let (nickserv_secret, sasl_secret) = if mech.contains("sasl") {
+                                let sasl = clean_auth_pw.clone().or_else(|| clean_pass.clone());
+                                let nickserv = match (&clean_auth_pw, &clean_pass) {
+                                    (Some(a), Some(p)) if a != p => Some(p.clone()),
+                                    _ => None,
+                                };
+                                (nickserv, sasl)
+                            } else {
+                                let nickserv = clean_auth_pw.or(clean_pass);
+                                (nickserv, None)
+                            };
+
+                            let nickserv_slot = nickserv_secret.as_deref().map(|p| {
+                                let k = format!("racer.{slug}.nickserv_password");
+                                push_secret(
+                                    out,
+                                    app,
+                                    k.clone(),
+                                    format!("IRC ({name}) NickServ Password"),
+                                    "nickserv_password",
+                                    p,
+                                );
+                                k
+                            });
+                            let sasl_slot = sasl_secret.as_deref().map(|p| {
+                                let k = format!("racer.{slug}.sasl_password");
+                                push_secret(
+                                    out,
+                                    app,
+                                    k.clone(),
+                                    format!("IRC ({name}) SASL Password"),
+                                    "sasl_password",
+                                    p,
+                                );
+                                k
+                            });
+                            out.ecosystem.irc_networks.push(HarvestedIrcNetwork {
+                                source_app_id: app.id.clone(),
+                                name,
+                                server,
+                                port: u16::try_from(port).unwrap_or(6697),
+                                tls,
+                                nick,
+                                sasl_username,
+                                channels,
+                                enabled,
+                                nickserv_password_slot: nickserv_slot,
+                                sasl_password_slot: sasl_slot,
+                            });
+                            app.auth_status = AuthHarvestStatus::HarvestedFromDb;
+                        }
                     }
                 }
             }
@@ -1829,10 +2538,11 @@ fn harvest_crossseed(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         out.ecosystem.cross_seed_output_dir = Some(PathBuf::from(od));
     }
     if let Some(api_key) = extract_js_string_prop(&raw, "apiKey") {
+        let slot = format!("arr_sync.{}.api_key", bounded_slot_fragment(&app.id, 60));
         push_secret(
             out,
             app,
-            "arr_sync.cross_seed.api_key".into(),
+            slot,
             "cross-seed API Key".into(),
             "api_key",
             &api_key,
@@ -1942,11 +2652,12 @@ fn harvest_kapowarr(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                     r.get::<_, String>(0)
                 })
             {
+                let slot = format!("arr_sync.{}.api_key", bounded_slot_fragment(&app.id, 60));
                 push_secret(
                     out,
                     app,
-                    "arr_sync.kapowarr.api_key".into(),
-                    "Kapowarr API Key".into(),
+                    slot,
+                    format!("{} API Key", app.name),
                     "api_key",
                     &ak,
                 );
@@ -1984,11 +2695,12 @@ fn harvest_maintainerr(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
             if let Ok(ak) = conn.query_row("SELECT apikey FROM settings LIMIT 1", [], |r| {
                 r.get::<_, String>(0)
             }) {
+                let slot = format!("arr_sync.{}.api_key", bounded_slot_fragment(&app.id, 60));
                 push_secret(
                     out,
                     app,
-                    "arr_sync.maintainerr.api_key".into(),
-                    "Maintainerr API Key".into(),
+                    slot,
+                    format!("{} API Key", app.name),
                     "api_key",
                     &ak,
                 );
@@ -2053,11 +2765,12 @@ fn harvest_tautulli(
         }
         match key.as_str() {
             "api_key" => {
+                let slot = format!("arr_sync.{}.api_key", bounded_slot_fragment(&app.id, 60));
                 push_secret(
                     out,
                     app,
-                    "arr_sync.tautulli.api_key".into(),
-                    "Tautulli API Key".into(),
+                    slot,
+                    format!("{} API Key", app.name),
                     "api_key",
                     val,
                 );
@@ -2096,21 +2809,95 @@ fn harvest_tautulli(
 
 // ---- Cross-Enrichment ----
 
+fn url_host_port(raw: &str) -> (Option<String>, Option<u16>) {
+    url::Url::parse(raw.trim())
+        .ok()
+        .map(|u| {
+            (
+                u.host_str().map(str::to_ascii_lowercase),
+                u.port_or_known_default(),
+            )
+        })
+        .unwrap_or((None, None))
+}
+
+fn find_matching_app_idx(apps: &[DiscoveredApp], hint: &CrossSecretHint) -> Option<usize> {
+    let same_kind: Vec<usize> = apps
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.kind == hint.kind)
+        .map(|(i, _)| i)
+        .collect();
+    if same_kind.is_empty() {
+        return None;
+    }
+    if let Some(ref hint_url) = hint.url {
+        let (hint_host, hint_port) = url_host_port(hint_url);
+        if let Some(exact) = same_kind.iter().copied().find(|&idx| {
+            let a = &apps[idx];
+            let port_match = match (a.port, hint_port) {
+                (Some(p1), Some(p2)) => p1 == p2,
+                _ => false,
+            };
+            let host_match = a
+                .url
+                .as_deref()
+                .map(url_host_port)
+                .and_then(|(h, _)| h)
+                .zip(hint_host.as_ref())
+                .is_some_and(|(h1, h2)| h1 == *h2);
+            port_match && (host_match || hint_host.is_none())
+        }) {
+            return Some(exact);
+        }
+        if let Some(by_port) = same_kind
+            .iter()
+            .copied()
+            .find(|&idx| matches!((apps[idx].port, hint_port), (Some(p1), Some(p2)) if p1 == p2))
+        {
+            return Some(by_port);
+        }
+        // Only fall back to an app whose port doesn't conflict with hint_port.
+        if let Some(non_conflicting) =
+            same_kind
+                .iter()
+                .copied()
+                .find(|&idx| match (apps[idx].port, hint_port) {
+                    (Some(p1), Some(p2)) => p1 == p2,
+                    _ => true,
+                })
+        {
+            return Some(non_conflicting);
+        }
+        return None;
+    }
+    Some(same_kind[0])
+}
+
 fn apply_cross_enrichment(
     apps: &mut [DiscoveredApp],
     synthesized: &mut Vec<DiscoveredApp>,
     hints: &[CrossSecretHint],
     out: &mut HarvestOutput,
 ) {
-    let mut existing_kinds: BTreeSet<UpstreamAppKind> = apps.iter().map(|a| a.kind).collect();
-
     for hint in hints {
-        if let Some(target) = apps.iter_mut().find(|a| a.kind == hint.kind) {
+        let clean_hint_url = hint
+            .url
+            .as_deref()
+            .map(scrub_url_secrets)
+            .filter(|s| !s.is_empty());
+        if let Some(idx) = find_matching_app_idx(apps, hint) {
+            let target = &mut apps[idx];
             if !target.sources.contains(&DiscoverySource::CrossEnriched) {
                 target.sources.push(DiscoverySource::CrossEnriched);
             }
             if target.url.is_none() {
-                target.url = hint.url.clone();
+                target.url = clean_hint_url.clone();
+            } else if let Some(ref cu) = clean_hint_url {
+                if !target.candidate_urls.contains(cu) && target.url.as_deref() != Some(cu.as_str())
+                {
+                    target.candidate_urls.push(cu.clone());
+                }
             }
             if target.username.is_none() {
                 target.username = hint.username.clone();
@@ -2127,21 +2914,42 @@ fn apply_cross_enrichment(
                 );
                 target.auth_status = AuthHarvestStatus::HarvestedFromDb;
             }
-        } else if !existing_kinds.contains(&hint.kind) {
-            existing_kinds.insert(hint.kind);
+        } else if !synthesized.iter().any(|a| {
+            a.kind == hint.kind
+                && match (
+                    a.port,
+                    clean_hint_url.as_deref().and_then(|u| url_host_port(u).1),
+                ) {
+                    (Some(p1), Some(p2)) => p1 == p2,
+                    _ => true,
+                }
+        }) {
+            let port = clean_hint_url
+                .as_deref()
+                .and_then(|u| url::Url::parse(u).ok())
+                .and_then(|u| u.port_or_known_default());
+            let same_kind_count = apps
+                .iter()
+                .chain(synthesized.iter())
+                .filter(|a| a.kind == hint.kind)
+                .count();
+            let id = if same_kind_count == 0 {
+                hint.kind.as_str().to_string()
+            } else if let Some(p) = port {
+                format!("{}-{p}", hint.kind.as_str())
+            } else {
+                format!("{}-{}", hint.kind.as_str(), same_kind_count + 1)
+            };
             let mut app = DiscoveredApp {
-                id: hint.kind.as_str().to_string(),
+                id,
                 kind: hint.kind,
                 name: hint.kind.display_name().to_string(),
                 family: hint.kind.family(),
                 sources: vec![DiscoverySource::CrossEnriched],
-                url: hint.url.clone(),
+                url: clean_hint_url.clone(),
+                candidate_urls: clean_hint_url.into_iter().collect(),
                 url_base: None,
-                port: hint
-                    .url
-                    .as_deref()
-                    .and_then(|u| url::Url::parse(u).ok())
-                    .and_then(|u| u.port_or_known_default()),
+                port,
                 reachable: false,
                 container_id: None,
                 container_name: None,
@@ -2183,18 +2991,27 @@ fn apply_cross_enrichment(
 fn canonical_slot_for(kind: UpstreamAppKind, app_id: &str, field: &str) -> String {
     match (kind, field) {
         (UpstreamAppKind::Plex, "token") => "plex.token".into(),
-        (UpstreamAppKind::Qbittorrent, "password") => "clients.qbittorrent.password".into(),
+        (UpstreamAppKind::Qbittorrent, "password") => {
+            if app_id == "qbittorrent" {
+                "clients.qbittorrent.password".into()
+            } else {
+                format!(
+                    "clients.qbittorrent.{}.password",
+                    bounded_slot_fragment(app_id, 50)
+                )
+            }
+        }
         (UpstreamAppKind::Transmission, "password") => "clients.transmission.password".into(),
         (UpstreamAppKind::Sonarr, "api_key") => {
-            format!("arr_sync.{}.api_key", sanitize_slot_fragment(app_id))
+            format!("arr_sync.{}.api_key", bounded_slot_fragment(app_id, 60))
         }
         (UpstreamAppKind::Radarr, "api_key") => {
-            format!("arr_sync.{}.api_key", sanitize_slot_fragment(app_id))
+            format!("arr_sync.{}.api_key", bounded_slot_fragment(app_id, 60))
         }
         _ => format!(
             "arr_sync.{}.{}",
-            sanitize_slot_fragment(app_id),
-            sanitize_slot_fragment(field)
+            bounded_slot_fragment(app_id, 55),
+            bounded_slot_fragment(field, 20)
         ),
     }
 }

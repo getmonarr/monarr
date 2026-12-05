@@ -3,7 +3,9 @@ use crate::api::{
     s_field, url_encode,
 };
 use crate::components::primitives::{EmptyState, ScoreBreakdown, StatusBadge, StructuredData};
-use crate::state::{AppState, Route, SettingsTab};
+use crate::state::{
+    canonical_mod_id, parse_module_status, AppState, ModuleStatus, Route, SettingsTab,
+};
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
@@ -20,6 +22,7 @@ pub fn SettingsView(tab: Signal<SettingsTab>) -> impl IntoView {
                       (SettingsTab::Profiles, "Profiles, Naming & Lists"),
                       (SettingsTab::Vault, "Secrets Vault"),
                       (SettingsTab::Setup, "Setup, Modules & *arr Port"),
+                      (SettingsTab::Transition, "Transition Studio"),
                       (SettingsTab::System, "System & MCP")]
                         .into_iter()
                         .map(|(t, lbl)| {
@@ -40,6 +43,7 @@ pub fn SettingsView(tab: Signal<SettingsTab>) -> impl IntoView {
                 SettingsTab::Profiles => view! { <ProfilesWorkspace /> }.into_any(),
                 SettingsTab::Vault => view! { <VaultWorkspace /> }.into_any(),
                 SettingsTab::Setup => view! { <SetupWorkspace /> }.into_any(),
+                SettingsTab::Transition => view! { <crate::views::transition::TransitionWorkspace /> }.into_any(),
                 SettingsTab::System => view! { <SystemWorkspace /> }.into_any(),
             }}
         </div>
@@ -496,6 +500,7 @@ fn SetupWorkspace() -> impl IntoView {
                         <div class="card-sub">"Probe companion services and ingest catalogs, profiles, CFs & indexers safely"</div>
                     </div>
                     <div class="flex">
+                        <button class="btn sm" type="button" on:click=move |_| app.navigate(Route::Settings(SettingsTab::Transition))>"Open Transition Studio"</button>
                         <button class="btn sm" type="button" on:click=move |_| app.trigger_refresh()>"Scan Stack"</button>
                         <button class="btn sm primary" type="button" on:click=move |_| {
                             spawn_local(async move {
@@ -524,36 +529,110 @@ fn SetupWorkspace() -> impl IntoView {
 
             <div class="card">
                 <div class="card-title">"Modular Capabilities (Runtime Toggleable)"</div>
-                <div class="auto-grid">
-                    {move || app.modules.get().into_iter().map(|m| {
-                        let id = s_field(&m, &["id", "name"]).to_string();
-                        let arch = s_field(&m, &["archetype", "category"]).to_string();
-                        let on = b_field(&m, &["running", "enabled"]);
-                        let id_t = id.clone();
-                        view! {
-                            <div class="subbox row">
-                                <div><strong>{id}</strong><div class="field-hint">{arch}</div></div>
-                                <button
-                                    class=if on { "btn xs primary" } else { "btn xs" }
-                                    type="button"
-                                    on:click=move |_| {
-                                        let i = id_t.clone();
-                                        spawn_local(async move {
-                                            match api_post(&format!("/api/v1/modules/{}/toggle", url_encode(&i)), json!({ "enabled": !on })).await {
-                                                Ok(_) => {
-                                                    if let Ok(v) = api_get("/api/v1/modules").await {
-                                                        app.modules.set(arr_field(&v, &["modules"]).to_vec());
-                                                    }
-                                                }
-                                                Err(e) => app.toast("danger", e.to_string()),
-                                            }
-                                        });
-                                    }
-                                >{if on { "Running" } else { "Stopped" }}</button>
-                            </div>
+                {move || {
+                    let mut compiled_mods = Vec::new();
+                    let mut uncompiled_mods = Vec::new();
+                    for m in app.modules.get() {
+                        let st = parse_module_status(&m);
+                        if st == ModuleStatus::NotCompiled {
+                            uncompiled_mods.push(m);
+                        } else {
+                            compiled_mods.push((m, st));
                         }
-                    }).collect_view()}
-                </div>
+                    }
+                    view! {
+                        <div class="auto-grid">
+                            {compiled_mods.into_iter().map(|(m, st)| {
+                                let id = s_field(&m, &["id", "name"]).to_string();
+                                let dn = s_field(&m, &["display_name"]);
+                                let name = if dn.is_empty() { id.clone() } else { dn.to_string() };
+                                let desc = s_field(&m, &["description"]).to_string();
+                                let last_err = s_field(&m, &["last_error"]).to_string();
+                                let is_web = canonical_mod_id(&id).eq_ignore_ascii_case("web");
+                                let is_enabled = m
+                                    .get("enabled")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(st == ModuleStatus::Running);
+                                let id_t = id.clone();
+                                view! {
+                                    <div class="subbox row">
+                                        <div style="min-width:0;flex:1;">
+                                            <div class="flex wrap" style="gap:6px;">
+                                                <strong>{name}</strong>
+                                                <span class="badge mono">{id}</span>
+                                            </div>
+                                            {(!desc.is_empty()).then(|| view! { <div class="field-hint">{desc}</div> })}
+                                            {(!last_err.is_empty()).then(|| view! {
+                                                <div class="field-hint" style="color:var(--danger-fg);">{last_err}</div>
+                                            })}
+                                        </div>
+                                        <div class="flex">
+                                            {if is_web {
+                                                view! {
+                                                    <StatusBadge tone="accent" label="Core (Always On)".to_string() />
+                                                }.into_any()
+                                            } else {
+                                                view! {
+                                                    <StatusBadge tone=st.badge_tone() label=st.label().to_string() />
+                                                    <button
+                                                        class=if is_enabled { "btn xs" } else { "btn xs primary" }
+                                                        type="button"
+                                                        on:click=move |_| {
+                                                            let i = id_t.clone();
+                                                            let next = !is_enabled;
+                                                            spawn_local(async move {
+                                                                match api_post(&format!("/api/v1/modules/{}/toggle", url_encode(&i)), json!({ "enabled": next })).await {
+                                                                    Ok(_) => {
+                                                                        if let Ok(v) = api_get("/api/v1/modules").await {
+                                                                            app.modules.set(arr_field(&v, &["modules"]).to_vec());
+                                                                        }
+                                                                        if let Ok(v) = api_get("/api/v1/status").await {
+                                                                            app.status.set(v);
+                                                                        }
+                                                                        app.toast("ok", format!("{i} {}", if next { "enabled" } else { "disabled" }));
+                                                                    }
+                                                                    Err(e) => app.toast("danger", e.to_string()),
+                                                                }
+                                                            });
+                                                        }
+                                                    >{if is_enabled { "Disable" } else { "Enable" }}</button>
+                                                }.into_any()
+                                            }}
+                                        </div>
+                                    </div>
+                                }
+                            }).collect_view()}
+                        </div>
+                        {(!uncompiled_mods.is_empty()).then(|| {
+                            let cnt = uncompiled_mods.len();
+                            view! {
+                                <details class="debug-raw">
+                                    <summary>{format!("Not compiled in this build ({cnt})")}</summary>
+                                    <div class="auto-grid" style="margin-top:10px;">
+                                        {uncompiled_mods.into_iter().map(|m| {
+                                            let id = s_field(&m, &["id", "name"]).to_string();
+                                            let dn = s_field(&m, &["display_name"]);
+                                            let name = if dn.is_empty() { id.clone() } else { dn.to_string() };
+                                            let desc = s_field(&m, &["description"]).to_string();
+                                            view! {
+                                                <div class="subbox row">
+                                                    <div style="min-width:0;flex:1;">
+                                                        <div class="flex wrap" style="gap:6px;">
+                                                            <strong>{name}</strong>
+                                                            <span class="badge mono">{id}</span>
+                                                        </div>
+                                                        {(!desc.is_empty()).then(|| view! { <div class="field-hint">{desc}</div> })}
+                                                    </div>
+                                                    <span class="badge">"Not Compiled"</span>
+                                                </div>
+                                            }
+                                        }).collect_view()}
+                                    </div>
+                                </details>
+                            }
+                        })}
+                    }
+                }}
             </div>
         </div>
     }

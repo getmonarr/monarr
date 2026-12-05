@@ -144,6 +144,12 @@ pub trait EmailDeliveryAdapter: Send + Sync {
         &self,
         req: &EmailNotificationRequest,
     ) -> std::result::Result<(), String>;
+
+    /// When true, `NotificationsEngine` auto-dispatches EventBus alerts to the configured
+    /// email transport whenever no explicit DB or config email channel overrides it.
+    async fn auto_email_enabled(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -820,6 +826,23 @@ impl NotificationsEngine {
                 allow_local: cfg_ch.allow_local || self.cfg.allow_private_targets,
                 from_db: false,
             });
+        }
+        if notif.channel_ids.is_none() && !resolved.iter().any(|r| r.kind == "email") {
+            if let Some(ref adapter) = self.email_adapter {
+                if adapter.auto_email_enabled().await {
+                    resolved.push(ResolvedChannel {
+                        id: "cfg:email-default".to_string(),
+                        name: "email-default".to_string(),
+                        kind: "email".to_string(),
+                        target: String::new(),
+                        secret: None,
+                        config_json: json!({}),
+                        rate_limit_rpm: 30,
+                        allow_local: false,
+                        from_db: false,
+                    });
+                }
+            }
         }
         Ok(resolved)
     }
@@ -2281,35 +2304,31 @@ impl Module for NotificationsEngine {
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
         let mut rx = self.events.subscribe();
-        let queue_rx_opt = self.queue_rx.lock().await.take();
+        let mut qrx_guard = self.queue_rx.lock().await;
         let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DELIVERIES));
-
-        let worker_handle = queue_rx_opt.map(|mut qrx| {
-            let engine = self.clone();
-            let cancel_worker = cancel.clone();
-            let sem_worker = Arc::clone(&sem);
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = cancel_worker.cancelled() => break,
-                        maybe_notif = qrx.recv() => {
-                            let Some(notif) = maybe_notif else { break; };
-                            if let Ok(permit) = Arc::clone(&sem_worker).acquire_owned().await {
-                                let eng = engine.clone();
-                                tokio::spawn(async move {
-                                    let _permit = permit;
-                                    let _ = eng.dispatch_structured(notif, None).await;
-                                });
-                            }
-                        }
-                    }
-                }
-            })
-        });
 
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
+                maybe_notif = async {
+                    match qrx_guard.as_mut() {
+                        Some(qrx) => qrx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let Some(notif) = maybe_notif else { break; };
+                    let permit_res = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        res = Arc::clone(&sem).acquire_owned() => res,
+                    };
+                    if let Ok(permit) = permit_res {
+                        let eng = self.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = eng.dispatch_structured(notif, None).await;
+                        });
+                    }
+                }
                 recv = rx.recv() => {
                     match recv {
                         Ok(ev) => {
@@ -2323,9 +2342,7 @@ impl Module for NotificationsEngine {
                 }
             }
         }
-        if let Some(h) = worker_handle {
-            let _ = h.await;
-        }
+        drop(qrx_guard);
         debug!("notifiarr module stopped");
         Ok(())
     }
@@ -2971,5 +2988,87 @@ mod tests {
         }
         let guard = engine.dedup.lock().unwrap();
         assert!(guard.len() <= MAX_DEDUP_KEYS);
+    }
+
+    #[tokio::test]
+    async fn notifications_engine_toggle_off_then_on_delivers_queued_notifications() {
+        let db = Database::open_in_memory().unwrap();
+        let events = EventBus::default();
+        let sent = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+
+        struct RecordingEmail {
+            sent: Arc<tokio::sync::Mutex<Vec<String>>>,
+        }
+        #[async_trait]
+        impl EmailDeliveryAdapter for RecordingEmail {
+            async fn send_notification(
+                &self,
+                req: &EmailNotificationRequest,
+            ) -> std::result::Result<(), String> {
+                self.sent.lock().await.push(req.title.clone());
+                Ok(())
+            }
+
+            async fn auto_email_enabled(&self) -> bool {
+                true
+            }
+        }
+
+        let cfg = NotificationsModuleConfig {
+            dry_run: false,
+            dedup_window_secs: 0,
+            channels: Vec::new(),
+            ..Default::default()
+        };
+        let engine = NotificationsEngine::new(cfg, db, events).with_email_adapter(Arc::new(
+            RecordingEmail {
+                sent: Arc::clone(&sent),
+            },
+        ));
+
+        // Run #1: start, enqueue a notification, verify delivery, then stop.
+        let c1 = CancellationToken::new();
+        let e1 = engine.clone();
+        let c1_run = c1.clone();
+        let h1 = tokio::spawn(async move { e1.run(c1_run).await });
+        let mut n1 = OutboundNotification::simple("file_imported", "Run1-Alert", "first run");
+        n1.dedup_key = Some("run1-key".into());
+        engine.enqueue_structured(n1);
+        for _ in 0..50 {
+            if !sent.lock().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(sent.lock().await.as_slice(), &["Run1-Alert".to_string()]);
+        c1.cancel();
+        h1.await.unwrap().unwrap();
+
+        // While stopped, enqueue a second notification; then restart (Run #2).
+        let mut n2 = OutboundNotification::simple(
+            "file_imported",
+            "Run2-Alert",
+            "second run after restart",
+        );
+        n2.dedup_key = Some("run2-key".into());
+        engine.enqueue_structured(n2);
+        let c2 = CancellationToken::new();
+        let e2 = engine.clone();
+        let c2_run = c2.clone();
+        let h2 = tokio::spawn(async move { e2.run(c2_run).await });
+        for _ in 0..50 {
+            if sent.lock().await.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        c2.cancel();
+        h2.await.unwrap().unwrap();
+
+        assert_eq!(
+            sent.lock().await.as_slice(),
+            &["Run1-Alert".to_string(), "Run2-Alert".to_string()],
+            "toggling NotificationsEngine off->on must keep draining queue_rx"
+        );
     }
 }

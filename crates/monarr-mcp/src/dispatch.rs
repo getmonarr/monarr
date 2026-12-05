@@ -834,6 +834,27 @@ impl McpServer {
                     .get("dry_run")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
+                if let Some(raw_path) = args
+                    .get("write_config_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let p = std::path::Path::new(raw_path);
+                    let is_toml = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+                    if p.is_absolute()
+                        || p.components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                        || !is_toml
+                    {
+                        return Err(MonarrError::Policy(
+                            "write_config_path must be a relative .toml path within {data_dir}/transition/exports (absolute paths and '..' are forbidden)".into(),
+                        ));
+                    }
+                }
                 if !dry {
                     self.check_read_only(name, "transition_shadow").await?;
                     if let Some(preview) = self
@@ -3228,5 +3249,34 @@ mod parity_tests {
             ps2["result"]["structuredContent"]["bundle_id"],
             "cfg-recyclarr-1"
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_transition_shadow_rejects_traversal_absolute_and_non_toml_paths() {
+        let db = Database::open_in_memory().unwrap();
+        let ctrl = Arc::new(ParityControl::default());
+        let mcp = McpServer::with_config_and_db(ctrl, McpConfig::default(), db);
+
+        for bad in ["../escape.toml", "/tmp/outside.toml", "config.txt"] {
+            let resp = mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0",
+                    "id": 9001,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "monarr_transition_shadow",
+                        "arguments": {
+                            "dry_run": true,
+                            "write_config_path": bad
+                        }
+                    }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "MCP transition_shadow must reject unsafe write_config_path: {bad}"
+            );
+        }
     }
 }

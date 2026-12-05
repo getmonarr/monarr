@@ -1,0 +1,53 @@
+services:
+  monarr:
+    # Build locally out of the box, or set MONARR_IMAGE=ghcr.io/monarr/monarr:latest
+    image: ${MONARR_IMAGE:-monarr:local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        MONARR_FEATURES: ${MONARR_FEATURES:-full}
+    container_name: monarr
+    restart: unless-stopped
+    # Exceeds Monarr's 15s shutdown_timeout_secs so SQLite WAL truncates cleanly on stop
+    stop_grace_period: 25s
+    ports:
+      - "${MONARR_PORT:-8787}:8787"
+      # Optional P2P BitTorrent ports if using built-in bt-native engine:
+      # - "6881:6881/tcp"
+      # - "6881:6881/udp"
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      UMASK: ${UMASK:-022}
+      TZ: ${TZ:-UTC}
+      MONARR_DATA_DIR: /config
+      MONARR_CONFIG: /config/monarr.toml
+      MONARR_BIND: 0.0.0.0:8787
+      MONARR_VAULT_KEY_FILE: /config/vault.key
+      MIMALLOC_PURGE_DELAY: "0"
+      MIMALLOC_PURGE_DECOMMITS: "1"
+      MIMALLOC_ARENA_EAGER_COMMIT: "0"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      # Persistent config (monarr.toml), SQLite database (monarr.db), and AES-256-GCM vault.key
+      - ${MONARR_CONFIG_DIR:-./config}:/config
+      # Unified media & downloads root (keep downloads and media on one filesystem for atomic hardlinks)
+      - ${MONARR_MEDIA_DIR:-./data}:/data
+      #
+      # Optional read-only *arr / downloader appdata discovery mounts (for Transition Studio).
+      # Monarr automatically scans /mnt/user/appdata, /opt, /srv, /var/lib, and /etc in read-only mode:
+      # - /opt/appdata:/mnt/user/appdata:ro
+      # - /var/lib/sonarr:/opt/sonarr:ro
+      # - /var/lib/radarr:/opt/radarr:ro
+      # - ${HOME}/.config/qBittorrent:/opt/qbittorrent:ro
+      #
+      # Optional read-only Docker socket for local container auto-discovery in Transition Studio:
+      # - /var/run/docker.sock:/var/run/docker.sock:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8787/api/v1/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s

@@ -1,11 +1,50 @@
 use crate::types::{
     AppCommandRunbook, DiscoveredApp, DiscoveryReport, DiscoverySource, ModuleId,
     NativeIndexerPlan, ProxySnippets, TopologyReport, TransitionArtifacts, TransitionPlan,
-    UpstreamAppKind,
+    TransitionPlanOptions, UpstreamAppKind,
 };
 use monarr_core::TransferBackendKind;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Choose the safe default BitTorrent/transfer backend based on discovered clients
+/// and whether `bt-native` is compiled into the active binary.
+pub fn preferred_default_backend(
+    discovery: &DiscoveryReport,
+    bt_native_available: bool,
+) -> TransferBackendKind {
+    if bt_native_available {
+        return TransferBackendKind::NativeBt;
+    }
+    let has_qbit = discovery
+        .apps
+        .iter()
+        .any(|a| a.kind == UpstreamAppKind::Qbittorrent)
+        || discovery
+            .ecosystem
+            .download_clients
+            .iter()
+            .any(|d| d.kind == UpstreamAppKind::Qbittorrent);
+    if has_qbit {
+        return TransferBackendKind::Qbittorrent;
+    }
+    let has_tr = discovery
+        .apps
+        .iter()
+        .any(|a| a.kind == UpstreamAppKind::Transmission)
+        || discovery
+            .ecosystem
+            .download_clients
+            .iter()
+            .any(|d| d.kind == UpstreamAppKind::Transmission);
+    if has_tr {
+        return TransferBackendKind::Transmission;
+    }
+    if !discovery.ecosystem.usenet_servers.is_empty() {
+        return TransferBackendKind::Usenet;
+    }
+    TransferBackendKind::Qbittorrent
+}
 
 pub fn module_config_key(id: ModuleId) -> &'static str {
     match id {
@@ -50,6 +89,14 @@ pub fn build_transition_plan(
     discovery: &DiscoveryReport,
     topology: &TopologyReport,
 ) -> TransitionPlan {
+    build_transition_plan_with_options(discovery, topology, &TransitionPlanOptions::default())
+}
+
+pub fn build_transition_plan_with_options(
+    discovery: &DiscoveryReport,
+    topology: &TopologyReport,
+    opts: &TransitionPlanOptions,
+) -> TransitionPlan {
     let mut rec_modules: BTreeSet<ModuleId> = BTreeSet::new();
     rec_modules.insert(ModuleId::Web);
     rec_modules.insert(ModuleId::Mcp);
@@ -71,7 +118,36 @@ pub fn build_transition_plan(
         rec_modules.insert(ModuleId::Retention);
     }
 
-    let recommended_modules: Vec<ModuleId> = rec_modules.iter().copied().collect();
+    let bt_native_compiled = opts.bt_native_compiled
+        && opts
+            .compiled_modules
+            .as_ref()
+            .is_none_or(|m| m.contains(&ModuleId::BtNative));
+
+    let mut skipped_modules = Vec::new();
+    let recommended_modules: Vec<ModuleId> = if let Some(ref compiled) = opts.compiled_modules {
+        let mut kept = Vec::new();
+        for m in rec_modules {
+            if compiled.contains(&m) {
+                kept.push(m);
+            } else {
+                skipped_modules.push(m);
+            }
+        }
+        kept
+    } else {
+        rec_modules
+            .into_iter()
+            .filter(|m| {
+                if !bt_native_compiled && *m == ModuleId::BtNative {
+                    skipped_modules.push(*m);
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect()
+    };
 
     let mut modules_obj = Map::new();
     for m in &recommended_modules {
@@ -121,35 +197,68 @@ pub fn build_transition_plan(
         }));
     }
 
-    // Build clients patch (read_only = true in shadow mode; strict-whitelist trackers pinned to qBittorrent)
+    // Build clients patch (read_only = true in shadow mode; strict-whitelist trackers pinned to external client)
     let mut tracker_routes: BTreeMap<String, TransferBackendKind> = BTreeMap::new();
     for wl in &topology.whitelist_checks {
         if wl.strict_whitelist {
-            tracker_routes.insert(wl.domain.clone(), TransferBackendKind::Qbittorrent);
+            tracker_routes.insert(wl.domain.clone(), wl.forced_backend);
         }
     }
+    if let Some(&btn_backend) = tracker_routes
+        .get("broadcasthe.net")
+        .or_else(|| tracker_routes.get("landof.tv"))
+    {
+        tracker_routes
+            .entry("broadcasthe.net".to_string())
+            .or_insert(btn_backend);
+        tracker_routes
+            .entry("landof.tv".to_string())
+            .or_insert(btn_backend);
+    }
 
+    let default_backend = preferred_default_backend(discovery, bt_native_compiled);
     let mut clients_obj = Map::new();
-    clients_obj.insert("default_backend".into(), json!("native_bt"));
+    clients_obj.insert("default_backend".into(), json!(default_backend));
     clients_obj.insert("tracker_routes".into(), json!(tracker_routes));
 
-    if let Some(qb) = discovery
+    let qb_apps: Vec<&DiscoveredApp> = discovery
         .apps
         .iter()
-        .find(|a| a.kind == UpstreamAppKind::Qbittorrent)
-    {
-        if let Some(ref url) = qb.url {
+        .filter(|a| a.kind == UpstreamAppKind::Qbittorrent && a.url.is_some())
+        .collect();
+    if let Some(primary_qb) = qb_apps.first() {
+        if let Some(ref url) = primary_qb.url {
             clients_obj.insert(
                 "qbittorrent".into(),
                 json!({
-                    "id": "qbittorrent",
+                    "id": primary_qb.id,
                     "url": url,
-                    "username": qb.username.clone().unwrap_or_else(|| "admin".into()),
+                    "username": primary_qb.username.clone().unwrap_or_else(|| "admin".into()),
                     "password": "",
                     "read_only": true,
                     "allowed_write_categories": [],
                 }),
             );
+        }
+        if qb_apps.len() > 1 {
+            let extras: Vec<Value> = qb_apps[1..]
+                .iter()
+                .filter_map(|qb| {
+                    qb.url.as_ref().map(|u| {
+                        json!({
+                            "id": qb.id,
+                            "url": u,
+                            "username": qb.username.clone().unwrap_or_else(|| "admin".into()),
+                            "password": "",
+                            "read_only": true,
+                            "allowed_write_categories": [],
+                        })
+                    })
+                })
+                .collect();
+            if !extras.is_empty() {
+                clients_obj.insert("qbittorrent_instances".into(), Value::Array(extras));
+            }
         }
     } else if let Some(dc) = discovery
         .ecosystem
@@ -173,7 +282,7 @@ pub fn build_transition_plan(
     if let Some(tr) = discovery
         .apps
         .iter()
-        .find(|a| a.kind == UpstreamAppKind::Transmission)
+        .find(|a| a.kind == UpstreamAppKind::Transmission && a.url.is_some())
     {
         if let Some(ref url) = tr.url {
             clients_obj.insert(
@@ -186,6 +295,21 @@ pub fn build_transition_plan(
                 }),
             );
         }
+    } else if let Some(dc) = discovery
+        .ecosystem
+        .download_clients
+        .iter()
+        .find(|d| d.kind == UpstreamAppKind::Transmission)
+    {
+        clients_obj.insert(
+            "transmission".into(),
+            json!({
+                "url": dc.url,
+                "username": dc.username.clone(),
+                "password": null,
+                "read_only": true,
+            }),
+        );
     }
 
     // Build media patch (all automations start dry_run = true in shadow mode)
@@ -285,15 +409,18 @@ pub fn build_transition_plan(
             .irc_networks
             .iter()
             .map(|n| {
-                json!({
-                    "name": n.name,
-                    "server": n.server,
-                    "port": n.port,
-                    "use_tls": n.tls,
-                    "nick": n.nick,
-                    "channels": n.channels,
-                    "enabled": n.enabled,
-                })
+                let mut obj = Map::new();
+                obj.insert("name".into(), json!(n.name));
+                obj.insert("server".into(), json!(n.server));
+                obj.insert("port".into(), json!(n.port));
+                obj.insert("use_tls".into(), json!(n.tls));
+                obj.insert("nick".into(), json!(n.nick));
+                if let Some(ref su) = n.sasl_username {
+                    obj.insert("sasl_username".into(), json!(su));
+                }
+                obj.insert("channels".into(), json!(n.channels));
+                obj.insert("enabled".into(), json!(n.enabled));
+                Value::Object(obj)
             })
             .collect();
         patch_root.insert(
@@ -305,13 +432,22 @@ pub fn build_transition_plan(
         );
     }
 
-    if let Some(link_dir) = discovery.ecosystem.cross_seed_link_dirs.first() {
-        patch_root.insert(
-            "crossseed".into(),
-            json!({
-                "link_dir": link_dir,
-            }),
-        );
+    if !discovery.ecosystem.cross_seed_link_dirs.is_empty()
+        || !discovery.ecosystem.cross_seed_data_dirs.is_empty()
+    {
+        let mut cs_obj = Map::new();
+        if let Some(link_dir) = discovery.ecosystem.cross_seed_link_dirs.first() {
+            cs_obj.insert("link_dir".into(), json!(link_dir));
+        }
+        if !discovery.ecosystem.cross_seed_data_dirs.is_empty() {
+            cs_obj.insert(
+                "data_dirs".into(),
+                json!(discovery.ecosystem.cross_seed_data_dirs),
+            );
+        }
+        cs_obj.insert("enabled_on_complete".into(), json!(false));
+        cs_obj.insert("dry_run".into(), json!(true));
+        patch_root.insert("crossseed".into(), Value::Object(cs_obj));
     }
 
     let shadow_config_patch = Value::Object(patch_root);
@@ -347,34 +483,42 @@ pub fn build_transition_plan(
         });
     }
 
-    let artifacts = build_artifacts(
+    let artifacts = build_artifacts_with_options(
         discovery,
         topology,
         &recommended_modules,
         &shadow_config_patch,
+        opts,
     );
 
     let mut summary_notes = vec![
+        "Shadow mode keeps all upstream *arr apps untouched and keeps Monarr automations in dry_run / read_only / listen_only.".to_string(),
         format!(
-            "Shadow mode keeps all upstream *arr apps untouched and keeps Monarr automations in dry_run / read_only / listen_only."
-        ),
-        format!(
-            "Detected {} app(s), {} indexer(s), {} usenet server(s), {} IRC network(s).",
+            "Detected {} app(s), {} indexer(s), {} usenet server(s), {} IRC network(s); default transfer backend: {default_backend}.",
             discovery.apps.len(),
             native_indexers.len(),
             discovery.ecosystem.usenet_servers.len(),
             discovery.ecosystem.irc_networks.len()
         ),
     ];
+    if !skipped_modules.is_empty() {
+        let names: Vec<&str> = skipped_modules.iter().map(ModuleId::as_str).collect();
+        summary_notes.push(format!(
+            "Skipped uncompiled modules in this build profile: {}",
+            names.join(", ")
+        ));
+    }
     if !topology.whitelist_checks.is_empty() {
         summary_notes.push(format!(
-            "Pinned {} strict-whitelist tracker(s) to external qBittorrent.",
+            "Pinned {} strict-whitelist tracker domain(s) to external client.",
             topology.whitelist_checks.len()
         ));
     }
 
     TransitionPlan {
         recommended_modules,
+        skipped_modules,
+        default_backend: Some(default_backend),
         shadow_config_patch,
         native_indexers,
         artifacts,
@@ -388,9 +532,35 @@ pub fn build_artifacts(
     modules: &[ModuleId],
     shadow_patch: &Value,
 ) -> TransitionArtifacts {
-    let monarr_toml = render_secret_free_toml(modules, topology, shadow_patch);
-    let docker_compose_yml = render_docker_compose(topology);
-    let proxies = build_proxy_snippets();
+    build_artifacts_with_options(
+        discovery,
+        topology,
+        modules,
+        shadow_patch,
+        &TransitionPlanOptions::default(),
+    )
+}
+
+pub fn build_artifacts_with_options(
+    discovery: &DiscoveryReport,
+    topology: &TopologyReport,
+    modules: &[ModuleId],
+    shadow_patch: &Value,
+    opts: &TransitionPlanOptions,
+) -> TransitionArtifacts {
+    let bind_addr = opts
+        .bind_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("0.0.0.0:8787");
+    let bind_port = bind_addr
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .unwrap_or(8787);
+    let monarr_toml = render_secret_free_toml_with_options(modules, topology, shadow_patch, opts);
+    let docker_compose_yml = render_docker_compose_with_port(topology, bind_port);
+    let proxies = build_proxy_snippets_for_target(&format!("127.0.0.1:{bind_port}"));
     let (stop_commands, rollback_commands) = build_runbooks(&discovery.apps);
 
     TransitionArtifacts {
@@ -405,52 +575,65 @@ pub fn build_artifacts(
 }
 
 pub fn build_proxy_snippets() -> ProxySnippets {
-    let caddy = "\
-# Route legacy *arr clients (Overseerr/Seerr, Bazarr, Homarr, mobile apps) to Monarr compat shims\n\
-handle_path /sonarr* {\n\
-    rewrite * /sonarr{uri}\n\
-    reverse_proxy 127.0.0.1:8787\n\
-}\n\
-handle_path /radarr* {\n\
-    rewrite * /radarr{uri}\n\
-    reverse_proxy 127.0.0.1:8787\n\
-}\n\
-handle_path /qbit* {\n\
-    rewrite * /qbit{uri}\n\
-    reverse_proxy 127.0.0.1:8787\n\
-}"
-    .to_string();
+    build_proxy_snippets_for_target("127.0.0.1:8787")
+}
 
-    let nginx = "\
-location /sonarr/ {\n\
-    proxy_pass http://127.0.0.1:8787/sonarr/;\n\
-    proxy_set_header Host $host;\n\
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n\
-}\n\
-location /radarr/ {\n\
-    proxy_pass http://127.0.0.1:8787/radarr/;\n\
-    proxy_set_header Host $host;\n\
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n\
-}\n\
-location /qbit/ {\n\
-    proxy_pass http://127.0.0.1:8787/qbit/;\n\
-    proxy_set_header Host $host;\n\
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n\
-}"
-    .to_string();
+pub fn build_proxy_snippets_for_target(upstream: &str) -> ProxySnippets {
+    let target = upstream.trim();
+    let target = if target.is_empty() {
+        "127.0.0.1:8787"
+    } else {
+        target
+    };
+    let caddy = format!(
+        "\
+# Route legacy *arr clients (Overseerr/Seerr, Bazarr, Homarr, mobile apps) to Monarr compat shims
+handle_path /sonarr* {{
+    rewrite * /sonarr{{uri}}
+    reverse_proxy {target}
+}}
+handle_path /radarr* {{
+    rewrite * /radarr{{uri}}
+    reverse_proxy {target}
+}}
+handle_path /qbit* {{
+    rewrite * /qbit{{uri}}
+    reverse_proxy {target}
+}}"
+    );
 
-    let traefik = "\
-http:\n\
-  routers:\n\
-    monarr-compat:\n\
-      rule: \"PathPrefix(`/sonarr`) || PathPrefix(`/radarr`) || PathPrefix(`/qbit`)\"\n\
-      service: monarr\n\
-  services:\n\
-    monarr:\n\
-      loadBalancer:\n\
-        servers:\n\
-          - url: \"http://127.0.0.1:8787\""
-        .to_string();
+    let nginx = format!(
+        "\
+location /sonarr/ {{
+    proxy_pass http://{target}/sonarr/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}}
+location /radarr/ {{
+    proxy_pass http://{target}/radarr/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}}
+location /qbit/ {{
+    proxy_pass http://{target}/qbit/;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}}"
+    );
+
+    let traefik = format!(
+        "\
+http:
+  routers:
+    monarr-compat:
+      rule: \"PathPrefix(`/sonarr`) || PathPrefix(`/radarr`) || PathPrefix(`/qbit`)\"
+      service: monarr
+  services:
+    monarr:
+      loadBalancer:
+        servers:
+          - url: \"http://{target}\""
+    );
 
     ProxySnippets {
         caddy,
@@ -529,16 +712,42 @@ pub fn build_runbooks(apps: &[DiscoveredApp]) -> (Vec<AppCommandRunbook>, Vec<Ap
     (stop_commands, rollback_commands)
 }
 
-fn render_secret_free_toml(
+fn render_secret_free_toml_with_options(
     modules: &[ModuleId],
     topology: &TopologyReport,
     shadow_patch: &Value,
+    opts: &TransitionPlanOptions,
 ) -> String {
+    let data_dir = if opts.container_mode == Some(false) {
+        "./monarr-data"
+    } else {
+        "/config"
+    };
+    let bind_addr = opts
+        .bind_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("0.0.0.0:8787");
+
     let mut lines = vec![
         "# Generated by Monarr Transition Service (strictly secret-free; all credentials live in AES-256-GCM SecretVault)".to_string(),
+        "# Keep MONARR_VAULT_KEY_FILE=/config/vault.key (or writable data_dir/.vault.key) persistent across restarts.".to_string(),
         String::new(),
         "[general]".to_string(),
-        "data_dir = \"./monarr-data\"".to_string(),
+        "instance_name = \"monarr\"".to_string(),
+        format!(
+            "data_dir = \"{}\" # Container volume target; use \"./monarr-data\" for native host runs",
+            escape_toml(data_dir)
+        ),
+        String::new(),
+        "[web]".to_string(),
+        format!("bind_addr = \"{}\"", escape_toml(bind_addr)),
+        "enable_ui = true".to_string(),
+        "enable_mcp_http = true".to_string(),
+        "auth_bypass_local_lan = true".to_string(),
+        "# Set web.auth_token (e.g. from ${MONARR_WEB_AUTH_TOKEN}) and set allow_unauthenticated_non_loopback = false before WAN exposure".to_string(),
+        "allow_unauthenticated_non_loopback = true".to_string(),
         String::new(),
         "[modules]".to_string(),
     ];
@@ -571,34 +780,247 @@ fn render_secret_free_toml(
             escape_toml(&bk.to_string_lossy())
         ));
     }
+    if let Some(roots) = shadow_patch
+        .pointer("/media/discovery_roots")
+        .and_then(Value::as_array)
+    {
+        let items: Vec<String> = roots
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| format!("\"{}\"", escape_toml(s)))
+            .collect();
+        if !items.is_empty() {
+            lines.push(format!("discovery_roots = [{}]", items.join(", ")));
+        }
+    }
+    if let Some(langs) = shadow_patch
+        .pointer("/media/subtitle_languages")
+        .and_then(Value::as_array)
+    {
+        let items: Vec<String> = langs
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| format!("\"{}\"", escape_toml(s)))
+            .collect();
+        if !items.is_empty() {
+            lines.push(format!("subtitle_languages = [{}]", items.join(", ")));
+        }
+    }
     lines.push("tv_automation_dry_run = true".to_string());
     lines.push("movie_automation_dry_run = true".to_string());
+    lines.push("auto_import_on_complete = false".to_string());
 
-    if let Some(routes) = shadow_patch
-        .pointer("/clients/tracker_routes")
-        .and_then(Value::as_object)
-    {
-        if !routes.is_empty() {
+    lines.push(String::new());
+    lines.push("[guardian]".to_string());
+    lines.push("dry_run = true".to_string());
+
+    if let Some(clients) = shadow_patch.get("clients").and_then(Value::as_object) {
+        lines.push(String::new());
+        lines.push("[clients]".to_string());
+        if let Some(def_be) = clients.get("default_backend").and_then(Value::as_str) {
+            lines.push(format!("default_backend = \"{}\"", escape_toml(def_be)));
+        }
+        if let Some(routes) = clients.get("tracker_routes").and_then(Value::as_object) {
+            if !routes.is_empty() {
+                lines.push(String::new());
+                lines.push("[clients.tracker_routes]".to_string());
+                for (k, v) in routes {
+                    lines.push(format!(
+                        "\"{}\" = \"{}\"",
+                        escape_toml(k),
+                        escape_toml(v.as_str().unwrap_or("qbittorrent"))
+                    ));
+                }
+            }
+        }
+        if let Some(qb) = clients.get("qbittorrent").and_then(Value::as_object) {
             lines.push(String::new());
-            lines.push("[clients.tracker_routes]".to_string());
-            for (k, v) in routes {
-                lines.push(format!(
-                    "\"{}\" = \"{}\"",
-                    escape_toml(k),
-                    escape_toml(v.as_str().unwrap_or("qbittorrent"))
-                ));
+            lines.push("[clients.qbittorrent]".to_string());
+            if let Some(id) = qb.get("id").and_then(Value::as_str) {
+                lines.push(format!("id = \"{}\"", escape_toml(id)));
+            }
+            if let Some(url) = qb.get("url").and_then(Value::as_str) {
+                lines.push(format!("url = \"{}\"", escape_toml(url)));
+            }
+            if let Some(user) = qb.get("username").and_then(Value::as_str) {
+                lines.push(format!("username = \"{}\"", escape_toml(user)));
+            }
+            lines.push(
+                "password = \"\" # Hydrated from SecretVault (slot: clients.qbittorrent.password; placeholder: ${QBIT_PASSWORD})"
+                    .to_string(),
+            );
+            lines.push("read_only = true".to_string());
+            lines.push("allowed_write_categories = []".to_string());
+        }
+        if let Some(qbs) = clients
+            .get("qbittorrent_instances")
+            .and_then(Value::as_array)
+        {
+            for qb in qbs.iter().filter_map(Value::as_object) {
+                lines.push(String::new());
+                lines.push("[[clients.qbittorrent_instances]]".to_string());
+                if let Some(id) = qb.get("id").and_then(Value::as_str) {
+                    lines.push(format!("id = \"{}\"", escape_toml(id)));
+                }
+                if let Some(url) = qb.get("url").and_then(Value::as_str) {
+                    lines.push(format!("url = \"{}\"", escape_toml(url)));
+                }
+                if let Some(user) = qb.get("username").and_then(Value::as_str) {
+                    lines.push(format!("username = \"{}\"", escape_toml(user)));
+                }
+                lines.push(
+                    "password = \"\" # Hydrated from SecretVault (placeholder: ${QBIT_INSTANCE_PASSWORD})"
+                        .to_string(),
+                );
+                lines.push("read_only = true".to_string());
+            }
+        }
+        if let Some(tr) = clients.get("transmission").and_then(Value::as_object) {
+            lines.push(String::new());
+            lines.push("[clients.transmission]".to_string());
+            if let Some(url) = tr.get("url").and_then(Value::as_str) {
+                lines.push(format!("url = \"{}\"", escape_toml(url)));
+            }
+            if let Some(user) = tr.get("username").and_then(Value::as_str) {
+                lines.push(format!("username = \"{}\"", escape_toml(user)));
+            }
+            lines.push(
+                "# password hydrated from SecretVault (slot: clients.transmission.password; placeholder: ${TRANSMISSION_PASSWORD})"
+                    .to_string(),
+            );
+            lines.push("read_only = true".to_string());
+        }
+    }
+
+    if let Some(plex) = shadow_patch.get("plex").and_then(Value::as_object) {
+        lines.push(String::new());
+        lines.push("[plex]".to_string());
+        lines.push(format!(
+            "enabled = {}",
+            plex.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+        ));
+        if let Some(url) = plex.get("url").and_then(Value::as_str) {
+            lines.push(format!("url = \"{}\"", escape_toml(url)));
+        }
+        lines.push(
+            "# token hydrated from SecretVault (slot: plex.token; placeholder: ${PLEX_TOKEN})"
+                .to_string(),
+        );
+    }
+
+    if let Some(usenet) = shadow_patch.get("usenet").and_then(Value::as_object) {
+        lines.push(String::new());
+        lines.push("[usenet]".to_string());
+        if let Some(dl) = usenet.get("download_dir").and_then(Value::as_str) {
+            lines.push(format!("download_dir = \"{}\"", escape_toml(dl)));
+        }
+        if let Some(srvs) = usenet.get("servers").and_then(Value::as_array) {
+            for s in srvs.iter().filter_map(Value::as_object) {
+                lines.push(String::new());
+                lines.push("[[usenet.servers]]".to_string());
+                if let Some(n) = s.get("name").and_then(Value::as_str) {
+                    lines.push(format!("name = \"{}\"", escape_toml(n)));
+                }
+                if let Some(h) = s.get("host").and_then(Value::as_str) {
+                    lines.push(format!("host = \"{}\"", escape_toml(h)));
+                }
+                if let Some(p) = s.get("port").and_then(Value::as_u64) {
+                    lines.push(format!("port = {p}"));
+                }
+                if let Some(tls) = s.get("use_tls").and_then(Value::as_bool) {
+                    lines.push(format!("use_tls = {tls}"));
+                }
+                if let Some(u) = s.get("username").and_then(Value::as_str) {
+                    lines.push(format!("username = \"{}\"", escape_toml(u)));
+                }
+                lines.push(
+                    "# password hydrated from SecretVault (slot: usenet.<host>.password; placeholder: ${USENET_PASSWORD})"
+                        .to_string(),
+                );
+                if let Some(c) = s.get("connections").and_then(Value::as_u64) {
+                    lines.push(format!("connections = {c}"));
+                }
+                if let Some(prio) = s.get("priority").and_then(Value::as_u64) {
+                    lines.push(format!("priority = {prio}"));
+                }
+            }
+        }
+    }
+
+    if let Some(racer) = shadow_patch.get("racer").and_then(Value::as_object) {
+        lines.push(String::new());
+        lines.push("[racer]".to_string());
+        lines.push(format!(
+            "listen_only = {}",
+            racer
+                .get("listen_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+        ));
+        if let Some(nets) = racer.get("irc_networks").and_then(Value::as_array) {
+            for n in nets.iter().filter_map(Value::as_object) {
+                lines.push(String::new());
+                lines.push("[[racer.irc_networks]]".to_string());
+                if let Some(name) = n.get("name").and_then(Value::as_str) {
+                    lines.push(format!("name = \"{}\"", escape_toml(name)));
+                }
+                if let Some(srv) = n.get("server").and_then(Value::as_str) {
+                    lines.push(format!("server = \"{}\"", escape_toml(srv)));
+                }
+                if let Some(port) = n.get("port").and_then(Value::as_u64) {
+                    lines.push(format!("port = {port}"));
+                }
+                if let Some(tls) = n.get("use_tls").and_then(Value::as_bool) {
+                    lines.push(format!("use_tls = {tls}"));
+                }
+                if let Some(nick) = n.get("nick").and_then(Value::as_str) {
+                    lines.push(format!("nick = \"{}\"", escape_toml(nick)));
+                }
+                if let Some(su) = n.get("sasl_username").and_then(Value::as_str) {
+                    lines.push(format!("sasl_username = \"{}\"", escape_toml(su)));
+                }
+                if let Some(chans) = n.get("channels").and_then(Value::as_array) {
+                    let ch_items: Vec<String> = chans
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|c| format!("\"{}\"", escape_toml(c)))
+                        .collect();
+                    lines.push(format!("channels = [{}]", ch_items.join(", ")));
+                }
+                lines.push(
+                    "# nickserv_password / sasl_password hydrated from SecretVault (placeholder: ${IRC_AUTH_PASSWORD})"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    if let Some(cs) = shadow_patch.get("crossseed").and_then(Value::as_object) {
+        lines.push(String::new());
+        lines.push("[crossseed]".to_string());
+        lines.push("enabled_on_complete = false".to_string());
+        lines.push("dry_run = true".to_string());
+        if let Some(ld) = cs.get("link_dir").and_then(Value::as_str) {
+            lines.push(format!("link_dir = \"{}\"", escape_toml(ld)));
+        }
+        if let Some(dds) = cs.get("data_dirs").and_then(Value::as_array) {
+            let items: Vec<String> = dds
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|s| format!("\"{}\"", escape_toml(s)))
+                .collect();
+            if !items.is_empty() {
+                lines.push(format!("data_dirs = [{}]", items.join(", ")));
             }
         }
     }
 
     if let Some(arr) = shadow_patch.get("arr_sync").and_then(Value::as_array) {
         for item in arr {
+            let id = item.get("id").and_then(Value::as_str).unwrap_or("arr");
             lines.push(String::new());
             lines.push("[[arr_sync]]".to_string());
-            lines.push(format!(
-                "id = \"{}\"",
-                escape_toml(item.get("id").and_then(Value::as_str).unwrap_or("arr"))
-            ));
+            lines.push(format!("id = \"{}\"", escape_toml(id)));
             lines.push(format!(
                 "name = \"{}\"",
                 escape_toml(item.get("name").and_then(Value::as_str).unwrap_or("Arr"))
@@ -611,14 +1033,22 @@ fn render_secret_free_toml(
                 "url = \"{}\"",
                 escape_toml(item.get("url").and_then(Value::as_str).unwrap_or(""))
             ));
-            lines.push("api_key = \"\" # Hydrated from SecretVault".to_string());
+            lines.push(format!(
+                "api_key = \"\" # Hydrated from SecretVault (slot: arr_sync.{id}.api_key; placeholder: ${{ARR_API_KEY}})"
+            ));
+            if let Some(si) = item.get("sync_indexers").and_then(Value::as_bool) {
+                lines.push(format!("sync_indexers = {si}"));
+            }
+            if let Some(sl) = item.get("sync_library").and_then(Value::as_bool) {
+                lines.push(format!("sync_library = {sl}"));
+            }
         }
     }
 
     lines.join("\n")
 }
 
-fn render_docker_compose(topology: &TopologyReport) -> String {
+fn render_docker_compose_with_port(topology: &TopologyReport, web_port: u16) -> String {
     let mut vols = vec![
         "      - ./monarr-data:/config".to_string(),
         "      - /var/run/docker.sock:/var/run/docker.sock:ro".to_string(),
@@ -627,7 +1057,7 @@ fn render_docker_compose(topology: &TopologyReport) -> String {
         vols.push(format!("      - {flag}"));
     }
     format!(
-        "services:\n  monarr:\n    image: ghcr.io/monarr/monarr:latest\n    container_name: monarr\n    restart: unless-stopped\n    ports:\n      - \"8787:8787\"\n    environment:\n      - MONARR_CONFIG=/config/monarr.toml\n    volumes:\n{}",
+        "services:\n  monarr:\n    image: ghcr.io/monarr/monarr:latest\n    container_name: monarr\n    restart: unless-stopped\n    ports:\n      - \"{web_port}:{web_port}\"\n    extra_hosts:\n      - \"host.docker.internal:host-gateway\"\n    environment:\n      - PUID=${{PUID:-1000}}\n      - PGID=${{PGID:-1000}}\n      - TZ=${{TZ:-UTC}}\n      - MONARR_DATA_DIR=/config\n      - MONARR_CONFIG=/config/monarr.toml\n      - MONARR_VAULT_KEY_FILE=${{MONARR_VAULT_KEY_FILE:-/config/vault.key}}\n      - MIMALLOC_PURGE_DELAY=0\n      - MIMALLOC_PURGE_DECOMMITS=1\n      - MIMALLOC_ARENA_EAGER_COMMIT=0\n      # Optional secret placeholders (stored encrypted in SecretVault once imported):\n      # - MONARR_WEB_AUTH_TOKEN=${{MONARR_WEB_AUTH_TOKEN:-}}\n    volumes:\n{}\n    healthcheck:\n      test: [\"CMD-SHELL\", \"(command -v curl >/dev/null 2>&1 && curl -fsS http://127.0.0.1:{web_port}/healthz >/dev/null) || wget -qO- http://127.0.0.1:{web_port}/healthz >/dev/null 2>&1 || exit 1\"]\n      interval: 30s\n      timeout: 5s\n      retries: 3",
         vols.join("\n")
     )
 }

@@ -13,13 +13,14 @@ pub mod vault;
 
 pub use arr::*;
 pub use config::{
-    CleanuperrConfig, CollectionsModuleConfig, CrossSeedConfig, DomainAutomationConfig,
-    EncryptionMode, FeedsDomainConfig, GlobeConfig, GuardianConfig, IndexersProxyConfig,
-    MonarrConfig, MutationPolicy, NotificationsModuleConfig, PlexConfig, PlexPathMapping,
-    PolicySyncModuleConfig, PostProcessWorkerConfig, RequestsModuleConfig, RetentionModuleConfig,
-    SubtitleProviderConfig, SubtitlesModuleConfig,
+    normalize_config_patch_module_aliases, warn_deprecated_toml_keys, CleanuperrConfig,
+    CollectionsModuleConfig, CrossSeedConfig, DomainAutomationConfig, EncryptionMode,
+    FeedsDomainConfig, GlobeConfig, GuardianConfig, HwAccelMode, IndexersProxyConfig,
+    LiveTvModuleConfig, MonarrConfig, MutationPolicy, NotificationsModuleConfig, PlexConfig,
+    PlexPathMapping, PolicySyncModuleConfig, PostProcessWorkerConfig, RequestsModuleConfig,
+    RetentionModuleConfig, SubtitleProviderConfig, SubtitlesModuleConfig,
 };
-pub use error::{MonarrError, Result};
+pub use error::{ModuleUnavailableReason, MonarrError, Result};
 pub use events::{EventBus, MonarrEvent};
 pub use geoip::{
     country_centroid, country_centroid_any, is_non_public_ip, GeoLocation, GeoPrecision,

@@ -1,13 +1,13 @@
 //! Shared helpers and DB-backed endpoints for Sonarr/Radarr v3 REST shims.
 
-use crate::{check_auth, err_status, json_err, WebAppState, WebReadCache};
+use crate::{check_auth, json_err, monarr_err_response, WebAppState, WebReadCache};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use monarr_core::config::WebConfig;
 use monarr_core::{
-    redact_url_secrets, secret::redact_json_secrets, DeletePolicy, MediaKind, MonarrError,
-    TransferAction, TransferState,
+    redact_url_secrets, secret::redact_json_secrets, DeletePolicy, MediaKind, TransferAction,
+    TransferState,
 };
 use monarr_scoring::{
     ArrQualityProfile, ColonReplacementFormat, CustomFormat, MultiEpisodeStyle, RadarrNamingConfig,
@@ -216,7 +216,7 @@ pub async fn tags_list(
     }
     match st.control.arr_compat_tags(domain.as_str()).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -241,7 +241,7 @@ pub async fn tags_create(
         .await
     {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -270,7 +270,7 @@ pub async fn tags_update(
         .await
     {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -286,7 +286,7 @@ pub async fn tags_delete(
     }
     match st.control.arr_compat_tag_delete(domain.as_str(), id).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -305,7 +305,7 @@ pub async fn quality_definitions_list(
         .await
     {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -388,7 +388,7 @@ pub async fn custom_formats_list(
             Json(Value::Array(normalized)).into_response()
         }
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -408,7 +408,7 @@ pub async fn quality_profiles_list(
     };
     let profiles_val = match profiles_res {
         Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let Some(arr) = profiles_val.as_array() else {
         return Json(profiles_val).into_response();
@@ -452,7 +452,7 @@ pub async fn command_list(
     }
     match st.control.arr_compat_commands_list(domain.as_str()).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -468,7 +468,7 @@ pub async fn command_get(
     }
     match st.control.arr_compat_command_get(domain.as_str(), id).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -488,7 +488,7 @@ pub async fn command_post(
         .await
     {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -510,7 +510,7 @@ pub async fn manual_import_get(
         .await
     {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -526,7 +526,7 @@ pub async fn manual_import_post(
     }
     match st.control.manual_import_execute(body).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -631,7 +631,7 @@ pub(crate) async fn health_list(
                 }
             }
         }
-        Err(MonarrError::ModuleUnavailable(_)) => {}
+        Err(e) if e.is_module_unavailable() => {}
         Err(e) => {
             warnings.push(json!({
                 "source": "IndexerStatusCheck",
@@ -838,8 +838,8 @@ pub async fn config_naming_get(
     }
     let val = match st.control.naming_config_get(domain.media_kind()).await {
         Ok(v) => v,
-        Err(MonarrError::ModuleUnavailable(_)) => Value::Null,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) if e.is_module_unavailable() => Value::Null,
+        Err(e) => return monarr_err_response(&e),
     };
     let out = match domain {
         ArrCompatDomain::Sonarr => {
@@ -904,7 +904,7 @@ pub async fn config_naming_put(
         .await
     {
         Ok(_) => Json(arr_resp).into_response(),
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 
@@ -1428,7 +1428,7 @@ pub(crate) async fn queue_details_list(
     };
     let queue_val = match queue_val {
         Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let records = queue_val
         .get("records")
@@ -1496,7 +1496,7 @@ pub(crate) async fn queue_grab_by_id(
     };
     let queue_val = match queue_val {
         Ok(v) => v,
-        Err(e) => return json_err(err_status(&e), e.to_string()),
+        Err(e) => return monarr_err_response(&e),
     };
     let records = queue_val
         .get("records")
@@ -1527,8 +1527,8 @@ pub(crate) async fn queue_grab_by_id(
                 return Json(json!({ "id": id, "downloadId": hash, "grabbed": true }))
                     .into_response();
             }
-            Err(MonarrError::ModuleUnavailable(_)) => {}
-            Err(e) => return json_err(err_status(&e), e.to_string()),
+            Err(e) if e.is_module_unavailable() => {}
+            Err(e) => return monarr_err_response(&e),
         }
     }
 
@@ -1548,7 +1548,7 @@ pub(crate) async fn queue_grab_by_id(
             cache.invalidate_transfers().await;
             Json(cmd).into_response()
         }
-        Err(e) => json_err(err_status(&e), e.to_string()),
+        Err(e) => monarr_err_response(&e),
     }
 }
 

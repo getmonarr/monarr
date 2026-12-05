@@ -469,7 +469,7 @@ impl WebReadCache {
             };
             let mut val = match ev_res {
                 Ok(val) => val,
-                Err(MonarrError::ModuleUnavailable(_)) => {
+                Err(e) if e.is_module_unavailable() => {
                     let items = self.get_library_all(st).await?;
                     let mut entries: Vec<(String, Value)> = items
                         .iter()
