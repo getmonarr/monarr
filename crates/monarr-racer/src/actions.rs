@@ -376,8 +376,10 @@ impl ActionExecutor {
                     break;
                 }
                 let shift = attempt.min(4);
-                tokio::time::sleep(Duration::from_secs(backoff_base.saturating_mul(1u64 << shift)))
-                    .await;
+                tokio::time::sleep(Duration::from_secs(
+                    backoff_base.saturating_mul(1u64 << shift),
+                ))
+                .await;
             }
 
             let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -417,7 +419,10 @@ impl ActionExecutor {
         }
 
         if let Some(ref store) = self.deps.store {
-            if let Err(e) = store.update_announce_actions(&job.announce_id, &summaries).await {
+            if let Err(e) = store
+                .update_announce_actions(&job.announce_id, &summaries)
+                .await
+            {
                 warn!(announce_id = %job.announce_id, error = %e, "failed updating racer_announces action summary");
             }
         }
@@ -571,7 +576,9 @@ impl ActionExecutor {
                     serde_json::from_str::<Value>(txt).unwrap_or_else(|_| json!({ "text": txt }))
                 });
                 if job.dry_run {
-                    if channel_ids.is_empty() && webhook_url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
+                    if channel_ids.is_empty()
+                        && webhook_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+                    {
                         return Ok(Some("would post direct webhook".to_string()));
                     }
                     return Ok(Some(format!(
@@ -579,9 +586,7 @@ impl ActionExecutor {
                         channel_ids.len()
                     )));
                 }
-                let has_direct_url = webhook_url
-                    .as_deref()
-                    .is_some_and(|u| !u.trim().is_empty());
+                let has_direct_url = webhook_url.as_deref().is_some_and(|u| !u.trim().is_empty());
                 if channel_ids.is_empty() && has_direct_url {
                     let url_raw = webhook_url.expect("checked non-empty");
                     let url = validate_http_url(&url_raw, allow_private_url)?;
@@ -595,8 +600,8 @@ impl ActionExecutor {
                             "is_freeleech": job.announce.is_freeleech,
                         })
                     });
-                    let serialized = serde_json::to_vec(&body)
-                        .map_err(|e| MonarrError::Parse(e.to_string()))?;
+                    let serialized =
+                        serde_json::to_vec(&body).map_err(|e| MonarrError::Parse(e.to_string()))?;
                     if serialized.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
                         return Err(MonarrError::Policy("webhook body > 64 KiB".into()));
                     }
@@ -647,8 +652,8 @@ impl ActionExecutor {
                             "is_freeleech": job.announce.is_freeleech,
                         })
                     });
-                    let serialized = serde_json::to_vec(&body)
-                        .map_err(|e| MonarrError::Parse(e.to_string()))?;
+                    let serialized =
+                        serde_json::to_vec(&body).map_err(|e| MonarrError::Parse(e.to_string()))?;
                     if serialized.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
                         return Err(MonarrError::Policy("webhook body > 64 KiB".into()));
                     }
@@ -696,16 +701,15 @@ impl ActionExecutor {
                     .resolve_announced_download_url(&job.announce.download_url)
                     .await?;
                 let secrets = self.deps.secret_provider.as_ref().ok_or_else(|| {
-                    MonarrError::Config("TrackerSecretProvider not configured for external_arr".into())
+                    MonarrError::Config(
+                        "TrackerSecretProvider not configured for external_arr".into(),
+                    )
                 })?;
-                let api_key = secrets
-                    .get_secret(&vault_api_key)
-                    .await?
-                    .ok_or_else(|| {
-                        MonarrError::Config(format!(
-                            "missing external_arr vault secret '{vault_api_key}'"
-                        ))
-                    })?;
+                let api_key = secrets.get_secret(&vault_api_key).await?.ok_or_else(|| {
+                    MonarrError::Config(format!(
+                        "missing external_arr vault secret '{vault_api_key}'"
+                    ))
+                })?;
 
                 let meta = job.announce.metadata.as_ref();
                 let body = json!({

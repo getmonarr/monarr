@@ -1,7 +1,5 @@
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use monarr_core::{
-    ExternalIdRef, ExternalIdScheme, InodeRecord, MonarrError, Result,
-};
+use monarr_core::{ExternalIdRef, ExternalIdScheme, InodeRecord, MonarrError, Result};
 use monarr_db::rusqlite::{params, params_from_iter, types::Value as SqlValue, OptionalExtension};
 use monarr_db::Database;
 use serde::{Deserialize, Serialize};
@@ -529,8 +527,14 @@ pub async fn list_due_crossseed_search_targets(
 
 pub async fn get_search_cursor_stats(db: &Database) -> Result<CrossSeedSearchCursorStats> {
     db.with_conn(|conn| {
-        let (total, pending, matched, deferred, last_searched): (i64, i64, i64, i64, Option<String>) =
-            conn.query_row(
+        let (total, pending, matched, deferred, last_searched): (
+            i64,
+            i64,
+            i64,
+            i64,
+            Option<String>,
+        ) = conn
+            .query_row(
                 "SELECT
                     COUNT(*),
                     COALESCE(SUM(CASE WHEN last_status = 'pending' THEN 1 ELSE 0 END), 0),
@@ -539,7 +543,15 @@ pub async fn get_search_cursor_stats(db: &Database) -> Result<CrossSeedSearchCur
                     MAX(last_searched_at)
                  FROM crossseed_search_state",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         Ok(CrossSeedSearchCursorStats {
@@ -553,7 +565,9 @@ pub async fn get_search_cursor_stats(db: &Database) -> Result<CrossSeedSearchCur
     .await
 }
 
-fn map_search_state_row(row: &monarr_db::rusqlite::Row<'_>) -> monarr_db::rusqlite::Result<CrossSeedSearchStateRow> {
+fn map_search_state_row(
+    row: &monarr_db::rusqlite::Row<'_>,
+) -> monarr_db::rusqlite::Result<CrossSeedSearchStateRow> {
     let first_seen: String = row.get(6)?;
     let last_searched: Option<String> = row.get(7)?;
     let last_match: Option<String> = row.get(8)?;
@@ -638,10 +652,7 @@ pub async fn record_crossseed_rss_seen_batch(
     .await
 }
 
-pub async fn list_recent_rss_seen(
-    db: &Database,
-    limit: usize,
-) -> Result<Vec<CrossSeedRssSeenRow>> {
+pub async fn list_recent_rss_seen(db: &Database, limit: usize) -> Result<Vec<CrossSeedRssSeenRow>> {
     let limit_i64 = limit.clamp(1, 500) as i64;
     db.with_conn(move |conn| {
         let mut stmt = conn

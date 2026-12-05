@@ -174,8 +174,14 @@ pub fn router() -> Router<WebAppState> {
             "/api/v1/bt/categories",
             get(api_bt_categories_list).post(api_bt_category_upsert),
         )
-        .route("/api/v1/bt/categories/{name}", delete(api_bt_category_delete))
-        .route("/api/v1/bt/tags", get(api_bt_tags_list).post(api_bt_tags_create))
+        .route(
+            "/api/v1/bt/categories/{name}",
+            delete(api_bt_category_delete),
+        )
+        .route(
+            "/api/v1/bt/tags",
+            get(api_bt_tags_list).post(api_bt_tags_create),
+        )
         .route("/api/v1/bt/tags/{tag}", delete(api_bt_tag_delete))
         .route(
             "/api/v1/bt/queue-prefs",
@@ -184,12 +190,30 @@ pub fn router() -> Router<WebAppState> {
                 .post(api_bt_queue_prefs_save),
         )
         .route("/api/v1/transfers/{id}/pieces", get(api_transfer_pieces))
-        .route("/api/v1/transfers/{id}/file-prio", post(api_transfer_file_prio))
-        .route("/api/v1/transfers/{id}/sequential", post(api_transfer_sequential))
-        .route("/api/v1/transfers/{id}/first-last", post(api_transfer_first_last))
-        .route("/api/v1/transfers/{id}/share-limits", post(api_transfer_share_limits))
-        .route("/api/v1/transfers/{id}/reannounce", post(api_transfer_reannounce))
-        .route("/api/v1/transfers/{id}/priority", post(api_transfer_priority))
+        .route(
+            "/api/v1/transfers/{id}/file-prio",
+            post(api_transfer_file_prio),
+        )
+        .route(
+            "/api/v1/transfers/{id}/sequential",
+            post(api_transfer_sequential),
+        )
+        .route(
+            "/api/v1/transfers/{id}/first-last",
+            post(api_transfer_first_last),
+        )
+        .route(
+            "/api/v1/transfers/{id}/share-limits",
+            post(api_transfer_share_limits),
+        )
+        .route(
+            "/api/v1/transfers/{id}/reannounce",
+            post(api_transfer_reannounce),
+        )
+        .route(
+            "/api/v1/transfers/{id}/priority",
+            post(api_transfer_priority),
+        )
 }
 
 async fn api_bt_categories_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {

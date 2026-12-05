@@ -208,7 +208,10 @@ impl NntpClient {
         Ok(client)
     }
 
-    async fn authenticate(&mut self, server: &NntpServerConfig) -> std::result::Result<(), NntpError> {
+    async fn authenticate(
+        &mut self,
+        server: &NntpServerConfig,
+    ) -> std::result::Result<(), NntpError> {
         let Some(ref user) = server.username else {
             return Ok(());
         };
@@ -262,7 +265,10 @@ impl NntpClient {
 
     /// Fetch the raw article body for `message_id` via `BODY <message-id>`, performing
     /// NNTP dot-unstuffing and enforcing [`MAX_SEGMENT_BYTES`].
-    pub async fn fetch_body(&mut self, message_id: &str) -> std::result::Result<Vec<u8>, NntpError> {
+    pub async fn fetch_body(
+        &mut self,
+        message_id: &str,
+    ) -> std::result::Result<Vec<u8>, NntpError> {
         let clean_id = normalize_message_id(message_id)?;
         self.write_command(&format!("BODY <{clean_id}>\r\n"))
             .await?;
@@ -344,9 +350,9 @@ impl NntpClient {
             Some((c, m)) => (c, m.trim().to_string()),
             None => (text.as_ref(), String::new()),
         };
-        let code = code_str.parse::<u16>().map_err(|_| {
-            NntpError::Protocol(format!("malformed NNTP status code: {text:?}"))
-        })?;
+        let code = code_str
+            .parse::<u16>()
+            .map_err(|_| NntpError::Protocol(format!("malformed NNTP status code: {text:?}")))?;
         Ok((code, msg))
     }
 
@@ -413,9 +419,7 @@ fn normalize_message_id(raw: &str) -> std::result::Result<&str, NntpError> {
         .strip_prefix('<')
         .and_then(|s| s.strip_suffix('>'))
         .unwrap_or(trimmed);
-    if stripped.is_empty()
-        || stripped.contains(['<', '>', '\r', '\n', ' ', '\t'])
-    {
+    if stripped.is_empty() || stripped.contains(['<', '>', '\r', '\n', ' ', '\t']) {
         return Err(NntpError::Protocol(format!(
             "invalid NNTP message-id: {raw:?}"
         )));
@@ -454,12 +458,23 @@ mod tests {
             let mut lines = BufReader::new(r).lines();
 
             w.write_all(b"200 Mock NNTP ready\r\n").await.unwrap();
-            assert_eq!(lines.next_line().await.unwrap().unwrap(), "AUTHINFO USER alice");
+            assert_eq!(
+                lines.next_line().await.unwrap().unwrap(),
+                "AUTHINFO USER alice"
+            );
             w.write_all(b"381 Password required\r\n").await.unwrap();
-            assert_eq!(lines.next_line().await.unwrap().unwrap(), "AUTHINFO PASS s3cr3t");
-            w.write_all(b"281 Authentication accepted\r\n").await.unwrap();
+            assert_eq!(
+                lines.next_line().await.unwrap().unwrap(),
+                "AUTHINFO PASS s3cr3t"
+            );
+            w.write_all(b"281 Authentication accepted\r\n")
+                .await
+                .unwrap();
 
-            assert_eq!(lines.next_line().await.unwrap().unwrap(), "BODY <seg1@example.com>");
+            assert_eq!(
+                lines.next_line().await.unwrap().unwrap(),
+                "BODY <seg1@example.com>"
+            );
             w.write_all(b"222 0 <seg1@example.com> body follows\r\n")
                 .await
                 .unwrap();
@@ -471,7 +486,10 @@ mod tests {
             w.write_all(b"=yend size=3\r\n").await.unwrap();
             w.write_all(b".\r\n").await.unwrap();
 
-            assert_eq!(lines.next_line().await.unwrap().unwrap(), "BODY <missing@example.com>");
+            assert_eq!(
+                lines.next_line().await.unwrap().unwrap(),
+                "BODY <missing@example.com>"
+            );
             w.write_all(b"430 No such article\r\n").await.unwrap();
 
             let _ = lines.next_line().await;
@@ -485,7 +503,10 @@ mod tests {
             b"=ybegin line=128 size=3 name=dot.bin\n.ab\n=yend size=3\n"
         );
 
-        let err = client.fetch_body("<missing@example.com>").await.unwrap_err();
+        let err = client
+            .fetch_body("<missing@example.com>")
+            .await
+            .unwrap_err();
         assert!(matches!(err, NntpError::ArticleNotFound(ref id) if id == "missing@example.com"));
 
         client.quit().await;
@@ -504,7 +525,9 @@ mod tests {
 
             w.write_all(b"201 Ready no posting\r\n").await.unwrap();
             let _ = lines.next_line().await.unwrap();
-            w.write_all(b"222 0 <huge@example.com> body\r\n").await.unwrap();
+            w.write_all(b"222 0 <huge@example.com> body\r\n")
+                .await
+                .unwrap();
             let chunk = vec![b'A'; 64 * 1024];
             for _ in 0..140 {
                 if w.write_all(&chunk).await.is_err() {
@@ -516,7 +539,9 @@ mod tests {
         let cfg = plain_server(port, None, None);
         let mut client = NntpClient::connect(&cfg).await.unwrap();
         let err = client.fetch_body("huge@example.com").await.unwrap_err();
-        assert!(matches!(err, NntpError::SegmentTooLarge { max_bytes } if max_bytes == MAX_SEGMENT_BYTES));
+        assert!(
+            matches!(err, NntpError::SegmentTooLarge { max_bytes } if max_bytes == MAX_SEGMENT_BYTES)
+        );
         let _ = server_task.await;
     }
 
@@ -533,7 +558,9 @@ mod tests {
             let _ = lines.next_line().await;
             w.write_all(b"381 Pass\r\n").await.unwrap();
             let _ = lines.next_line().await;
-            w.write_all(b"481 Authentication rejected\r\n").await.unwrap();
+            w.write_all(b"481 Authentication rejected\r\n")
+                .await
+                .unwrap();
         });
 
         let secret = "super-secret-password-do-not-leak";

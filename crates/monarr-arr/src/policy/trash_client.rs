@@ -147,7 +147,9 @@ impl TrashGuidesClient {
                 clean_repo.trim_end_matches('/')
             )
         } else {
-            format!("https://api.github.com/repos/{clean_repo}/git/trees/{clean_branch}?recursive=1")
+            format!(
+                "https://api.github.com/repos/{clean_repo}/git/trees/{clean_branch}?recursive=1"
+            )
         };
 
         let allow_priv = self.allow_private()
@@ -169,10 +171,9 @@ impl TrashGuidesClient {
             }
         }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| MonarrError::Network(format!("TRaSH tree fetch failed: {}", redact_error(&e))))?;
+        let resp = req.send().await.map_err(|e| {
+            MonarrError::Network(format!("TRaSH tree fetch failed: {}", redact_error(&e)))
+        })?;
 
         let etag = resp
             .headers()

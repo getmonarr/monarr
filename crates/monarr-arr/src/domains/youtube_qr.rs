@@ -343,12 +343,7 @@ fn place_finder(modules: &mut [Vec<bool>], is_fn: &mut [Vec<bool>], top: usize, 
     }
 }
 
-fn place_data_bits(
-    grid: &mut [Vec<bool>],
-    is_fn: &[Vec<bool>],
-    codewords: &[u8],
-    mask_id: u8,
-) {
+fn place_data_bits(grid: &mut [Vec<bool>], is_fn: &[Vec<bool>], codewords: &[u8], mask_id: u8) {
     let n = grid.len();
     let total_bits = codewords.len() * 8;
     let mut bit_idx = 0usize;
@@ -491,11 +486,7 @@ fn compute_penalty(grid: &[Vec<bool>]) -> u32 {
     }
 
     // Rule 4: balance of dark modules vs 50%
-    let dark_count: usize = grid
-        .iter()
-        .flat_map(|r| r.iter())
-        .filter(|&&d| d)
-        .count();
+    let dark_count: usize = grid.iter().flat_map(|r| r.iter()).filter(|&&d| d).count();
     let total = n * n;
     let pct = (dark_count * 100) / total;
     let prev5 = (pct / 5) * 5;
@@ -507,15 +498,23 @@ fn compute_penalty(grid: &[Vec<bool>]) -> u32 {
 }
 
 fn matches_rule3_row(grid: &[Vec<bool>], y: usize, x: usize) -> bool {
-    const A: [bool; 11] = [true, false, true, true, true, false, true, false, false, false, false];
-    const B: [bool; 11] = [false, false, false, false, true, false, true, true, true, false, true];
+    const A: [bool; 11] = [
+        true, false, true, true, true, false, true, false, false, false, false,
+    ];
+    const B: [bool; 11] = [
+        false, false, false, false, true, false, true, true, true, false, true,
+    ];
     let slice = &grid[y][x..x + 11];
     slice == A || slice == B
 }
 
 fn matches_rule3_col(grid: &[Vec<bool>], y: usize, x: usize) -> bool {
-    const A: [bool; 11] = [true, false, true, true, true, false, true, false, false, false, false];
-    const B: [bool; 11] = [false, false, false, false, true, false, true, true, true, false, true];
+    const A: [bool; 11] = [
+        true, false, true, true, true, false, true, false, false, false, false,
+    ];
+    const B: [bool; 11] = [
+        false, false, false, false, true, false, true, true, true, false, true,
+    ];
     let mut a_ok = true;
     let mut b_ok = true;
     for i in 0..11 {

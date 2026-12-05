@@ -149,22 +149,25 @@ fn parse_range_expr(raw: &str) -> Result<Vec<RangeRule>> {
     let mut rules = Vec::new();
     for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(prefix) = part.strip_suffix('+') {
-            let n = prefix.trim().parse::<u32>().map_err(|_| {
-                MonarrError::Parse(format!("invalid range expression '{part}'"))
-            })?;
+            let n = prefix
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| MonarrError::Parse(format!("invalid range expression '{part}'")))?;
             rules.push(RangeRule::Min(n));
         } else if let Some((lo_s, hi_s)) = part.split_once('-') {
-            let lo = lo_s.trim().parse::<u32>().map_err(|_| {
-                MonarrError::Parse(format!("invalid range start in '{part}'"))
-            })?;
-            let hi = hi_s.trim().parse::<u32>().map_err(|_| {
-                MonarrError::Parse(format!("invalid range end in '{part}'"))
-            })?;
+            let lo = lo_s
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| MonarrError::Parse(format!("invalid range start in '{part}'")))?;
+            let hi = hi_s
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| MonarrError::Parse(format!("invalid range end in '{part}'")))?;
             rules.push(RangeRule::Range(lo.min(hi), lo.max(hi)));
         } else {
-            let n = part.parse::<u32>().map_err(|_| {
-                MonarrError::Parse(format!("invalid numeric value '{part}'"))
-            })?;
+            let n = part
+                .parse::<u32>()
+                .map_err(|_| MonarrError::Parse(format!("invalid numeric value '{part}'")))?;
             rules.push(RangeRule::Exact(n));
         }
     }
@@ -176,7 +179,11 @@ fn compile_filter_regex(pattern: &str) -> Result<Regex> {
         .size_limit(FILTER_REGEX_SIZE_LIMIT)
         .dfa_size_limit(FILTER_REGEX_SIZE_LIMIT)
         .build()
-        .map_err(|e| MonarrError::Parse(format!("invalid or oversized filter regex '{pattern}': {e}")))
+        .map_err(|e| {
+            MonarrError::Parse(format!(
+                "invalid or oversized filter regex '{pattern}': {e}"
+            ))
+        })
 }
 
 /// Convert an Autobrr pattern item (either `/regex/` or glob with `*`/`?`) into a bounded case-insensitive Regex.
@@ -407,10 +414,9 @@ impl CompiledFilter {
                 .as_ref()
                 .and_then(|m| m.series.as_deref())
                 .unwrap_or("");
-            let matched = self
-                .show_res
-                .iter()
-                .any(|re| (!series.is_empty() && re.is_match(series)) || re.is_match(&announce.title));
+            let matched = self.show_res.iter().any(|re| {
+                (!series.is_empty() && re.is_match(series)) || re.is_match(&announce.title)
+            });
             if !matched {
                 return Err("shows_mismatch");
             }
@@ -479,8 +485,7 @@ impl CompiledFilter {
             }
         }
         if !self.cfg.release_types.is_empty() {
-            let rtype = meta
-                .and_then(|m| m.release_type.as_deref().or(m.category.as_deref()));
+            let rtype = meta.and_then(|m| m.release_type.as_deref().or(m.category.as_deref()));
             let Some(rt) = rtype else {
                 return Err("release_type_mismatch");
             };
@@ -522,20 +527,18 @@ impl CompiledFilter {
         // Tags match / except
         let tags: &[String] = meta.map(|m| m.tags.as_slice()).unwrap_or(&[]);
         if !self.cfg.tags.is_empty()
-            && !self
-                .cfg
-                .tags
-                .iter()
-                .any(|req| tags.iter().any(|t| t.trim().eq_ignore_ascii_case(req.trim())))
+            && !self.cfg.tags.iter().any(|req| {
+                tags.iter()
+                    .any(|t| t.trim().eq_ignore_ascii_case(req.trim()))
+            })
         {
             return Err("tags_mismatch");
         }
         if !self.cfg.except_tags.is_empty()
-            && self
-                .cfg
-                .except_tags
-                .iter()
-                .any(|exc| tags.iter().any(|t| t.trim().eq_ignore_ascii_case(exc.trim())))
+            && self.cfg.except_tags.iter().any(|exc| {
+                tags.iter()
+                    .any(|t| t.trim().eq_ignore_ascii_case(exc.trim()))
+            })
         {
             return Err("tags_excluded");
         }
@@ -583,7 +586,9 @@ impl CompiledFilter {
 
 fn list_contains_ci(haystack: &[String], needle: &str) -> bool {
     let n = needle.trim();
-    haystack.iter().any(|item| item.trim().eq_ignore_ascii_case(n))
+    haystack
+        .iter()
+        .any(|item| item.trim().eq_ignore_ascii_case(n))
 }
 
 fn check_list_attr(

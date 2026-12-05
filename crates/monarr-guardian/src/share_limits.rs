@@ -110,7 +110,8 @@ pub(crate) fn resolve_tracker_policy(
         if let Some(db_rule) = find_db_tracker_rule(d, &rules.tracker_rules) {
             let mut min_seed_hours = db_rule.min_seed_hours;
             if is_btn_tracker_domain(Some(d)) {
-                min_seed_hours = min_seed_hours.max(infer_btn_torrent_kind(t).required_seed_hours());
+                min_seed_hours =
+                    min_seed_hours.max(infer_btn_torrent_kind(t).required_seed_hours());
             }
             return ResolvedTrackerPolicy {
                 rule_name: Some(db_rule.display_name.clone()),
@@ -139,7 +140,8 @@ pub(crate) fn resolve_tracker_policy(
         }) {
             let mut min_seed_hours = cfg_rule.min_seed_hours;
             if is_btn_tracker_domain(Some(d)) {
-                min_seed_hours = min_seed_hours.max(infer_btn_torrent_kind(t).required_seed_hours());
+                min_seed_hours =
+                    min_seed_hours.max(infer_btn_torrent_kind(t).required_seed_hours());
             }
             return ResolvedTrackerPolicy {
                 rule_name: Some(cfg_rule.tracker_domain.clone()),
@@ -519,7 +521,10 @@ pub fn classify_transfer_with_rules(
         }
         return make_entry(
             GuardianClassification::ProtectedBonus,
-            format!("seeding within configured max bounds ({seed_hours:.1}h seeded, ratio {:.2})", t.ratio),
+            format!(
+                "seeding within configured max bounds ({seed_hours:.1}h seeded, ratio {:.2})",
+                t.ratio
+            ),
             "keep_until_max_limit",
             false,
         );
@@ -544,7 +549,11 @@ pub fn match_share_limit_rule<'a>(
     rules: &'a [ShareLimitRuleRecord],
 ) -> Option<&'a ShareLimitRuleRecord> {
     let mut sorted: Vec<&ShareLimitRuleRecord> = rules.iter().filter(|r| r.enabled).collect();
-    sorted.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.name.cmp(&b.name)));
+    sorted.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.name.cmp(&b.name))
+    });
 
     sorted
         .into_iter()

@@ -647,22 +647,23 @@ mod tests {
     #[test]
     fn btn_upload_preflight_scopes_disc_layout_to_disc_subtree_only() {
         let dir = tempdir().unwrap();
-        let pack = dir
-            .path()
-            .join("Show.S01.1080p.BluRay.AVC-Grp");
+        let pack = dir.path().join("Show.S01.1080p.BluRay.AVC-Grp");
         // BDMV (valid disc layout) + sibling Extras folder (must still be rejected!).
         std::fs::create_dir_all(pack.join("BDMV").join("STREAM")).unwrap();
-        std::fs::write(pack.join("BDMV").join("STREAM").join("00000.m2ts"), b"stream").unwrap();
+        std::fs::write(
+            pack.join("BDMV").join("STREAM").join("00000.m2ts"),
+            b"stream",
+        )
+        .unwrap();
         std::fs::create_dir_all(pack.join("Extras")).unwrap();
         std::fs::write(pack.join("Extras").join("extra.mkv"), b"vid").unwrap();
 
-        let rep = validate_btn_upload_preflight(
-            &pack,
-            "Show.S01.1080p.BluRay.AVC-Grp",
-            true,
-        )
-        .unwrap();
-        assert!(!rep.ok, "sibling Extras folder beside BDMV must fail preflight");
+        let rep =
+            validate_btn_upload_preflight(&pack, "Show.S01.1080p.BluRay.AVC-Grp", true).unwrap();
+        assert!(
+            !rep.ok,
+            "sibling Extras folder beside BDMV must fail preflight"
+        );
         assert_eq!(
             rep.errors.len(),
             1,
@@ -676,17 +677,20 @@ mod tests {
         );
 
         // Pure BDMV layout without sibling non-disc folders passes cleanly.
-        let clean_disc = dir
-            .path()
-            .join("Show.S02.1080p.BluRay.AVC-Grp");
+        let clean_disc = dir.path().join("Show.S02.1080p.BluRay.AVC-Grp");
         std::fs::create_dir_all(clean_disc.join("BDMV").join("STREAM")).unwrap();
-        std::fs::write(clean_disc.join("BDMV").join("STREAM").join("00000.m2ts"), b"stream").unwrap();
-        let rep_clean = validate_btn_upload_preflight(
-            &clean_disc,
-            "Show.S02.1080p.BluRay.AVC-Grp",
-            true,
+        std::fs::write(
+            clean_disc.join("BDMV").join("STREAM").join("00000.m2ts"),
+            b"stream",
         )
         .unwrap();
-        assert!(rep_clean.ok, "unexpected errors for pure BDMV pack: {:?}", rep_clean.errors);
+        let rep_clean =
+            validate_btn_upload_preflight(&clean_disc, "Show.S02.1080p.BluRay.AVC-Grp", true)
+                .unwrap();
+        assert!(
+            rep_clean.ok,
+            "unexpected errors for pure BDMV pack: {:?}",
+            rep_clean.errors
+        );
     }
 }

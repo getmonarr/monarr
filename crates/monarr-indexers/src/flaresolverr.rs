@@ -202,7 +202,10 @@ impl FlareSolverrClient {
     }
 
     pub fn cached_clearance_for_url(&self, target_url: &str) -> Option<CfClearanceEntry> {
-        let host = Url::parse(target_url).ok()?.host_str()?.to_ascii_lowercase();
+        let host = Url::parse(target_url)
+            .ok()?
+            .host_str()?
+            .to_ascii_lowercase();
         self.cache.get(&host)
     }
 
@@ -436,7 +439,12 @@ impl IndexerProxyRouter {
         cfg: &'a IndexerConfig,
         indexer_tags: &[String],
     ) -> Option<&'a str> {
-        if let Some(direct) = cfg.proxy_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(direct) = cfg
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return Some(direct);
         }
         if is_flaresolverr_forbidden(cfg.kind, &cfg.url, &cfg.name)

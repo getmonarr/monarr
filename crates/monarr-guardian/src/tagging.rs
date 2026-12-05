@@ -2,9 +2,7 @@ use crate::share_limits::{
     evaluate_share_limit_for_transfer, has_protected_tag_or_category, matches_unregistered_status,
     resolve_tracker_policy, CleanupDisposition,
 };
-use crate::store::{
-    AutomationRuleRecord, GuardianRuleSet, GuardianStore, ProtectedInodeContext,
-};
+use crate::store::{AutomationRuleRecord, GuardianRuleSet, GuardianStore, ProtectedInodeContext};
 use chrono::{DateTime, Utc};
 use monarr_clients::TransferRouter;
 use monarr_core::config::{GuardianConfig, MutationPolicy};
@@ -58,10 +56,7 @@ pub struct AutomationReport {
 /// Evaluates whether a completed transfer has ANY remaining hardlink, symlink, library path,
 /// or cross-seed link. Returns `Some(true)` if linked (NOT `noHL`), `Some(false)` if unlinked
 /// (`noHL` eligible), or `None` if fail-closed (unhydrated files or missing disk files).
-pub fn is_transfer_linked(
-    t: &TransferInfo,
-    inode_ctx: &ProtectedInodeContext,
-) -> Option<bool> {
+pub fn is_transfer_linked(t: &TransferInfo, inode_ctx: &ProtectedInodeContext) -> Option<bool> {
     if t.files.is_empty() && t.total_bytes > 0 {
         // Fail closed: never false-tag `noHL` on an unhydrated transfer.
         return None;
@@ -276,16 +271,27 @@ pub fn plan_transfer_tags_and_category(
                     skipped_hydration = true;
                 }
             }
-        } else if has_protected && t.tags.iter().any(|tag| tag.eq_ignore_ascii_case(&target_tag)) {
+        } else if has_protected
+            && t.tags
+                .iter()
+                .any(|tag| tag.eq_ignore_ascii_case(&target_tag))
+        {
             managed_to_prune_if_unmatched.insert(target_tag.to_ascii_lowercase());
         }
     }
 
     // 5. Evaluate remaining automation rules (priority ASC): tracker_tag, category_map, issue_tag,
     // paused_tag, stalled_tag, cross_seed_tag, superseded_pack.
-    let mut sorted_auto: Vec<&AutomationRuleRecord> =
-        rules.automation_rules.iter().filter(|r| r.enabled).collect();
-    sorted_auto.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.name.cmp(&b.name)));
+    let mut sorted_auto: Vec<&AutomationRuleRecord> = rules
+        .automation_rules
+        .iter()
+        .filter(|r| r.enabled)
+        .collect();
+    sorted_auto.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.name.cmp(&b.name))
+    });
 
     for rule in sorted_auto {
         let kind = rule.rule_kind.trim().to_ascii_lowercase();
@@ -302,13 +308,13 @@ pub fn plan_transfer_tags_and_category(
                 t.state == TransferState::Paused
                     && automation_matcher_matches(t, &rule.matcher, now)
             }
-            "stalled_tag" => {
-                is_stalled_dl && automation_matcher_matches(t, &rule.matcher, now)
-            }
+            "stalled_tag" => is_stalled_dl && automation_matcher_matches(t, &rule.matcher, now),
             "cross_seed_tag" => {
                 let hash_low = t.info_hash.trim().to_ascii_lowercase();
                 (inode_ctx.crossseed_hashes.contains(&hash_low)
-                    || t.tags.iter().any(|tg| tg.eq_ignore_ascii_case("cross-seed")))
+                    || t.tags
+                        .iter()
+                        .any(|tg| tg.eq_ignore_ascii_case("cross-seed")))
                     && automation_matcher_matches(t, &rule.matcher, now)
             }
             _ => automation_matcher_matches(t, &rule.matcher, now),
@@ -395,7 +401,10 @@ fn automation_matcher_matches(
     }
     if !m.exclude_categories.is_empty() {
         if let Some(c) = cat_opt {
-            if m.exclude_categories.iter().any(|ec| ec.eq_ignore_ascii_case(c)) {
+            if m.exclude_categories
+                .iter()
+                .any(|ec| ec.eq_ignore_ascii_case(c))
+            {
                 return false;
             }
         }
@@ -592,10 +601,7 @@ impl TransferAutomation {
                             "ShareLimitCleanup".to_string(),
                             "automation_cleanup".to_string(),
                             false,
-                            sl_eval
-                                .cleanup_reason
-                                .clone()
-                                .unwrap_or_else(|| act_label),
+                            sl_eval.cleanup_reason.clone().unwrap_or_else(|| act_label),
                         ));
                     }
                     Err(e) => {
@@ -631,14 +637,15 @@ impl TransferAutomation {
             }
         }
 
-        self.events.publish(MonarrEvent::GuardianAutomationCompleted {
-            tags_added,
-            tags_removed,
-            categories_updated,
-            share_limits_updated,
-            dry_run,
-            at: now,
-        });
+        self.events
+            .publish(MonarrEvent::GuardianAutomationCompleted {
+                tags_added,
+                tags_removed,
+                categories_updated,
+                share_limits_updated,
+                dry_run,
+                at: now,
+            });
 
         info!(
             dry_run,
@@ -678,7 +685,11 @@ pub async fn remove_transfer_with_verified_cleanup(
 ) -> Result<usize> {
     if policy == DeletePolicy::TorrentOnly {
         transfers
-            .control_transfer(&t.info_hash, TransferAction::Remove, DeletePolicy::TorrentOnly)
+            .control_transfer(
+                &t.info_hash,
+                TransferAction::Remove,
+                DeletePolicy::TorrentOnly,
+            )
             .await?;
         return Ok(0);
     }
@@ -701,7 +712,11 @@ pub async fn remove_transfer_with_verified_cleanup(
     // the torrent with TorrentOnly, then unlink verified unshared files via StorageEngine.
     if policy == DeletePolicy::SafeHardlink {
         transfers
-            .control_transfer(&t.info_hash, TransferAction::Remove, DeletePolicy::TorrentOnly)
+            .control_transfer(
+                &t.info_hash,
+                TransferAction::Remove,
+                DeletePolicy::TorrentOnly,
+            )
             .await?;
 
         let storage = StorageEngine::new(db.clone());
@@ -748,7 +763,11 @@ pub async fn remove_transfer_with_verified_cleanup(
 
     // ForceDelete
     transfers
-        .control_transfer(&t.info_hash, TransferAction::Remove, DeletePolicy::ForceDelete)
+        .control_transfer(
+            &t.info_hash,
+            TransferAction::Remove,
+            DeletePolicy::ForceDelete,
+        )
         .await?;
     Ok(file_paths.len())
 }

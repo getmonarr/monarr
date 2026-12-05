@@ -1168,7 +1168,8 @@ mod tests {
 
     #[test]
     fn parser_slices_post_title_metadata_and_guards_anime_years() {
-        let ep_title_trap = parse_episode_title("Submarine.French.Cam.2024.S01E01.1080p.WEB-DL-GRP");
+        let ep_title_trap =
+            parse_episode_title("Submarine.French.Cam.2024.S01E01.1080p.WEB-DL-GRP");
         assert_eq!(ep_title_trap.quality.quality, ArrQuality::Webdl1080p);
         assert_eq!(ep_title_trap.languages, vec![Language::English]);
 

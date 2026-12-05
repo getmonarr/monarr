@@ -93,18 +93,18 @@ impl HdbitsAdapter {
             "limit": 1
         });
 
-        let resp = http
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| MonarrError::Indexer {
-                indexer: "hdbits".to_string(),
-                message: scrub_secrets(
-                    &format!("HDBits verification request failed: {e}"),
-                    &[user, key],
-                ),
-            })?;
+        let resp =
+            http.post(&url)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| MonarrError::Indexer {
+                    indexer: "hdbits".to_string(),
+                    message: scrub_secrets(
+                        &format!("HDBits verification request failed: {e}"),
+                        &[user, key],
+                    ),
+                })?;
 
         if !resp.status().is_success() {
             return Err(MonarrError::Indexer {
@@ -163,7 +163,10 @@ impl HdbitsAdapter {
                 .unwrap_or("HDBits API error");
             return Err(MonarrError::Indexer {
                 indexer: indexer_id.to_string(),
-                message: scrub_secrets(&format!("HDBits error (status {status}): {msg}"), &[passkey]),
+                message: scrub_secrets(
+                    &format!("HDBits error (status {status}): {msg}"),
+                    &[passkey],
+                ),
             });
         }
 
@@ -263,7 +266,12 @@ impl HdbitsAdapter {
         body.insert("username".to_string(), Value::String(username.to_string()));
         body.insert("passkey".to_string(), Value::String(passkey.to_string()));
 
-        if let Some(text) = query.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(text) = query
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             body.insert("search".to_string(), Value::String(text.to_string()));
         }
 
@@ -335,7 +343,10 @@ impl IndexerClient for HdbitsAdapter {
             .map_err(|e| MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
                 message: scrub_secrets(
-                    &format!("HDBits request failed ({}): {e}", redact_embedded_urls(&url)),
+                    &format!(
+                        "HDBits request failed ({}): {e}",
+                        redact_embedded_urls(&url)
+                    ),
                     &[username, passkey],
                 ),
             })?;
@@ -360,13 +371,8 @@ impl IndexerClient for HdbitsAdapter {
 
     async fn test_connection(&self) -> Result<String> {
         let (username, passkey) = self.credentials()?;
-        let summary = Self::verify_credentials(
-            &self.http,
-            username,
-            passkey,
-            Some(self.base_url()),
-        )
-        .await?;
+        let summary =
+            Self::verify_credentials(&self.http, username, passkey, Some(self.base_url())).await?;
         let count = summary
             .get("sample_count")
             .and_then(|v| v.as_u64())
@@ -476,10 +482,22 @@ mod tests {
                     );
                 }
 
-                assert_eq!(body.pointer("/imdb/id").and_then(|v| v.as_u64()), Some(15239678));
-                assert_eq!(body.pointer("/tvdb/id").and_then(|v| v.as_u64()), Some(371980));
-                assert_eq!(body.pointer("/tvdb/season").and_then(|v| v.as_u64()), Some(1));
-                assert_eq!(body.pointer("/tvdb/episode").and_then(|v| v.as_u64()), Some(2));
+                assert_eq!(
+                    body.pointer("/imdb/id").and_then(|v| v.as_u64()),
+                    Some(15239678)
+                );
+                assert_eq!(
+                    body.pointer("/tvdb/id").and_then(|v| v.as_u64()),
+                    Some(371980)
+                );
+                assert_eq!(
+                    body.pointer("/tvdb/season").and_then(|v| v.as_u64()),
+                    Some(1)
+                );
+                assert_eq!(
+                    body.pointer("/tvdb/episode").and_then(|v| v.as_u64()),
+                    Some(2)
+                );
 
                 (
                     StatusCode::OK,
@@ -543,7 +561,11 @@ mod tests {
         assert_eq!(r.imdb_id.as_deref(), Some("tt15239678"));
         assert_eq!(r.tvdb_id, Some(371980));
 
-        assert!(adapter.test_connection().await.unwrap().contains("HDBits OK"));
+        assert!(adapter
+            .test_connection()
+            .await
+            .unwrap()
+            .contains("HDBits OK"));
 
         let err = HdbitsAdapter::verify_credentials(
             &test_http(),

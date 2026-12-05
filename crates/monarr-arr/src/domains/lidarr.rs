@@ -94,9 +94,9 @@ pub fn parse_audio_release_meta(raw: &str) -> AudioReleaseMeta {
     } else if has_token("CD")
         || has_token("CDDA")
         || has_token("CDRIP")
-        || tokens
-            .iter()
-            .any(|t| t.starts_with("CD") && t.len() > 2 && t[2..].chars().all(|c| c.is_ascii_digit()))
+        || tokens.iter().any(|t| {
+            t.starts_with("CD") && t.len() > 2 && t[2..].chars().all(|c| c.is_ascii_digit())
+        })
     {
         AudioSource::Cd
     } else if has_token("WEB") || has_token("WEBRIP") || has_token("QOBUZ") || has_token("TIDAL") {
@@ -145,8 +145,7 @@ pub fn parse_audio_release_meta(raw: &str) -> AudioReleaseMeta {
 
     let bitrate_kbps = BITRATE_RE
         .get_or_init(|| {
-            Regex::new(r"(?i)\b(320|256|224|192|160|128)\s*(?:kbps|k)?\b")
-                .expect("bitrate regex")
+            Regex::new(r"(?i)\b(320|256|224|192|160|128)\s*(?:kbps|k)?\b").expect("bitrate regex")
         })
         .captures(raw)
         .and_then(|c| c.get(1)?.as_str().parse::<u16>().ok())
@@ -165,9 +164,7 @@ pub fn parse_audio_release_meta(raw: &str) -> AudioReleaseMeta {
     };
 
     let disc_number = DISC_RE
-        .get_or_init(|| {
-            Regex::new(r"(?i)\b(?:disc|cd|d)\s*0*(\d{1,2})\b").expect("disc regex")
-        })
+        .get_or_init(|| Regex::new(r"(?i)\b(?:disc|cd|d)\s*0*(\d{1,2})\b").expect("disc regex"))
         .captures(raw)
         .and_then(|c| c.get(1)?.as_str().parse::<u32>().ok());
 
@@ -190,10 +187,7 @@ pub fn parse_audio_release_meta(raw: &str) -> AudioReleaseMeta {
 
     let has_cue = has_token("CUE");
     let has_log = has_token("LOG");
-    let is_lossless = matches!(
-        codec,
-        AudioCodec::Flac | AudioCodec::Alac | AudioCodec::Wav
-    );
+    let is_lossless = matches!(codec, AudioCodec::Flac | AudioCodec::Alac | AudioCodec::Wav);
 
     AudioReleaseMeta {
         codec,
@@ -356,7 +350,8 @@ mod tests {
 
     #[test]
     fn parses_lossy_mp3_and_aac_releases() {
-        let mp3 = parse_audio_release_meta("Artist-Album-2023-WEB-MP3-320kbps-V0/Disc 1/07 - Song.mp3");
+        let mp3 =
+            parse_audio_release_meta("Artist-Album-2023-WEB-MP3-320kbps-V0/Disc 1/07 - Song.mp3");
         assert_eq!(mp3.codec, AudioCodec::Mp3);
         assert_eq!(mp3.bitrate_kbps, Some(320));
         assert_eq!(mp3.vbr_preset.as_deref(), Some("V0"));
@@ -411,7 +406,9 @@ mod tests {
         );
         assert_eq!(
             path,
-            PathBuf::from("/music/Boards of Canada/Boards of Canada (2002)/01 - Music Is Math.flac")
+            PathBuf::from(
+                "/music/Boards of Canada/Boards of Canada (2002)/01 - Music Is Math.flac"
+            )
         );
     }
 }

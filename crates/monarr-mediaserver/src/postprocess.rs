@@ -2,9 +2,10 @@ use crate::providers::{
     add_to_subtitle_blacklist, compute_opensubtitles_moviehash, delete_subtitle_track,
     evaluate_profile_for_file, get_subtitle_track, is_text_subtitle_codec,
     list_subtitle_blacklist_for_file, list_subtitle_tracks_for_file, record_subtitle_history,
-    resolve_effective_profile_for_item, search_providers_parallel, update_subtitle_track_sync_state,
-    upsert_subtitle_track, EmbeddedTrackExtractor, SubtitleBlacklistRow, SubtitleCandidate,
-    SubtitleHistoryRow, SubtitleProvider, SubtitleSearchQuery, SubtitleTrackRow,
+    resolve_effective_profile_for_item, search_providers_parallel,
+    update_subtitle_track_sync_state, upsert_subtitle_track, EmbeddedTrackExtractor,
+    SubtitleBlacklistRow, SubtitleCandidate, SubtitleHistoryRow, SubtitleProvider,
+    SubtitleSearchQuery, SubtitleTrackRow,
 };
 use crate::subtitles::{
     canonical_sidecar_filename, clean_ocr_errors, decode_subtitle_bytes_to_utf8,
@@ -147,13 +148,15 @@ pub fn align_srt_to_reference(
         .max()
         .unwrap_or(0)
         .min((MAX_BUCKETS as i64) * BUCKET_MS);
-    let num_buckets = (((max_ref_ms.max(max_tgt_ms) / BUCKET_MS) + 400) as usize).clamp(64, MAX_BUCKETS);
+    let num_buckets =
+        (((max_ref_ms.max(max_tgt_ms) / BUCKET_MS) + 400) as usize).clamp(64, MAX_BUCKETS);
 
     let mut ref_bits = vec![false; num_buckets];
     let mut ref_active = 0usize;
     for c in &ref_cues {
         let s = (c.start_ms.max(0) / BUCKET_MS) as usize;
-        let e = ((c.end_ms.max(c.start_ms) / BUCKET_MS) as usize).min(num_buckets.saturating_sub(1));
+        let e =
+            ((c.end_ms.max(c.start_ms) / BUCKET_MS) as usize).min(num_buckets.saturating_sub(1));
         for slot in ref_bits.iter_mut().take(e + 1).skip(s) {
             if !*slot {
                 *slot = true;
@@ -163,7 +166,9 @@ pub fn align_srt_to_reference(
     }
 
     if ref_active == 0 {
-        return Err(MonarrError::Parse("reference subtitle has zero speech activity".into()));
+        return Err(MonarrError::Parse(
+            "reference subtitle has zero speech activity".into(),
+        ));
     }
 
     let tgt_buckets: Vec<(i64, i64)> = target_cues
@@ -181,7 +186,8 @@ pub fn align_srt_to_reference(
                 continue;
             }
             let bs = (shifted_s.max(0) / BUCKET_MS) as usize;
-            let be = ((shifted_e.max(shifted_s) / BUCKET_MS) as usize).min(num_buckets.saturating_sub(1));
+            let be = ((shifted_e.max(shifted_s) / BUCKET_MS) as usize)
+                .min(num_buckets.saturating_sub(1));
             if bs >= num_buckets {
                 continue;
             }
@@ -274,7 +280,9 @@ pub fn align_srt_to_reference(
         let mut cues = parse_srt_cues(&aligned);
         for c in &mut cues {
             c.start_ms = ((c.start_ms as f64) * best_ratio).round().max(0.0) as i64;
-            c.end_ms = ((c.end_ms as f64) * best_ratio).round().max(c.start_ms as f64) as i64;
+            c.end_ms = ((c.end_ms as f64) * best_ratio)
+                .round()
+                .max(c.start_ms as f64) as i64;
         }
         aligned = crate::subtitles::format_srt_cues(&cues);
     }
@@ -480,7 +488,9 @@ impl SubtitleSyncEngine {
                     Err(_) => {}
                 }
             } else if self.mode == SyncMode::RustRefOnly {
-                return SyncOutcome::none("no embedded/reference subtitle track available for rust_ref");
+                return SyncOutcome::none(
+                    "no embedded/reference subtitle track available for rust_ref",
+                );
             }
         }
 
@@ -557,7 +567,9 @@ impl SubtitleSyncEngine {
             Ok(Ok(out)) => out,
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 let _ = std::fs::remove_file(&tmp_out);
-                return Err(MonarrError::NotFound(format!("sync binary '{bin}' not found")));
+                return Err(MonarrError::NotFound(format!(
+                    "sync binary '{bin}' not found"
+                )));
             }
             Ok(Err(e)) => {
                 let _ = std::fs::remove_file(&tmp_out);
@@ -651,7 +663,9 @@ fn decode_base64_standard(raw: &str) -> Result<Vec<u8>> {
         return Err(MonarrError::Parse("empty base64 subtitle payload".into()));
     }
     if clean.len() > MAX_SUBTITLE_BYTES * 2 {
-        return Err(MonarrError::Policy("uploaded subtitle exceeds 4 MiB cap".into()));
+        return Err(MonarrError::Policy(
+            "uploaded subtitle exceeds 4 MiB cap".into(),
+        ));
     }
     let val_of = |b: u8| -> Option<u8> {
         match b {
@@ -740,10 +754,7 @@ impl SubtitlePostProcessHandler {
         }
     }
 
-    async fn load_media_context(
-        &self,
-        media_file_id: &str,
-    ) -> Result<Option<LoadedMediaContext>> {
+    async fn load_media_context(&self, media_file_id: &str) -> Result<Option<LoadedMediaContext>> {
         let id = media_file_id.to_string();
         self.db
             .with_conn(move |conn| {
@@ -806,9 +817,7 @@ impl SubtitlePostProcessHandler {
                 let mut tmdb_id: Option<u64> = None;
                 let mut tvdb_id: Option<u64> = None;
                 let mut stmt = conn
-                    .prepare(
-                        "SELECT scheme, value FROM external_ids WHERE catalog_item_id = ?1",
-                    )
+                    .prepare("SELECT scheme, value FROM external_ids WHERE catalog_item_id = ?1")
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 let ext_rows = stmt
                     .query_map(params![catalog_item_id], |r| {
@@ -928,10 +937,17 @@ impl SubtitlePostProcessHandler {
             .to_string();
 
         let bl = SubtitleBlacklistRow {
-            id: format!("bl-{}-{}", track.media_file_id, Utc::now().timestamp_millis()),
+            id: format!(
+                "bl-{}-{}",
+                track.media_file_id,
+                Utc::now().timestamp_millis()
+            ),
             media_file_id: track.media_file_id.clone(),
             catalog_item_id: track.catalog_item_id.clone(),
-            provider: track.provider.clone().unwrap_or_else(|| "manual".to_string()),
+            provider: track
+                .provider
+                .clone()
+                .unwrap_or_else(|| "manual".to_string()),
             provider_sub_id: track
                 .provider_sub_id
                 .clone()
@@ -1095,13 +1111,8 @@ impl SubtitlePostProcessHandler {
             .video_path
             .parent()
             .unwrap_or_else(|| Path::new("."));
-        let fname = canonical_sidecar_filename(
-            video_stem,
-            &lang,
-            forced,
-            hearing_impaired,
-            fmt.as_str(),
-        );
+        let fname =
+            canonical_sidecar_filename(video_stem, &lang, forced, hearing_impaired, fmt.as_str());
         let dest = parent.join(&fname);
         if let Err(e) = write_sidecar_atomic(&ctx_data.video_path, &dest, &utf8_content) {
             return JobOutcome::Retry {
@@ -1169,10 +1180,11 @@ impl SubtitlePostProcessHandler {
         .await;
 
         if auto_sync_enabled {
-            let embedded = probe_embedded_tracks_cached(&self.db, media_file_id, &ctx_data.video_path)
-                .await
-                .map(|r| r.tracks)
-                .unwrap_or_default();
+            let embedded =
+                probe_embedded_tracks_cached(&self.db, media_file_id, &ctx_data.video_path)
+                    .await
+                    .map(|r| r.tracks)
+                    .unwrap_or_default();
             let _ = self
                 .run_sync_for_track(&ctx_data.video_path, &dest, &track_id, &embedded)
                 .await;
@@ -1312,10 +1324,11 @@ impl SubtitlePostProcessHandler {
         .await;
 
         if auto_sync_enabled {
-            let embedded = probe_embedded_tracks_cached(&self.db, media_file_id, &ctx_data.video_path)
-                .await
-                .map(|r| r.tracks)
-                .unwrap_or_default();
+            let embedded =
+                probe_embedded_tracks_cached(&self.db, media_file_id, &ctx_data.video_path)
+                    .await
+                    .map(|r| r.tracks)
+                    .unwrap_or_default();
             let _ = self
                 .run_sync_for_track(&ctx_data.video_path, &dest, &track_id, &embedded)
                 .await;
@@ -1337,11 +1350,7 @@ impl SubtitlePostProcessHandler {
             .get("blacklist_track_id")
             .and_then(Value::as_str)
             .is_some()
-            || job
-                .detail_json
-                .get("action")
-                .and_then(Value::as_str)
-                == Some("blacklist_track")
+            || job.detail_json.get("action").and_then(Value::as_str) == Some("blacklist_track")
         {
             return self.execute_blacklist_track(job).await;
         }
@@ -1415,9 +1424,10 @@ impl SubtitlePostProcessHandler {
             };
         };
 
-        let embedded_res = probe_embedded_tracks_cached(&self.db, media_file_id, &ctx_data.video_path)
-            .await
-            .ok();
+        let embedded_res =
+            probe_embedded_tracks_cached(&self.db, media_file_id, &ctx_data.video_path)
+                .await
+                .ok();
         let embedded_tracks = embedded_res
             .as_ref()
             .map(|r| r.tracks.clone())
@@ -1425,18 +1435,24 @@ impl SubtitlePostProcessHandler {
 
         // Reconcile disk sidecars into subtitle_tracks.
         let path_for_scan = ctx_data.video_path.clone();
-        let disk_sidecars = tokio::task::spawn_blocking(move || discover_all_sidecars(&path_for_scan))
-            .await
-            .unwrap_or_default();
+        let disk_sidecars =
+            tokio::task::spawn_blocking(move || discover_all_sidecars(&path_for_scan))
+                .await
+                .unwrap_or_default();
         let now = Utc::now();
         for sc in &disk_sidecars {
             let path_s = sc.path.to_string_lossy().to_string();
-            let lang = sc
-                .language
-                .clone()
-                .unwrap_or_else(|| "und".to_string());
-            let id = format!("{media_file_id}:{}", sc.path.file_name().and_then(|n| n.to_str()).unwrap_or("sub"));
-            let sz = std::fs::metadata(&sc.path).map(|m| m.len() as i64).unwrap_or(0);
+            let lang = sc.language.clone().unwrap_or_else(|| "und".to_string());
+            let id = format!(
+                "{media_file_id}:{}",
+                sc.path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("sub")
+            );
+            let sz = std::fs::metadata(&sc.path)
+                .map(|m| m.len() as i64)
+                .unwrap_or(0);
             let _ = upsert_subtitle_track(
                 &self.db,
                 &SubtitleTrackRow {
@@ -1572,7 +1588,8 @@ impl SubtitlePostProcessHandler {
                 if slot.is_upgrade {
                     let old_score = slot.existing_score.unwrap_or(0);
                     let hash_upgrade = !slot.existing_hash_matched && s.candidate.moviehash_match;
-                    let delta_upgrade = s.breakdown.score_pct >= old_score + profile.upgrade_min_delta;
+                    let delta_upgrade =
+                        s.breakdown.score_pct >= old_score + profile.upgrade_min_delta;
                     hash_upgrade || delta_upgrade
                 } else {
                     true
@@ -1629,7 +1646,11 @@ impl SubtitlePostProcessHandler {
                             let _ = record_subtitle_history(
                                 &self.db,
                                 &SubtitleHistoryRow {
-                                    id: format!("sh-{}-{}", track_id, Utc::now().timestamp_millis()),
+                                    id: format!(
+                                        "sh-{}-{}",
+                                        track_id,
+                                        Utc::now().timestamp_millis()
+                                    ),
                                     catalog_item_id: Some(ctx_data.catalog_item_id.clone()),
                                     media_file_id: Some(media_file_id.clone()),
                                     action: if slot.is_upgrade {
@@ -1652,7 +1673,12 @@ impl SubtitlePostProcessHandler {
 
                             if profile.auto_sync_enabled {
                                 let _ = self
-                                    .run_sync_for_track(&ctx_data.video_path, &dest, &track_id, &embedded_tracks)
+                                    .run_sync_for_track(
+                                        &ctx_data.video_path,
+                                        &dest,
+                                        &track_id,
+                                        &embedded_tracks,
+                                    )
                                     .await;
                             }
                             acquired.push(fname);
@@ -1831,11 +1857,7 @@ impl PostProcessJobHandler for SubtitlePostProcessHandler {
     }
 
     fn job_kinds(&self) -> &'static [&'static str] {
-        &[
-            "subtitle_fetch",
-            "subtitle_sync",
-            "subtitle_upgrade_sweep",
-        ]
+        &["subtitle_fetch", "subtitle_sync", "subtitle_upgrade_sweep"]
     }
 
     fn max_concurrency(&self) -> usize {
@@ -1991,7 +2013,8 @@ Copy that, standing by.
         assert!(outcome.sync_offset_ms.is_none());
 
         // Sanity guard rejects > 60s shift even with external tool simulation.
-        let shifted = "1\n00:02:30,000 --> 00:02:32,000\nHello\n\n2\n00:02:35,000 --> 00:02:37,000\nWorld\n";
+        let shifted =
+            "1\n00:02:30,000 --> 00:02:32,000\nHello\n\n2\n00:02:35,000 --> 00:02:37,000\nWorld\n";
         let orig = read_subtitle_bounded(&sidecar).unwrap();
         assert!(SubtitleSyncEngine::verify_synced_srt(&orig, shifted, 60_000).is_err());
     }
@@ -2137,7 +2160,9 @@ Copy that, standing by.
         };
         use crate::worker::{EnqueuePostprocessJob, PostProcessJobStatus, PostProcessWorker};
         use monarr_core::config::PostProcessWorkerConfig;
-        use monarr_core::{CatalogItem, CatalogNode, CatalogNodeKind, ExternalIdRef, ExternalIdScheme, NodeStatus};
+        use monarr_core::{
+            CatalogItem, CatalogNode, CatalogNodeKind, ExternalIdRef, ExternalIdScheme, NodeStatus,
+        };
         use monarr_db::MediaFileEntry;
         use tokio_util::sync::CancellationToken;
 
@@ -2226,7 +2251,11 @@ Copy that, standing by.
             "ffmpeg",
         );
 
-        let ctx_loaded = handler.load_media_context("mf-tv-1").await.unwrap().unwrap();
+        let ctx_loaded = handler
+            .load_media_context("mf-tv-1")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(ctx_loaded.season, Some(2));
         assert_eq!(ctx_loaded.episode, Some(1));
         assert_eq!(ctx_loaded.tvdb_id, Some(371980));
@@ -2263,7 +2292,10 @@ Copy that, standing by.
             .unwrap()
             .unwrap();
         assert_eq!(done_up.status, PostProcessJobStatus::Succeeded);
-        let track_id = done_up.result_json["track_id"].as_str().unwrap().to_string();
+        let track_id = done_up.result_json["track_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let sidecar_path = PathBuf::from(done_up.result_json["path"].as_str().unwrap());
         assert!(sidecar_path.exists());
 

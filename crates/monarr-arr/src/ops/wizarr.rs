@@ -31,7 +31,9 @@ fn parse_dt(raw: &str) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
-fn map_user_invite_row(row: &monarr_db::rusqlite::Row<'_>) -> monarr_db::rusqlite::Result<InviteRecord> {
+fn map_user_invite_row(
+    row: &monarr_db::rusqlite::Row<'_>,
+) -> monarr_db::rusqlite::Result<InviteRecord> {
     let exp_s: Option<String> = row.get(3)?;
     Ok(InviteRecord {
         id: row.get(0)?,
@@ -211,9 +213,7 @@ impl InvitesEngine {
                     return Err(MonarrError::Parse("username must not be empty".into()));
                 }
                 if et.is_empty() || !et.contains('@') {
-                    return Err(MonarrError::Parse(
-                        "email must be a valid address".into(),
-                    ));
+                    return Err(MonarrError::Parse("email must be a valid address".into()));
                 }
                 Some((ut.to_string(), et.to_string()))
             }

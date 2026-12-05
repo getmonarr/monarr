@@ -379,7 +379,9 @@ impl CardigannRegistry {
 
     pub fn get(&self, id: &str) -> Option<CardigannDefinition> {
         let guard = self.defs.read().unwrap_or_else(|e| e.into_inner());
-        guard.get(&id.trim().to_ascii_lowercase()).map(|(d, _)| d.clone())
+        guard
+            .get(&id.trim().to_ascii_lowercase())
+            .map(|(d, _)| d.clone())
     }
 
     pub fn list(&self) -> Vec<CardigannDefinitionSummary> {
@@ -401,8 +403,9 @@ impl CardigannRegistry {
 
     /// Load/sync custom Cardigann `.yml` / `.yaml` definitions from a local directory.
     pub fn sync_from_directory(&self, dir: &Path) -> Result<CardigannSyncReport> {
-        let entries = std::fs::read_dir(dir)
-            .map_err(|e| MonarrError::Config(format!("read cardigann dir '{}': {e}", dir.display())))?;
+        let entries = std::fs::read_dir(dir).map_err(|e| {
+            MonarrError::Config(format!("read cardigann dir '{}': {e}", dir.display()))
+        })?;
         let mut loaded_count = 0usize;
         let mut skipped_count = 0usize;
         let mut errors = Vec::new();
@@ -437,10 +440,7 @@ impl CardigannRegistry {
     }
 
     /// Sync raw YAML definition strings (e.g. fetched from a remote definition index or custom store).
-    pub fn sync_cardigann_definitions(
-        &self,
-        definitions: &[(&str, &str)],
-    ) -> CardigannSyncReport {
+    pub fn sync_cardigann_definitions(&self, definitions: &[(&str, &str)]) -> CardigannSyncReport {
         let mut loaded_count = 0usize;
         let mut skipped_count = 0usize;
         let mut errors = Vec::new();
@@ -588,7 +588,9 @@ pub fn map_newznab_to_cardigann_ids(def: &CardigannDefinition, cats: &[u32]) -> 
         } else {
             cats.iter().any(|&c| {
                 mapped_newznab.iter().any(|&mc| {
-                    mc == c || (c % 1000 == 0 && mc / 1000 == c / 1000) || (mc % 1000 == 0 && c / 1000 == mc / 1000)
+                    mc == c
+                        || (c % 1000 == 0 && mc / 1000 == c / 1000)
+                        || (mc % 1000 == 0 && c / 1000 == mc / 1000)
                 })
             })
         };
@@ -626,11 +628,7 @@ pub struct TemplateContext {
 }
 
 impl TemplateContext {
-    pub fn from_query(
-        def: &CardigannDefinition,
-        cfg: &IndexerConfig,
-        query: &SearchQuery,
-    ) -> Self {
+    pub fn from_query(def: &CardigannDefinition, cfg: &IndexerConfig, query: &SearchQuery) -> Self {
         let mut config_map = cfg.extra_params.clone();
         if let Some(k) = &cfg.api_key {
             config_map.insert("apikey".to_string(), k.expose_secret().to_string());
@@ -827,7 +825,10 @@ pub fn apply_filters(input: &str, filters: &[CardigannFilter], ctx: &TemplateCon
             "querystring" => {
                 if let Some(param) = args.first() {
                     let parsed = Url::parse(&val).or_else(|_| {
-                        Url::parse(&format!("https://placeholder.local/{}", val.trim_start_matches('/')))
+                        Url::parse(&format!(
+                            "https://placeholder.local/{}",
+                            val.trim_start_matches('/')
+                        ))
                     });
                     if let Ok(u) = parsed {
                         val = u
@@ -1047,7 +1048,20 @@ fn decode_html_entities(s: &str) -> String {
 fn is_void_html_tag(tag: &str) -> bool {
     matches!(
         tag,
-        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr"
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
     )
 }
 
@@ -1242,9 +1256,7 @@ fn parse_simple_selector(raw: &str) -> SimpleSelector {
 
     let read_ident = |i: &mut usize| -> String {
         let start = *i;
-        while *i < chars.len()
-            && !matches!(chars[*i], '.' | '#' | '[' | ':' | ' ' | '>')
-        {
+        while *i < chars.len() && !matches!(chars[*i], '.' | '#' | '[' | ':' | ' ' | '>') {
             *i += 1;
         }
         chars[start..*i].iter().collect()
@@ -1347,7 +1359,12 @@ fn parse_simple_selector(raw: &str) -> SimpleSelector {
     sel
 }
 
-fn matches_simple(node: &HtmlNode, sel: &SimpleSelector, child_idx: usize, sibling_count: usize) -> bool {
+fn matches_simple(
+    node: &HtmlNode,
+    sel: &SimpleSelector,
+    child_idx: usize,
+    sibling_count: usize,
+) -> bool {
     if let Some(ref tag) = sel.tag {
         if &node.tag != tag {
             return false;
@@ -1491,7 +1508,12 @@ fn extract_html_field(row: &HtmlNode, spec: &CardigannFieldSpec, ctx: &TemplateC
         Some(row)
     };
     let raw = match target {
-        Some(node) => match spec.attribute.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(node) => match spec
+            .attribute
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(attr) => node
                 .attrs
                 .get(&attr.to_ascii_lowercase())
@@ -1674,7 +1696,11 @@ fn parse_xml_nodes(xml: &str) -> Vec<HtmlNode> {
         }
         buf.clear();
     }
-    stack.into_iter().next().map(|r| r.children).unwrap_or_default()
+    stack
+        .into_iter()
+        .next()
+        .map(|r| r.children)
+        .unwrap_or_default()
 }
 
 // ---- Cardigann Execution & Adapter ----
@@ -1748,9 +1774,13 @@ pub fn execute_cardigann_response(
                     row_ctx.result.insert(name.clone(), val_str.clone());
                     extracted.insert(name.clone(), val_str);
                 }
-                if let Some(cand) =
-                    build_candidate_from_fields(def, indexer_id, indexer_name, &extracted, &resolve_url)
-                {
+                if let Some(cand) = build_candidate_from_fields(
+                    def,
+                    indexer_id,
+                    indexer_name,
+                    &extracted,
+                    &resolve_url,
+                ) {
                     candidates.push(cand);
                 }
             }
@@ -1782,9 +1812,13 @@ pub fn execute_cardigann_response(
                     row_ctx.result.insert(name.clone(), val_str.clone());
                     extracted.insert(name.clone(), val_str);
                 }
-                if let Some(cand) =
-                    build_candidate_from_fields(def, indexer_id, indexer_name, &extracted, &resolve_url)
-                {
+                if let Some(cand) = build_candidate_from_fields(
+                    def,
+                    indexer_id,
+                    indexer_name,
+                    &extracted,
+                    &resolve_url,
+                ) {
                     candidates.push(cand);
                 }
             }
@@ -1940,8 +1974,10 @@ impl CardigannAdapter {
             .to_ascii_lowercase();
         if method == "cookie" {
             if let Some(c) = ctx.config.get("cookie").filter(|s| !s.is_empty()) {
-                *self.session_cookie.write().unwrap_or_else(|e| e.into_inner()) =
-                    Some(SecretString::new(c.clone()));
+                *self
+                    .session_cookie
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(SecretString::new(c.clone()));
             }
             return Ok(());
         }
@@ -1981,13 +2017,19 @@ impl CardigannAdapter {
             .map(ToString::to_string)
             .collect();
         if !cookies.is_empty() {
-            *self.session_cookie.write().unwrap_or_else(|e| e.into_inner()) =
-                Some(SecretString::new(cookies.join("; ")));
+            *self
+                .session_cookie
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(SecretString::new(cookies.join("; ")));
         }
         Ok(())
     }
 
-    fn detect_response_format(path_spec: &CardigannSearchPath, content_type: Option<&str>, body: &str) -> CardigannResponseFormat {
+    fn detect_response_format(
+        path_spec: &CardigannSearchPath,
+        content_type: Option<&str>,
+        body: &str,
+    ) -> CardigannResponseFormat {
         if let Some(ref rt) = path_spec.response {
             if let Some(ref fmt) = rt.format {
                 match fmt.to_ascii_lowercase().as_str() {
@@ -2064,11 +2106,12 @@ impl IndexerClient for CardigannAdapter {
         };
         let path_spec = self.def.search.paths.first().unwrap_or(&default_path);
         let rendered_path = render_template(&path_spec.path, &ctx);
-        let mut url = if rendered_path.starts_with("http://") || rendered_path.starts_with("https://") {
-            rendered_path
-        } else {
-            format!("{base}/{}", rendered_path.trim_start_matches('/'))
-        };
+        let mut url =
+            if rendered_path.starts_with("http://") || rendered_path.starts_with("https://") {
+                rendered_path
+            } else {
+                format!("{base}/{}", rendered_path.trim_start_matches('/'))
+            };
 
         let mut inputs: BTreeMap<String, String> = if path_spec.inheritinputs.unwrap_or(true) {
             self.def.search.inputs.clone()
@@ -2115,7 +2158,10 @@ impl IndexerClient for CardigannAdapter {
 
             let resp = req.send().await.map_err(|e| MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
-                message: format!("Cardigann search failed ({}): {e}", redact_url_secrets(&url)),
+                message: format!(
+                    "Cardigann search failed ({}): {e}",
+                    redact_url_secrets(&url)
+                ),
             })?;
             if !resp.status().is_success() {
                 return Err(MonarrError::Indexer {
@@ -2187,7 +2233,10 @@ mod tests {
 
     #[test]
     fn rejects_oversized_deep_or_btn_cardigann_yaml() {
-        let big = format!("id: big\nname: Big\nsearch:\n  rows:\n    selector: tr\n# {}", "a".repeat(MAX_CARDIGANN_YAML_BYTES + 1));
+        let big = format!(
+            "id: big\nname: Big\nsearch:\n  rows:\n    selector: tr\n# {}",
+            "a".repeat(MAX_CARDIGANN_YAML_BYTES + 1)
+        );
         assert!(parse_cardigann_yaml(&big).is_err());
 
         let btn_yaml = r#"
@@ -2281,7 +2330,10 @@ search:
         assert_eq!(out.candidates.len(), 1);
         let c = &out.candidates[0];
         assert_eq!(c.title, "Dune.Part.Two.2024.1080p.BluRay");
-        assert_eq!(c.download_url, "https://tracker.example/download.php?id=42&token=xyz");
+        assert_eq!(
+            c.download_url,
+            "https://tracker.example/download.php?id=42&token=xyz"
+        );
         assert_eq!(c.size_bytes, (12.5 * 1024.0 * 1024.0 * 1024.0) as u64);
         assert_eq!(c.seeders, Some(42));
         assert_eq!(c.categories, vec![2040]);
@@ -2400,10 +2452,10 @@ search:
             api_user: Some(SecretString::new("alice")),
             ..Default::default()
         };
-        cfg.extra_params
-            .insert("password".into(), "hunter2".into());
+        cfg.extra_params.insert("password".into(), "hunter2".into());
 
-        let adapter = CardigannAdapter::new(cfg, def, Client::builder().no_proxy().build().unwrap());
+        let adapter =
+            CardigannAdapter::new(cfg, def, Client::builder().no_proxy().build().unwrap());
         let results = adapter
             .search(&SearchQuery {
                 text: Some("Show".into()),
@@ -2412,14 +2464,20 @@ search:
             .await
             .unwrap();
         assert_eq!(results.len(), 2);
-        assert_eq!(results[0].download_url, format!("{base}/torrents/1.torrent"));
+        assert_eq!(
+            results[0].download_url,
+            format!("{base}/torrents/1.torrent")
+        );
         assert_eq!(results[1].title, "Show.S01E02.1080p");
         assert_eq!(results[0].categories, vec![5000]);
 
         let auth_headers = adapter.download_auth_headers();
-        assert!(auth_headers
-            .iter()
-            .any(|(k, v)| k == "Cookie" && v.expose_secret().contains("sid=cardigann_session_999")));
+        assert!(
+            auth_headers
+                .iter()
+                .any(|(k, v)| k == "Cookie"
+                    && v.expose_secret().contains("sid=cardigann_session_999"))
+        );
     }
 
     #[test]

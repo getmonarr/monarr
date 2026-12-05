@@ -2,9 +2,7 @@ use argon2::password_hash::{PasswordHash, PasswordHasher as _, PasswordVerifier 
 use argon2::{Algorithm, Argon2, Params, Version};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use monarr_core::{
-    MonarrError, Result, SecretString, SecretVault, UserRole as CoreUserRole,
-};
+use monarr_core::{MonarrError, Result, SecretString, SecretVault, UserRole as CoreUserRole};
 use monarr_db::rusqlite::{params, OptionalExtension, TransactionBehavior};
 use monarr_db::Database;
 use rand::Rng;
@@ -441,7 +439,14 @@ fn verify_pbkdf2_phc(password: &[u8], encoded: &str) -> Result<bool> {
     let Ok(expected) = STANDARD_NO_PAD.decode(parts[4]) else {
         return Ok(false);
     };
-    Ok(pbkdf2::verify(pbkdf2::PBKDF2_HMAC_SHA256, iters, &salt, password, &expected).is_ok())
+    Ok(pbkdf2::verify(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        iters,
+        &salt,
+        password,
+        &expected,
+    )
+    .is_ok())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -777,7 +782,8 @@ impl AuthService {
             movie_quota_days: input.movie_quota_days.unwrap_or(7).max(1),
             tv_quota_limit: input.tv_quota_limit,
             tv_quota_days: input.tv_quota_days.unwrap_or(7).max(1),
-            auto_approve_movies: input.auto_approve_movies || perms.contains(Permission::AutoApprove),
+            auto_approve_movies: input.auto_approve_movies
+                || perms.contains(Permission::AutoApprove),
             auto_approve_tv: input.auto_approve_tv || perms.contains(Permission::AutoApprove),
             auto_approve_4k: input.auto_approve_4k || perms.contains(Permission::AutoApprove4k),
             allow_4k_requests: input.allow_4k_requests || perms.contains(Permission::Request4k),
@@ -1843,7 +1849,10 @@ impl AuthService {
                 return Ok(candidate);
             }
         }
-        Ok(format!("{base}_{}", &Uuid::new_v4().simple().to_string()[..6]))
+        Ok(format!(
+            "{base}_{}",
+            &Uuid::new_v4().simple().to_string()[..6]
+        ))
     }
 }
 
@@ -1942,7 +1951,9 @@ const USER_SELECT_WITH_PW_SQL: &str = "SELECT
     notify_prefs_json, enabled, created_at, updated_at, last_login_at, password_hash
  FROM users";
 
-fn map_user_row(row: &monarr_db::rusqlite::Row<'_>) -> monarr_db::rusqlite::Result<SeerrUserRecord> {
+fn map_user_row(
+    row: &monarr_db::rusqlite::Row<'_>,
+) -> monarr_db::rusqlite::Result<SeerrUserRecord> {
     map_user_row_at(row, 0)
 }
 
@@ -1967,7 +1978,10 @@ fn map_user_row_at(
         .map(PermissionFlags::from_bits)
         .or_else(|| {
             if role_s.trim().eq_ignore_ascii_case("auto_approve") {
-                Some(PermissionFlags::default_for_role(UserRole::Requester).union(PermissionFlags::AUTO_APPROVE))
+                Some(
+                    PermissionFlags::default_for_role(UserRole::Requester)
+                        .union(PermissionFlags::AUTO_APPROVE),
+                )
             } else {
                 None
             }
@@ -2087,9 +2101,7 @@ fn map_invite_row(
         allow_4k_requests: row.get::<_, i64>(7)? != 0,
         max_uses: u32::try_from(row.get::<_, i64>(8)?).unwrap_or(1),
         uses: u32::try_from(row.get::<_, i64>(9)?).unwrap_or(0),
-        expires_at: row
-            .get::<_, Option<String>>(10)?
-            .map(|s| parse_dt_col(&s)),
+        expires_at: row.get::<_, Option<String>>(10)?.map(|s| parse_dt_col(&s)),
         note: row.get(11)?,
         created_at: parse_dt_col(&row.get::<_, String>(12)?),
     })
@@ -2126,13 +2138,19 @@ mod tests {
         let argon = Argon2idPasswordHasher::for_tests();
         let pbkdf2 = Pbkdf2PasswordHasher::for_tests();
 
-        let h_argon = argon.hash_password("CorrectHorseBatteryStaple!").await.unwrap();
+        let h_argon = argon
+            .hash_password("CorrectHorseBatteryStaple!")
+            .await
+            .unwrap();
         assert!(h_argon.starts_with("$argon2id$"));
         assert!(argon
             .verify_password("CorrectHorseBatteryStaple!", &h_argon)
             .await
             .unwrap());
-        assert!(!argon.verify_password("wrong-password", &h_argon).await.unwrap());
+        assert!(!argon
+            .verify_password("wrong-password", &h_argon)
+            .await
+            .unwrap());
 
         let h_pbkdf2 = pbkdf2
             .hash_password("LegacyAccountPassword!1")

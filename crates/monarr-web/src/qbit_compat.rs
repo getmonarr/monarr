@@ -8,8 +8,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use monarr_core::config::{MonarrConfig, WebConfig};
 use monarr_core::{
-    redact_url_secrets, AddTransferRequest, DeletePolicy, MonarrError, Result,
-    TransferAction, TransferContentLayout, TransferInfo, TransferSource, TransferState,
+    redact_url_secrets, AddTransferRequest, DeletePolicy, MonarrError, Result, TransferAction,
+    TransferContentLayout, TransferInfo, TransferSource, TransferState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -322,25 +322,49 @@ pub fn router_with_bridge(bridge: Option<Arc<dyn QbitCompatBridge>>) -> Router<W
         .route("/api/v2/app/version", get(qbit_app_version))
         .route("/api/v2/app/webapiVersion", get(qbit_webapi_version))
         .route("/api/v2/app/buildInfo", get(qbit_app_build_info))
-        .route("/api/v2/app/defaultSavePath", get(qbit_app_default_save_path))
+        .route(
+            "/api/v2/app/defaultSavePath",
+            get(qbit_app_default_save_path),
+        )
         .route("/api/v2/app/preferences", get(qbit_app_preferences))
         .route("/api/v2/app/setPreferences", post(qbit_app_set_preferences))
         .route("/api/v2/sync/maindata", get(qbit_sync_maindata))
         .route("/api/v2/sync/torrentPeers", get(qbit_sync_torrent_peers))
         .route("/api/v2/transfer/info", get(qbit_transfer_info))
-        .route("/api/v2/transfer/downloadLimit", get(qbit_transfer_download_limit))
-        .route("/api/v2/transfer/uploadLimit", get(qbit_transfer_upload_limit))
-        .route("/api/v2/transfer/speedLimitsMode", get(qbit_transfer_speed_limits_mode))
-        .route("/api/v2/transfer/setDownloadLimit", post(qbit_transfer_set_download_limit))
-        .route("/api/v2/transfer/setUploadLimit", post(qbit_transfer_set_upload_limit))
-        .route("/api/v2/transfer/toggleSpeedLimitsMode", post(qbit_transfer_toggle_speed_limits_mode))
+        .route(
+            "/api/v2/transfer/downloadLimit",
+            get(qbit_transfer_download_limit),
+        )
+        .route(
+            "/api/v2/transfer/uploadLimit",
+            get(qbit_transfer_upload_limit),
+        )
+        .route(
+            "/api/v2/transfer/speedLimitsMode",
+            get(qbit_transfer_speed_limits_mode),
+        )
+        .route(
+            "/api/v2/transfer/setDownloadLimit",
+            post(qbit_transfer_set_download_limit),
+        )
+        .route(
+            "/api/v2/transfer/setUploadLimit",
+            post(qbit_transfer_set_upload_limit),
+        )
+        .route(
+            "/api/v2/transfer/toggleSpeedLimitsMode",
+            post(qbit_transfer_toggle_speed_limits_mode),
+        )
         .route("/api/v2/transfer/banPeers", post(qbit_transfer_ban_peers))
         .route("/api/v2/torrents/info", get(qbit_torrents_info))
         .route("/api/v2/torrents/files", get(qbit_torrents_files))
         .route("/api/v2/torrents/trackers", get(qbit_torrents_trackers))
         .route("/api/v2/torrents/webseeds", get(qbit_torrents_webseeds))
         .route("/api/v2/torrents/properties", get(qbit_torrents_properties))
-        .route("/api/v2/torrents/pieceStates", get(qbit_torrents_piece_states))
+        .route(
+            "/api/v2/torrents/pieceStates",
+            get(qbit_torrents_piece_states),
+        )
         .route("/api/v2/torrents/export", get(qbit_torrents_export))
         .route("/api/v2/torrents/add", post(qbit_torrents_add))
         .route("/api/v2/torrents/pause", post(qbit_torrents_pause))
@@ -348,18 +372,42 @@ pub fn router_with_bridge(bridge: Option<Arc<dyn QbitCompatBridge>>) -> Router<W
         .route("/api/v2/torrents/resume", post(qbit_torrents_resume))
         .route("/api/v2/torrents/start", post(qbit_torrents_resume))
         .route("/api/v2/torrents/recheck", post(qbit_torrents_recheck))
-        .route("/api/v2/torrents/reannounce", post(qbit_torrents_reannounce))
+        .route(
+            "/api/v2/torrents/reannounce",
+            post(qbit_torrents_reannounce),
+        )
         .route("/api/v2/torrents/delete", post(qbit_torrents_delete))
-        .route("/api/v2/torrents/setCategory", post(qbit_torrents_set_category))
+        .route(
+            "/api/v2/torrents/setCategory",
+            post(qbit_torrents_set_category),
+        )
         .route("/api/v2/torrents/addTags", post(qbit_torrents_add_tags))
-        .route("/api/v2/torrents/removeTags", post(qbit_torrents_remove_tags))
+        .route(
+            "/api/v2/torrents/removeTags",
+            post(qbit_torrents_remove_tags),
+        )
         .route("/api/v2/torrents/categories", get(qbit_torrents_categories))
-        .route("/api/v2/torrents/createCategory", post(qbit_torrents_create_category))
-        .route("/api/v2/torrents/editCategory", post(qbit_torrents_edit_category))
-        .route("/api/v2/torrents/removeCategories", post(qbit_torrents_remove_categories))
+        .route(
+            "/api/v2/torrents/createCategory",
+            post(qbit_torrents_create_category),
+        )
+        .route(
+            "/api/v2/torrents/editCategory",
+            post(qbit_torrents_edit_category),
+        )
+        .route(
+            "/api/v2/torrents/removeCategories",
+            post(qbit_torrents_remove_categories),
+        )
         .route("/api/v2/torrents/tags", get(qbit_torrents_tags))
-        .route("/api/v2/torrents/createTags", post(qbit_torrents_create_tags))
-        .route("/api/v2/torrents/deleteTags", post(qbit_torrents_delete_tags))
+        .route(
+            "/api/v2/torrents/createTags",
+            post(qbit_torrents_create_tags),
+        )
+        .route(
+            "/api/v2/torrents/deleteTags",
+            post(qbit_torrents_delete_tags),
+        )
         .route("/api/v2/torrents/filePrio", post(qbit_torrents_file_prio))
         .route(
             "/api/v2/torrents/toggleSequentialDownload",
@@ -369,22 +417,67 @@ pub fn router_with_bridge(bridge: Option<Arc<dyn QbitCompatBridge>>) -> Router<W
             "/api/v2/torrents/toggleFirstLastPiecePrio",
             post(qbit_torrents_toggle_first_last),
         )
-        .route("/api/v2/torrents/setForceStart", post(qbit_torrents_set_force_start))
-        .route("/api/v2/torrents/setSuperSeeding", post(qbit_torrents_set_super_seeding))
-        .route("/api/v2/torrents/setAutoManagement", post(qbit_torrents_set_auto_management))
-        .route("/api/v2/torrents/setLocation", post(qbit_torrents_set_location))
-        .route("/api/v2/torrents/setShareLimits", post(qbit_torrents_set_share_limits))
-        .route("/api/v2/torrents/setDownloadLimit", post(qbit_torrents_set_download_limit))
-        .route("/api/v2/torrents/setUploadLimit", post(qbit_torrents_set_upload_limit))
-        .route("/api/v2/torrents/addTrackers", post(qbit_torrents_add_trackers))
-        .route("/api/v2/torrents/removeTrackers", post(qbit_torrents_remove_trackers))
-        .route("/api/v2/torrents/editTracker", post(qbit_torrents_edit_tracker))
+        .route(
+            "/api/v2/torrents/setForceStart",
+            post(qbit_torrents_set_force_start),
+        )
+        .route(
+            "/api/v2/torrents/setSuperSeeding",
+            post(qbit_torrents_set_super_seeding),
+        )
+        .route(
+            "/api/v2/torrents/setAutoManagement",
+            post(qbit_torrents_set_auto_management),
+        )
+        .route(
+            "/api/v2/torrents/setLocation",
+            post(qbit_torrents_set_location),
+        )
+        .route(
+            "/api/v2/torrents/setShareLimits",
+            post(qbit_torrents_set_share_limits),
+        )
+        .route(
+            "/api/v2/torrents/setDownloadLimit",
+            post(qbit_torrents_set_download_limit),
+        )
+        .route(
+            "/api/v2/torrents/setUploadLimit",
+            post(qbit_torrents_set_upload_limit),
+        )
+        .route(
+            "/api/v2/torrents/addTrackers",
+            post(qbit_torrents_add_trackers),
+        )
+        .route(
+            "/api/v2/torrents/removeTrackers",
+            post(qbit_torrents_remove_trackers),
+        )
+        .route(
+            "/api/v2/torrents/editTracker",
+            post(qbit_torrents_edit_tracker),
+        )
         .route("/api/v2/torrents/topPrio", post(qbit_torrents_top_prio))
-        .route("/api/v2/torrents/bottomPrio", post(qbit_torrents_bottom_prio))
-        .route("/api/v2/torrents/increasePrio", post(qbit_torrents_increase_prio))
-        .route("/api/v2/torrents/decreasePrio", post(qbit_torrents_decrease_prio))
-        .route("/api/v2/torrents/renameFile", post(qbit_torrents_rename_file))
-        .route("/api/v2/torrents/renameFolder", post(qbit_torrents_rename_folder))
+        .route(
+            "/api/v2/torrents/bottomPrio",
+            post(qbit_torrents_bottom_prio),
+        )
+        .route(
+            "/api/v2/torrents/increasePrio",
+            post(qbit_torrents_increase_prio),
+        )
+        .route(
+            "/api/v2/torrents/decreasePrio",
+            post(qbit_torrents_decrease_prio),
+        )
+        .route(
+            "/api/v2/torrents/renameFile",
+            post(qbit_torrents_rename_file),
+        )
+        .route(
+            "/api/v2/torrents/renameFolder",
+            post(qbit_torrents_rename_folder),
+        )
         .layer(Extension(sessions))
         .layer(Extension(maindata))
         .layer(Extension(overlay))
@@ -538,7 +631,11 @@ async fn qbit_app_default_save_path(
     if !check_qbit_auth(&st.cfg, &sessions, &headers) {
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
-    let cfg_val = st.control.get_redacted_config().await.unwrap_or(Value::Null);
+    let cfg_val = st
+        .control
+        .get_redacted_config()
+        .await
+        .unwrap_or(Value::Null);
     (StatusCode::OK, default_save_path_from_cfg(&cfg_val)).into_response()
 }
 
@@ -702,7 +799,12 @@ async fn qbit_torrents_info(
             if let Some(ref flt) = q.filter {
                 match flt.to_ascii_lowercase().as_str() {
                     "downloading" if t.state != TransferState::Downloading => return false,
-                    "seeding" if !matches!(t.state, TransferState::Seeding | TransferState::Completed) => {
+                    "seeding"
+                        if !matches!(
+                            t.state,
+                            TransferState::Seeding | TransferState::Completed
+                        ) =>
+                    {
                         return false
                     }
                     "paused" | "stopped" if t.state != TransferState::Paused => return false,
@@ -989,7 +1091,10 @@ fn classify_boundary_tail(after_marker: &[u8], base_offset: usize) -> Option<Bou
 }
 
 /// Strict RFC 7578 `multipart/form-data` parser preserving binary `.torrent` payloads byte-for-byte.
-fn parse_multipart_add(body: &[u8], boundary: &str) -> std::result::Result<ParsedAddPayload, String> {
+fn parse_multipart_add(
+    body: &[u8],
+    boundary: &str,
+) -> std::result::Result<ParsedAddPayload, String> {
     if boundary.is_empty() || boundary.contains(['\r', '\n', '\0']) {
         return Err("invalid multipart boundary".into());
     }
@@ -1000,7 +1105,9 @@ fn parse_multipart_add(body: &[u8], boundary: &str) -> std::result::Result<Parse
     let mut cursor = {
         let mut found = None;
         if body.starts_with(marker_bytes) {
-            if let Some(kind) = classify_boundary_tail(&body[marker_bytes.len()..], marker_bytes.len()) {
+            if let Some(kind) =
+                classify_boundary_tail(&body[marker_bytes.len()..], marker_bytes.len())
+            {
                 found = Some(kind);
             }
         }
@@ -1008,9 +1115,8 @@ fn parse_multipart_add(body: &[u8], boundary: &str) -> std::result::Result<Parse
             let mut search_from = 0usize;
             while let Some(rel) = find_subslice(&body[search_from..], marker_bytes) {
                 let abs = search_from + rel;
-                let line_start_ok = abs == 0
-                    || body[..abs].ends_with(b"\r\n")
-                    || body[..abs].ends_with(b"\n");
+                let line_start_ok =
+                    abs == 0 || body[..abs].ends_with(b"\r\n") || body[..abs].ends_with(b"\n");
                 if line_start_ok {
                     if let Some(kind) = classify_boundary_tail(
                         &body[abs + marker_bytes.len()..],
@@ -1042,21 +1148,23 @@ fn parse_multipart_add(body: &[u8], boundary: &str) -> std::result::Result<Parse
             return Err("malformed multipart headers".into());
         };
         let hdr_bytes = &body[cursor..hdr_end];
-        let name = parse_content_disposition_name(hdr_bytes)
-            .ok_or_else(|| "multipart part missing Content-Disposition form-data name".to_string())?;
+        let name = parse_content_disposition_name(hdr_bytes).ok_or_else(|| {
+            "multipart part missing Content-Disposition form-data name".to_string()
+        })?;
 
         // Find the next valid delimiter: (\r\n | \n) followed by --boundary and (LWS* CRLF | --).
         let mut search_from = data_start;
         let mut next_match: Option<(usize, BoundaryKind)> = None;
         while let Some(rel) = find_subslice(&body[search_from..], marker_bytes) {
             let marker_abs = search_from + rel;
-            let pre_len = if marker_abs >= data_start + 2 && &body[marker_abs - 2..marker_abs] == b"\r\n" {
-                Some(2usize)
-            } else if marker_abs >= data_start + 1 && body[marker_abs - 1] == b'\n' {
-                Some(1usize)
-            } else {
-                None
-            };
+            let pre_len =
+                if marker_abs >= data_start + 2 && &body[marker_abs - 2..marker_abs] == b"\r\n" {
+                    Some(2usize)
+                } else if marker_abs >= data_start + 1 && body[marker_abs - 1] == b'\n' {
+                    Some(1usize)
+                } else {
+                    None
+                };
             if let Some(pl) = pre_len {
                 let after = marker_abs + marker_bytes.len();
                 if let Some(kind) = classify_boundary_tail(&body[after..], after) {
@@ -1067,8 +1175,8 @@ fn parse_multipart_add(body: &[u8], boundary: &str) -> std::result::Result<Parse
             search_from = marker_abs + marker_bytes.len();
         }
 
-        let (part_end, kind) =
-            next_match.ok_or_else(|| "unterminated multipart part (missing boundary)".to_string())?;
+        let (part_end, kind) = next_match
+            .ok_or_else(|| "unterminated multipart part (missing boundary)".to_string())?;
         let part_data = &body[data_start..part_end];
 
         match name.as_str() {
@@ -1115,7 +1223,9 @@ fn lexical_normalize(path: &Path) -> std::result::Result<PathBuf, &'static str> 
             Component::Prefix(p) => out.push(p.as_os_str()),
             Component::RootDir => out.push(comp.as_os_str()),
             Component::CurDir => {}
-            Component::ParentDir => return Err("savepath must not contain '..' traversal segments"),
+            Component::ParentDir => {
+                return Err("savepath must not contain '..' traversal segments")
+            }
             Component::Normal(seg) => out.push(seg),
         }
     }
@@ -1217,7 +1327,10 @@ fn validate_and_resolve_savepath(
 
     if req_path.is_absolute() {
         let candidate = canonicalize_with_existing_ancestor(req_path)?;
-        if resolved_roots.iter().any(|root| candidate.starts_with(root)) {
+        if resolved_roots
+            .iter()
+            .any(|root| candidate.starts_with(root))
+        {
             return Ok(candidate);
         }
         return Err("savepath is outside configured download directories");
@@ -1232,7 +1345,10 @@ fn validate_and_resolve_savepath(
     }
     let anchored = download_roots[0].join(req_path);
     let candidate = canonicalize_with_existing_ancestor(&anchored)?;
-    if resolved_roots.iter().any(|root| candidate.starts_with(root)) {
+    if resolved_roots
+        .iter()
+        .any(|root| candidate.starts_with(root))
+    {
         Ok(candidate)
     } else {
         Err("savepath is outside configured download directories")
@@ -1276,7 +1392,11 @@ async fn qbit_torrents_add(
         return (StatusCode::BAD_REQUEST, "No torrents or urls provided").into_response();
     }
 
-    let cfg_val = st.control.get_redacted_config().await.unwrap_or(Value::Null);
+    let cfg_val = st
+        .control
+        .get_redacted_config()
+        .await
+        .unwrap_or(Value::Null);
     let roots = configured_download_roots_from_value(&cfg_val);
 
     let mut validated_save_path = if let Some(ref raw_save) = parsed.save_path_raw {
@@ -1460,7 +1580,15 @@ async fn qbit_torrents_pause(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    apply_qbit_control(&st, &sessions, &cache, &headers, &body, TransferAction::Pause).await
+    apply_qbit_control(
+        &st,
+        &sessions,
+        &cache,
+        &headers,
+        &body,
+        TransferAction::Pause,
+    )
+    .await
 }
 
 async fn qbit_torrents_resume(
@@ -1470,7 +1598,15 @@ async fn qbit_torrents_resume(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    apply_qbit_control(&st, &sessions, &cache, &headers, &body, TransferAction::Resume).await
+    apply_qbit_control(
+        &st,
+        &sessions,
+        &cache,
+        &headers,
+        &body,
+        TransferAction::Resume,
+    )
+    .await
 }
 
 async fn qbit_torrents_recheck(
@@ -1480,7 +1616,15 @@ async fn qbit_torrents_recheck(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    apply_qbit_control(&st, &sessions, &cache, &headers, &body, TransferAction::Recheck).await
+    apply_qbit_control(
+        &st,
+        &sessions,
+        &cache,
+        &headers,
+        &body,
+        TransferAction::Recheck,
+    )
+    .await
 }
 
 async fn qbit_torrents_delete(
@@ -1490,7 +1634,15 @@ async fn qbit_torrents_delete(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    apply_qbit_control(&st, &sessions, &cache, &headers, &body, TransferAction::Remove).await
+    apply_qbit_control(
+        &st,
+        &sessions,
+        &cache,
+        &headers,
+        &body,
+        TransferAction::Remove,
+    )
+    .await
 }
 
 fn require_hash_param(q: &QbitHashQuery) -> std::result::Result<String, Response> {
@@ -1608,7 +1760,10 @@ async fn qbit_torrents_files(
                 Ok(v) => v,
                 Err(e) => return json_err(err_status(&e), e.to_string()),
             };
-            let Some(t) = list.iter().find(|t| t.info_hash.eq_ignore_ascii_case(&hash)) else {
+            let Some(t) = list
+                .iter()
+                .find(|t| t.info_hash.eq_ignore_ascii_case(&hash))
+            else {
                 return json_err(StatusCode::NOT_FOUND, format!("torrent '{hash}' not found"));
             };
             let out: Vec<Value> = t
@@ -1786,7 +1941,10 @@ async fn qbit_torrents_trackers(
                 Ok(v) => v,
                 Err(e) => return json_err(err_status(&e), e.to_string()),
             };
-            let Some(t) = list.iter().find(|t| t.info_hash.eq_ignore_ascii_case(&hash)) else {
+            let Some(t) = list
+                .iter()
+                .find(|t| t.info_hash.eq_ignore_ascii_case(&hash))
+            else {
                 return json_err(StatusCode::NOT_FOUND, format!("torrent '{hash}' not found"));
             };
             let out = if let Some(ref dom) = t.tracker_domain {
@@ -1823,7 +1981,8 @@ async fn qbit_torrents_properties(
         Ok(h) => h,
         Err(r) => return r,
     };
-    let (info_val, dl_limit, up_limit, peer_count) = match st.control.inspect_transfer(&hash).await {
+    let (info_val, dl_limit, up_limit, peer_count) = match st.control.inspect_transfer(&hash).await
+    {
         Ok(detail) => {
             let dl_lim = detail
                 .get("download_limit_bps")
@@ -1846,7 +2005,10 @@ async fn qbit_torrents_properties(
                 Ok(v) => v,
                 Err(e) => return json_err(err_status(&e), e.to_string()),
             };
-            let Some(t) = list.iter().find(|t| t.info_hash.eq_ignore_ascii_case(&hash)) else {
+            let Some(t) = list
+                .iter()
+                .find(|t| t.info_hash.eq_ignore_ascii_case(&hash))
+            else {
                 return json_err(StatusCode::NOT_FOUND, format!("torrent '{hash}' not found"));
             };
             let info = serde_json::to_value(t).unwrap_or(Value::Null);
@@ -1879,10 +2041,7 @@ async fn qbit_torrents_properties(
         .get("upload_rate_bps")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let ratio = info_val
-        .get("ratio")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
+    let ratio = info_val.get("ratio").and_then(Value::as_f64).unwrap_or(0.0);
     let seeding_time = info_val
         .get("seed_time_secs")
         .and_then(Value::as_u64)
@@ -2104,7 +2263,8 @@ async fn collect_categories_map(
             if let Some(ref dp) = c.download_path {
                 obj.insert("download_path".into(), json!(dp));
             }
-            map.entry(name.clone()).or_insert_with(|| Value::Object(obj));
+            map.entry(name.clone())
+                .or_insert_with(|| Value::Object(obj));
         }
     }
     for t in transfers {
@@ -2186,7 +2346,11 @@ async fn upsert_category_common(
         .get("savePath")
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    let cfg_val = st.control.get_redacted_config().await.unwrap_or(Value::Null);
+    let cfg_val = st
+        .control
+        .get_redacted_config()
+        .await
+        .unwrap_or(Value::Null);
     let roots = configured_download_roots_from_value(&cfg_val);
     let save_path = if raw_save.is_empty() {
         String::new()
@@ -2490,7 +2654,15 @@ async fn qbit_torrents_toggle_sequential(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    toggle_bool_field(&st, &sessions, &cache, &headers, &body, "sequential_download").await
+    toggle_bool_field(
+        &st,
+        &sessions,
+        &cache,
+        &headers,
+        &body,
+        "sequential_download",
+    )
+    .await
 }
 
 async fn qbit_torrents_toggle_first_last(
@@ -2500,7 +2672,15 @@ async fn qbit_torrents_toggle_first_last(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    toggle_bool_field(&st, &sessions, &cache, &headers, &body, "first_last_piece_prio").await
+    toggle_bool_field(
+        &st,
+        &sessions,
+        &cache,
+        &headers,
+        &body,
+        "first_last_piece_prio",
+    )
+    .await
 }
 
 async fn set_bool_field(
@@ -2536,7 +2716,16 @@ async fn qbit_torrents_set_force_start(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    set_bool_field(&st, &sessions, &cache, &headers, &body, "value", "force_start").await
+    set_bool_field(
+        &st,
+        &sessions,
+        &cache,
+        &headers,
+        &body,
+        "value",
+        "force_start",
+    )
+    .await
 }
 
 async fn qbit_torrents_set_super_seeding(
@@ -2546,7 +2735,16 @@ async fn qbit_torrents_set_super_seeding(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    set_bool_field(&st, &sessions, &cache, &headers, &body, "value", "super_seeding").await
+    set_bool_field(
+        &st,
+        &sessions,
+        &cache,
+        &headers,
+        &body,
+        "value",
+        "super_seeding",
+    )
+    .await
 }
 
 async fn qbit_torrents_set_auto_management(
@@ -2556,7 +2754,10 @@ async fn qbit_torrents_set_auto_management(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    set_bool_field(&st, &sessions, &cache, &headers, &body, "enable", "auto_tmm").await
+    set_bool_field(
+        &st, &sessions, &cache, &headers, &body, "enable", "auto_tmm",
+    )
+    .await
 }
 
 async fn qbit_torrents_set_location(
@@ -2582,7 +2783,11 @@ async fn qbit_torrents_set_location(
     let Some(loc) = raw_loc else {
         return json_err(StatusCode::BAD_REQUEST, "missing 'location'");
     };
-    let cfg_val = st.control.get_redacted_config().await.unwrap_or(Value::Null);
+    let cfg_val = st
+        .control
+        .get_redacted_config()
+        .await
+        .unwrap_or(Value::Null);
     let roots = configured_download_roots_from_value(&cfg_val);
     let resolved = match validate_and_resolve_savepath(loc, &roots) {
         Ok(p) => p.to_string_lossy().to_string(),
@@ -2614,7 +2819,10 @@ async fn qbit_torrents_set_share_limits(
         Err(r) => return r,
     };
     let mut patch = serde_json::Map::new();
-    if let Some(r) = form.get("ratioLimit").and_then(|v| v.trim().parse::<f64>().ok()) {
+    if let Some(r) = form
+        .get("ratioLimit")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+    {
         patch.insert("ratio_limit".into(), json!(r));
     }
     if let Some(m) = form
@@ -2667,7 +2875,15 @@ async fn qbit_torrents_set_download_limit(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    qbit_torrents_set_rate_limit(&st, &sessions, &cache, &headers, &body, "download_limit_bps").await
+    qbit_torrents_set_rate_limit(
+        &st,
+        &sessions,
+        &cache,
+        &headers,
+        &body,
+        "download_limit_bps",
+    )
+    .await
 }
 
 async fn qbit_torrents_set_upload_limit(
@@ -2843,7 +3059,16 @@ async fn qbit_torrents_top_prio(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    apply_queue_op(&st, &sessions, &cache, &bridge, &headers, &body, QbitQueueOp::Top).await
+    apply_queue_op(
+        &st,
+        &sessions,
+        &cache,
+        &bridge,
+        &headers,
+        &body,
+        QbitQueueOp::Top,
+    )
+    .await
 }
 
 async fn qbit_torrents_bottom_prio(
@@ -2854,7 +3079,16 @@ async fn qbit_torrents_bottom_prio(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    apply_queue_op(&st, &sessions, &cache, &bridge, &headers, &body, QbitQueueOp::Bottom).await
+    apply_queue_op(
+        &st,
+        &sessions,
+        &cache,
+        &bridge,
+        &headers,
+        &body,
+        QbitQueueOp::Bottom,
+    )
+    .await
 }
 
 async fn qbit_torrents_increase_prio(
@@ -2865,7 +3099,16 @@ async fn qbit_torrents_increase_prio(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    apply_queue_op(&st, &sessions, &cache, &bridge, &headers, &body, QbitQueueOp::Increase).await
+    apply_queue_op(
+        &st,
+        &sessions,
+        &cache,
+        &bridge,
+        &headers,
+        &body,
+        QbitQueueOp::Increase,
+    )
+    .await
 }
 
 async fn qbit_torrents_decrease_prio(
@@ -2876,7 +3119,16 @@ async fn qbit_torrents_decrease_prio(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    apply_queue_op(&st, &sessions, &cache, &bridge, &headers, &body, QbitQueueOp::Decrease).await
+    apply_queue_op(
+        &st,
+        &sessions,
+        &cache,
+        &bridge,
+        &headers,
+        &body,
+        QbitQueueOp::Decrease,
+    )
+    .await
 }
 
 fn validate_rel_rename_path(raw: &str) -> std::result::Result<String, &'static str> {
@@ -2998,7 +3250,11 @@ async fn qbit_sync_maindata(
         Ok(v) => v,
         Err(e) => return json_err(err_status(&e), e.to_string()),
     };
-    let limits = st.control.transfer_global_limits(None).await.unwrap_or(Value::Null);
+    let limits = st
+        .control
+        .transfer_global_limits(None)
+        .await
+        .unwrap_or(Value::Null);
     let mut torrents_map: HashMap<String, Value> = HashMap::with_capacity(list.len());
     let mut dl_speed_sum: u64 = 0;
     let mut up_speed_sum: u64 = 0;
@@ -3090,7 +3346,11 @@ async fn qbit_transfer_info(
     if !check_qbit_auth(&st.cfg, &sessions, &headers) {
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
-    let limits = st.control.transfer_global_limits(None).await.unwrap_or(Value::Null);
+    let limits = st
+        .control
+        .transfer_global_limits(None)
+        .await
+        .unwrap_or(Value::Null);
     let list = cache.get_transfers(&st).await.unwrap_or_default();
     let dl_sum: u64 = list.iter().map(|t| t.download_rate_bps).sum();
     let ul_sum: u64 = list.iter().map(|t| t.upload_rate_bps).sum();
@@ -3117,7 +3377,11 @@ async fn qbit_transfer_download_limit(
     if !check_qbit_auth(&st.cfg, &sessions, &headers) {
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
-    let limits = st.control.transfer_global_limits(None).await.unwrap_or(Value::Null);
+    let limits = st
+        .control
+        .transfer_global_limits(None)
+        .await
+        .unwrap_or(Value::Null);
     let v = limits
         .get("download_limit_bps")
         .and_then(Value::as_u64)
@@ -3133,7 +3397,11 @@ async fn qbit_transfer_upload_limit(
     if !check_qbit_auth(&st.cfg, &sessions, &headers) {
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
-    let limits = st.control.transfer_global_limits(None).await.unwrap_or(Value::Null);
+    let limits = st
+        .control
+        .transfer_global_limits(None)
+        .await
+        .unwrap_or(Value::Null);
     let v = limits
         .get("upload_limit_bps")
         .and_then(Value::as_u64)
@@ -3149,7 +3417,11 @@ async fn qbit_transfer_speed_limits_mode(
     if !check_qbit_auth(&st.cfg, &sessions, &headers) {
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
-    let limits = st.control.transfer_global_limits(None).await.unwrap_or(Value::Null);
+    let limits = st
+        .control
+        .transfer_global_limits(None)
+        .await
+        .unwrap_or(Value::Null);
     let alt = limits
         .get("alt_speed_enabled")
         .and_then(Value::as_bool)
@@ -3264,8 +3536,16 @@ async fn qbit_app_preferences(
     if !check_qbit_auth(&st.cfg, &sessions, &headers) {
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
-    let cfg_val = st.control.get_redacted_config().await.unwrap_or(Value::Null);
-    let limits = st.control.transfer_global_limits(None).await.unwrap_or(Value::Null);
+    let cfg_val = st
+        .control
+        .get_redacted_config()
+        .await
+        .unwrap_or(Value::Null);
+    let limits = st
+        .control
+        .transfer_global_limits(None)
+        .await
+        .unwrap_or(Value::Null);
     let save_path = default_save_path_from_cfg(&cfg_val);
     let listen_port = cfg_val
         .pointer("/bt_native/listen_addr")
@@ -3310,7 +3590,10 @@ async fn qbit_app_preferences(
     });
 
     if let Some(obj) = prefs.as_object_mut() {
-        let ov = overlay.preferences.lock().unwrap_or_else(|e| e.into_inner());
+        let ov = overlay
+            .preferences
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for (k, v) in ov.iter() {
             obj.insert(k.clone(), v.clone());
         }
@@ -3345,7 +3628,11 @@ async fn qbit_app_set_preferences(
         return json_err(StatusCode::BAD_REQUEST, "preferences must be a JSON object");
     };
 
-    let cfg_val = st.control.get_redacted_config().await.unwrap_or(Value::Null);
+    let cfg_val = st
+        .control
+        .get_redacted_config()
+        .await
+        .unwrap_or(Value::Null);
     let roots = configured_download_roots_from_value(&cfg_val);
     let mut cfg_patch = serde_json::Map::new();
     let mut bt_patch = serde_json::Map::new();
@@ -3390,7 +3677,10 @@ async fn qbit_app_set_preferences(
     }
 
     {
-        let mut guard = overlay.preferences.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = overlay
+            .preferences
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for (k, v) in obj {
             guard.insert(k.clone(), v.clone());
         }
@@ -3458,7 +3748,10 @@ mod tests {
             Some("/data/downloads/movies")
         );
         assert_eq!(parsed.auto_tmm, Some(true));
-        assert_eq!(parsed.content_layout, Some(TransferContentLayout::NoSubfolder));
+        assert_eq!(
+            parsed.content_layout,
+            Some(TransferContentLayout::NoSubfolder)
+        );
     }
 
     #[test]
@@ -3603,7 +3896,10 @@ mod tests {
         ) -> Result<()> {
             if action == TransferAction::Remove {
                 *self.last_delete.lock().unwrap() = Some((info_hash.to_string(), policy));
-                self.transfers.lock().unwrap().retain(|t| t.info_hash != info_hash);
+                self.transfers
+                    .lock()
+                    .unwrap()
+                    .retain(|t| t.info_hash != info_hash);
             }
             Ok(())
         }
@@ -3627,7 +3923,10 @@ mod tests {
             if let Some(b) = patch.get("sequential_download").and_then(Value::as_bool) {
                 self.seq_dl.store(b, Ordering::SeqCst);
             }
-            self.tunes.lock().unwrap().push((info_hash.to_string(), patch));
+            self.tunes
+                .lock()
+                .unwrap()
+                .push((info_hash.to_string(), patch));
             Ok(json!({ "ok": true }))
         }
         async fn set_transfer_location(&self, info_hash: &str, path: &str) -> Result<Value> {
@@ -3640,7 +3939,8 @@ mod tests {
             file_ids: Vec<usize>,
             priority: u8,
         ) -> Result<Value> {
-            *self.last_file_prio.lock().unwrap() = Some((info_hash.to_string(), file_ids, priority));
+            *self.last_file_prio.lock().unwrap() =
+                Some((info_hash.to_string(), file_ids, priority));
             Ok(json!({ "ok": true }))
         }
         async fn transfer_global_limits(&self, update: Option<Value>) -> Result<Value> {
@@ -3689,7 +3989,10 @@ mod tests {
             Ok(())
         }
         async fn remove_categories(&self, names: Vec<String>) -> Result<()> {
-            self.cats.lock().unwrap().retain(|c| !names.contains(&c.name));
+            self.cats
+                .lock()
+                .unwrap()
+                .retain(|c| !names.contains(&c.name));
             Ok(())
         }
         async fn list_tags(&self) -> Result<Vec<String>> {
@@ -3720,7 +4023,12 @@ mod tests {
             ));
             Ok(())
         }
-        async fn rename_folder(&self, info_hash: &str, old_path: &str, new_path: &str) -> Result<()> {
+        async fn rename_folder(
+            &self,
+            info_hash: &str,
+            old_path: &str,
+            new_path: &str,
+        ) -> Result<()> {
             self.renamed.lock().unwrap().push((
                 info_hash.to_string(),
                 old_path.to_string(),
@@ -3799,7 +4107,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(webapi.status(), StatusCode::OK);
-        let webapi_bytes = axum::body::to_bytes(webapi.into_body(), 1024).await.unwrap();
+        let webapi_bytes = axum::body::to_bytes(webapi.into_body(), 1024)
+            .await
+            .unwrap();
         assert_eq!(&webapi_bytes[..], b"2.11.2");
 
         // 2. Delta sync maindata: rid=0 gives full_update=true, subsequent rid=1 gives diff, and removal yields torrents_removed.
@@ -3840,7 +4150,10 @@ mod tests {
 
         // 3. Add with autoTMM, contentLayout, stopped, ratioLimit, seedingTimeLimit, sequentialDownload.
         let add_body = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("urls", "magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01")
+            .append_pair(
+                "urls",
+                "magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01",
+            )
             .append_pair("stopped", "true")
             .append_pair("autoTMM", "true")
             .append_pair("contentLayout", "Subfolder")
@@ -3878,16 +4191,15 @@ mod tests {
                     .method("POST")
                     .uri("/api/v2/torrents/filePrio")
                     .header(header::COOKIE, &sid_cookie)
-                    .body(Body::from("hash=0123456789abcdef0123456789abcdef01234567&id=0|1&priority=0"))
+                    .body(Body::from(
+                        "hash=0123456789abcdef0123456789abcdef01234567&id=0|1&priority=0",
+                    ))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(prio_res.status(), StatusCode::OK);
-        assert_eq!(
-            ctrl.last_file_prio.lock().unwrap().as_ref().unwrap().2,
-            0
-        );
+        assert_eq!(ctrl.last_file_prio.lock().unwrap().as_ref().unwrap().2, 0);
 
         let states_res = app
             .clone()
@@ -3902,7 +4214,9 @@ mod tests {
             .unwrap();
         assert_eq!(states_res.status(), StatusCode::OK);
         let states_json: Value = serde_json::from_slice(
-            &axum::body::to_bytes(states_res.into_body(), 1024).await.unwrap(),
+            &axum::body::to_bytes(states_res.into_body(), 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(states_json, json!([2, 1, 0]));
@@ -3920,7 +4234,9 @@ mod tests {
             .unwrap();
         assert_eq!(export_res.status(), StatusCode::OK);
         assert_eq!(
-            axum::body::to_bytes(export_res.into_body(), 1024).await.unwrap(),
+            axum::body::to_bytes(export_res.into_body(), 1024)
+                .await
+                .unwrap(),
             &b"d4:infod4:name4:teste4:testi1ee"[..]
         );
 
@@ -3931,7 +4247,9 @@ mod tests {
                     .method("POST")
                     .uri("/api/v2/torrents/reannounce")
                     .header(header::COOKIE, &sid_cookie)
-                    .body(Body::from("hashes=0123456789abcdef0123456789abcdef01234567"))
+                    .body(Body::from(
+                        "hashes=0123456789abcdef0123456789abcdef01234567",
+                    ))
                     .unwrap(),
             )
             .await
@@ -4043,7 +4361,9 @@ mod tests {
             .await
             .unwrap();
         let cats_json: Value = serde_json::from_slice(
-            &axum::body::to_bytes(cats_res.into_body(), 4096).await.unwrap(),
+            &axum::body::to_bytes(cats_res.into_body(), 4096)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert!(cats_json["anime"]["savePath"].is_string());

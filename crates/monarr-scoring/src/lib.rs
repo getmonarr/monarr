@@ -50,16 +50,16 @@ pub use trash_sync::{
     apply_policy_sync_tx, builtin_trash_custom_formats, builtin_trash_naming_json,
     builtin_trash_quality_definitions, check_quality_profile_in_use, compat_quality_profile_id,
     delete_custom_format_tx, delete_policy_sync_config, delete_quality_profile_tx,
-    evaluate_candidate_canonical, find_custom_format_by_trash_id,
-    find_quality_profile_by_trash_id, get_canonical_policy_sync_state, get_policy_sync_config,
-    list_canonical_custom_formats, list_canonical_policy_sync_states,
-    list_canonical_quality_profiles, list_policy_sync_configs, parse_trash_quality_sizes_json,
-    repair_canonical_scoring_rows, resolve_quality_profile_identifier,
-    upsert_canonical_custom_format, upsert_canonical_policy_sync_state,
-    upsert_canonical_quality_profile, upsert_policy_sync_config, CanonicalCustomFormatRow,
-    CanonicalPolicySyncStateRow, CanonicalQualityProfileRow, CustomFormatDeleteResult,
-    PolicySyncApplyBatch, PolicySyncApplyStats, PolicySyncConfigRow, QualityProfileDeleteResult,
-    QualityProfileUsage, ScoringRepairReport,
+    evaluate_candidate_canonical, find_custom_format_by_trash_id, find_quality_profile_by_trash_id,
+    get_canonical_policy_sync_state, get_policy_sync_config, list_canonical_custom_formats,
+    list_canonical_policy_sync_states, list_canonical_quality_profiles, list_policy_sync_configs,
+    parse_trash_quality_sizes_json, repair_canonical_scoring_rows,
+    resolve_quality_profile_identifier, upsert_canonical_custom_format,
+    upsert_canonical_policy_sync_state, upsert_canonical_quality_profile,
+    upsert_policy_sync_config, CanonicalCustomFormatRow, CanonicalPolicySyncStateRow,
+    CanonicalQualityProfileRow, CustomFormatDeleteResult, PolicySyncApplyBatch,
+    PolicySyncApplyStats, PolicySyncConfigRow, QualityProfileDeleteResult, QualityProfileUsage,
+    ScoringRepairReport,
 };
 
 use regex::Regex;
@@ -695,7 +695,10 @@ pub fn parse_release(raw_title: &str) -> ParsedRelease {
     };
 
     let lower = raw_title.to_ascii_lowercase();
-    let source = if matches!(q_model.quality, ArrQuality::Remux1080p | ArrQuality::Remux2160p) {
+    let source = if matches!(
+        q_model.quality,
+        ArrQuality::Remux1080p | ArrQuality::Remux2160p
+    ) {
         MediaSource::Remux
     } else {
         match q_model.quality.source() {

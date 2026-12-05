@@ -274,7 +274,10 @@ pub fn router() -> Router<WebAppState> {
                 .put(import_list_update)
                 .delete(import_list_delete),
         )
-        .route("/api/v3/importlist/action/sync", post(import_lists_sync_all))
+        .route(
+            "/api/v3/importlist/action/sync",
+            post(import_lists_sync_all),
+        )
         .route(
             "/api/v3/importlistexclusion",
             get(import_exclusions_list).post(import_exclusions_create),
@@ -956,7 +959,10 @@ async fn queue_status(
 }
 
 fn deterministic_sonarr_id(raw: &str, offset: u64) -> u64 {
-    if let Some(num) = raw.strip_prefix("sonarr:").and_then(|s| s.parse::<u64>().ok()) {
+    if let Some(num) = raw
+        .strip_prefix("sonarr:")
+        .and_then(|s| s.parse::<u64>().ok())
+    {
         return num;
     }
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -1302,7 +1308,10 @@ async fn quality_profile_get(
             });
             match found {
                 Some(p) => Json(p).into_response(),
-                None => json_err(StatusCode::NOT_FOUND, format!("qualityprofile {id} not found")),
+                None => json_err(
+                    StatusCode::NOT_FOUND,
+                    format!("qualityprofile {id} not found"),
+                ),
             }
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
@@ -1434,7 +1443,10 @@ async fn quality_profile_delete(
             cache.invalidate_arr_compat().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(crate::parity_routes::policy_conflict_status(&e), e.to_string()),
+        Err(e) => json_err(
+            crate::parity_routes::policy_conflict_status(&e),
+            e.to_string(),
+        ),
     }
 }
 
@@ -1461,7 +1473,10 @@ async fn custom_format_get(
             });
             match found {
                 Some(cf) => Json(cf).into_response(),
-                None => json_err(StatusCode::NOT_FOUND, format!("customformat {id} not found")),
+                None => json_err(
+                    StatusCode::NOT_FOUND,
+                    format!("customformat {id} not found"),
+                ),
             }
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
@@ -1634,7 +1649,10 @@ async fn delay_profile_get(
                 .find(|dp| dp.get("id").and_then(Value::as_u64) == Some(id));
             match found {
                 Some(dp) => Json(dp).into_response(),
-                None => json_err(StatusCode::NOT_FOUND, format!("delayprofile {id} not found")),
+                None => json_err(
+                    StatusCode::NOT_FOUND,
+                    format!("delayprofile {id} not found"),
+                ),
             }
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
@@ -1643,22 +1661,40 @@ async fn delay_profile_get(
 
 fn sonarr_delay_body_to_req(body: &Value, id_override: Option<String>) -> Value {
     let mut pj = serde_json::Map::new();
-    if let Some(v) = body.get("enableUsenet").or_else(|| body.get("enable_usenet")) {
+    if let Some(v) = body
+        .get("enableUsenet")
+        .or_else(|| body.get("enable_usenet"))
+    {
         pj.insert("enable_usenet".to_string(), v.clone());
     }
-    if let Some(v) = body.get("enableTorrent").or_else(|| body.get("enable_torrent")) {
+    if let Some(v) = body
+        .get("enableTorrent")
+        .or_else(|| body.get("enable_torrent"))
+    {
         pj.insert("enable_torrent".to_string(), v.clone());
     }
-    if let Some(v) = body.get("preferredProtocol").or_else(|| body.get("preferred_protocol")) {
+    if let Some(v) = body
+        .get("preferredProtocol")
+        .or_else(|| body.get("preferred_protocol"))
+    {
         pj.insert("preferred_protocol".to_string(), v.clone());
     }
-    if let Some(v) = body.get("usenetDelay").or_else(|| body.get("usenet_delay_mins")) {
+    if let Some(v) = body
+        .get("usenetDelay")
+        .or_else(|| body.get("usenet_delay_mins"))
+    {
         pj.insert("usenet_delay_mins".to_string(), v.clone());
     }
-    if let Some(v) = body.get("torrentDelay").or_else(|| body.get("torrent_delay_mins")) {
+    if let Some(v) = body
+        .get("torrentDelay")
+        .or_else(|| body.get("torrent_delay_mins"))
+    {
         pj.insert("torrent_delay_mins".to_string(), v.clone());
     }
-    if let Some(v) = body.get("bypassIfHighestQuality").or_else(|| body.get("bypass_if_highest_quality")) {
+    if let Some(v) = body
+        .get("bypassIfHighestQuality")
+        .or_else(|| body.get("bypass_if_highest_quality"))
+    {
         pj.insert("bypass_if_highest_quality".to_string(), v.clone());
     }
     if let Some(v) = body
@@ -1688,7 +1724,11 @@ fn sonarr_delay_body_to_req(body: &Value, id_override: Option<String>) -> Value 
 }
 
 async fn resolve_sonarr_delay_id(st: &WebAppState, id: u64) -> Option<String> {
-    let rows = st.control.delay_profiles_list(Some(MediaKind::Tv)).await.ok()?;
+    let rows = st
+        .control
+        .delay_profiles_list(Some(MediaKind::Tv))
+        .await
+        .ok()?;
     let arr = rows.as_array()?;
     arr.iter().enumerate().find_map(|(idx, r)| {
         let raw_id = r.get("id").and_then(Value::as_str)?;
@@ -1712,7 +1752,11 @@ async fn delay_profile_create(
     }
     let req = sonarr_delay_body_to_req(&body, None);
     match st.control.upsert_delay_profile(req).await {
-        Ok(v) => (StatusCode::CREATED, Json(delay_profile_row_to_sonarr(0, &v))).into_response(),
+        Ok(v) => (
+            StatusCode::CREATED,
+            Json(delay_profile_row_to_sonarr(0, &v)),
+        )
+            .into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -1747,7 +1791,10 @@ async fn delay_profile_delete(
         return unauth_response();
     }
     let Some(resolved) = resolve_sonarr_delay_id(&st, id).await else {
-        return json_err(StatusCode::NOT_FOUND, format!("delayprofile {id} not found"));
+        return json_err(
+            StatusCode::NOT_FOUND,
+            format!("delayprofile {id} not found"),
+        );
     };
     match st.control.delete_delay_profile(&resolved).await {
         Ok(v) => Json(v).into_response(),
@@ -1815,7 +1862,10 @@ async fn release_profile_get(
                 .find(|rp| rp.get("id").and_then(Value::as_u64) == Some(id));
             match found {
                 Some(rp) => Json(rp).into_response(),
-                None => json_err(StatusCode::NOT_FOUND, format!("releaseprofile {id} not found")),
+                None => json_err(
+                    StatusCode::NOT_FOUND,
+                    format!("releaseprofile {id} not found"),
+                ),
             }
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
@@ -1846,7 +1896,11 @@ fn sonarr_release_body_to_req(body: &Value, id_override: Option<String>) -> Valu
 }
 
 async fn resolve_sonarr_release_id(st: &WebAppState, id: u64) -> Option<String> {
-    let rows = st.control.release_profiles_list(Some(MediaKind::Tv)).await.ok()?;
+    let rows = st
+        .control
+        .release_profiles_list(Some(MediaKind::Tv))
+        .await
+        .ok()?;
     let arr = rows.as_array()?;
     arr.iter().enumerate().find_map(|(idx, r)| {
         let raw_id = r.get("id").and_then(Value::as_str)?;
@@ -1870,7 +1924,11 @@ async fn release_profile_create(
     }
     let req = sonarr_release_body_to_req(&body, None);
     match st.control.upsert_release_profile(req).await {
-        Ok(v) => (StatusCode::CREATED, Json(release_profile_row_to_sonarr(0, &v))).into_response(),
+        Ok(v) => (
+            StatusCode::CREATED,
+            Json(release_profile_row_to_sonarr(0, &v)),
+        )
+            .into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
 }
@@ -1905,7 +1963,10 @@ async fn release_profile_delete(
         return unauth_response();
     }
     let Some(resolved) = resolve_sonarr_release_id(&st, id).await else {
-        return json_err(StatusCode::NOT_FOUND, format!("releaseprofile {id} not found"));
+        return json_err(
+            StatusCode::NOT_FOUND,
+            format!("releaseprofile {id} not found"),
+        );
     };
     match st.control.delete_release_profile(&resolved).await {
         Ok(v) => Json(v).into_response(),
@@ -2052,7 +2113,10 @@ async fn release_search(
         Err(e) => return json_err(err_status(&e), e.to_string()),
     };
     let dto_path = series_dto.get("path").and_then(Value::as_str);
-    let dto_tvdb = series_dto.get("tvdbId").and_then(Value::as_u64).filter(|&v| v > 0);
+    let dto_tvdb = series_dto
+        .get("tvdbId")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0);
     let dto_title = series_dto.get("title").and_then(Value::as_str);
     let Some(matched_item) = tv_items.into_iter().find(|it| {
         dto_path.is_some_and(|p| it.root_path.to_string_lossy() == p)
@@ -2350,7 +2414,10 @@ async fn blocklist_delete(
         }
     });
     let Some(internal_id) = matched_internal else {
-        return json_err(StatusCode::NOT_FOUND, format!("blocklist entry {id} not found"));
+        return json_err(
+            StatusCode::NOT_FOUND,
+            format!("blocklist entry {id} not found"),
+        );
     };
     match st.control.blocklist_remove(&internal_id).await {
         Ok(v) => Json(v).into_response(),
@@ -2430,8 +2497,15 @@ fn sonarr_import_list_body_to_req(body: &Value, id_override: Option<String>) -> 
 }
 
 async fn resolve_sonarr_import_list_id(st: &WebAppState, id: u64) -> Option<String> {
-    let v = st.control.list_import_lists(Some(MediaKind::Tv)).await.ok()?;
-    let arr = v.get("items").and_then(Value::as_array).or_else(|| v.as_array())?;
+    let v = st
+        .control
+        .list_import_lists(Some(MediaKind::Tv))
+        .await
+        .ok()?;
+    let arr = v
+        .get("items")
+        .and_then(Value::as_array)
+        .or_else(|| v.as_array())?;
     arr.iter().enumerate().find_map(|(idx, r)| {
         let raw = r.get("id").and_then(Value::as_str)?;
         if deterministic_sonarr_id(raw, idx as u64 + 1) == id || raw == id.to_string() {
@@ -2889,7 +2963,10 @@ mod tests {
         async fn search_indexers(&self, _q: SearchQuery) -> Result<Value> {
             Ok(json!([]))
         }
-        async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<monarr_core::CatalogItem>> {
+        async fn list_library(
+            &self,
+            _kind: Option<MediaKind>,
+        ) -> Result<Vec<monarr_core::CatalogItem>> {
             Ok(vec![monarr_core::CatalogItem {
                 id: "sonarr:10".into(),
                 kind: MediaKind::Tv,
@@ -2949,9 +3026,7 @@ mod tests {
             events: EventBus::default(),
         };
         let cache = Arc::new(WebReadCache::new());
-        router()
-            .layer(Extension(cache))
-            .with_state(state)
+        router().layer(Extension(cache)).with_state(state)
     }
 
     #[tokio::test]
@@ -2973,7 +3048,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
         let disks: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(disks[0]["freeSpace"], 123_456_789_u64);
         assert_eq!(disks[0]["totalSpace"], 987_654_321_u64);
@@ -2993,7 +3070,9 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let bl_json: Value = serde_json::from_slice(
-            &axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap(),
+            &axum::body::to_bytes(resp.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(bl_json["totalRecords"], 1);
@@ -3095,7 +3174,9 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let releases: Value = serde_json::from_slice(
-            &axum::body::to_bytes(resp.into_body(), 1024 * 64).await.unwrap(),
+            &axum::body::to_bytes(resp.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(releases[0]["title"], "Severance.S02E01.1080p.WEB-DL-NTb");

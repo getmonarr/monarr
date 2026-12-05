@@ -248,7 +248,10 @@ impl TmdbClient {
                 pairs.append_pair(k, v);
             }
         }
-        let mut req = self.http.get(url).timeout(std::time::Duration::from_secs(5));
+        let mut req = self
+            .http
+            .get(url)
+            .timeout(std::time::Duration::from_secs(5));
         if self.is_bearer_token() {
             req = req.bearer_auth(self.api_key.expose_secret().trim());
         }
@@ -519,7 +522,9 @@ impl TmdbClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let collection_tmdb_id = det.pointer("/belongs_to_collection/id").and_then(Value::as_u64);
+        let collection_tmdb_id = det
+            .pointer("/belongs_to_collection/id")
+            .and_then(Value::as_u64);
         let collection_title = det
             .pointer("/belongs_to_collection/name")
             .and_then(Value::as_str)
@@ -770,7 +775,10 @@ impl TmdbClient {
         };
         let page_s = page.max(1).to_string();
         let val = self
-            .get_json(&format!("trending/{mt}/{win}"), &[("page", page_s.as_str())])
+            .get_json(
+                &format!("trending/{mt}/{win}"),
+                &[("page", page_s.as_str())],
+            )
             .await?;
         Ok(parse_paged_results(&val, mt))
     }
@@ -948,7 +956,10 @@ impl TmdbClient {
     pub async fn list_items(&self, list_id: &str, page: u32) -> Result<TmdbListDetail> {
         let page_s = page.max(1).to_string();
         let val = self
-            .get_json(&format!("list/{}", list_id.trim()), &[("page", page_s.as_str())])
+            .get_json(
+                &format!("list/{}", list_id.trim()),
+                &[("page", page_s.as_str())],
+            )
             .await?;
         let raw_items = val
             .get("items")
@@ -982,11 +993,11 @@ impl TmdbClient {
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
             item_count: val.get("item_count").and_then(Value::as_u64).unwrap_or(0),
-            page: val.get("page").and_then(Value::as_u64).unwrap_or(page as u64) as u32,
-            total_pages: val
-                .get("total_pages")
+            page: val
+                .get("page")
                 .and_then(Value::as_u64)
-                .unwrap_or(1) as u32,
+                .unwrap_or(page as u64) as u32,
+            total_pages: val.get("total_pages").and_then(Value::as_u64).unwrap_or(1) as u32,
             items,
         })
     }

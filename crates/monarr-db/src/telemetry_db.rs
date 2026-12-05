@@ -94,7 +94,9 @@ impl TelemetryDb {
             // Acquire EXCLUSIVE locking BEFORE entering WAL so QNAP's host sqlite3
             // never touches an exposed `-shm` file.
             conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE;")
-                .map_err(|e| MonarrError::Database(format!("telemetry exclusive lock failed: {e}")))?;
+                .map_err(|e| {
+                    MonarrError::Database(format!("telemetry exclusive lock failed: {e}"))
+                })?;
         }
         conn.execute_batch(
             "PRAGMA auto_vacuum = INCREMENTAL;
@@ -274,9 +276,9 @@ impl TelemetryDb {
         if let Some(sender) = self.ensure_coalescer_started() {
             let (ack_tx, ack_rx) = oneshot::channel();
             if sender.send(CoalescerMsg::Flush(ack_tx)).await.is_ok() {
-                return ack_rx
-                    .await
-                    .unwrap_or_else(|_| Err(MonarrError::Database("telemetry coalescer dropped".into())));
+                return ack_rx.await.unwrap_or_else(|_| {
+                    Err(MonarrError::Database("telemetry coalescer dropped".into()))
+                });
             }
         }
         Ok(())
@@ -334,7 +336,8 @@ impl TelemetryDb {
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             tx.commit()
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let _ = conn.execute_batch("PRAGMA incremental_vacuum(64); PRAGMA wal_checkpoint(PASSIVE);");
+            let _ = conn
+                .execute_batch("PRAGMA incremental_vacuum(64); PRAGMA wal_checkpoint(PASSIVE);");
             Ok(deleted)
         })
         .await
@@ -544,8 +547,10 @@ mod tests {
 
         let count: i64 = tdb
             .with_conn(|c| {
-                c.query_row("SELECT COUNT(*) FROM indexer_telemetry_samples", [], |r| r.get(0))
-                    .map_err(|e| MonarrError::Database(e.to_string()))
+                c.query_row("SELECT COUNT(*) FROM indexer_telemetry_samples", [], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))
             })
             .await
             .unwrap();
@@ -556,8 +561,10 @@ mod tests {
 
         let remaining: i64 = tdb
             .with_conn(|c| {
-                c.query_row("SELECT COUNT(*) FROM indexer_telemetry_samples", [], |r| r.get(0))
-                    .map_err(|e| MonarrError::Database(e.to_string()))
+                c.query_row("SELECT COUNT(*) FROM indexer_telemetry_samples", [], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))
             })
             .await
             .unwrap();

@@ -138,14 +138,13 @@ impl SharedAdmissionController {
 
     pub async fn acquire(&self, kind: AdmissionKind) -> Result<AdmissionPermit> {
         let kind_sem = self.kind_semaphore(kind);
-        let kind_permit = match kind_sem {
-            Some(sem) => Some(
-                sem.acquire_owned()
-                    .await
-                    .map_err(|_| MonarrError::Internal("kind admission semaphore closed".into()))?,
-            ),
-            None => None,
-        };
+        let kind_permit =
+            match kind_sem {
+                Some(sem) => Some(sem.acquire_owned().await.map_err(|_| {
+                    MonarrError::Internal("kind admission semaphore closed".into())
+                })?),
+                None => None,
+            };
         let tier_sem = match kind.tier() {
             AdmissionTier::Heavy => Arc::clone(&self.inner.heavy),
             AdmissionTier::Medium => Arc::clone(&self.inner.medium),

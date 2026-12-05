@@ -255,7 +255,9 @@ pub async fn run_sse_supervisor_step(
         }
     }
 
-    if let Err(e) = refresh_sessions_once(client, db, live, events, mask_usernames, include_ips).await {
+    if let Err(e) =
+        refresh_sessions_once(client, db, live, events, mask_usernames, include_ips).await
+    {
         let wait = mark_client_error(live, &e);
         return Duration::from_secs(wait.max(5));
     }

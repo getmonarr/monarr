@@ -53,10 +53,7 @@ pub struct OrphanPurgeReport {
     pub generated_at: DateTime<Utc>,
 }
 
-pub(crate) fn should_skip_orphan_entry(
-    entry: &DirEntry,
-    extra_skip_prefixes: &[PathBuf],
-) -> bool {
+pub(crate) fn should_skip_orphan_entry(entry: &DirEntry, extra_skip_prefixes: &[PathBuf]) -> bool {
     let p = entry.path();
     for skip in extra_skip_prefixes {
         if !skip.as_os_str().is_empty() && p.starts_with(skip) {
@@ -517,10 +514,19 @@ impl OrphanManager {
             .map_err(|e| MonarrError::Internal(format!("orphan recheck failed: {e}")))?;
 
             let Ok(id_now) = id_res else {
-                skipped.push(format!("{}: stat/symlink skipped", rec.original_path.display()));
+                skipped.push(format!(
+                    "{}: stat/symlink skipped",
+                    rec.original_path.display()
+                ));
                 continue;
             };
-            if is_protected_inode(id_now.dev, id_now.ino, id_now.nlink, &active_inodes, &inode_ctx) {
+            if is_protected_inode(
+                id_now.dev,
+                id_now.ino,
+                id_now.nlink,
+                &active_inodes,
+                &inode_ctx,
+            ) {
                 skipped.push(format!(
                     "{}: protected inode (nlink={})",
                     rec.original_path.display(),
@@ -566,7 +572,10 @@ impl OrphanManager {
                         error = %e,
                         "atomic orphan rename to RecycleBin failed"
                     );
-                    skipped.push(format!("{}: rename failed ({e})", rec.original_path.display()));
+                    skipped.push(format!(
+                        "{}: rename failed ({e})",
+                        rec.original_path.display()
+                    ));
                 }
             }
         }
@@ -693,9 +702,10 @@ impl OrphanManager {
                 rec.state
             )));
         }
-        let staged_path = rec.staged_path.clone().ok_or_else(|| {
-            MonarrError::Config(format!("orphan '{id}' has no staged_path"))
-        })?;
+        let staged_path = rec
+            .staged_path
+            .clone()
+            .ok_or_else(|| MonarrError::Config(format!("orphan '{id}' has no staged_path")))?;
         let orig_path = rec.original_path.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
             if let Some(parent) = orig_path.parent() {

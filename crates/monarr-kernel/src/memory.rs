@@ -369,7 +369,9 @@ mod tests {
             Some(2048 * 4096)
         );
         assert_eq!(
-            MemoryPressureMonitor::parse_proc_status_vmrss_bytes("Name:\tmonarr\nVmRSS:\t  81920 kB\n"),
+            MemoryPressureMonitor::parse_proc_status_vmrss_bytes(
+                "Name:\tmonarr\nVmRSS:\t  81920 kB\n"
+            ),
             Some(81920 * 1024)
         );
     }

@@ -1,14 +1,18 @@
 //! `AnnounceDownloadResolver` implementation on `IndexerHub` for secret-free `irc://` locators.
 
 use crate::btn_rpc::BtnSearchFilter;
-use crate::download::{managed_requires_no_proxy, TorrentDownloadRequest, DEFAULT_MAX_TORRENT_BYTES};
+use crate::download::{
+    managed_requires_no_proxy, TorrentDownloadRequest, DEFAULT_MAX_TORRENT_BYTES,
+};
 use crate::{IndexerHub, ManagedIndexer};
 use async_trait::async_trait;
 use monarr_core::config::IndexerKind;
 use monarr_core::irc_locator::{
     AnnounceDownloadResolver, IrcAnnounceLocator, ResolvedDownloadSpec, ResolvedTorrentBytes,
 };
-use monarr_core::{IndexerClient, IndexerSearchIntent, MonarrError, Result, SearchQuery, SecretString};
+use monarr_core::{
+    IndexerClient, IndexerSearchIntent, MonarrError, Result, SearchQuery, SecretString,
+};
 use std::sync::Arc;
 
 fn matches_tracker_key(m: &ManagedIndexer, tracker: &str) -> bool {
@@ -107,7 +111,10 @@ impl AnnounceDownloadResolver for IndexerHub {
                 })
             }
             IrcAnnounceLocator::InfoHash { tracker, info_hash } => {
-                if matches!(tracker.as_str(), "btn" | "broadcasthenet" | "broadcasthe.net") {
+                if matches!(
+                    tracker.as_str(),
+                    "btn" | "broadcasthenet" | "broadcasthe.net"
+                ) {
                     if let Some(btn) = self.btn_rpc_client() {
                         let filter = BtnSearchFilter {
                             hash: Some(serde_json::Value::String(info_hash.clone())),

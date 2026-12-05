@@ -405,11 +405,8 @@ impl ProwlarrCompatService {
 
     async fn sync_proxies_to_hub(&self) {
         let store = self.store.read().await;
-        let tag_labels: HashMap<i64, String> = store
-            .tags
-            .iter()
-            .map(|t| (t.id, t.label.clone()))
-            .collect();
+        let tag_labels: HashMap<i64, String> =
+            store.tags.iter().map(|t| (t.id, t.label.clone())).collect();
         let mut rules = Vec::new();
         for p in &store.proxies {
             let host = p
@@ -482,10 +479,7 @@ impl ProwlarrCompatService {
                     implementation_name: impl_name,
                     config_contract: format!("{}Settings", m.client.kind_label()),
                     protocol: m.protocol.clone(),
-                    privacy: m
-                        .privacy
-                        .clone()
-                        .unwrap_or_else(|| "private".to_string()),
+                    privacy: m.privacy.clone().unwrap_or_else(|| "private".to_string()),
                     enable: m.cfg.enabled,
                     redirect: false,
                     supports_rss: m.capabilities.rss_enabled,
@@ -507,7 +501,12 @@ impl ProwlarrCompatService {
                         categories: build_prowlarr_categories(&m.cfg.categories),
                         supports_raw_search: true,
                         search_params: vec!["q".into()],
-                        tv_search_params: vec!["q".into(), "tvdbId".into(), "season".into(), "ep".into()],
+                        tv_search_params: vec![
+                            "q".into(),
+                            "tvdbId".into(),
+                            "season".into(),
+                            "ep".into(),
+                        ],
                         movie_search_params: vec!["q".into(), "imdbId".into(), "tmdbId".into()],
                         music_search_params: vec!["q".into()],
                         book_search_params: vec!["q".into()],
@@ -609,7 +608,12 @@ impl ProwlarrCompatService {
     // ---- `/api/v1/search` ----
 
     pub async fn search(&self, q: &ProwlarrSearchQuery) -> Vec<ProwlarrReleaseResource> {
-        let kind = match q.search_type.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        let kind = match q
+            .search_type
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
             Some("tvsearch") | Some("tv") => Some(MediaKind::Tv),
             Some("movie") => Some(MediaKind::Movie),
             Some("music") => Some(MediaKind::Music),

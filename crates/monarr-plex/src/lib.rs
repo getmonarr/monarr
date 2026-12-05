@@ -121,10 +121,7 @@ impl PlexEngine {
     }
 
     pub fn current_config(&self) -> monarr_core::PlexConfig {
-        self.cfg
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn client_id(&self) -> &str {
@@ -252,13 +249,9 @@ impl PlexEngine {
             let mut g = self.live.write().unwrap_or_else(|e| e.into_inner());
             g.last_sync = Some(report.clone());
         }
-        let _ = history::sync_watch_history(
-            &client,
-            &self.db,
-            &self.events,
-            cfg.mask_usernames_in_ui,
-        )
-        .await;
+        let _ =
+            history::sync_watch_history(&client, &self.db, &self.events, cfg.mask_usernames_in_ui)
+                .await;
         self.events.publish(MonarrEvent::PlexLibrarySynced {
             sections_synced: report.sections_synced,
             items_synced: report.items_synced,
@@ -909,7 +902,10 @@ mod tests {
                 saw_synced_ev = true;
             }
         }
-        assert!(saw_synced_ev, "sync_now must emit MonarrEvent::PlexLibrarySynced");
+        assert!(
+            saw_synced_ev,
+            "sync_now must emit MonarrEvent::PlexLibrarySynced"
+        );
 
         // Re-run history sync 3x -> zero duplicate watch_events
         let client = engine.build_client().unwrap();
@@ -1072,12 +1068,9 @@ mod tests {
 
     #[test]
     fn plex_client_rejects_non_http_schemes() {
-        assert!(PlexClient::new(
-            "file:///etc/passwd",
-            SecretString::new("tok"),
-            "cid".into()
-        )
-        .is_err());
+        assert!(
+            PlexClient::new("file:///etc/passwd", SecretString::new("tok"), "cid".into()).is_err()
+        );
         assert!(PlexClient::new(
             "ftp://plex.lan:32400",
             SecretString::new("tok"),

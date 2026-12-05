@@ -1495,7 +1495,11 @@ async fn local_lan_auth_middleware(
     // Always strip any client-supplied internal header to prevent spoofing.
     req.headers_mut().remove(INTERNAL_LAN_BYPASS_HEADER);
 
-    if let Some(host_val) = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()) {
+    if let Some(host_val) = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+    {
         if !is_allowed_host(&st.cfg, host_val) {
             let mut resp = json_err(
                 StatusCode::FORBIDDEN,
@@ -1559,7 +1563,8 @@ async fn local_lan_auth_middleware(
             match (origin_host, expected_host) {
                 (Some(oh), Some(eh)) if oh == eh => {}
                 _ => {
-                    let mut resp = json_err(StatusCode::FORBIDDEN, "cross-origin request blocked (CSRF)");
+                    let mut resp =
+                        json_err(StatusCode::FORBIDDEN, "cross-origin request blocked (CSRF)");
                     apply_security_headers(&mut resp);
                     return resp;
                 }
@@ -15254,7 +15259,9 @@ mod tests {
                 Ok(json!({}))
             }
             async fn bind_transfer_files(&self, info_hash: &str, req: Value) -> Result<Value> {
-                Ok(json!({ "info_hash": info_hash, "bindings_received": req["bindings"].as_array().map(|a| a.len()).unwrap_or(0) }))
+                Ok(
+                    json!({ "info_hash": info_hash, "bindings_received": req["bindings"].as_array().map(|a| a.len()).unwrap_or(0) }),
+                )
             }
             async fn set_library_node_priority(
                 &self,
@@ -15290,7 +15297,9 @@ mod tests {
                     .method("PUT")
                     .uri("/api/v1/transfers/abc123/bindings")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"bindings":[{"file_index":0,"catalog_item_id":"i1"}]}"#))
+                    .body(Body::from(
+                        r#"{"bindings":[{"file_index":0,"catalog_item_id":"i1"}]}"#,
+                    ))
                     .unwrap(),
             )
             .await
@@ -16131,7 +16140,10 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(bad_host.status(), StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST),
+            matches!(
+                bad_host.status(),
+                StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST
+            ),
             "unexpected status for malformed/untrusted Host header: {}",
             bad_host.status()
         );

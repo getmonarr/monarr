@@ -65,8 +65,11 @@ impl PeriodicScheduler {
         let cancel = self.cancel.child_token();
 
         tokio::spawn(async move {
-            let initial_jitter =
-                deterministic_jitter(spec.name, spec.initial_delay.max(spec.cadence), spec.jitter_pct);
+            let initial_jitter = deterministic_jitter(
+                spec.name,
+                spec.initial_delay.max(spec.cadence),
+                spec.jitter_pct,
+            );
             let first_wait = spec.initial_delay.saturating_add(initial_jitter);
             if !first_wait.is_zero() {
                 tokio::select! {
@@ -94,9 +97,11 @@ impl PeriodicScheduler {
                     drop(permit);
                 }
 
-                let next_wait = spec
-                    .cadence
-                    .saturating_add(deterministic_jitter(spec.name, spec.cadence, spec.jitter_pct));
+                let next_wait = spec.cadence.saturating_add(deterministic_jitter(
+                    spec.name,
+                    spec.cadence,
+                    spec.jitter_pct,
+                ));
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = tokio::time::sleep(next_wait) => {}

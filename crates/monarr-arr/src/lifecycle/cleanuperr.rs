@@ -486,12 +486,10 @@ impl CleanuperrEngine {
             if policy.unlinked_download_enabled
                 && tr.progress >= 0.9999
                 && unlinked_hashes.contains(&hash_low)
-                && tr
-                    .completed_at
-                    .or(Some(tr.added_at))
-                    .is_some_and(|ts| {
-                        (now - ts) >= ChronoDuration::minutes(policy.unlinked_download_grace_mins.max(5))
-                    })
+                && tr.completed_at.or(Some(tr.added_at)).is_some_and(|ts| {
+                    (now - ts)
+                        >= ChronoDuration::minutes(policy.unlinked_download_grace_mins.max(5))
+                })
             {
                 flagged += 1;
                 entries.push(TransferHygieneEntry {
@@ -814,9 +812,10 @@ mod tests {
             max_removals_per_pass: 3,
             ..Default::default()
         };
-        policy
-            .malware_patterns_by_category
-            .insert("tv-sonarr".into(), vec!["*sample.iso".into(), ".lnk".into()]);
+        policy.malware_patterns_by_category.insert(
+            "tv-sonarr".into(),
+            vec!["*sample.iso".into(), ".lnk".into()],
+        );
 
         let mut tr_mal = mk_tr("h-mal", Some("tv-sonarr"));
         tr_mal.files.push(TransferFile {

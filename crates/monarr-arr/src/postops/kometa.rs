@@ -167,7 +167,9 @@ pub mod db {
             .map(|d| d.with_timezone(&Utc))
     }
 
-    fn map_rule_row(row: &monarr_db::rusqlite::Row<'_>) -> monarr_db::rusqlite::Result<KometaRuleRow> {
+    fn map_rule_row(
+        row: &monarr_db::rusqlite::Row<'_>,
+    ) -> monarr_db::rusqlite::Result<KometaRuleRow> {
         let secs_raw: String = row.get(6)?;
         let builder_raw: String = row.get(9)?;
         let pres_raw: String = row.get(10)?;
@@ -280,12 +282,12 @@ pub mod db {
     pub async fn upsert_kometa_rule(db: &Database, rule: &KometaRuleRow) -> Result<()> {
         let rule = rule.clone();
         db.with_conn(move |conn| {
-            let secs_json = serde_json::to_string(&rule.plex_section_keys)
-                .unwrap_or_else(|_| "[]".to_string());
+            let secs_json =
+                serde_json::to_string(&rule.plex_section_keys).unwrap_or_else(|_| "[]".to_string());
             let builder_json = serde_json::to_string(&rule.builder_config_json)
                 .unwrap_or_else(|_| "{}".to_string());
-            let pres_json = serde_json::to_string(&rule.presentation_json)
-                .unwrap_or_else(|_| "{}".to_string());
+            let pres_json =
+                serde_json::to_string(&rule.presentation_json).unwrap_or_else(|_| "{}".to_string());
             let ov_json = serde_json::to_string(&rule.overlay_style_json)
                 .unwrap_or_else(|_| "{}".to_string());
             conn.execute(
@@ -1016,11 +1018,10 @@ pub mod rules {
                 continue;
             }
             if let Some(step_s) = token.strip_prefix("*/") {
-                let step: u32 = step_s
-                    .parse()
-                    .ok()
-                    .filter(|&v| v > 0)
-                    .ok_or_else(|| MonarrError::Parse(format!("invalid cron step '{field}'")))?;
+                let step: u32 =
+                    step_s.parse().ok().filter(|&v| v > 0).ok_or_else(|| {
+                        MonarrError::Parse(format!("invalid cron step '{field}'"))
+                    })?;
                 let mut v = min;
                 while v <= max {
                     out.push(v);
@@ -1082,7 +1083,10 @@ pub mod rules {
             if lower == "never" {
                 return Ok(Self::Never);
             }
-            if let Some(inner) = lower.strip_prefix("weekly(").and_then(|x| x.strip_suffix(')')) {
+            if let Some(inner) = lower
+                .strip_prefix("weekly(")
+                .and_then(|x| x.strip_suffix(')'))
+            {
                 let mut days = Vec::new();
                 for d in inner.split('|').flat_map(|p| p.split(',')) {
                     let wd = match d.trim() {
@@ -1103,7 +1107,10 @@ pub mod rules {
                 }
                 return Ok(Self::Weekly(days));
             }
-            if let Some(inner) = lower.strip_prefix("monthly(").and_then(|x| x.strip_suffix(')')) {
+            if let Some(inner) = lower
+                .strip_prefix("monthly(")
+                .and_then(|x| x.strip_suffix(')'))
+            {
                 let day: u32 = inner
                     .trim()
                     .parse()
@@ -1379,27 +1386,37 @@ pub mod rules {
                 }
                 "not" => {
                     if let Some(sub) = v.as_mapping() {
-                        preds.push(SmartFilterExpr::Not(Box::new(smart_filter_from_yaml_map(sub)?)));
+                        preds.push(SmartFilterExpr::Not(Box::new(smart_filter_from_yaml_map(
+                            sub,
+                        )?)));
                     }
                 }
                 "year" => {
                     if let Some(y) = v.as_u64().and_then(|n| u16::try_from(n).ok()) {
-                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::YearEq { value: y }));
+                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::YearEq {
+                            value: y,
+                        }));
                     }
                 }
                 "year.gte" => {
                     if let Some(y) = v.as_u64().and_then(|n| u16::try_from(n).ok()) {
-                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::YearGte { value: y }));
+                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::YearGte {
+                            value: y,
+                        }));
                     }
                 }
                 "year.lte" => {
                     if let Some(y) = v.as_u64().and_then(|n| u16::try_from(n).ok()) {
-                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::YearLte { value: y }));
+                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::YearLte {
+                            value: y,
+                        }));
                     }
                 }
                 "decade" => {
                     if let Some(d) = v.as_u64().and_then(|n| u16::try_from(n).ok()) {
-                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::Decade { decade: d }));
+                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::Decade {
+                            decade: d,
+                        }));
                     } else if let Some(s) = v.as_str() {
                         if let Ok(d) = s.trim_end_matches('s').parse::<u16>() {
                             preds.push(SmartFilterExpr::Predicate(FilterPredicate::Decade {
@@ -1410,27 +1427,37 @@ pub mod rules {
                 }
                 "genre" => {
                     for g in yaml_string_list(v) {
-                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::Genre { value: g }));
+                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::Genre {
+                            value: g,
+                        }));
                     }
                 }
                 "studio" => {
                     for st in yaml_string_list(v) {
-                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::Studio { value: st }));
+                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::Studio {
+                            value: st,
+                        }));
                     }
                 }
                 "network" => {
                     for nw in yaml_string_list(v) {
-                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::Network { value: nw }));
+                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::Network {
+                            value: nw,
+                        }));
                     }
                 }
                 "director" => {
                     for dr in yaml_string_list(v) {
-                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::Director { value: dr }));
+                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::Director {
+                            value: dr,
+                        }));
                     }
                 }
                 "actor" => {
                     for ac in yaml_string_list(v) {
-                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::Actor { value: ac }));
+                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::Actor {
+                            value: ac,
+                        }));
                     }
                 }
                 "content_rating" | "certification" => {
@@ -1442,14 +1469,16 @@ pub mod rules {
                 }
                 "original_language" | "language" => {
                     for lg in yaml_string_list(v) {
-                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::OriginalLanguage {
-                            value: lg,
-                        }));
+                        preds.push(SmartFilterExpr::Predicate(
+                            FilterPredicate::OriginalLanguage { value: lg },
+                        ));
                     }
                 }
                 "tag" => {
                     for tg in yaml_string_list(v) {
-                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::Tag { value: tg }));
+                        preds.push(SmartFilterExpr::Predicate(FilterPredicate::Tag {
+                            value: tg,
+                        }));
                     }
                 }
                 "resolution" => {
@@ -1517,7 +1546,9 @@ pub mod rules {
         let _ = yaml_to_json(&doc, 0)?;
 
         let Some(root) = doc.as_mapping() else {
-            return Err(MonarrError::Parse("Kometa YAML root must be a mapping".into()));
+            return Err(MonarrError::Parse(
+                "Kometa YAML root must be a mapping".into(),
+            ));
         };
 
         let mut parsed = KometaParsedConfig::default();
@@ -1527,8 +1558,13 @@ pub mod rules {
         let mut default_media_kind = "movie".to_string();
         if let Some(libs) = root.get("libraries").and_then(YamlValue::as_mapping) {
             for (lib_name_v, lib_body) in libs {
-                let lib_name = lib_name_v.as_str().unwrap_or("Library").to_ascii_lowercase();
-                if lib_name.contains("tv") || lib_name.contains("show") || lib_name.contains("anime")
+                let lib_name = lib_name_v
+                    .as_str()
+                    .unwrap_or("Library")
+                    .to_ascii_lowercase();
+                if lib_name.contains("tv")
+                    || lib_name.contains("show")
+                    || lib_name.contains("anime")
                 {
                     default_media_kind = "tv".to_string();
                 }
@@ -1606,7 +1642,8 @@ pub mod rules {
                     .filter(|s| matches!(s.as_str(), "movie" | "tv" | "channel_feed"))
                     .unwrap_or_else(|| default_media_kind.clone());
 
-                let (builder_type, builder_cfg) = extract_collection_builder(map, &mut parsed.warnings, col_name)?;
+                let (builder_type, builder_cfg) =
+                    extract_collection_builder(map, &mut parsed.warnings, col_name)?;
                 let pres_json = serde_json::to_value(&pres).unwrap_or_else(|_| json!({}));
 
                 parsed.rules.push(KometaRuleRow {
@@ -1641,7 +1678,10 @@ pub mod rules {
         }
 
         // 2. Parse `dynamic_collections:`
-        if let Some(dyns) = root.get("dynamic_collections").and_then(YamlValue::as_mapping) {
+        if let Some(dyns) = root
+            .get("dynamic_collections")
+            .and_then(YamlValue::as_mapping)
+        {
             for (k, v) in dyns {
                 let Some(key_name) = k.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                     continue;
@@ -1900,13 +1940,19 @@ pub mod rules {
             let expr = smart_filter_from_yaml_map(sf)?;
             return Ok(("smart_filter".to_string(), json!({ "smart_filter": expr })));
         }
-        if let Some(col_id) = map.get("tmdb_collection").or_else(|| map.get("tmdb_collection_details")) {
+        if let Some(col_id) = map
+            .get("tmdb_collection")
+            .or_else(|| map.get("tmdb_collection_details"))
+        {
             return Ok((
                 "tmdb_franchise".to_string(),
                 json!({ "tmdb_collection_id": yaml_to_json(col_id, 1)? }),
             ));
         }
-        if let Some(list_v) = map.get("tmdb_list").or_else(|| map.get("tmdb_list_details")) {
+        if let Some(list_v) = map
+            .get("tmdb_list")
+            .or_else(|| map.get("tmdb_list_details"))
+        {
             return Ok((
                 "tmdb_list".to_string(),
                 json!({ "list_id": yaml_to_json(list_v, 1)? }),
@@ -2019,16 +2065,12 @@ pub mod rules {
                     .iter()
                     .any(|s| s.eq_ignore_ascii_case(value))
             }
-            FilterPredicate::Network { value } => {
-                meta_str_list(meta, &["networks", "network"])
-                    .iter()
-                    .any(|n| n.eq_ignore_ascii_case(value))
-            }
-            FilterPredicate::Director { value } => {
-                meta_str_list(meta, &["directors", "director"])
-                    .iter()
-                    .any(|d| d.eq_ignore_ascii_case(value))
-            }
+            FilterPredicate::Network { value } => meta_str_list(meta, &["networks", "network"])
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(value)),
+            FilterPredicate::Director { value } => meta_str_list(meta, &["directors", "director"])
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(value)),
             FilterPredicate::Actor { value } => meta_str_list(meta, &["actors", "cast"])
                 .iter()
                 .any(|a| a.eq_ignore_ascii_case(value)),
@@ -2064,9 +2106,7 @@ pub mod rules {
                             || qlabel.contains("4k")
                             || qlabel.contains("uhd")
                     }
-                    "1080p" | "fhd" => {
-                        (1000..2100).contains(&height) || qlabel.contains("1080")
-                    }
+                    "1080p" | "fhd" => (1000..2100).contains(&height) || qlabel.contains("1080"),
                     "720p" | "hd" => (680..1000).contains(&height) || qlabel.contains("720"),
                     "sd" => (height > 0 && height < 680) || qlabel.contains("480"),
                     other => qlabel.contains(other),
@@ -2095,9 +2135,7 @@ pub mod rules {
             FilterPredicate::AudioCodec { value } => mi
                 .and_then(|m| m.audio_codec.as_deref())
                 .is_some_and(|c| c.to_ascii_lowercase().contains(&value.to_ascii_lowercase())),
-            FilterPredicate::AudioAtmos { value } => {
-                mi.is_some_and(|m| m.audio_atmos == *value)
-            }
+            FilterPredicate::AudioAtmos { value } => mi.is_some_and(|m| m.audio_atmos == *value),
             FilterPredicate::AudioDtsX { value } => mi.is_some_and(|m| m.audio_dts_x == *value),
             FilterPredicate::AudioLanguage { value } => mi.is_some_and(|m| {
                 m.audio_languages
@@ -2107,7 +2145,10 @@ pub mod rules {
             FilterPredicate::Edition { value } => ctx
                 .mediainfo
                 .and_then(|m| m.edition.as_deref())
-                .is_some_and(|ed| ed.to_ascii_lowercase().contains(&value.to_ascii_lowercase())),
+                .is_some_and(|ed| {
+                    ed.to_ascii_lowercase()
+                        .contains(&value.to_ascii_lowercase())
+                }),
             FilterPredicate::TmdbRatingGte { value } => meta
                 .get("vote_average")
                 .or_else(|| meta.get("tmdb_rating"))
@@ -2117,9 +2158,9 @@ pub mod rules {
                 .get("vote_count")
                 .and_then(Value::as_u64)
                 .is_some_and(|c| c >= *value),
-            FilterPredicate::PlexUnwatched { value } => ctx
-                .plex
-                .is_some_and(|p| (p.view_count == 0) == *value),
+            FilterPredicate::PlexUnwatched { value } => {
+                ctx.plex.is_some_and(|p| (p.view_count == 0) == *value)
+            }
             FilterPredicate::PlexAddedWithinDays { days } => ctx
                 .plex
                 .and_then(|p| p.added_at)
@@ -2219,7 +2260,10 @@ pub mod rules {
                     .year
                     .map(|y| vec![format!("{}s", (y / 10) * 10)])
                     .unwrap_or_default(),
-                "studio" => meta_str_list(&item.metadata_json, &["studios", "studio", "production_companies"]),
+                "studio" => meta_str_list(
+                    &item.metadata_json,
+                    &["studios", "studio", "production_companies"],
+                ),
                 "network" => meta_str_list(&item.metadata_json, &["networks", "network"]),
                 "director" => meta_str_list(&item.metadata_json, &["directors", "director"]),
                 "collection" | "franchise" => {
@@ -2654,7 +2698,12 @@ pub mod connectors {
             } else {
                 format!("{base}/lists/{trimmed}/json")
             };
-            if let Some(ref key) = self.cfg.mdblist_api_key.as_deref().filter(|k| !k.is_empty()) {
+            if let Some(ref key) = self
+                .cfg
+                .mdblist_api_key
+                .as_deref()
+                .filter(|k| !k.is_empty())
+            {
                 let sep = if url.contains('?') { '&' } else { '?' };
                 url.push_str(&format!("{sep}apikey={key}"));
             }
@@ -2744,8 +2793,14 @@ pub mod connectors {
             count: usize,
         ) -> Result<Vec<ExternalMediaCandidate>> {
             if let (Some(url_base), Some(api_key)) = (
-                self.cfg.tautulli_url.as_deref().filter(|s| !s.trim().is_empty()),
-                self.cfg.tautulli_api_key.as_deref().filter(|s| !s.trim().is_empty()),
+                self.cfg
+                    .tautulli_url
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty()),
+                self.cfg
+                    .tautulli_api_key
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty()),
             ) {
                 let url = format!(
                     "{}/api/v2?apikey={api_key}&cmd=get_home_stats&time_range={days}&stats_count={count}",
@@ -2757,14 +2812,14 @@ pub mod connectors {
                 } else {
                     "top_movies"
                 };
-                if let Some(stats) = val
-                    .pointer("/response/data")
-                    .and_then(Value::as_array)
-                {
+                if let Some(stats) = val.pointer("/response/data").and_then(Value::as_array) {
                     let mut out = Vec::new();
                     for bucket in stats {
                         let stat_id = bucket.get("stat_id").and_then(Value::as_str).unwrap_or("");
-                        if stat_id == target_stat || stat_id == "popular_movies" || stat_id == "popular_tv" {
+                        if stat_id == target_stat
+                            || stat_id == "popular_movies"
+                            || stat_id == "popular_tv"
+                        {
                             if let Some(rows) = bucket.get("rows").and_then(Value::as_array) {
                                 for r in rows {
                                     let title = r
@@ -2777,7 +2832,8 @@ pub mod connectors {
                                         .and_then(Value::as_u64)
                                         .and_then(|y| u16::try_from(y).ok());
                                     if let Some(guid) = r.get("guid").and_then(Value::as_str) {
-                                        if let Some((scheme, ext_id)) = parse_guid_pair_simple(guid) {
+                                        if let Some((scheme, ext_id)) = parse_guid_pair_simple(guid)
+                                        {
                                             out.push(ExternalMediaCandidate {
                                                 scheme,
                                                 external_id: ext_id,
@@ -2982,7 +3038,8 @@ pub mod sync {
     pub trait PlexCollectionTransport: Send + Sync {
         async fn machine_id(&self) -> Result<String>;
         async fn list_sections(&self) -> Result<Vec<TransportSectionInfo>>;
-        async fn list_collections(&self, section_key: &str) -> Result<Vec<TransportCollectionInfo>>;
+        async fn list_collections(&self, section_key: &str)
+            -> Result<Vec<TransportCollectionInfo>>;
         async fn collection_items(&self, collection_rating_key: &str) -> Result<Vec<String>>;
         async fn create_collection(
             &self,
@@ -3143,14 +3200,22 @@ pub mod sync {
             {
                 continue;
             }
-            if !kind_compatible(item.kind, if item.kind == MediaKind::Tv { "show" } else { "movie" }) {
+            if !kind_compatible(
+                item.kind,
+                if item.kind == MediaKind::Tv {
+                    "show"
+                } else {
+                    "movie"
+                },
+            ) {
                 continue;
             }
-            let expected_plex_type = if item.kind == MediaKind::Tv || item.kind == MediaKind::ChannelFeed {
-                "show"
-            } else {
-                "movie"
-            };
+            let expected_plex_type =
+                if item.kind == MediaKind::Tv || item.kind == MediaKind::ChannelFeed {
+                    "show"
+                } else {
+                    "movie"
+                };
 
             // Priority 1: Direct `plex_items.catalog_item_id` link
             if let Some(p) = by_plex_cat.get(item.id.as_str()) {
@@ -3325,8 +3390,14 @@ pub mod sync {
             if desired_rks.is_empty() && presentation.delete_if_empty {
                 transport.delete_collection(&col.rating_key).await?;
                 diff.deleted = true;
-                replace_kometa_collection_members_batch(db, &rule.id, collection_name, section_key, &[])
-                    .await?;
+                replace_kometa_collection_members_batch(
+                    db,
+                    &rule.id,
+                    collection_name,
+                    section_key,
+                    &[],
+                )
+                .await?;
                 return Ok(diff);
             }
 
@@ -3671,7 +3742,10 @@ pub mod overlays {
                 .or_else(|| meta.get("tmdb_rating"))
                 .and_then(Value::as_f64)
             {
-                let votes = meta.get("vote_count").and_then(Value::as_u64).unwrap_or(100);
+                let votes = meta
+                    .get("vote_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(100);
                 if votes >= 50 && r > 0.0 {
                     sig.tmdb_rating = Some(r);
                 }
@@ -3852,7 +3926,11 @@ pub mod overlays {
         let mut h = Sha256::new();
         h.update(original_sha256.as_bytes());
         h.update(b"|");
-        h.update(serde_json::to_string(&badge_strs).unwrap_or_default().as_bytes());
+        h.update(
+            serde_json::to_string(&badge_strs)
+                .unwrap_or_default()
+                .as_bytes(),
+        );
         h.update(b"|");
         h.update(cfg_hash.as_bytes());
         h.update(b"|");
@@ -3915,14 +3993,17 @@ pub mod overlays {
 
         pub fn resolve_path(&self, rel_path: &str) -> Result<PathBuf> {
             if rel_path.contains("..") || rel_path.contains('/') || rel_path.contains('\\') {
-                return Err(MonarrError::Policy("invalid original poster rel_path".into()));
+                return Err(MonarrError::Policy(
+                    "invalid original poster rel_path".into(),
+                ));
             }
             Ok(self.dir.join(rel_path))
         }
 
         pub fn write_atomic(&self, rel_path: &str, bytes: &[u8]) -> Result<String> {
-            let ct = validate_image_magic(bytes)
-                .ok_or_else(|| MonarrError::Parse("refusing to backup invalid poster bytes".into()))?;
+            let ct = validate_image_magic(bytes).ok_or_else(|| {
+                MonarrError::Parse("refusing to backup invalid poster bytes".into())
+            })?;
             let _ = ct;
             let target = self.resolve_path(rel_path)?;
             std::fs::create_dir_all(&self.dir).map_err(|e| {
@@ -3940,7 +4021,10 @@ pub mod overlays {
         pub fn read(&self, rel_path: &str) -> Result<Vec<u8>> {
             let path = self.resolve_path(rel_path)?;
             std::fs::read(&path).map_err(|e| {
-                MonarrError::NotFound(format!("clean original '{}' unreadable: {e}", path.display()))
+                MonarrError::NotFound(format!(
+                    "clean original '{}' unreadable: {e}",
+                    path.display()
+                ))
             })
         }
 
@@ -4015,10 +4099,7 @@ pub mod overlays {
     }
 
     impl OverlayCompositor {
-        pub fn new(
-            originals: OverlayOriginalsStore,
-            admission: SharedAdmissionController,
-        ) -> Self {
+        pub fn new(originals: OverlayOriginalsStore, admission: SharedAdmissionController) -> Self {
             Self {
                 originals,
                 admission,
@@ -4051,14 +4132,8 @@ pub mod overlays {
                     "container memory pressure is Hard; deferring overlay render".into(),
                 ));
             }
-            let _render_permit = self
-                .admission
-                .acquire(AdmissionKind::OverlayRender)
-                .await?;
-            let _decode_permit = self
-                .admission
-                .acquire(AdmissionKind::ImageDecode)
-                .await?;
+            let _render_permit = self.admission.acquire(AdmissionKind::OverlayRender).await?;
+            let _decode_permit = self.admission.acquire(AdmissionKind::ImageDecode).await?;
             let _local_sem = self
                 .render_sem
                 .acquire()
@@ -4092,7 +4167,12 @@ pub mod overlays {
             }
 
             tokio::task::spawn_blocking(move || {
-                render_poster_blocking(&source_bytes, &signals, &style, font_bytes.as_deref().map(Vec::as_slice))
+                render_poster_blocking(
+                    &source_bytes,
+                    &signals,
+                    &style,
+                    font_bytes.as_deref().map(Vec::as_slice),
+                )
             })
             .await
             .map_err(|e| MonarrError::Internal(format!("overlay render task panicked: {e}")))?
@@ -4176,12 +4256,8 @@ pub mod overlays {
                     (rel, sha, Some(bytes))
                 }
                 Some(st) => {
-                    let computed = compute_applied_overlay_hash(
-                        &st.original_sha256,
-                        &signals,
-                        style,
-                        mi_fp,
-                    );
+                    let computed =
+                        compute_applied_overlay_hash(&st.original_sha256, &signals, style, mi_fp);
                     if st.applied_hash.as_deref() == Some(computed.as_str())
                         && st.applied_plex_thumb_path == plex_item.thumb_path
                     {
@@ -4197,7 +4273,11 @@ pub mod overlays {
                     // Safety invariant: if applied_hash is set and clean original file is missing,
                     // refuse to composite onto an already-badged Plex poster!
                     match self.originals.read(&st.original_rel_path) {
-                        Ok(bytes) => (st.original_rel_path.clone(), st.original_sha256.clone(), Some(bytes)),
+                        Ok(bytes) => (
+                            st.original_rel_path.clone(),
+                            st.original_sha256.clone(),
+                            Some(bytes),
+                        ),
                         Err(_) if st.applied_hash.is_some() => {
                             let mut err_row = st.clone();
                             err_row.last_error = Some(
@@ -4222,8 +4302,10 @@ pub mod overlays {
                                     style.canvas_height.clamp(600, 1800),
                                 )
                                 .await?;
-                            let rel =
-                                OverlayOriginalsStore::sanitized_rel_path(&plex_item.rating_key, &ct);
+                            let rel = OverlayOriginalsStore::sanitized_rel_path(
+                                &plex_item.rating_key,
+                                &ct,
+                            );
                             let sha = self.originals.write_atomic(&rel, &bytes)?;
                             (rel, sha, Some(bytes))
                         }
@@ -4285,7 +4367,9 @@ pub mod overlays {
                         .or_else(|| plex_item.thumb_path.clone()),
                     applied_hash: Some(applied_hash.clone()),
                     applied_badges: active_badge_texts.clone(),
-                    applied_plex_thumb_path: new_thumb.clone().or_else(|| plex_item.thumb_path.clone()),
+                    applied_plex_thumb_path: new_thumb
+                        .clone()
+                        .or_else(|| plex_item.thumb_path.clone()),
                     applied_at: Some(now),
                     last_error: None,
                     updated_at: now,
@@ -4327,9 +4411,7 @@ pub mod overlays {
                 return Ok(true);
             }
             let ct = validate_image_magic(&clean_bytes).unwrap_or("image/jpeg");
-            transport
-                .upload_poster(rating_key, clean_bytes, ct)
-                .await?;
+            transport.upload_poster(rating_key, clean_bytes, ct).await?;
             clear_kometa_overlay_applied(db, rating_key).await?;
             Ok(true)
         }
@@ -4441,8 +4523,10 @@ pub mod overlays {
                 output.status
             )));
         }
-        let parsed: OverlayWorkerResponse = serde_json::from_slice(&output.stdout)
-            .map_err(|e| MonarrError::Parse(format!("worker-render-overlay output invalid: {e}")))?;
+        let parsed: OverlayWorkerResponse =
+            serde_json::from_slice(&output.stdout).map_err(|e| {
+                MonarrError::Parse(format!("worker-render-overlay output invalid: {e}"))
+            })?;
         if !parsed.ok {
             return Err(MonarrError::Parse(
                 parsed
@@ -4473,9 +4557,9 @@ pub mod overlays {
             .with_guessed_format()
             .map_err(|e| MonarrError::Parse(format!("poster decode format probe failed: {e}")))?;
         reader.limits(limits);
-        let decoded = reader
-            .decode()
-            .map_err(|e| MonarrError::Parse(format!("poster decode failed (or exceeds 12 MiB cap): {e}")))?;
+        let decoded = reader.decode().map_err(|e| {
+            MonarrError::Parse(format!("poster decode failed (or exceeds 12 MiB cap): {e}"))
+        })?;
 
         let target_w = style.canvas_width.clamp(400, 1200);
         let target_h = style.canvas_height.clamp(600, 1800);
@@ -4543,7 +4627,16 @@ pub mod overlays {
             } else {
                 10.0 * scale
             };
-            draw_rounded_rect_alpha(&mut canvas, bx, by, pill_w, badge_h, radius, bg, badge.accent_rgba);
+            draw_rounded_rect_alpha(
+                &mut canvas,
+                bx,
+                by,
+                pill_w,
+                badge_h,
+                radius,
+                bg,
+                badge.accent_rgba,
+            );
             // Draw left accent bar inside badge
             draw_rounded_rect_alpha(
                 &mut canvas,
@@ -4589,9 +4682,15 @@ pub mod overlays {
         let dst = canvas.get_pixel_mut(ux, uy);
         let a = f32::from(src[3]) / 255.0;
         let inv = 1.0 - a;
-        dst[0] = (f32::from(src[0]) * a + f32::from(dst[0]) * inv).round().clamp(0.0, 255.0) as u8;
-        dst[1] = (f32::from(src[1]) * a + f32::from(dst[1]) * inv).round().clamp(0.0, 255.0) as u8;
-        dst[2] = (f32::from(src[2]) * a + f32::from(dst[2]) * inv).round().clamp(0.0, 255.0) as u8;
+        dst[0] = (f32::from(src[0]) * a + f32::from(dst[0]) * inv)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        dst[1] = (f32::from(src[1]) * a + f32::from(dst[1]) * inv)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        dst[2] = (f32::from(src[2]) * a + f32::from(dst[2]) * inv)
+            .round()
+            .clamp(0.0, 255.0) as u8;
         dst[3] = 255;
     }
 
@@ -4616,8 +4715,7 @@ pub mod overlays {
             for px in (x - 1)..=(x + w + 1) {
                 let dx = (px as f32 + 0.5 - cx).abs() - (hw - radius);
                 let dy = (py as f32 + 0.5 - cy).abs() - (hh - radius);
-                let dist = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt()
-                    + dx.max(dy).min(0.0)
+                let dist = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() + dx.max(dy).min(0.0)
                     - radius;
                 if dist <= 0.5 {
                     let cov = (0.5 - dist).clamp(0.0, 1.0);
@@ -4724,50 +4822,138 @@ pub mod overlays {
 
     fn bitmap_5x7(ch: char) -> [u8; 7] {
         match ch.to_ascii_uppercase() {
-            '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
-            '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-            '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
-            '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
-            '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-            '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
-            '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
-            '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
-            '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
-            '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
-            'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-            'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
-            'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
-            'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
-            'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
-            'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
-            'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
-            'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-            'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-            'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
-            'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
-            'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-            'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
-            'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
-            'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-            'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
-            'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
-            'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-            'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
-            'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-            'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-            'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
-            'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
-            'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
-            'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
-            'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
-            '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
-            ':' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000],
-            '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
-            '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
-            '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
-            '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
-            '#' => [0b01010, 0b11111, 0b01010, 0b01010, 0b11111, 0b01010, 0b00000],
-            '\'' => [0b00100, 0b00100, 0b01000, 0b00000, 0b00000, 0b00000, 0b00000],
+            '0' => [
+                0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+            ],
+            '1' => [
+                0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+            ],
+            '2' => [
+                0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+            ],
+            '3' => [
+                0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+            ],
+            '4' => [
+                0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+            ],
+            '5' => [
+                0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+            ],
+            '6' => [
+                0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+            ],
+            '7' => [
+                0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+            ],
+            '8' => [
+                0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+            ],
+            '9' => [
+                0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+            ],
+            'A' => [
+                0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+            ],
+            'B' => [
+                0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+            ],
+            'C' => [
+                0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+            ],
+            'D' => [
+                0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100,
+            ],
+            'E' => [
+                0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+            ],
+            'F' => [
+                0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
+            ],
+            'G' => [
+                0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
+            ],
+            'H' => [
+                0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+            ],
+            'I' => [
+                0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+            ],
+            'J' => [
+                0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100,
+            ],
+            'K' => [
+                0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
+            ],
+            'L' => [
+                0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+            ],
+            'M' => [
+                0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001,
+            ],
+            'N' => [
+                0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+            ],
+            'O' => [
+                0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+            ],
+            'P' => [
+                0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+            ],
+            'Q' => [
+                0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
+            ],
+            'R' => [
+                0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+            ],
+            'S' => [
+                0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+            ],
+            'T' => [
+                0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+            ],
+            'U' => [
+                0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+            ],
+            'V' => [
+                0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+            ],
+            'W' => [
+                0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001,
+            ],
+            'X' => [
+                0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+            ],
+            'Y' => [
+                0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+            ],
+            'Z' => [
+                0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
+            ],
+            '.' => [
+                0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100,
+            ],
+            ':' => [
+                0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000,
+            ],
+            '+' => [
+                0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000,
+            ],
+            '-' => [
+                0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000,
+            ],
+            '/' => [
+                0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000,
+            ],
+            '%' => [
+                0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011,
+            ],
+            '#' => [
+                0b01010, 0b11111, 0b01010, 0b01010, 0b11111, 0b01010, 0b00000,
+            ],
+            '\'' => [
+                0b00100, 0b00100, 0b01000, 0b00000, 0b00000, 0b00000, 0b00000,
+            ],
             _ => [0b00000; 7],
         }
     }
@@ -4796,7 +4982,8 @@ impl CollectionsEngine {
         let http_pool = HttpClientPool::default();
         let http = http_pool.standard().clone();
         let originals_dir = std::env::temp_dir().join("monarr-kometa-originals");
-        let originals = overlays::OverlayOriginalsStore::new_lazy(originals_dir, cfg.originals_max_mb);
+        let originals =
+            overlays::OverlayOriginalsStore::new_lazy(originals_dir, cfg.originals_max_mb);
         let admission = SharedAdmissionController::detect();
         let compositor = overlays::OverlayCompositor::new(originals, admission);
         Self {
@@ -4807,7 +4994,9 @@ impl CollectionsEngine {
             events: None,
             metadata_provider: None,
             missing_adder: None,
-            external_builder_cfg: Arc::new(RwLock::new(connectors::ExternalBuilderConfig::default())),
+            external_builder_cfg: Arc::new(RwLock::new(
+                connectors::ExternalBuilderConfig::default(),
+            )),
             wakeup_notify: Arc::new(RwLock::new(None)),
             compositor,
         }
@@ -4893,10 +5082,7 @@ impl CollectionsEngine {
     }
 
     pub fn current_cfg(&self) -> CollectionsModuleConfig {
-        self.cfg
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn update_cfg(&self, cfg: CollectionsModuleConfig) {
@@ -5342,7 +5528,9 @@ impl CollectionsEngine {
                         );
                     }
                 } else if Self::is_external_list_builder(rule) {
-                    let ext_cands = self.fetch_external_builder_candidates(rule, target_kind).await?;
+                    let ext_cands = self
+                        .fetch_external_builder_candidates(rule, target_kind)
+                        .await?;
                     Self::match_external_candidates_to_catalog(
                         &ext_cands,
                         target_kind,
@@ -5413,7 +5601,11 @@ impl CollectionsEngine {
                         );
                     } else {
                         let ext_cfg = self.effective_external_builder_config(rule);
-                        if ext_cfg.tmdb_api_key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+                        if ext_cfg
+                            .tmdb_api_key
+                            .as_deref()
+                            .is_some_and(|k| !k.trim().is_empty())
+                        {
                             let client = connectors::ExternalBuilderClient::new(
                                 self.http_pool.clone(),
                                 ext_cfg,
@@ -5501,7 +5693,12 @@ impl CollectionsEngine {
                     )
                     .await?;
                     report.collections_evaluated += 1;
-                    if !effective_dry_run && (!diff.to_add.is_empty() || !diff.to_remove.is_empty() || diff.created || diff.deleted) {
+                    if !effective_dry_run
+                        && (!diff.to_add.is_empty()
+                            || !diff.to_remove.is_empty()
+                            || diff.created
+                            || diff.deleted)
+                    {
                         report.collections_synced += 1;
                         report.items_added += diff.to_add.len();
                         report.items_removed += diff.to_remove.len();
@@ -5603,7 +5800,9 @@ impl CollectionsEngine {
                     .await?
                     .into_iter()
                     .find(|i| i.id == cid)
-                    .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{cid}' not found")))?;
+                    .ok_or_else(|| {
+                        MonarrError::NotFound(format!("catalog item '{cid}' not found"))
+                    })?;
                 if cat_item.kind == MediaKind::ChannelFeed {
                     return Ok(json!({ "skipped": true, "reason": "channel_feed_excluded" }));
                 }
@@ -5639,7 +5838,12 @@ impl CollectionsEngine {
                         if st.applied_hash.is_some()
                             && self
                                 .compositor
-                                .revert_overlay_for_item(&self.db, tx, &st.plex_item_rating_key, dry_run)
+                                .revert_overlay_for_item(
+                                    &self.db,
+                                    tx,
+                                    &st.plex_item_rating_key,
+                                    dry_run,
+                                )
                                 .await?
                         {
                             reverted += 1;
@@ -5885,18 +6089,38 @@ impl CollectionsEngine {
             .unwrap_or(&rule.builder_config_json);
         let limit = spec_val
             .as_u64()
-            .or_else(|| rule.builder_config_json.get("limit").and_then(Value::as_u64))
+            .or_else(|| {
+                rule.builder_config_json
+                    .get("limit")
+                    .and_then(Value::as_u64)
+            })
             .map(|n| n as usize)
             .unwrap_or(40);
         let spec_str = spec_val
             .as_str()
-            .or_else(|| rule.builder_config_json.get("list_id").and_then(Value::as_str))
+            .or_else(|| {
+                rule.builder_config_json
+                    .get("list_id")
+                    .and_then(Value::as_str)
+            })
             .unwrap_or("");
 
         match provider {
-            "trakt_trending" => client.fetch_trakt_chart(target_kind, "trending", limit).await,
-            "trakt_popular" => client.fetch_trakt_chart(target_kind, "popular", limit).await,
-            "trakt_watched" => client.fetch_trakt_chart(target_kind, "watched", limit).await,
+            "trakt_trending" => {
+                client
+                    .fetch_trakt_chart(target_kind, "trending", limit)
+                    .await
+            }
+            "trakt_popular" => {
+                client
+                    .fetch_trakt_chart(target_kind, "popular", limit)
+                    .await
+            }
+            "trakt_watched" => {
+                client
+                    .fetch_trakt_chart(target_kind, "watched", limit)
+                    .await
+            }
             "trakt" => {
                 let chart = rule
                     .builder_config_json
@@ -6128,7 +6352,13 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
 
-    fn make_item(id: &str, kind: MediaKind, title: &str, year: Option<u16>, meta: Value) -> CatalogItem {
+    fn make_item(
+        id: &str,
+        kind: MediaKind,
+        title: &str,
+        year: Option<u16>,
+        meta: Value,
+    ) -> CatalogItem {
         let now = Utc::now();
         CatalogItem {
             id: id.into(),
@@ -6177,12 +6407,14 @@ mod tests {
     }
 
     fn make_test_png(w: u32, h: u32) -> Vec<u8> {
-        let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_fn(w, h, |x, y| {
-            Rgb([(x % 250) as u8, (y % 250) as u8, 120])
-        });
+        let img: ImageBuffer<Rgb<u8>, Vec<u8>> =
+            ImageBuffer::from_fn(w, h, |x, y| Rgb([(x % 250) as u8, (y % 250) as u8, 120]));
         let mut bytes = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
-            .unwrap();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
         bytes
     }
 
@@ -6215,7 +6447,9 @@ mod tests {
         assert_eq!(fetched.name, "A24 Studio");
         assert_eq!(fetched.plex_section_keys, vec!["1".to_string()]);
 
-        let list = list_kometa_rules(&db, Some("collection"), true).await.unwrap();
+        let list = list_kometa_rules(&db, Some("collection"), true)
+            .await
+            .unwrap();
         assert_eq!(list.len(), 1);
 
         let members = vec![KometaCollectionMemberRow {
@@ -6266,16 +6500,31 @@ mod tests {
         )
         .await
         .unwrap();
-        let st = get_kometa_overlay_state(&db, "rk-99").await.unwrap().unwrap();
-        assert_eq!(st.applied_badges, vec!["4K".to_string(), "ATMOS".to_string()]);
+        let st = get_kometa_overlay_state(&db, "rk-99")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            st.applied_badges,
+            vec!["4K".to_string(), "ATMOS".to_string()]
+        );
         clear_kometa_overlay_applied(&db, "rk-99").await.unwrap();
-        let cleared = get_kometa_overlay_state(&db, "rk-99").await.unwrap().unwrap();
+        let cleared = get_kometa_overlay_state(&db, "rk-99")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(cleared.applied_hash, None);
         assert!(cleared.applied_badges.is_empty());
         assert_eq!(cleared.original_sha256, "abc123");
 
         // Local watch stats telemetry query
-        let item = make_item("cat-w1", MediaKind::Movie, "Everything Everywhere", Some(2022), json!({}));
+        let item = make_item(
+            "cat-w1",
+            MediaKind::Movie,
+            "Everything Everywhere",
+            Some(2022),
+            json!({}),
+        );
         db.upsert_catalog_item(&item).await.unwrap();
         db.insert_watch_event(&monarr_core::WatchTelemetryEvent {
             id: "we-1".into(),
@@ -6441,9 +6690,7 @@ collections:
 
         let expr = SmartFilterExpr::All(vec![
             SmartFilterExpr::Predicate(FilterPredicate::Decade { decade: 2020 }),
-            SmartFilterExpr::Predicate(FilterPredicate::Resolution {
-                value: "4k".into(),
-            }),
+            SmartFilterExpr::Predicate(FilterPredicate::Resolution { value: "4k".into() }),
             SmartFilterExpr::Predicate(FilterPredicate::Hdr { value: "dv".into() }),
             SmartFilterExpr::Predicate(FilterPredicate::AudioAtmos { value: true }),
             SmartFilterExpr::Predicate(FilterPredicate::AudioLanguage {
@@ -6507,7 +6754,10 @@ collections:
         async fn list_sections(&self) -> Result<Vec<TransportSectionInfo>> {
             Ok(self.sections.clone())
         }
-        async fn list_collections(&self, section_key: &str) -> Result<Vec<TransportCollectionInfo>> {
+        async fn list_collections(
+            &self,
+            section_key: &str,
+        ) -> Result<Vec<TransportCollectionInfo>> {
             Ok(self
                 .collections
                 .lock()
@@ -6629,7 +6879,9 @@ collections:
                 .lock()
                 .unwrap()
                 .insert(rating_key.to_string(), bytes);
-            Ok(Some(format!("/library/metadata/{rating_key}/thumb/updated")))
+            Ok(Some(format!(
+                "/library/metadata/{rating_key}/thumb/updated"
+            )))
         }
         fn should_defer_maintenance(&self) -> Option<String> {
             None
@@ -6726,10 +6978,7 @@ collections:
                 section_key: "1".into(),
                 child_count: 1,
             }]),
-            members: Mutex::new(HashMap::from([(
-                "col-1".into(),
-                vec!["rk-1984".into()],
-            )])),
+            members: Mutex::new(HashMap::from([("col-1".into(), vec!["rk-1984".into()])])),
             posters: Mutex::new(HashMap::new()),
             source_posters: HashMap::new(),
             write_calls: AtomicUsize::new(0),
@@ -6760,9 +7009,10 @@ collections:
             transport.members.lock().unwrap().get("col-1").unwrap(),
             &vec!["rk-2021".to_string()]
         );
-        let stored_members = list_kometa_collection_members(&db, "rule-modern", Some("Modern Dune"))
-            .await
-            .unwrap();
+        let stored_members =
+            list_kometa_collection_members(&db, "rule-modern", Some("Modern Dune"))
+                .await
+                .unwrap();
         assert_eq!(stored_members.len(), 1);
         assert_eq!(stored_members[0].plex_item_rating_key, "rk-2021");
         assert_eq!(stored_members[0].match_source, "exact_guid");
@@ -6979,7 +7229,15 @@ collections:
 
         // 1. First apply backs up clean original, composites badges, and uploads JPEG.
         let r1 = compositor
-            .apply_overlay_for_item(&db, &transport, &pitem, &item, Some(&details), &style, false)
+            .apply_overlay_for_item(
+                &db,
+                &transport,
+                &pitem,
+                &item,
+                Some(&details),
+                &style,
+                false,
+            )
             .await
             .unwrap();
         assert!(!r1.skipped_unchanged);
@@ -6988,7 +7246,13 @@ collections:
         assert!(r1.badges.iter().any(|b| b.contains("DV + HDR10")));
         assert!(r1.badges.iter().any(|b| b.contains("ATMOS")));
         assert!(r1.badges.iter().any(|b| b.contains("IMDb 8.0")));
-        let uploaded_1 = transport.posters.lock().unwrap().get("101").unwrap().clone();
+        let uploaded_1 = transport
+            .posters
+            .lock()
+            .unwrap()
+            .get("101")
+            .unwrap()
+            .clone();
         assert_eq!(validate_image_magic(&uploaded_1), Some("image/jpeg"));
 
         // 2. Second apply with updated thumb_path matching applied_plex_thumb_path -> hash-skips with 0 fetches/uploads!
@@ -6997,13 +7261,24 @@ collections:
         let before_writes = transport.write_calls.load(Ordering::SeqCst);
         let before_fetches = transport.source_fetch_calls.load(Ordering::SeqCst);
         let r2 = compositor
-            .apply_overlay_for_item(&db, &transport, &pitem_after, &item, Some(&details), &style, false)
+            .apply_overlay_for_item(
+                &db,
+                &transport,
+                &pitem_after,
+                &item,
+                Some(&details),
+                &style,
+                false,
+            )
             .await
             .unwrap();
         assert!(r2.skipped_unchanged);
         assert!(!r2.uploaded);
         assert_eq!(transport.write_calls.load(Ordering::SeqCst), before_writes);
-        assert_eq!(transport.source_fetch_calls.load(Ordering::SeqCst), before_fetches);
+        assert_eq!(
+            transport.source_fetch_calls.load(Ordering::SeqCst),
+            before_fetches
+        );
 
         // 3. Revert uploads byte-exact clean original and clears applied_hash.
         let reverted = compositor
@@ -7011,7 +7286,13 @@ collections:
             .await
             .unwrap();
         assert!(reverted);
-        let reverted_bytes = transport.posters.lock().unwrap().get("101").unwrap().clone();
+        let reverted_bytes = transport
+            .posters
+            .lock()
+            .unwrap()
+            .get("101")
+            .unwrap()
+            .clone();
         assert_eq!(sha256_hex(&reverted_bytes), clean_sha);
         let st = get_kometa_overlay_state(&db, "101").await.unwrap().unwrap();
         assert_eq!(st.applied_hash, None);
@@ -7023,7 +7304,9 @@ collections:
             .render_poster(huge_png, sig.clone(), style.clone())
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("12 MiB cap") || err.to_string().contains("decode failed"));
+        assert!(
+            err.to_string().contains("12 MiB cap") || err.to_string().contains("decode failed")
+        );
 
         // 5. OverlayWorkerRequest JSON round-trip renders valid JPEG identically.
         let req = OverlayWorkerRequest::from_parts(&make_test_png(800, 1200), sig, style, None);

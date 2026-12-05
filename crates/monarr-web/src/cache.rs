@@ -1,5 +1,5 @@
 use crate::{
-    enrich_library_item_value, apply_plex_enrichment_to_value, sanitize_unsigned_artwork_urls,
+    apply_plex_enrichment_to_value, enrich_library_item_value, sanitize_unsigned_artwork_urls,
     WebAppState,
 };
 use axum::body::Bytes;
@@ -426,8 +426,7 @@ impl WebReadCache {
             let _permit = self.acquire_heavy().await?;
             let mut val = fetch_val().await?;
             sanitize_unsigned_artwork_urls(&mut val);
-            let raw =
-                serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+            let raw = serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
             return Ok(Arc::new(Bytes::from(raw)));
         }
         let slot = Self::slot_for_key(&self.wanted_full_json, full_key, Duration::from_secs(5));
@@ -435,8 +434,7 @@ impl WebReadCache {
             let _permit = self.acquire_heavy().await?;
             let mut val = fetch_val().await?;
             sanitize_unsigned_artwork_urls(&mut val);
-            let raw =
-                serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+            let raw = serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
             Ok(Bytes::from(raw))
         })
         .await
@@ -482,9 +480,7 @@ impl WebReadCache {
                                 .and_then(|v| v.as_str())
                                 .map(ToOwned::to_owned)
                                 .or_else(|| item.year.map(|y| format!("{y:04}-01-01")))
-                                .unwrap_or_else(|| {
-                                    item.updated_at.format("%Y-%m-%d").to_string()
-                                });
+                                .unwrap_or_else(|| item.updated_at.format("%Y-%m-%d").to_string());
                             let row = json!({
                                 "id": item.id,
                                 "kind": item.kind,
@@ -594,7 +590,10 @@ impl WebReadCache {
     ) {
         let entries: Vec<(String, Arc<SingleFlightCache<T>>)> = {
             let guard = map.lock().unwrap_or_else(|e| e.into_inner());
-            guard.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+            guard
+                .iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
         };
         let mut evicted = Vec::new();
         for (k, slot) in entries {
@@ -668,13 +667,12 @@ pub(crate) fn is_cacheable_calendar_params(
             let t = s.trim();
             t.len() <= 24
                 && t.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'T' | b'Z' | b'.' | b'+')
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'-' | b':' | b'T' | b'Z' | b'.' | b'+')
                 })
         })
     };
-    valid_date(start)
-        && valid_date(end)
-        && horizon_overlay.is_none_or(|h| h.trim().len() <= 24)
+    valid_date(start) && valid_date(end) && horizon_overlay.is_none_or(|h| h.trim().len() <= 24)
 }
 
 pub(crate) fn is_cacheable_globe_hash(hash: Option<&str>) -> bool {

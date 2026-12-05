@@ -240,7 +240,9 @@ impl MmdbReader {
         })?;
         let len_u64 = file
             .metadata()
-            .map_err(|e| MonarrError::Config(format!("failed to stat MMDB '{}': {e}", path.display())))?
+            .map_err(|e| {
+                MonarrError::Config(format!("failed to stat MMDB '{}': {e}", path.display()))
+            })?
             .len();
         let len = usize::try_from(len_u64)
             .map_err(|_| MonarrError::Config("MMDB file too large for address space".into()))?;
@@ -276,7 +278,9 @@ impl MmdbReader {
             .get("node_count")
             .and_then(MmdbValue::as_u64)
             .and_then(|v| u32::try_from(v).ok())
-            .ok_or_else(|| MonarrError::Config("invalid MMDB metadata: missing node_count".into()))?;
+            .ok_or_else(|| {
+                MonarrError::Config("invalid MMDB metadata: missing node_count".into())
+            })?;
         let record_size = meta_val
             .get("record_size")
             .and_then(MmdbValue::as_u64)
@@ -434,7 +438,9 @@ fn decode_data_value(
     depth: usize,
 ) -> Result<(MmdbValue, usize)> {
     if depth > MAX_DECODE_DEPTH {
-        return Err(MonarrError::Config("MMDB data recursion depth exceeded".into()));
+        return Err(MonarrError::Config(
+            "MMDB data recursion depth exceeded".into(),
+        ));
     }
     let ctrl = src
         .read_u8_at(pos)
@@ -570,7 +576,10 @@ fn decode_data_value(
             }
             let take = b.len().min(4);
             arr[pad..pad + take].copy_from_slice(&b[..take]);
-            Ok((MmdbValue::Int32(i32::from_be_bytes(arr)), next + payload_len))
+            Ok((
+                MmdbValue::Int32(i32::from_be_bytes(arr)),
+                next + payload_len,
+            ))
         }
         10 => {
             if payload_len > 16 {
@@ -871,7 +880,9 @@ fn extract_name_en(val: &MmdbValue) -> Option<String> {
 }
 
 fn extract_city_location(root: &MmdbValue) -> Option<GeoLocation> {
-    let country = root.get("country").or_else(|| root.get("registered_country"));
+    let country = root
+        .get("country")
+        .or_else(|| root.get("registered_country"));
     let country_code = country
         .and_then(|c| c.get("iso_code"))
         .and_then(MmdbValue::as_str)
@@ -882,14 +893,12 @@ fn extract_city_location(root: &MmdbValue) -> Option<GeoLocation> {
     let city = root.get("city").and_then(extract_name_en);
     let subdivisions = root.get("subdivisions").and_then(MmdbValue::as_array);
     let subdivision = subdivisions.and_then(|arr| {
-        arr.last()
-            .and_then(extract_name_en)
-            .or_else(|| {
-                arr.first()
-                    .and_then(|s| s.get("iso_code"))
-                    .and_then(MmdbValue::as_str)
-                    .map(str::to_string)
-            })
+        arr.last().and_then(extract_name_en).or_else(|| {
+            arr.first()
+                .and_then(|s| s.get("iso_code"))
+                .and_then(MmdbValue::as_str)
+                .map(str::to_string)
+        })
     });
     let sub_code = subdivisions
         .and_then(|arr| arr.first())
@@ -924,7 +933,9 @@ fn extract_city_location(root: &MmdbValue) -> Option<GeoLocation> {
         let q_lon = (lon * 100.0).round() / 100.0;
         let cc = country_code.clone().unwrap_or_else(|| "XX".to_string());
         let area_label = match (&city, &sub_code, &subdivision, &country_code, &country_name) {
-            (Some(c), Some(sc), _, Some(cc_str), _) if cc_str == "US" || cc_str == "CA" || cc_str == "AU" => {
+            (Some(c), Some(sc), _, Some(cc_str), _)
+                if cc_str == "US" || cc_str == "CA" || cc_str == "AU" =>
+            {
                 format!("{c}, {sc}, {cc_str}")
             }
             (Some(c), _, Some(sub), Some(cc_str), _) if sub != c => {
@@ -1000,7 +1011,8 @@ pub fn country_centroid_any(hint: &str) -> Option<(&'static str, &'static str, f
     }
     let upper = trimmed.to_ascii_uppercase();
     if upper.len() == 2 {
-        if let Ok(idx) = COUNTRY_CENTROIDS.binary_search_by_key(&upper.as_str(), |(k, _, _, _)| *k) {
+        if let Ok(idx) = COUNTRY_CENTROIDS.binary_search_by_key(&upper.as_str(), |(k, _, _, _)| *k)
+        {
             let (code, name, lat, lon) = COUNTRY_CENTROIDS[idx];
             return Some((code, name, lat, lon));
         }
@@ -1439,7 +1451,11 @@ mod tests {
         ] {
             let parsed: IpAddr = ip.parse().unwrap();
             let loc = resolver.resolve(parsed, Some("US"));
-            assert_eq!(loc.precision, GeoPrecision::Private, "expected private for {ip}");
+            assert_eq!(
+                loc.precision,
+                GeoPrecision::Private,
+                "expected private for {ip}"
+            );
         }
     }
 

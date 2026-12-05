@@ -65,7 +65,11 @@ pub fn scrub_log_secrets(input: &str) -> String {
         let lower = rest.to_ascii_lowercase();
         let next_kv = kv_needles
             .iter()
-            .filter_map(|needle| lower.find(needle).map(|idx| (idx, needle.len(), false, false)))
+            .filter_map(|needle| {
+                lower
+                    .find(needle)
+                    .map(|idx| (idx, needle.len(), false, false))
+            })
             .min_by_key(|(idx, _, _, _)| *idx);
         let next_hdr = header_needles
             .iter()
@@ -232,10 +236,7 @@ fn stable_log_error_fingerprint(target: &str, message: &str) -> String {
             hash = hash.wrapping_mul(0x100000001b3);
         }
     }
-    format!(
-        "log_error:{}:{hash:08x}",
-        normalize_incident_slug(target)
-    )
+    format!("log_error:{}:{hash:08x}", normalize_incident_slug(target))
 }
 
 #[derive(Debug, Clone)]
@@ -794,7 +795,10 @@ mod tests {
             at: now,
         })
         .expect("btn_account_alert should classify");
-        assert_eq!(btn_alert.fingerprint, "guardian:btn_account_alert:broadcasthe.net");
+        assert_eq!(
+            btn_alert.fingerprint,
+            "guardian:btn_account_alert:broadcasthe.net"
+        );
 
         let integrity_bad = classify_warning_incident(&MonarrEvent::PostProcessCompleted {
             module: ModuleId::Integrity,
@@ -877,15 +881,17 @@ mod tests {
         })
         .is_none());
 
-        assert!(classify_warning_incident(&MonarrEvent::PostProcessCompleted {
-            module: ModuleId::Integrity,
-            catalog_item_id: "library".into(),
-            media_file_id: "".into(),
-            dry_run: false,
-            summary: "100 checked, 0 failed".into(),
-            at: now,
-        })
-        .is_none());
+        assert!(
+            classify_warning_incident(&MonarrEvent::PostProcessCompleted {
+                module: ModuleId::Integrity,
+                catalog_item_id: "library".into(),
+                media_file_id: "".into(),
+                dry_run: false,
+                summary: "100 checked, 0 failed".into(),
+                at: now,
+            })
+            .is_none()
+        );
 
         assert!(classify_warning_incident(&MonarrEvent::TransferAdded {
             info_hash: "aa".into(),

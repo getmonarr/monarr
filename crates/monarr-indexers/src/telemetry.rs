@@ -236,13 +236,7 @@ pub async fn record_indexer_search_telemetry(
                      WHEN indexer_health.avg_response_ms <= 0 THEN ?5
                      ELSE (indexer_health.avg_response_ms * 7 + ?5 * 3) / 10
                    END",
-                params![
-                    id,
-                    backoff_until.map(|d| d.to_rfc3339()),
-                    err_msg,
-                    now,
-                    lat
-                ],
+                params![id, backoff_until.map(|d| d.to_rfc3339()), err_msg, now, lat],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         }
@@ -375,9 +369,7 @@ pub async fn list_indexer_health_telemetry(db: &Database) -> Result<Vec<IndexerH
                     total_grabs: row.get::<_, i64>(4)?.max(0) as u64,
                     total_downloads: row.get::<_, i64>(5)?.max(0) as u64,
                     avg_response_ms: row.get::<_, i64>(6)?.max(0) as u32,
-                    last_response_ms: row
-                        .get::<_, Option<i64>>(7)?
-                        .map(|v| v.max(0) as u32),
+                    last_response_ms: row.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u32),
                     backoff_until: parse_rfc3339(backoff),
                     last_error: row.get(9)?,
                     last_success_at: parse_rfc3339(last_ok),

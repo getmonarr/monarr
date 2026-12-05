@@ -1,5 +1,6 @@
 use crate::definitions::{
-    shared_definitions, strip_irc_formatting, CompiledDefinition, MultiLineAssembler, ParsedAnnounce,
+    shared_definitions, strip_irc_formatting, CompiledDefinition, MultiLineAssembler,
+    ParsedAnnounce,
 };
 use crate::store::{
     is_blocked_btn_support_channel, is_forbidden_irc_invite_tokens, RacerNetworkRow,
@@ -277,9 +278,9 @@ impl RacerNetworkSupervisor {
             for id in existing_ids {
                 let needs_stop = match wanted.get(&id) {
                     None => true,
-                    Some(new_spec) => guard
-                        .get(&id)
-                        .is_some_and(|t| t.spec_hash != new_spec.spec_hash() || t.handle.is_finished()),
+                    Some(new_spec) => guard.get(&id).is_some_and(|t| {
+                        t.spec_hash != new_spec.spec_hash() || t.handle.is_finished()
+                    }),
                 };
                 if needs_stop {
                     if let Some(old) = guard.remove(&id) {
@@ -322,7 +323,8 @@ impl RacerNetworkSupervisor {
         let found_key = guard
             .iter()
             .find(|(id, t)| {
-                id.eq_ignore_ascii_case(id_or_name) || t.spec.config.name.eq_ignore_ascii_case(id_or_name)
+                id.eq_ignore_ascii_case(id_or_name)
+                    || t.spec.config.name.eq_ignore_ascii_case(id_or_name)
             })
             .map(|(id, _)| id.clone())
             .ok_or_else(|| format!("IRC network '{id_or_name}' is not active in supervisor"))?;
@@ -498,7 +500,10 @@ pub fn parse_channel_and_key(raw: &str) -> Option<(String, Option<String>)> {
     if chan.is_empty() {
         return None;
     }
-    let key = parts.next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let key = parts
+        .next()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     Some((chan.to_string(), key))
 }
 
@@ -507,7 +512,10 @@ pub fn parse_ctcp(msg: &str) -> (bool, &str, Option<&str>) {
     if let Some(rest) = msg.strip_prefix("\x01ACTION ") {
         return (true, rest.trim_end_matches('\x01'), Some("ACTION"));
     }
-    if let Some(inner) = msg.strip_prefix('\x01').and_then(|s| s.strip_suffix('\x01')) {
+    if let Some(inner) = msg
+        .strip_prefix('\x01')
+        .and_then(|s| s.strip_suffix('\x01'))
+    {
         let cmd = inner.split_whitespace().next().unwrap_or("");
         return (false, "", Some(cmd));
     }
@@ -546,11 +554,7 @@ pub fn is_announce_sender_allowed(
     true
 }
 
-fn is_ignored_mention_sender(
-    sender: &str,
-    net: &IrcNetworkConfig,
-    extra_bots: &[String],
-) -> bool {
+fn is_ignored_mention_sender(sender: &str, net: &IrcNetworkConfig, extra_bots: &[String]) -> bool {
     if sender.eq_ignore_ascii_case(&net.nick) {
         return true;
     }
@@ -601,7 +605,10 @@ fn redact_irc_line(line: &str, spec: &SupervisedNetworkSpec) -> String {
             .nickserv_password
             .as_ref()
             .map(|s| s.expose_secret()),
-        spec.config.sasl_password.as_ref().map(|s| s.expose_secret()),
+        spec.config
+            .sasl_password
+            .as_ref()
+            .map(|s| s.expose_secret()),
         spec.config
             .invite_command
             .as_ref()
@@ -739,12 +746,7 @@ pub async fn run_irc_network(
         let outcome = connect_and_run_irc(&spec, &host, &cancel).await;
         let err_opt = outcome.as_ref().err().cloned();
         host.record_reconnect(&spec.config.name, err_opt.clone());
-        host.emit_connection_changed(
-            &spec.network_id,
-            &spec.config.name,
-            false,
-            err_opt.clone(),
-        );
+        host.emit_connection_changed(&spec.network_id, &spec.config.name, false, err_opt.clone());
         if cancel.is_cancelled()
             || host.is_kill_switched()
             || host.is_network_kill_switched(&spec.config.name)
@@ -791,7 +793,12 @@ async fn connect_and_run_irc(
         TcpStream::connect((net.server.as_str(), net.port)),
     )
     .await
-    .map_err(|_| format!("tcp connect timed out after {}s", IRC_CONNECT_TIMEOUT.as_secs()))?
+    .map_err(|_| {
+        format!(
+            "tcp connect timed out after {}s",
+            IRC_CONNECT_TIMEOUT.as_secs()
+        )
+    })?
     .map_err(|e| format!("tcp connect failed: {e}"))?;
     if net.use_tls {
         let roots =
@@ -806,13 +813,16 @@ async fn connect_and_run_irc(
         let connector = TlsConnector::from(Arc::new(tls_cfg));
         let server_name = ServerName::try_from(net.server.clone())
             .map_err(|e| format!("invalid TLS server name '{}': {e}", net.server))?;
-        let tls_stream = tokio::time::timeout(
-            IRC_CONNECT_TIMEOUT,
-            connector.connect(server_name, tcp),
-        )
-        .await
-        .map_err(|_| format!("tls handshake timed out after {}s", IRC_CONNECT_TIMEOUT.as_secs()))?
-        .map_err(|e| format!("tls handshake failed: {e}"))?;
+        let tls_stream =
+            tokio::time::timeout(IRC_CONNECT_TIMEOUT, connector.connect(server_name, tcp))
+                .await
+                .map_err(|_| {
+                    format!(
+                        "tls handshake timed out after {}s",
+                        IRC_CONNECT_TIMEOUT.as_secs()
+                    )
+                })?
+                .map_err(|e| format!("tls handshake failed: {e}"))?;
         handle_irc_io(tls_stream, spec, host, cancel).await
     } else {
         handle_irc_io(tcp, spec, host, cancel).await
@@ -897,7 +907,11 @@ where
         SaslState::NotUsed
     };
     write_irc_line(&mut write_half, &format!("NICK {safe_nick}")).await?;
-    write_irc_line(&mut write_half, &format!("USER {safe_nick} 0 * :{safe_nick}")).await?;
+    write_irc_line(
+        &mut write_half,
+        &format!("USER {safe_nick} 0 * :{safe_nick}"),
+    )
+    .await?;
     write_half.flush().await.map_err(|e| e.to_string())?;
 
     let def = shared_definitions()
@@ -1106,7 +1120,9 @@ where
                         if has_irc_control_chars(user) || has_irc_control_chars(pass_str) {
                             let _ = write_half.write_all(b"QUIT\r\n").await;
                             let _ = write_half.flush().await;
-                            return Err("SASL credentials contain invalid control characters".to_string());
+                            return Err(
+                                "SASL credentials contain invalid control characters".to_string()
+                            );
                         }
                         let raw = format!("\0{user}\0{pass_str}");
                         let b64 = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
@@ -1175,7 +1191,9 @@ where
                     warn!(network = %net.name, code = %fail_code, "SASL authentication failed; disconnecting for backoff");
                     let _ = write_half.write_all(b"QUIT\r\n").await;
                     let _ = write_half.flush().await;
-                    return Err(format!("SASL authentication failed ({fail_code}); backing off"));
+                    return Err(format!(
+                        "SASL authentication failed ({fail_code}); backing off"
+                    ));
                 }
                 None => {}
             }
@@ -1194,8 +1212,11 @@ where
             if let Some(ref pw) = net.nickserv_password {
                 let pw_str = sanitize_irc_field(pw.expose_secret().trim());
                 if !pw_str.is_empty() {
-                    write_irc_line(&mut write_half, &format!("PRIVMSG NickServ :IDENTIFY {pw_str}"))
-                        .await?;
+                    write_irc_line(
+                        &mut write_half,
+                        &format!("PRIVMSG NickServ :IDENTIFY {pw_str}"),
+                    )
+                    .await?;
                     has_pending_auth = true;
                     info!(network = %net.name, "sent NickServ IDENTIFY");
                 }
@@ -1216,11 +1237,8 @@ where
                 } else if !safe_bot.is_empty() && !safe_cmd.is_empty() {
                     has_pending_auth = true;
                     if host.allow_invite(&net.name, net.max_invites_per_hour) {
-                        write_irc_line(
-                            &mut write_half,
-                            &format!("PRIVMSG {safe_bot} :{safe_cmd}"),
-                        )
-                        .await?;
+                        write_irc_line(&mut write_half, &format!("PRIVMSG {safe_bot} :{safe_cmd}"))
+                            .await?;
                         info!(network = %net.name, invite_bot = %safe_bot, "sent single rate-capped IRC invite request");
                     } else {
                         warn!(network = %net.name, max_invites = net.max_invites_per_hour, "IRC invite rate limit reached; suppressing invite command");

@@ -745,7 +745,11 @@ impl SonarrDomain {
             .map(|cand| {
                 let parsed = parse_episode_title(&cand.title);
                 let title_matched = (cand.tvdb_id.is_some() && cand.tvdb_id == meta.tvdb_id)
-                    || canonical_title_matches(&parsed.clean_series_title, &item.title, &alt_titles);
+                    || canonical_title_matches(
+                        &parsed.clean_series_title,
+                        &item.title,
+                        &alt_titles,
+                    );
 
                 let resolved_ids = Self::resolve_file_to_episodes(
                     &parsed,
@@ -1345,7 +1349,10 @@ mod tests {
             true,
         );
         // 0 available -> wanted
-        assert_eq!(SonarrDomain::compute_tv_item_status(&nodes, true, now), "wanted");
+        assert_eq!(
+            SonarrDomain::compute_tv_item_status(&nodes, true, now),
+            "wanted"
+        );
 
         // Group >=3 missing episodes in a season as a single SeasonPack hunt target
         let targets = SonarrDomain::group_missing_episodes_for_hunt(&nodes, now);
@@ -1364,7 +1371,10 @@ mod tests {
 
         // Single episode available -> partial (NOT available!)
         nodes[1].status = NodeStatus::Available;
-        assert_eq!(SonarrDomain::compute_tv_item_status(&nodes, true, now), "partial");
+        assert_eq!(
+            SonarrDomain::compute_tv_item_status(&nodes, true, now),
+            "partial"
+        );
         let targets_after = SonarrDomain::group_missing_episodes_for_hunt(&nodes, now);
         assert_eq!(targets_after.len(), 2);
 
@@ -1407,12 +1417,7 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
-        let dq = SonarrDomain::build_sonarr_search_queries(
-            &daily_item,
-            Some(&daily_ep),
-            &[],
-            &[],
-        );
+        let dq = SonarrDomain::build_sonarr_search_queries(&daily_item, Some(&daily_ep), &[], &[]);
         assert_eq!(dq[0].air_date, Some(aired.date_naive()));
 
         // Anime absolute_episode query & resolution
@@ -1446,12 +1451,7 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
-        let aq = SonarrDomain::build_sonarr_search_queries(
-            &anime_item,
-            Some(&anime_ep),
-            &[],
-            &[],
-        );
+        let aq = SonarrDomain::build_sonarr_search_queries(&anime_item, Some(&anime_ep), &[], &[]);
         assert_eq!(aq[0].absolute_episode, Some(28));
         let parsed_ani = parse_episode_title("[SubsPlease] Frieren - 28 (1080p)");
         let ani_ids = SonarrDomain::resolve_file_to_episodes(&parsed_ani, &[anime_ep], &[], false);

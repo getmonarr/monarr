@@ -41,10 +41,10 @@ pub use irc_resolve::{
     ANNOUNCE_SECRET_TTL,
 };
 pub use store::{
-    generate_announce_id, validate_action_upsert, validate_network_upsert,
-    ActionExecutionSummary, RacerActionRow, RacerActionUpsert, RacerAnnounceQuery,
-    RacerAnnounceRow, RacerAnnounceStats, RacerNetworkRow, RacerNetworkUpsert, RacerStore,
-    KV_RACER_LISTEN_ONLY, MAX_RACER_ANNOUNCES_QUERY_LIMIT, MAX_RACER_ANNOUNCES_ROWS,
+    generate_announce_id, validate_action_upsert, validate_network_upsert, ActionExecutionSummary,
+    RacerActionRow, RacerActionUpsert, RacerAnnounceQuery, RacerAnnounceRow, RacerAnnounceStats,
+    RacerNetworkRow, RacerNetworkUpsert, RacerStore, KV_RACER_LISTEN_ONLY,
+    MAX_RACER_ANNOUNCES_QUERY_LIMIT, MAX_RACER_ANNOUNCES_ROWS,
 };
 
 use async_trait::async_trait;
@@ -668,11 +668,7 @@ impl RacerEngine {
                 .unwrap_or_else(|e| e.into_inner());
             guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
         };
-        let filter_count = self
-            .compiled_filters
-            .read()
-            .map(|g| g.len())
-            .unwrap_or(0);
+        let filter_count = self.compiled_filters.read().map(|g| g.len()).unwrap_or(0);
         json!({
             "listen_only": self.is_listen_only(),
             "kill_switched": self.is_kill_switched(),
@@ -746,12 +742,9 @@ impl RacerEngine {
         raw_secret_url: Option<SecretString>,
     ) {
         if let Some(secret_url) = raw_secret_url {
-            let staged_uri = self.secret_cache.stage_url(
-                announce_id,
-                tracker_key,
-                secret_url,
-                true,
-            );
+            let staged_uri =
+                self.secret_cache
+                    .stage_url(announce_id, tracker_key, secret_url, true);
             if !IrcAnnounceLocator::is_irc_locator(&announce.download_url)
                 || announce.download_url.ends_with("/pending")
             {
@@ -770,12 +763,7 @@ impl RacerEngine {
     }
 
     fn persist_announce_async(&self, row: RacerAnnounceRow) {
-        let Some(store) = self
-            .store
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        else {
+        let Some(store) = self.store.read().unwrap_or_else(|e| e.into_inner()).clone() else {
             return;
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -930,9 +918,7 @@ impl RacerEngine {
             return None;
         };
 
-        let matched_filter_cfg = compiled_filters
-            .iter()
-            .find(|f| f.id == matched.filter_id);
+        let matched_filter_cfg = compiled_filters.iter().find(|f| f.id == matched.filter_id);
 
         if let Some(window_hours) = matched.dedup_window_hours {
             let ih = announce
@@ -1119,7 +1105,11 @@ impl IrcHost for RacerEngine {
         &self.disconnect_notify
     }
 
-    fn register_outbound_tx(&self, network: &str, tx: mpsc::UnboundedSender<AuthorizedIrcOutbound>) {
+    fn register_outbound_tx(
+        &self,
+        network: &str,
+        tx: mpsc::UnboundedSender<AuthorizedIrcOutbound>,
+    ) {
         let mut guard = self.outbound_txs.lock().unwrap_or_else(|e| e.into_inner());
         guard.insert(network.to_string(), tx);
     }
@@ -1337,8 +1327,14 @@ mod tests {
         .unwrap();
         assert_eq!(tl.download_url, "irc://torrentleech/torrent/5123456");
         assert!(tl.is_freeleech);
-        assert_eq!(tl.metadata.as_ref().unwrap().category.as_deref(), Some("Movies/HD"));
-        assert_eq!(tl.metadata.as_ref().unwrap().uploader.as_deref(), Some("Anon"));
+        assert_eq!(
+            tl.metadata.as_ref().unwrap().category.as_deref(),
+            Some("Movies/HD")
+        );
+        assert_eq!(
+            tl.metadata.as_ref().unwrap().uploader.as_deref(),
+            Some("Anon")
+        );
 
         let ipt_net = IrcNetworkConfig {
             name: "ipt".into(),
@@ -1477,7 +1473,10 @@ mod tests {
                 let aid = announce_id.expect("announce_id expected");
                 assert_eq!(download_url, format!("irc://staged/{aid}"));
                 let cached = engine.secret_cache().resolve(&aid).unwrap();
-                assert!(cached.download_url.expose_secret().contains("ULTRA_SECRET_PK"));
+                assert!(cached
+                    .download_url
+                    .expose_secret()
+                    .contains("ULTRA_SECRET_PK"));
             }
             other => panic!("unexpected event: {other:?}"),
         }
@@ -1528,7 +1527,10 @@ mod tests {
         let staged_loc = fresh_cache.stage_url(
             "staged-ok",
             "generic",
-            SecretString::new(format!("http://127.0.0.1:{}/dl?passkey=SECRET_XYZ", addr.port())),
+            SecretString::new(format!(
+                "http://127.0.0.1:{}/dl?passkey=SECRET_XYZ",
+                addr.port()
+            )),
             true,
         );
         let secrets = Arc::new(InMemorySecretProvider::new());
@@ -1621,7 +1623,9 @@ mod tests {
                 ..Default::default()
             }),
         };
-        assert!(evaluate_compiled_filters(&good, &compiled).matched.is_some());
+        assert!(evaluate_compiled_filters(&good, &compiled)
+            .matched
+            .is_some());
 
         // Rejects wrong origin
         let mut bad_origin = good.clone();
@@ -1638,12 +1642,19 @@ mod tests {
 
         // Rejects external_script safely
         cfg.external_script = Some("/bin/sh -c evil".into());
-        assert!(matches!(compile_filters(&[cfg]), Err(MonarrError::Policy(_))));
+        assert!(matches!(
+            compile_filters(&[cfg]),
+            Err(MonarrError::Policy(_))
+        ));
 
         // Hourly / Daily / Weekly rate limits
         let mut rl = FilterRateLimiter::new();
-        assert!(rl.check_and_record("f1", Some(2), Some(5), Some(10)).is_ok());
-        assert!(rl.check_and_record("f1", Some(2), Some(5), Some(10)).is_ok());
+        assert!(rl
+            .check_and_record("f1", Some(2), Some(5), Some(10))
+            .is_ok());
+        assert!(rl
+            .check_and_record("f1", Some(2), Some(5), Some(10))
+            .is_ok());
         assert_eq!(
             rl.check_and_record("f1", Some(2), Some(5), Some(10)),
             Err("rate_limit_hourly")
@@ -1697,7 +1708,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(net.vault_secret_key.as_deref(), Some("irc.net-btn.nickserv_password"));
+        assert_eq!(
+            net.vault_secret_key.as_deref(),
+            Some("irc.net-btn.nickserv_password")
+        );
         let list = store.list_networks().await.unwrap();
         assert_eq!(list.len(), 1);
         let serialized_nets = serde_json::to_string(&list).unwrap();
@@ -1737,7 +1751,9 @@ mod tests {
             act.config_json["vault_api_key"].as_str(),
             Some("racer.action.act-1.api_key")
         );
-        assert!(!serde_json::to_string(&act).unwrap().contains("SONARR_SECRET_KEY"));
+        assert!(!serde_json::to_string(&act)
+            .unwrap()
+            .contains("SONARR_SECRET_KEY"));
         assert_eq!(store.list_actions(Some("f-1")).await.unwrap().len(), 1);
 
         // Rejects external_script action
@@ -1993,7 +2009,10 @@ mod tests {
         assert_eq!(added.lock().unwrap().len(), 1);
         assert_eq!(tuned.lock().unwrap().len(), 1);
         assert_eq!(tuned.lock().unwrap()[0].1.ratio_limit, Some(2.0));
-        assert_eq!(tuned.lock().unwrap()[0].1.upload_limit_bps, Some(5120 * 1024));
+        assert_eq!(
+            tuned.lock().unwrap()[0].1.upload_limit_bps,
+            Some(5120 * 1024)
+        );
 
         while let Ok(ev) = rx.try_recv() {
             assert!(!matches!(ev, MonarrEvent::ReleaseAnnounced { .. }));
@@ -2019,7 +2038,9 @@ mod tests {
             is_freeleech: true,
             metadata: None,
         };
-        let matched = engine.process_announce(ann).expect("catalog match expected");
+        let matched = engine
+            .process_announce(ann)
+            .expect("catalog match expected");
         assert_eq!(matched.filter_name, "catalog");
         assert_eq!(matched.delay_secs, 0);
         let ev = rx.try_recv().expect("ReleaseAnnounced event expected");
@@ -3078,11 +3099,19 @@ mod tests {
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
-            if seen.lock().unwrap().iter().any(|l| l == "JOIN #BTN-Announce") {
+            if seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l == "JOIN #BTN-Announce")
+            {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
-                panic!("timed out waiting for JOIN #BTN-Announce; seen={:?}", *seen.lock().unwrap());
+                panic!(
+                    "timed out waiting for JOIN #BTN-Announce; seen={:?}",
+                    *seen.lock().unwrap()
+                );
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -3167,17 +3196,47 @@ mod tests {
         assert!(!ptp_non_fl.is_freeleech);
 
         let defs = shared_definitions();
-        assert!(!is_announce_sender_allowed(&btn_net, defs.get("btn"), &[], "alice"));
-        assert!(is_announce_sender_allowed(&btn_net, defs.get("btn"), &[], "Barney"));
-        assert!(!is_announce_sender_allowed(&ptp_net, defs.get("ptp"), &[], "random_user"));
-        assert!(is_announce_sender_allowed(&ptp_net, defs.get("ptp"), &[], "Hummingbird"));
+        assert!(!is_announce_sender_allowed(
+            &btn_net,
+            defs.get("btn"),
+            &[],
+            "alice"
+        ));
+        assert!(is_announce_sender_allowed(
+            &btn_net,
+            defs.get("btn"),
+            &[],
+            "Barney"
+        ));
+        assert!(!is_announce_sender_allowed(
+            &ptp_net,
+            defs.get("ptp"),
+            &[],
+            "random_user"
+        ));
+        assert!(is_announce_sender_allowed(
+            &ptp_net,
+            defs.get("ptp"),
+            &[],
+            "Hummingbird"
+        ));
         let bhd_net = IrcNetworkConfig {
             name: "bhd".into(),
             tracker_preset: Some("bhd".into()),
             ..Default::default()
         };
-        assert!(!is_announce_sender_allowed(&bhd_net, defs.get("bhd"), &[], "chat_user"));
-        assert!(is_announce_sender_allowed(&bhd_net, defs.get("bhd"), &[], "BHD"));
+        assert!(!is_announce_sender_allowed(
+            &bhd_net,
+            defs.get("bhd"),
+            &[],
+            "chat_user"
+        ));
+        assert!(is_announce_sender_allowed(
+            &bhd_net,
+            defs.get("bhd"),
+            &[],
+            "BHD"
+        ));
     }
 
     #[tokio::test]
@@ -3191,8 +3250,12 @@ mod tests {
             let mut lines = BufReader::new(r).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if line.starts_with("USER ") {
-                    w.write_all(b":irc.test 001 monarr :Welcome\r\n").await.unwrap();
-                    w.write_all(b":monarr!u@h JOIN :#BTN-Announce\r\n").await.unwrap();
+                    w.write_all(b":irc.test 001 monarr :Welcome\r\n")
+                        .await
+                        .unwrap();
+                    w.write_all(b":monarr!u@h JOIN :#BTN-Announce\r\n")
+                        .await
+                        .unwrap();
                     w.write_all(
                         b":alice!u@h PRIVMSG #BTN-Announce :Show.S01E01.1080p | https://broadcasthe.net/torrents.php?id=1&torrentid=11111\r\n",
                     )
@@ -3295,7 +3358,9 @@ mod tests {
                         .unwrap();
                     w.flush().await.unwrap();
                 } else if line == "CAP END" {
-                    w.write_all(b":irc.test 001 nick :Welcome\r\n").await.unwrap();
+                    w.write_all(b":irc.test 001 nick :Welcome\r\n")
+                        .await
+                        .unwrap();
                     w.flush().await.unwrap();
                 } else if line == "QUIT" {
                     break;
@@ -3331,20 +3396,34 @@ mod tests {
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
-            if seen_ok.lock().unwrap().iter().any(|l| l == "JOIN #chan secretkey") {
+            if seen_ok
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l == "JOIN #chan secretkey")
+            {
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for SASL 903 JOIN");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for SASL 903 JOIN"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(eng_ok_ref.status_snapshot()["networks"][0]["connected"], true);
+        assert_eq!(
+            eng_ok_ref.status_snapshot()["networks"][0]["connected"],
+            true
+        );
         let lines_ok = seen_ok.lock().unwrap().clone();
         let auth_pos = lines_ok
             .iter()
             .position(|l| l.starts_with("AUTHENTICATE ") && l != "AUTHENTICATE PLAIN")
             .unwrap();
         let cap_end_pos = lines_ok.iter().position(|l| l == "CAP END").unwrap();
-        let join_pos = lines_ok.iter().position(|l| l == "JOIN #chan secretkey").unwrap();
+        let join_pos = lines_ok
+            .iter()
+            .position(|l| l == "JOIN #chan secretkey")
+            .unwrap();
         assert!(auth_pos < cap_end_pos && cap_end_pos < join_pos);
         cancel_ok.cancel();
         let _ = t_ok.await;
@@ -3410,7 +3489,10 @@ mod tests {
             if seen_fail.lock().unwrap().iter().any(|l| l == "QUIT") {
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline2, "timed out waiting for SASL 904 QUIT");
+            assert!(
+                tokio::time::Instant::now() < deadline2,
+                "timed out waiting for SASL 904 QUIT"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let snap_fail = eng_fail_ref.status_snapshot();
@@ -3441,7 +3523,9 @@ mod tests {
                     w.write_all(b":irc.test CAP * NAK :sasl\r\n").await.unwrap();
                     w.flush().await.unwrap();
                 } else if line == "CAP END" {
-                    w.write_all(b":irc.test 001 nick :Welcome\r\n").await.unwrap();
+                    w.write_all(b":irc.test 001 nick :Welcome\r\n")
+                        .await
+                        .unwrap();
                     w.flush().await.unwrap();
                 } else if line == "QUIT" {
                     break;
@@ -3479,7 +3563,10 @@ mod tests {
             if seen_nak.lock().unwrap().iter().any(|l| l == "JOIN #chan") {
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline3, "timed out waiting for CAP NAK JOIN");
+            assert!(
+                tokio::time::Instant::now() < deadline3,
+                "timed out waiting for CAP NAK JOIN"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(seen_nak.lock().unwrap().iter().any(|l| l == "CAP END"));
@@ -3510,7 +3597,9 @@ mod tests {
                         .unwrap();
                     w.flush().await.unwrap();
                 } else if line == "CAP END" {
-                    w.write_all(b":irc.test 001 nick :Welcome\r\n").await.unwrap();
+                    w.write_all(b":irc.test 001 nick :Welcome\r\n")
+                        .await
+                        .unwrap();
                     w.flush().await.unwrap();
                 } else if line == "QUIT" {
                     break;
@@ -3539,10 +3628,17 @@ mod tests {
             if seen_ext.lock().unwrap().iter().any(|l| l == "JOIN #ext") {
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline4, "timed out waiting for SASL EXTERNAL JOIN");
+            assert!(
+                tokio::time::Instant::now() < deadline4,
+                "timed out waiting for SASL EXTERNAL JOIN"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(seen_ext.lock().unwrap().iter().any(|l| l == "AUTHENTICATE EXTERNAL"));
+        assert!(seen_ext
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l == "AUTHENTICATE EXTERNAL"));
         sup.stop_all().await;
         cancel_ext.cancel();
         let _ = srv_ext.await;
@@ -3581,7 +3677,8 @@ mod tests {
                 let mut all = Vec::new();
                 let mut buf = [0u8; 4096];
                 for _ in 0..4 {
-                    match tokio::time::timeout(Duration::from_millis(50), sock.read(&mut buf)).await {
+                    match tokio::time::timeout(Duration::from_millis(50), sock.read(&mut buf)).await
+                    {
                         Ok(Ok(0)) | Err(_) => break,
                         Ok(Ok(n)) => {
                             all.extend_from_slice(&buf[..n]);
@@ -3656,7 +3753,10 @@ mod tests {
             action_summary: Vec::new(),
             created_at: Utc::now(),
         };
-        store.insert_announce_and_prune(&ann_row, 2000).await.unwrap();
+        store
+            .insert_announce_and_prune(&ann_row, 2000)
+            .await
+            .unwrap();
 
         let exec = ActionExecutor::new(ActionExecutionDeps {
             resolver: Some(resolver),
@@ -3755,11 +3855,19 @@ mod tests {
         );
         assert_eq!(notif_log.lock().unwrap().len(), 1);
         assert_eq!(
-            notif_log.lock().unwrap()[0].payload_override.as_ref().unwrap()["msg"],
+            notif_log.lock().unwrap()[0]
+                .payload_override
+                .as_ref()
+                .unwrap()["msg"],
             "Heat.1995.1080p.BluRay on ptp"
         );
         let arr_req = seen_arr.lock().unwrap().clone();
-        assert!(arr_req.contains("X-Api-Key: RADARR_API_SECRET") || arr_req.to_ascii_lowercase().contains("x-api-key: radarr_api_secret"));
+        assert!(
+            arr_req.contains("X-Api-Key: RADARR_API_SECRET")
+                || arr_req
+                    .to_ascii_lowercase()
+                    .contains("x-api-key: radarr_api_secret")
+        );
         assert!(arr_req.contains("authkey=ak_ext"));
         assert_eq!(cs_log.lock().unwrap().len(), 1);
         assert!(cs_log.lock().unwrap()[0].dry_run);
@@ -3808,7 +3916,10 @@ mod tests {
                     let _ = sock.read(&mut buf).await;
                     let req_txt = String::from_utf8_lossy(&buf);
                     if req_txt.contains("POST ") {
-                        let dl = format!("http://127.0.0.1:{}/torrents.php?action=download&id=8888", rpc_addr.port());
+                        let dl = format!(
+                            "http://127.0.0.1:{}/torrents.php?action=download&id=8888",
+                            rpc_addr.port()
+                        );
                         let body = json!({
                             "jsonrpc": "2.0",
                             "result": { "torrents": { "8888": { "DownloadURL": dl } } },

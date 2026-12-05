@@ -5,7 +5,9 @@
 //! `TorznabDownloadTokenCache` so tracker passkeys/authkeys never leave Monarr in XML feeds.
 
 use crate::categories::standard_newznab_categories;
-use crate::download::{DownloadedReleasePayload, TorrentDownloadRequest, DEFAULT_MAX_TORRENT_BYTES};
+use crate::download::{
+    DownloadedReleasePayload, TorrentDownloadRequest, DEFAULT_MAX_TORRENT_BYTES,
+};
 use crate::IndexerHub;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use monarr_core::{
@@ -76,7 +78,11 @@ impl TorznabDownloadTokenCache {
         token
     }
 
-    pub fn take_or_peek(&self, token: &str, expected_indexer_id: &str) -> Option<TorznabTokenEntry> {
+    pub fn take_or_peek(
+        &self,
+        token: &str,
+        expected_indexer_id: &str,
+    ) -> Option<TorznabTokenEntry> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.get(&token.trim().to_string())?.clone();
         if Utc::now() >= entry.expires_at {
@@ -163,7 +169,12 @@ impl TorznabProxyResponse {
         }
     }
 
-    pub fn error(status_code: u16, code: u16, description: &str, retry_after_secs: Option<u64>) -> Self {
+    pub fn error(
+        status_code: u16,
+        code: u16,
+        description: &str,
+        retry_after_secs: Option<u64>,
+    ) -> Self {
         Self {
             status_code,
             content_type: "application/xml; charset=utf-8".to_string(),
@@ -198,11 +209,7 @@ fn write_text_elem(writer: &mut Writer<Cursor<Vec<u8>>>, tag: &str, text: &str) 
     Ok(())
 }
 
-fn write_torznab_attr(
-    writer: &mut Writer<Cursor<Vec<u8>>>,
-    name: &str,
-    value: &str,
-) -> Result<()> {
+fn write_torznab_attr(writer: &mut Writer<Cursor<Vec<u8>>>, name: &str, value: &str) -> Result<()> {
     let mut elem = BytesStart::new("torznab:attr");
     elem.push_attribute(("name", name));
     elem.push_attribute(("value", value));
@@ -386,7 +393,10 @@ pub fn render_search_rss_xml(
                 "{prefix}/torznab/{}/download?token={token}&apikey={key}",
                 cand.indexer_id
             ),
-            None => format!("{prefix}/torznab/{}/download?token={token}", cand.indexer_id),
+            None => format!(
+                "{prefix}/torznab/{}/download?token={token}",
+                cand.indexer_id
+            ),
         };
         let mime = if cand.protocol.eq_ignore_ascii_case("usenet") {
             "application/x-nzb"
@@ -554,7 +564,12 @@ impl TorznabService {
                         },
                     );
                 }
-                ("Monarr All Indexers".to_string(), all_schemes, all_cats, goals)
+                (
+                    "Monarr All Indexers".to_string(),
+                    all_schemes,
+                    all_cats,
+                    goals,
+                )
             } else {
                 let Some(m) = guard.iter().find(|m| m.cfg.id == indexer_id) else {
                     return TorznabProxyResponse::error(
@@ -582,7 +597,8 @@ impl TorznabService {
 
         // Enrich seed goals from native_indexers 0029 columns if present.
         let mut seed_goals = seed_goals;
-        if let Ok(native_map) = crate::telemetry::list_native_indexer_telemetry(&self.hub.db).await {
+        if let Ok(native_map) = crate::telemetry::list_native_indexer_telemetry(&self.hub.db).await
+        {
             for (id, nt) in native_map {
                 let entry = seed_goals.entry(id).or_default();
                 if entry.seed_ratio.is_none() {
@@ -715,14 +731,14 @@ impl TorznabService {
             results.retain(|c| {
                 c.categories.is_empty()
                     || c.categories.iter().any(|cc| {
-                        query.categories.iter().any(|qc| {
-                            *qc == *cc || (*qc % 1000 == 0 && *cc / 1000 == *qc / 1000)
-                        })
+                        query
+                            .categories
+                            .iter()
+                            .any(|qc| *qc == *cc || (*qc % 1000 == 0 && *cc / 1000 == *qc / 1000))
                     })
             });
         }
-        let sliced: Vec<ReleaseCandidate> =
-            results.into_iter().skip(offset).take(limit).collect();
+        let sliced: Vec<ReleaseCandidate> = results.into_iter().skip(offset).take(limit).collect();
 
         match render_search_rss_xml(
             &target_name,
@@ -788,8 +804,14 @@ mod tests {
 
     #[test]
     fn caps_xml_and_error_xml_render_validly_and_constant_time_auth() {
-        assert!(validate_torznab_api_key(Some("secret-key"), Some("secret-key")));
-        assert!(!validate_torznab_api_key(Some("wrong-key"), Some("secret-key")));
+        assert!(validate_torznab_api_key(
+            Some("secret-key"),
+            Some("secret-key")
+        ));
+        assert!(!validate_torznab_api_key(
+            Some("wrong-key"),
+            Some("secret-key")
+        ));
         assert!(!validate_torznab_api_key(None, Some("secret-key")));
 
         let caps = render_caps_xml(

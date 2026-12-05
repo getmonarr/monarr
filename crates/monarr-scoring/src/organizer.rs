@@ -525,8 +525,8 @@ impl RadarrNamingConfig {
             },
             release_group: Some("FraMeSToR".into()),
             custom_formats: vec!["DV HDR10".into(), "TrueHD ATMOS".into()],
-            original_filename: "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.TrueHD.Atmos-FraMeSToR.mkv"
-                .into(),
+            original_filename:
+                "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.TrueHD.Atmos-FraMeSToR.mkv".into(),
         };
         let mi = MediaInfoTokens {
             video_codec: "HEVC".into(),
@@ -542,13 +542,8 @@ impl RadarrNamingConfig {
             video: "HEVC DV HDR10".into(),
             audio: "TrueHD Atmos 7.1".into(),
         };
-        let rendered = build_radarr_movie_path_with_mediainfo(
-            Path::new(""),
-            self,
-            &ctx,
-            Some(&mi),
-            "mkv",
-        );
+        let rendered =
+            build_radarr_movie_path_with_mediainfo(Path::new(""), self, &ctx, Some(&mi), "mkv");
         json!({
             "movie": rendered.to_string_lossy(),
         })
@@ -665,7 +660,10 @@ impl MediaInfoTokens {
     pub fn insert_into<'a>(&self, tokens: &mut HashMap<&'a str, String>) {
         tokens.insert("MediaInfo VideoCodec", self.video_codec.clone());
         tokens.insert("MediaInfo VideoBitDepth", self.video_bit_depth.clone());
-        tokens.insert("MediaInfo VideoDynamicRange", self.video_dynamic_range.clone());
+        tokens.insert(
+            "MediaInfo VideoDynamicRange",
+            self.video_dynamic_range.clone(),
+        );
         tokens.insert(
             "MediaInfo VideoDynamicRangeType",
             self.video_dynamic_range_type.clone(),
@@ -673,7 +671,10 @@ impl MediaInfoTokens {
         tokens.insert("MediaInfo AudioCodec", self.audio_codec.clone());
         tokens.insert("MediaInfo AudioChannels", self.audio_channels.clone());
         tokens.insert("MediaInfo AudioLanguages", self.audio_languages.clone());
-        tokens.insert("MediaInfo SubtitleLanguages", self.subtitle_languages.clone());
+        tokens.insert(
+            "MediaInfo SubtitleLanguages",
+            self.subtitle_languages.clone(),
+        );
         tokens.insert("MediaInfo Full", self.full.clone());
         tokens.insert("MediaInfo Simple", self.simple.clone());
         tokens.insert("MediaInfo Video", self.video.clone());
@@ -850,8 +851,7 @@ fn original_filename_stem(raw: &str, ext: &str) -> String {
     {
         &trimmed[..trimmed.len() - dot_ext.len()]
     } else if let Some((stem, tail)) = trimmed.rsplit_once('.') {
-        if !tail.is_empty() && tail.len() <= 5 && tail.chars().all(|c| c.is_ascii_alphanumeric())
-        {
+        if !tail.is_empty() && tail.len() <= 5 && tail.chars().all(|c| c.is_ascii_alphanumeric()) {
             stem
         } else {
             trimmed
@@ -1446,12 +1446,8 @@ mod tests {
             PathBuf::from("/tv/Severance/Severance.S01E01.1080p.WEB-DL-GRP.mkv")
         );
 
-        let long_seg = clean_filename_segment(
-            &"x".repeat(300),
-            true,
-            ColonReplacementFormat::Smart,
-            "",
-        );
+        let long_seg =
+            clean_filename_segment(&"x".repeat(300), true, ColonReplacementFormat::Smart, "");
         assert!(long_seg.len() <= 240);
     }
 

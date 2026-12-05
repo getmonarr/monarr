@@ -1,7 +1,5 @@
 use crate::matcher::{should_fetch_candidate, PreFetchCandidate, TriggerSource};
-use crate::store::{
-    self, CrossSeedRssSeenRow, CrossSeedSearchStateRow,
-};
+use crate::store::{self, CrossSeedRssSeenRow, CrossSeedSearchStateRow};
 use crate::CrossSeedEngine;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -382,9 +380,14 @@ pub async fn discover_search_targets(
         } else {
             cfg.data_dirs.clone()
         };
-        let data_targets =
-            store::list_data_dirs_from_inodes(&engine.db, &roots, DATA_SEARCH_MIN_FILE_BYTES, 25, 0)
-                .await?;
+        let data_targets = store::list_data_dirs_from_inodes(
+            &engine.db,
+            &roots,
+            DATA_SEARCH_MIN_FILE_BYTES,
+            25,
+            0,
+        )
+        .await?;
         for dt in data_targets {
             if covered_paths
                 .iter()
@@ -393,7 +396,10 @@ pub async fn discover_search_targets(
                 continue;
             }
             if !cfg.include_single_episodes
-                && is_single_episode_release(&dt.display_name, usize::from(dt.subject_kind == "data_file"))
+                && is_single_episode_release(
+                    &dt.display_name,
+                    usize::from(dt.subject_kind == "data_file"),
+                )
             {
                 continue;
             }
@@ -533,7 +539,9 @@ pub async fn run_proactive_search(
 
     let (targets_discovered, targets) = resolve_specific_targets(engine, &cfg, &req).await?;
     let domains = indexer_source.indexer_domains().await;
-    let cadence_secs = cfg.search_cadence_secs.max(MIN_PRODUCTION_SEARCH_CADENCE_SECS);
+    let cadence_secs = cfg
+        .search_cadence_secs
+        .max(MIN_PRODUCTION_SEARCH_CADENCE_SECS);
 
     let mut report = CrossSeedSearchReport {
         dry_run,
@@ -575,8 +583,8 @@ pub async fn run_proactive_search(
         } else {
             Vec::new()
         };
-        let is_pack = target.subject_kind == "data_dir"
-            || parse_release(&target.display_name).is_season_pack;
+        let is_pack =
+            target.subject_kind == "data_dir" || parse_release(&target.display_name).is_season_pack;
         let queries = build_crossseed_queries(&target.display_name, &ext_ids, is_pack);
         if queries.is_empty() {
             let _ = store::mark_crossseed_search_result(

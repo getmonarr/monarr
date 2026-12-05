@@ -31,7 +31,11 @@ pub struct IndexerPresetSpec {
     pub fields: Vec<CredentialFieldSpec>,
 }
 
-fn field_api_user(label: &'static str, placeholder: &'static str, vault_slot: Option<&'static str>) -> CredentialFieldSpec {
+fn field_api_user(
+    label: &'static str,
+    placeholder: &'static str,
+    vault_slot: Option<&'static str>,
+) -> CredentialFieldSpec {
     CredentialFieldSpec {
         field: "api_user",
         label,
@@ -42,7 +46,11 @@ fn field_api_user(label: &'static str, placeholder: &'static str, vault_slot: Op
     }
 }
 
-fn field_api_key(label: &'static str, placeholder: &'static str, vault_slot: Option<&'static str>) -> CredentialFieldSpec {
+fn field_api_key(
+    label: &'static str,
+    placeholder: &'static str,
+    vault_slot: Option<&'static str>,
+) -> CredentialFieldSpec {
     CredentialFieldSpec {
         field: "api_key",
         label,
@@ -53,7 +61,12 @@ fn field_api_key(label: &'static str, placeholder: &'static str, vault_slot: Opt
     }
 }
 
-fn field_passkey(label: &'static str, placeholder: &'static str, required: bool, vault_slot: Option<&'static str>) -> CredentialFieldSpec {
+fn field_passkey(
+    label: &'static str,
+    placeholder: &'static str,
+    required: bool,
+    vault_slot: Option<&'static str>,
+) -> CredentialFieldSpec {
     CredentialFieldSpec {
         field: "passkey",
         label,
@@ -75,7 +88,14 @@ fn field_url(placeholder: &'static str) -> CredentialFieldSpec {
     }
 }
 
-fn field_extra(field: &'static str, label: &'static str, placeholder: &'static str, required: bool, vault_slot: Option<&'static str>, secret: bool) -> CredentialFieldSpec {
+fn field_extra(
+    field: &'static str,
+    label: &'static str,
+    placeholder: &'static str,
+    required: bool,
+    vault_slot: Option<&'static str>,
+    secret: bool,
+) -> CredentialFieldSpec {
     CredentialFieldSpec {
         field,
         label,
@@ -100,7 +120,11 @@ fn unit3d_preset(
     if include_url {
         fields.push(field_url("https://tracker.example.org"));
     }
-    fields.push(field_api_key("API Token", "UNIT3D Bearer API token", Some(vault_slot)));
+    fields.push(field_api_key(
+        "API Token",
+        "UNIT3D Bearer API token",
+        Some(vault_slot),
+    ));
     IndexerPresetSpec {
         id,
         name,
@@ -133,7 +157,11 @@ fn newznab_preset(
     if include_url {
         fields.push(field_url("https://api.indexer.example"));
     }
-    fields.push(field_api_key("API Key", "Newznab API key", Some(vault_slot)));
+    fields.push(field_api_key(
+        "API Key",
+        "Newznab API key",
+        Some(vault_slot),
+    ));
     IndexerPresetSpec {
         id,
         name,
@@ -167,7 +195,11 @@ fn gazelle_preset(
     if include_url {
         fields.push(field_url("https://tracker.example.org"));
     }
-    fields.push(field_api_key("API Key", "Gazelle API key", Some(vault_slot)));
+    fields.push(field_api_key(
+        "API Key",
+        "Gazelle API key",
+        Some(vault_slot),
+    ));
     IndexerPresetSpec {
         id,
         name,
@@ -182,7 +214,8 @@ fn gazelle_preset(
         default_burst: 3,
         default_max_qph: Some(250),
         description,
-        setup_hint: "Create an API key under User Settings -> Access Settings with torrent permissions.",
+        setup_hint:
+            "Create an API key under User Settings -> Access Settings with torrent permissions.",
         verifies_live: true,
         fields,
     }
@@ -670,15 +703,45 @@ mod tests {
             "avistaz",
             "generic",
         ] {
-            assert!(groups.contains(expected_group), "missing group {expected_group}");
+            assert!(
+                groups.contains(expected_group),
+                "missing group {expected_group}"
+            );
         }
 
         for expected_id in [
-            "ptp", "btn", "hdbits", "bhd", "filelist", "blu", "aither", "fearnopeer", "lst",
-            "oldtoons", "reelflix", "uploadcx", "unit3d-generic", "nzbgeek", "drunkenslug",
-            "nzbplanet", "dognzb", "tabularasa", "althub", "newznab-generic", "red", "ops", "ggn",
-            "gazelle-generic", "avistaz", "cinemaz", "privatehd", "exoticaz", "animez",
-            "torznab-generic", "torrent-rss", "nyaa",
+            "ptp",
+            "btn",
+            "hdbits",
+            "bhd",
+            "filelist",
+            "blu",
+            "aither",
+            "fearnopeer",
+            "lst",
+            "oldtoons",
+            "reelflix",
+            "uploadcx",
+            "unit3d-generic",
+            "nzbgeek",
+            "drunkenslug",
+            "nzbplanet",
+            "dognzb",
+            "tabularasa",
+            "althub",
+            "newznab-generic",
+            "red",
+            "ops",
+            "ggn",
+            "gazelle-generic",
+            "avistaz",
+            "cinemaz",
+            "privatehd",
+            "exoticaz",
+            "animez",
+            "torznab-generic",
+            "torrent-rss",
+            "nyaa",
         ] {
             assert!(
                 find_preset(expected_id).is_some(),
@@ -692,15 +755,24 @@ mod tests {
         let expected = [
             ("btn", vec![Some("btn.api_key")]),
             ("ptp", vec![Some("ptp.api_user"), Some("ptp.api_key")]),
-            ("hdbits", vec![Some("hdbits.username"), Some("hdbits.passkey")]),
+            (
+                "hdbits",
+                vec![Some("hdbits.username"), Some("hdbits.passkey")],
+            ),
             ("bhd", vec![Some("bhd.api_key"), Some("bhd.rss_key")]),
-            ("filelist", vec![Some("filelist.username"), Some("filelist.passkey")]),
+            (
+                "filelist",
+                vec![Some("filelist.username"), Some("filelist.passkey")],
+            ),
         ];
         for (preset_id, expected_slots) in expected {
             let preset = find_preset(preset_id).expect("preset must exist");
             let actual_slots: Vec<Option<&'static str>> =
                 preset.fields.iter().map(|f| f.vault_slot_default).collect();
-            assert_eq!(actual_slots, expected_slots, "preset {preset_id} vault slots mismatch");
+            assert_eq!(
+                actual_slots, expected_slots,
+                "preset {preset_id} vault slots mismatch"
+            );
             for slot in actual_slots.into_iter().flatten() {
                 assert!(
                     monarr_core::vault::lookup_known_secret(slot).is_some(),

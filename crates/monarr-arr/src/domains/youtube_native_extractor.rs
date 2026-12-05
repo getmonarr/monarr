@@ -98,7 +98,8 @@ pub fn extract_video_id(url_or_id: &str) -> Option<String> {
                 }
             }
         }
-        if host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtube-nocookie.com" {
+        if host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtube-nocookie.com"
+        {
             for (k, v) in u.query_pairs() {
                 if k == "v" && is_valid_video_id(&v) {
                     return Some(v.into_owned());
@@ -205,7 +206,8 @@ fn parse_format(v: &Value, is_progressive: bool) -> Option<NativeStreamFormat> {
     let codecs = parse_codecs(&mime_type);
     let lower_mime = mime_type.to_ascii_lowercase();
     let is_video = lower_mime.starts_with("video/");
-    let is_audio = lower_mime.starts_with("audio/") || (is_progressive && lower_mime.contains("mp4a"));
+    let is_audio =
+        lower_mime.starts_with("audio/") || (is_progressive && lower_mime.contains("mp4a"));
     let width = v.get("width").and_then(Value::as_u64).map(|x| x as u32);
     let height = v.get("height").and_then(Value::as_u64).map(|x| x as u32);
     let fps = v.get("fps").and_then(Value::as_u64).map(|x| x as u32);
@@ -250,7 +252,10 @@ pub fn parse_innertube_player_response(
     val: &Value,
 ) -> Result<NativePlayerMetadata> {
     let ps = val.get("playabilityStatus").unwrap_or(&Value::Null);
-    let status = ps.get("status").and_then(Value::as_str).unwrap_or("UNKNOWN");
+    let status = ps
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("UNKNOWN");
     if status != "OK" {
         let reason = ps
             .get("reason")
@@ -354,7 +359,9 @@ pub async fn fetch_player_info(
     url_or_id: &str,
 ) -> Result<NativePlayerMetadata> {
     let video_id = extract_video_id(url_or_id).ok_or_else(|| {
-        MonarrError::Parse(format!("could not extract YouTube video ID from '{url_or_id}'"))
+        MonarrError::Parse(format!(
+            "could not extract YouTube video ID from '{url_or_id}'"
+        ))
     })?;
 
     let mut errors = Vec::new();
@@ -717,7 +724,8 @@ fn collect_browse_videos(
             {
                 if let Some(vid) = vr.get("videoId").and_then(Value::as_str) {
                     if is_valid_video_id(vid) && seen.insert(vid.to_string()) {
-                        let title = extract_text(vr.get("title")).unwrap_or_else(|| vid.to_string());
+                        let title =
+                            extract_text(vr.get("title")).unwrap_or_else(|| vid.to_string());
                         let thumbnail_url = vr
                             .get("thumbnail")
                             .and_then(|t| t.get("thumbnails"))
@@ -933,7 +941,9 @@ mod tests {
             extract_video_id("https://www.youtube.com/shorts/jNQXAC9IVRw").as_deref(),
             Some("jNQXAC9IVRw")
         );
-        assert!(is_youtube_url("https://www.youtube.com/watch?v=jNQXAC9IVRw"));
+        assert!(is_youtube_url(
+            "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+        ));
         assert!(!is_youtube_url("https://vimeo.com/123456"));
     }
 

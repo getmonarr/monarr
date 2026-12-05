@@ -262,7 +262,10 @@ pub fn parse_mp4_track(path: &Path) -> Result<ParsedTrack> {
     }
 
     let kind = kind.ok_or_else(|| {
-        MonarrError::Parse(format!("no video/audio track found in '{}'", path.display()))
+        MonarrError::Parse(format!(
+            "no video/audio track found in '{}'",
+            path.display()
+        ))
     })?;
     let hdlr_payload =
         hdlr_payload.ok_or_else(|| MonarrError::Parse("missing hdlr box in track".into()))?;
@@ -308,7 +311,9 @@ fn parse_moov<R: Read + Seek>(
     depth: usize,
 ) -> Result<()> {
     if depth > MAX_BOX_DEPTH {
-        return Err(MonarrError::Parse("mp4 box nesting exceeded max depth".into()));
+        return Err(MonarrError::Parse(
+            "mp4 box nesting exceeded max depth".into(),
+        ));
     }
     r.seek(SeekFrom::Start(moov.payload_start()))
         .map_err(|e| MonarrError::Storage(format!("seek moov failed: {e}")))?;
@@ -355,7 +360,9 @@ fn parse_trak<R: Read + Seek>(
     depth: usize,
 ) -> Result<()> {
     if depth > MAX_BOX_DEPTH {
-        return Err(MonarrError::Parse("mp4 box nesting exceeded max depth".into()));
+        return Err(MonarrError::Parse(
+            "mp4 box nesting exceeded max depth".into(),
+        ));
     }
     r.seek(SeekFrom::Start(trak.payload_start()))
         .map_err(|e| MonarrError::Storage(format!("seek trak failed: {e}")))?;
@@ -401,7 +408,9 @@ fn parse_mdia<R: Read + Seek>(
     depth: usize,
 ) -> Result<()> {
     if depth > MAX_BOX_DEPTH {
-        return Err(MonarrError::Parse("mp4 box nesting exceeded max depth".into()));
+        return Err(MonarrError::Parse(
+            "mp4 box nesting exceeded max depth".into(),
+        ));
     }
     r.seek(SeekFrom::Start(mdia.payload_start()))
         .map_err(|e| MonarrError::Storage(format!("seek mdia failed: {e}")))?;
@@ -443,7 +452,9 @@ fn parse_minf<R: Read + Seek>(
     depth: usize,
 ) -> Result<()> {
     if depth > MAX_BOX_DEPTH {
-        return Err(MonarrError::Parse("mp4 box nesting exceeded max depth".into()));
+        return Err(MonarrError::Parse(
+            "mp4 box nesting exceeded max depth".into(),
+        ));
     }
     r.seek(SeekFrom::Start(minf.payload_start()))
         .map_err(|e| MonarrError::Storage(format!("seek minf failed: {e}")))?;
@@ -465,7 +476,9 @@ fn parse_stbl<R: Read + Seek>(
     depth: usize,
 ) -> Result<()> {
     if depth > MAX_BOX_DEPTH {
-        return Err(MonarrError::Parse("mp4 box nesting exceeded max depth".into()));
+        return Err(MonarrError::Parse(
+            "mp4 box nesting exceeded max depth".into(),
+        ));
     }
     r.seek(SeekFrom::Start(stbl.payload_start()))
         .map_err(|e| MonarrError::Storage(format!("seek stbl failed: {e}")))?;
@@ -591,7 +604,9 @@ fn parse_mvex<R: Read + Seek>(
     depth: usize,
 ) -> Result<()> {
     if depth > MAX_BOX_DEPTH {
-        return Err(MonarrError::Parse("mp4 box nesting exceeded max depth".into()));
+        return Err(MonarrError::Parse(
+            "mp4 box nesting exceeded max depth".into(),
+        ));
     }
     r.seek(SeekFrom::Start(mvex.payload_start()))
         .map_err(|e| MonarrError::Storage(format!("seek mvex failed: {e}")))?;
@@ -910,17 +925,7 @@ fn build_mvhd(timescale: u32, duration: u64, next_track_id: u32) -> Vec<u8> {
     b.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // rate 1.0
     b.extend_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
     b.extend_from_slice(&[0u8; 10]); // reserved
-    for &m in &[
-        0x0001_0000u32,
-        0,
-        0,
-        0,
-        0x0001_0000,
-        0,
-        0,
-        0,
-        0x4000_0000,
-    ] {
+    for &m in &[0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
         b.extend_from_slice(&m.to_be_bytes());
     }
     b.extend_from_slice(&[0u8; 24]); // pre_defined
@@ -941,17 +946,7 @@ fn build_tkhd(track_id: u32, duration_mvhd: u64, track: &ParsedTrack) -> Vec<u8>
     b.extend_from_slice(&(if is_audio { 1u16 } else { 0u16 }).to_be_bytes()); // alternate_group
     b.extend_from_slice(&(if is_audio { 0x0100u16 } else { 0u16 }).to_be_bytes()); // volume
     b.extend_from_slice(&0u16.to_be_bytes()); // reserved
-    for &m in &[
-        0x0001_0000u32,
-        0,
-        0,
-        0,
-        0x0001_0000,
-        0,
-        0,
-        0,
-        0x4000_0000,
-    ] {
+    for &m in &[0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
         b.extend_from_slice(&m.to_be_bytes());
     }
     b.extend_from_slice(&(if is_audio { 0u32 } else { track.width_fp }).to_be_bytes());
@@ -1168,10 +1163,14 @@ pub fn mux_av_mp4(video_path: &Path, audio_path: &Path, out_path: &Path) -> Resu
     let video = parse_mp4_track(video_path)?;
     let audio = parse_mp4_track(audio_path)?;
     if video.kind != TrackMediaKind::Video {
-        return Err(MonarrError::Parse("video input does not contain a video track".into()));
+        return Err(MonarrError::Parse(
+            "video input does not contain a video track".into(),
+        ));
     }
     if audio.kind != TrackMediaKind::Audio {
-        return Err(MonarrError::Parse("audio input does not contain an audio track".into()));
+        return Err(MonarrError::Parse(
+            "audio input does not contain an audio track".into(),
+        ));
     }
 
     let v_dur_ms = (video.total_duration.saturating_mul(1000)) / video.timescale.max(1) as u64;
@@ -1379,7 +1378,10 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    fn make_fmp4_single_track(kind: TrackMediaKind, samples: &[(&[u8], u32, i32, bool)]) -> Vec<u8> {
+    fn make_fmp4_single_track(
+        kind: TrackMediaKind,
+        samples: &[(&[u8], u32, i32, bool)],
+    ) -> Vec<u8> {
         let timescale: u32 = if kind == TrackMediaKind::Video {
             25000
         } else {
@@ -1461,7 +1463,10 @@ mod tests {
         };
 
         let trun_probe = build_trun(0);
-        let moof_probe = mp4_box(b"moof", &mp4_box(b"traf", &[tfhd.clone(), trun_probe].concat()));
+        let moof_probe = mp4_box(
+            b"moof",
+            &mp4_box(b"traf", &[tfhd.clone(), trun_probe].concat()),
+        );
         let moof_len = moof_probe.len() as i32;
         let trun = build_trun(moof_len + 8);
         let moof = mp4_box(b"moof", &mp4_box(b"traf", &[tfhd, trun].concat()));

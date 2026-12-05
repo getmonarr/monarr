@@ -1032,14 +1032,22 @@ pub fn classify_movie_availability_state(
     if item.kind != MediaKind::Movie {
         return ("missing_released", None);
     }
-    if item.metadata_json.get("source_app").and_then(|v| v.as_str()) == Some("filesystem") {
+    if item
+        .metadata_json
+        .get("source_app")
+        .and_then(|v| v.as_str())
+        == Some("filesystem")
+    {
         return ("unmonitored", None);
     }
 
     let meta = &item.metadata_json;
-    let in_cinemas = parse_movie_date_value(meta.get("in_cinemas").or_else(|| meta.get("inCinemas")));
-    let digital_release =
-        parse_movie_date_value(meta.get("digital_release").or_else(|| meta.get("digitalRelease")));
+    let in_cinemas =
+        parse_movie_date_value(meta.get("in_cinemas").or_else(|| meta.get("inCinemas")));
+    let digital_release = parse_movie_date_value(
+        meta.get("digital_release")
+            .or_else(|| meta.get("digitalRelease")),
+    );
     let physical_release = parse_movie_date_value(
         meta.get("physical_release")
             .or_else(|| meta.get("physicalRelease")),

@@ -2843,14 +2843,17 @@ mod tests {
             sync_indexers: true,
             sync_library: true,
         });
-        cfg.arr.notifications.channels.push(NotificationChannelConfig {
-            name: "discord-ops".into(),
-            kind: "discord".into(),
-            target: "https://discord.com/api/webhooks/1/2".into(),
-            webhook_secret: Some(SecretString::new("wh-hmac-secret-1")),
-            enabled: true,
-            allow_local: false,
-        });
+        cfg.arr
+            .notifications
+            .channels
+            .push(NotificationChannelConfig {
+                name: "discord-ops".into(),
+                kind: "discord".into(),
+                target: "https://discord.com/api/webhooks/1/2".into(),
+                webhook_secret: Some(SecretString::new("wh-hmac-secret-1")),
+                enabled: true,
+                allow_local: false,
+            });
         cfg.arr.comics.comicvine_api_key = Some(SecretString::new("cv-key-1"));
         cfg.arr.adult.stashdb_api_key = Some(SecretString::new("stash-key-1"));
         cfg.arr.feeds.oauth.client_secret = SecretString::new("yt-oauth-secret-1");
@@ -2867,12 +2870,14 @@ mod tests {
             connections: 8,
             priority: 0,
         });
-        cfg.mediaserver.external_webhooks.push(ExternalMediaWebhook {
-            name: "tautulli-hook".into(),
-            kind: "tautulli".into(),
-            url: "https://hook.example.com/notify".into(),
-            token: Some(SecretString::new("ext-wh-token-1")),
-        });
+        cfg.mediaserver
+            .external_webhooks
+            .push(ExternalMediaWebhook {
+                name: "tautulli-hook".into(),
+                kind: "tautulli".into(),
+                url: "https://hook.example.com/notify".into(),
+                token: Some(SecretString::new("ext-wh-token-1")),
+            });
 
         let redacted = cfg.to_redacted_json().unwrap();
         let serialized = redacted.to_string();
@@ -2908,7 +2913,10 @@ mod tests {
             "nntp-pw-1",
             "ext-wh-token-1",
         ] {
-            assert!(!serialized.contains(secret), "secret leaked in redacted json: {secret}");
+            assert!(
+                !serialized.contains(secret),
+                "secret leaked in redacted json: {secret}"
+            );
         }
 
         // Round-trip the entire redacted JSON back into apply_json_patch with a benign toggle.
@@ -2916,35 +2924,196 @@ mod tests {
         patch["modules"]["racer"] = serde_json::json!(false);
         cfg.apply_json_patch(&patch).unwrap();
 
-        assert_eq!(cfg.web.auth_token.as_ref().unwrap().expose_secret(), "web-tok-1");
-        assert_eq!(cfg.web.sonarr_compat_api_key.as_ref().unwrap().expose_secret(), "sonarr-key-1");
-        assert_eq!(cfg.web.radarr_compat_api_key.as_ref().unwrap().expose_secret(), "radarr-key-1");
-        assert_eq!(cfg.mcp.auth_token.as_ref().unwrap().expose_secret(), "mcp-tok-1");
-        assert_eq!(cfg.media.tmdb_api_key.as_ref().unwrap().expose_secret(), "tmdb-key-1");
-        assert_eq!(cfg.media.tvdb_api_key.as_ref().unwrap().expose_secret(), "tvdb-key-1");
-        assert_eq!(cfg.media.plex_token.as_ref().unwrap().expose_secret(), "media-plex-1");
-        assert_eq!(cfg.media.opensubtitles_api_key.as_ref().unwrap().expose_secret(), "os-key-1");
-        assert_eq!(cfg.plex.token.as_ref().unwrap().expose_secret(), "plex-tok-1");
-        assert_eq!(cfg.clients.qbittorrent.as_ref().unwrap().password.expose_secret(), "qb-pw-1");
-        assert_eq!(cfg.clients.qbittorrent_instances[0].password.expose_secret(), "qb-inst-pw-1");
-        assert_eq!(cfg.clients.transmission.as_ref().unwrap().password.as_ref().unwrap().expose_secret(), "tr-pw-1");
-        assert_eq!(cfg.indexers[0].api_key.as_ref().unwrap().expose_secret(), "ptp-api-key");
-        assert_eq!(cfg.indexers[0].api_user.as_ref().unwrap().expose_secret(), "ptp-api-user");
-        assert_eq!(cfg.indexers[0].passkey.as_ref().unwrap().expose_secret(), "ptp-passkey");
-        assert_eq!(cfg.indexers[0].cookie.as_ref().unwrap().expose_secret(), "ptp-cookie");
-        assert_eq!(cfg.racer.irc_networks[0].nickserv_password.as_ref().unwrap().expose_secret(), "ns-pw-1");
-        assert_eq!(cfg.racer.irc_networks[0].sasl_password.as_ref().unwrap().expose_secret(), "sasl-pw-1");
-        assert_eq!(cfg.racer.irc_networks[0].invite_command.as_ref().unwrap().expose_secret(), "PRIVMSG Vertigo :!invite");
-        assert_eq!(cfg.racer.irc_bridge.password.as_ref().unwrap().expose_secret(), "bridge-pw-1");
+        assert_eq!(
+            cfg.web.auth_token.as_ref().unwrap().expose_secret(),
+            "web-tok-1"
+        );
+        assert_eq!(
+            cfg.web
+                .sonarr_compat_api_key
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "sonarr-key-1"
+        );
+        assert_eq!(
+            cfg.web
+                .radarr_compat_api_key
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "radarr-key-1"
+        );
+        assert_eq!(
+            cfg.mcp.auth_token.as_ref().unwrap().expose_secret(),
+            "mcp-tok-1"
+        );
+        assert_eq!(
+            cfg.media.tmdb_api_key.as_ref().unwrap().expose_secret(),
+            "tmdb-key-1"
+        );
+        assert_eq!(
+            cfg.media.tvdb_api_key.as_ref().unwrap().expose_secret(),
+            "tvdb-key-1"
+        );
+        assert_eq!(
+            cfg.media.plex_token.as_ref().unwrap().expose_secret(),
+            "media-plex-1"
+        );
+        assert_eq!(
+            cfg.media
+                .opensubtitles_api_key
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "os-key-1"
+        );
+        assert_eq!(
+            cfg.plex.token.as_ref().unwrap().expose_secret(),
+            "plex-tok-1"
+        );
+        assert_eq!(
+            cfg.clients
+                .qbittorrent
+                .as_ref()
+                .unwrap()
+                .password
+                .expose_secret(),
+            "qb-pw-1"
+        );
+        assert_eq!(
+            cfg.clients.qbittorrent_instances[0]
+                .password
+                .expose_secret(),
+            "qb-inst-pw-1"
+        );
+        assert_eq!(
+            cfg.clients
+                .transmission
+                .as_ref()
+                .unwrap()
+                .password
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "tr-pw-1"
+        );
+        assert_eq!(
+            cfg.indexers[0].api_key.as_ref().unwrap().expose_secret(),
+            "ptp-api-key"
+        );
+        assert_eq!(
+            cfg.indexers[0].api_user.as_ref().unwrap().expose_secret(),
+            "ptp-api-user"
+        );
+        assert_eq!(
+            cfg.indexers[0].passkey.as_ref().unwrap().expose_secret(),
+            "ptp-passkey"
+        );
+        assert_eq!(
+            cfg.indexers[0].cookie.as_ref().unwrap().expose_secret(),
+            "ptp-cookie"
+        );
+        assert_eq!(
+            cfg.racer.irc_networks[0]
+                .nickserv_password
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "ns-pw-1"
+        );
+        assert_eq!(
+            cfg.racer.irc_networks[0]
+                .sasl_password
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "sasl-pw-1"
+        );
+        assert_eq!(
+            cfg.racer.irc_networks[0]
+                .invite_command
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "PRIVMSG Vertigo :!invite"
+        );
+        assert_eq!(
+            cfg.racer
+                .irc_bridge
+                .password
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "bridge-pw-1"
+        );
         assert_eq!(cfg.arr_sync[0].api_key.expose_secret(), "arr-sync-key-1");
-        assert_eq!(cfg.arr.notifications.channels[0].webhook_secret.as_ref().unwrap().expose_secret(), "wh-hmac-secret-1");
-        assert_eq!(cfg.arr.comics.comicvine_api_key.as_ref().unwrap().expose_secret(), "cv-key-1");
-        assert_eq!(cfg.arr.adult.stashdb_api_key.as_ref().unwrap().expose_secret(), "stash-key-1");
-        assert_eq!(cfg.arr.feeds.oauth.client_secret.expose_secret(), "yt-oauth-secret-1");
-        assert_eq!(cfg.horizon.curator.api_key.as_ref().unwrap().expose_secret(), "curator-key-1");
-        assert_eq!(cfg.email.muddlemail_provision_token.as_ref().unwrap().expose_secret(), "mbx-tok-1");
-        assert_eq!(cfg.email.password.as_ref().unwrap().expose_secret(), "email-pw-1");
-        assert_eq!(cfg.usenet.servers[0].password.as_ref().unwrap().expose_secret(), "nntp-pw-1");
-        assert_eq!(cfg.mediaserver.external_webhooks[0].token.as_ref().unwrap().expose_secret(), "ext-wh-token-1");
+        assert_eq!(
+            cfg.arr.notifications.channels[0]
+                .webhook_secret
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "wh-hmac-secret-1"
+        );
+        assert_eq!(
+            cfg.arr
+                .comics
+                .comicvine_api_key
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "cv-key-1"
+        );
+        assert_eq!(
+            cfg.arr
+                .adult
+                .stashdb_api_key
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "stash-key-1"
+        );
+        assert_eq!(
+            cfg.arr.feeds.oauth.client_secret.expose_secret(),
+            "yt-oauth-secret-1"
+        );
+        assert_eq!(
+            cfg.horizon
+                .curator
+                .api_key
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "curator-key-1"
+        );
+        assert_eq!(
+            cfg.email
+                .muddlemail_provision_token
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "mbx-tok-1"
+        );
+        assert_eq!(
+            cfg.email.password.as_ref().unwrap().expose_secret(),
+            "email-pw-1"
+        );
+        assert_eq!(
+            cfg.usenet.servers[0]
+                .password
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "nntp-pw-1"
+        );
+        assert_eq!(
+            cfg.mediaserver.external_webhooks[0]
+                .token
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "ext-wh-token-1"
+        );
     }
 }

@@ -1539,7 +1539,6 @@ impl BtnJsonRpcClient {
     }
 
     async fn fetch_intel_snapshot_uncached(&self) -> BtnIntelSnapshot {
-
         let mut errors = BTreeMap::new();
         let mut fatal_msg: Option<String> = None;
 
@@ -1790,9 +1789,11 @@ impl IndexerClient for BtnJsonRpcClient {
         let resp = self
             .get_torrents(&filter, 1, 0, IndexerSearchIntent::RacerAnnounce)
             .await?;
-        let (_, torrent) = resp.torrents.into_iter().next().ok_or_else(|| {
-            MonarrError::NotFound(format!("BTN torrent_id {tid} not found"))
-        })?;
+        let (_, torrent) = resp
+            .torrents
+            .into_iter()
+            .next()
+            .ok_or_else(|| MonarrError::NotFound(format!("BTN torrent_id {tid} not found")))?;
         Ok(ResolvedDownloadSpec {
             url: torrent.download_url,
             headers: Vec::new(),
@@ -2299,7 +2300,10 @@ mod tests {
         let app = Router::new().route(
             "/",
             post(move |Json(body): Json<serde_json::Value>| async move {
-                let page = body.pointer("/params/1").and_then(|v| v.as_u64()).unwrap_or(1);
+                let page = body
+                    .pointer("/params/1")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1);
                 match page {
                     1 => Json(serde_json::json!({
                         "id": body["id"],
@@ -2376,7 +2380,10 @@ mod tests {
         let client = BtnJsonRpcClient::from_config(&test_cfg(format!("http://{addr}/"))).unwrap();
         let err = client.get_news().await.unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("-32002") && msg.contains("Call Limit Exceeded"), "got: {msg}");
+        assert!(
+            msg.contains("-32002") && msg.contains("Call Limit Exceeded"),
+            "got: {msg}"
+        );
     }
 
     #[tokio::test]
@@ -2407,7 +2414,11 @@ mod tests {
 
         let client = BtnJsonRpcClient::from_config(&test_cfg(format!("http://{addr}/"))).unwrap();
         let snap = client.fetch_intel_snapshot().await;
-        assert_eq!(call_count.load(Ordering::SeqCst), 1, "fatal error must short-circuit remaining calls");
+        assert_eq!(
+            call_count.load(Ordering::SeqCst),
+            1,
+            "fatal error must short-circuit remaining calls"
+        );
         assert_eq!(snap.errors.len(), 5);
         assert_eq!(
             BtnJsonRpcClient::intel_cache_ttl(&snap),
@@ -2516,7 +2527,10 @@ mod tests {
             if cur.news.first().is_some_and(|n| n.title == "Fresh News") {
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline, "background refresh did not complete");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background refresh did not complete"
+            );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert_eq!(

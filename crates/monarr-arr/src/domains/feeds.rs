@@ -1,4 +1,6 @@
-use crate::domains::youtube::{presets, remove_file_if_within_root, validate_http_url, YouTubeEngine};
+use crate::domains::youtube::{
+    presets, remove_file_if_within_root, validate_http_url, YouTubeEngine,
+};
 use crate::{sanitize_path_segment, ArrEcosystemRegistry};
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
@@ -210,7 +212,9 @@ impl FeedsDomain {
                     } else if !in_channel_image {
                         match local {
                             "title" if meta.title.is_none() => title.push_str(trimmed),
-                            "description" | "subtitle" | "summary" if meta.description.is_none() => {
+                            "description" | "subtitle" | "summary"
+                                if meta.description.is_none() =>
+                            {
                                 desc.push_str(trimmed);
                             }
                             _ => {}
@@ -223,7 +227,9 @@ impl FeedsDomain {
                         let local = cur_tag.rsplit(':').next().unwrap_or("");
                         match local {
                             "title" if meta.title.is_none() => title.push_str(&txt),
-                            "description" | "subtitle" | "summary" if meta.description.is_none() => {
+                            "description" | "subtitle" | "summary"
+                                if meta.description.is_none() =>
+                            {
                                 desc.push_str(&txt);
                             }
                             _ => {}
@@ -276,74 +282,76 @@ impl FeedsDomain {
         let mut published_at: Option<DateTime<Utc>> = None;
         let mut buf = Vec::new();
 
-        let capture_media_attrs = |name: &str,
-                                   e: &quick_xml::events::BytesStart<'_>,
-                                   enclosure_url: &mut String,
-                                   fallback_url: &mut String,
-                                   mime_type: &mut Option<String>,
-                                   byte_length: &mut Option<u64>| {
-            if name == "enclosure" || name == "content" {
-                let mut url_val: Option<String> = None;
-                let mut typ_val: Option<String> = None;
-                let mut len_val: Option<u64> = None;
-                for attr in e.attributes().flatten() {
-                    let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-                    let v = attr
-                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                        .map(|c| c.into_owned())
-                        .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).to_string());
-                    match k.as_str() {
-                        "url" => url_val = Some(v),
-                        "type" => typ_val = Some(v),
-                        "length" | "filesize" => len_val = v.trim().parse::<u64>().ok(),
-                        _ => {}
-                    }
-                }
-                if let Some(u) = url_val {
-                    if name == "enclosure" || enclosure_url.is_empty() {
-                        *enclosure_url = u;
-                        if typ_val.is_some() {
-                            *mime_type = typ_val;
-                        }
-                        if len_val.is_some() {
-                            *byte_length = len_val;
+        let capture_media_attrs =
+            |name: &str,
+             e: &quick_xml::events::BytesStart<'_>,
+             enclosure_url: &mut String,
+             fallback_url: &mut String,
+             mime_type: &mut Option<String>,
+             byte_length: &mut Option<u64>| {
+                if name == "enclosure" || name == "content" {
+                    let mut url_val: Option<String> = None;
+                    let mut typ_val: Option<String> = None;
+                    let mut len_val: Option<u64> = None;
+                    for attr in e.attributes().flatten() {
+                        let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                        let v = attr
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).to_string());
+                        match k.as_str() {
+                            "url" => url_val = Some(v),
+                            "type" => typ_val = Some(v),
+                            "length" | "filesize" => len_val = v.trim().parse::<u64>().ok(),
+                            _ => {}
                         }
                     }
-                }
-            } else if name == "link" {
-                let mut rel = String::new();
-                let mut href: Option<String> = None;
-                let mut typ_val: Option<String> = None;
-                let mut len_val: Option<u64> = None;
-                for attr in e.attributes().flatten() {
-                    let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
-                    let v = attr
-                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                        .map(|c| c.into_owned())
-                        .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).to_string());
-                    match k.as_str() {
-                        "rel" => rel = v.trim().to_ascii_lowercase(),
-                        "href" => href = Some(v),
-                        "type" => typ_val = Some(v),
-                        "length" => len_val = v.trim().parse::<u64>().ok(),
-                        _ => {}
+                    if let Some(u) = url_val {
+                        if name == "enclosure" || enclosure_url.is_empty() {
+                            *enclosure_url = u;
+                            if typ_val.is_some() {
+                                *mime_type = typ_val;
+                            }
+                            if len_val.is_some() {
+                                *byte_length = len_val;
+                            }
+                        }
+                    }
+                } else if name == "link" {
+                    let mut rel = String::new();
+                    let mut href: Option<String> = None;
+                    let mut typ_val: Option<String> = None;
+                    let mut len_val: Option<u64> = None;
+                    for attr in e.attributes().flatten() {
+                        let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+                        let v = attr
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).to_string());
+                        match k.as_str() {
+                            "rel" => rel = v.trim().to_ascii_lowercase(),
+                            "href" => href = Some(v),
+                            "type" => typ_val = Some(v),
+                            "length" => len_val = v.trim().parse::<u64>().ok(),
+                            _ => {}
+                        }
+                    }
+                    if let Some(h) = href {
+                        if rel == "enclosure" {
+                            *enclosure_url = h;
+                            if typ_val.is_some() {
+                                *mime_type = typ_val;
+                            }
+                            if len_val.is_some() {
+                                *byte_length = len_val;
+                            }
+                        } else if (rel.is_empty() || rel == "alternate") && fallback_url.is_empty()
+                        {
+                            *fallback_url = h;
+                        }
                     }
                 }
-                if let Some(h) = href {
-                    if rel == "enclosure" {
-                        *enclosure_url = h;
-                        if typ_val.is_some() {
-                            *mime_type = typ_val;
-                        }
-                        if len_val.is_some() {
-                            *byte_length = len_val;
-                        }
-                    } else if (rel.is_empty() || rel == "alternate") && fallback_url.is_empty() {
-                        *fallback_url = h;
-                    }
-                }
-            }
-        };
+            };
 
         loop {
             match reader.read_event_into(&mut buf) {
@@ -789,12 +797,7 @@ impl RssFeedEngine {
     pub fn new(cfg: FeedsDomainConfig, db: Database, events: EventBus) -> Self {
         let budget = ContainerMemoryBudget::detect();
         let admission = SharedAdmissionController::new(&budget);
-        Self::with_shared(
-            Arc::new(RwLock::new(cfg)),
-            db,
-            events,
-            admission,
-        )
+        Self::with_shared(Arc::new(RwLock::new(cfg)), db, events, admission)
     }
 
     pub fn from_youtube(youtube: &YouTubeEngine) -> Self {
@@ -855,7 +858,8 @@ impl RssFeedEngine {
                     if attempt.previous().len() >= 5 {
                         return attempt.error("too many redirects");
                     }
-                    if let Err(reason) = FeedsDomain::validate_safe_feed_url(attempt.url().as_str()) {
+                    if let Err(reason) = FeedsDomain::validate_safe_feed_url(attempt.url().as_str())
+                    {
                         return attempt.error(format!("SSRF blocked redirect: {reason}"));
                     }
                     attempt.follow()
@@ -1021,7 +1025,12 @@ impl RssFeedEngine {
         Ok(json!({ "feed": fresh, "poll": poll_summary }))
     }
 
-    pub async fn list_feeds(&self, enabled: Option<bool>, limit: usize, offset: usize) -> Result<Value> {
+    pub async fn list_feeds(
+        &self,
+        enabled: Option<bool>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Value> {
         let (items, total) = self.db.list_rss_feeds(enabled, limit, offset).await?;
         Ok(json!({ "total": total, "count": items.len(), "items": items }))
     }
@@ -1199,10 +1208,7 @@ impl RssFeedEngine {
         let mut queued = 0usize;
         let mut skipped = 0usize;
         for item in &items {
-            let guid = item
-                .guid
-                .clone()
-                .unwrap_or_else(|| item.media_url.clone());
+            let guid = item.guid.clone().unwrap_or_else(|| item.media_url.clone());
             let before_cutoff = match (feed.download_after, item.published_at) {
                 (Some(cut), Some(pub_dt)) => pub_dt < cut,
                 _ => false,
@@ -1216,9 +1222,7 @@ impl RssFeedEngine {
             };
             let item_id = format!(
                 "rssi-{}",
-                &hex::encode(Sha256::digest(
-                    format!("{}:{guid}", feed.id).as_bytes()
-                ))[..16]
+                &hex::encode(Sha256::digest(format!("{}:{guid}", feed.id).as_bytes()))[..16]
             );
             let inserted = self
                 .db
@@ -1246,12 +1250,7 @@ impl RssFeedEngine {
         }
 
         self.db
-            .mark_rss_feed_polled(
-                &feed.id,
-                etag.as_deref(),
-                last_modified.as_deref(),
-                None,
-            )
+            .mark_rss_feed_polled(&feed.id, etag.as_deref(), last_modified.as_deref(), None)
             .await?;
 
         if queued > 0 {
@@ -1666,8 +1665,8 @@ impl RssFeedEngine {
             }
             let items = self.db.list_downloaded_rss_items_for_feed(&f.id).await?;
             let root = self.effective_feed_root(&cfg, Some(&f)).await;
-            let cutoff = (ret_days > 0)
-                .then(|| Utc::now() - ChronoDuration::days(i64::from(ret_days)));
+            let cutoff =
+                (ret_days > 0).then(|| Utc::now() - ChronoDuration::days(i64::from(ret_days)));
             for (idx, it) in items.iter().enumerate() {
                 let over_count = max_keep.is_some_and(|m| idx >= m as usize);
                 let over_age = cutoff.is_some_and(|c| {
@@ -1868,16 +1867,28 @@ mod tests {
 
     #[test]
     fn validates_safe_feed_links_and_drops_unsafe_entries() {
-        assert!(FeedsDomain::is_safe_feed_url("https://cdn.example.org/ep.mp3"));
-        assert!(FeedsDomain::is_safe_feed_url("http://feeds.example.org/rss"));
+        assert!(FeedsDomain::is_safe_feed_url(
+            "https://cdn.example.org/ep.mp3"
+        ));
+        assert!(FeedsDomain::is_safe_feed_url(
+            "http://feeds.example.org/rss"
+        ));
 
         assert!(!FeedsDomain::is_safe_feed_url("javascript:alert(1)"));
         assert!(!FeedsDomain::is_safe_feed_url("file:///etc/passwd"));
         assert!(!FeedsDomain::is_safe_feed_url("data:text/plain,hello"));
-        assert!(!FeedsDomain::is_safe_feed_url("https://user:pass@example.org/a.mp3"));
-        assert!(!FeedsDomain::is_safe_feed_url("http://127.0.0.1:8080/a.mp3"));
-        assert!(!FeedsDomain::is_safe_feed_url("http://169.254.169.254/latest/meta-data"));
-        assert!(!FeedsDomain::is_safe_feed_url("http://192.168.1.5/media.mp4"));
+        assert!(!FeedsDomain::is_safe_feed_url(
+            "https://user:pass@example.org/a.mp3"
+        ));
+        assert!(!FeedsDomain::is_safe_feed_url(
+            "http://127.0.0.1:8080/a.mp3"
+        ));
+        assert!(!FeedsDomain::is_safe_feed_url(
+            "http://169.254.169.254/latest/meta-data"
+        ));
+        assert!(!FeedsDomain::is_safe_feed_url(
+            "http://192.168.1.5/media.mp4"
+        ));
         assert!(!FeedsDomain::is_safe_feed_url("http://localhost/feed"));
 
         let mixed_rss = r#"<rss version="2.0"><channel>
@@ -2045,7 +2056,11 @@ mod tests {
 
         // Redirect to 127.0.0.1 must be blocked by redirect policy
         assert!(engine
-            .fetch_feed_xml(&format!("http://127.0.0.1:{}/redirect-ssrf", addr.port()), None, None)
+            .fetch_feed_xml(
+                &format!("http://127.0.0.1:{}/redirect-ssrf", addr.port()),
+                None,
+                None
+            )
             .await
             .is_err());
 
@@ -2082,7 +2097,10 @@ mod tests {
         let batch = engine.process_queue_batch(1).await.unwrap();
         assert_eq!(batch["succeeded"], 1);
 
-        let (items, _) = db.list_rss_feed_items(Some(&feed_id), None, 10, 0).await.unwrap();
+        let (items, _) = db
+            .list_rss_feed_items(Some(&feed_id), None, 10, 0)
+            .await
+            .unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].status, "downloaded");
         let fp = PathBuf::from(items[0].file_path.as_ref().unwrap());
@@ -2101,7 +2119,10 @@ mod tests {
                 MonarrEvent::FeedDownloadProgress { source_kind, .. } if source_kind == "rss" => {
                     saw_rss_progress = true;
                 }
-                MonarrEvent::FileImported { kind: MediaKind::ChannelFeed, .. } => {
+                MonarrEvent::FileImported {
+                    kind: MediaKind::ChannelFeed,
+                    ..
+                } => {
                     saw_rss_import = true;
                 }
                 _ => {}

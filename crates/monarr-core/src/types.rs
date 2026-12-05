@@ -735,13 +735,14 @@ impl TransferFilePriority {
         if let Some(n) = val.as_u64().and_then(|v| u8::try_from(v).ok()) {
             return Self::from_u8(n);
         }
-        val.as_str().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
-            "0" | "skip" | "do_not_download" => Some(Self::DoNotDownload),
-            "1" | "normal" => Some(Self::Normal),
-            "6" | "high" => Some(Self::High),
-            "7" | "maximal" => Some(Self::Maximal),
-            _ => None,
-        })
+        val.as_str()
+            .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "0" | "skip" | "do_not_download" => Some(Self::DoNotDownload),
+                "1" | "normal" => Some(Self::Normal),
+                "6" | "high" => Some(Self::High),
+                "7" | "maximal" => Some(Self::Maximal),
+                _ => None,
+            })
     }
 }
 

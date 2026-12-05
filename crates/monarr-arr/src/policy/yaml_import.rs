@@ -715,4 +715,3 @@ sonarr:
         assert!(parse_recyclarr_yaml(&oversized, "TRaSH-Guides/Guides", "master").is_err());
     }
 }
-

@@ -9,8 +9,8 @@ use axum::http::{header, Request, StatusCode};
 use chrono::Utc;
 use monarr_core::config::WebConfig;
 use monarr_core::{
-    EventBus, MediaKind, ModuleDescriptor, ModuleId, ModuleState, MonarrError, MonarrEvent,
-    Result, SecretString, TransferBackendKind,
+    EventBus, MediaKind, ModuleDescriptor, ModuleId, ModuleState, MonarrError, MonarrEvent, Result,
+    SecretString, TransferBackendKind,
 };
 use monarr_kernel::ControlPlane;
 use serde_json::{json, Value};
@@ -83,7 +83,9 @@ impl ControlPlane for ParityMockControl {
 
     // Wave 01 & 02: Library Wall, Delete, TV/Movie Edit, Import Lists, Exclusions, Profiles, Discover
     async fn list_catalog_wall_items(&self, kind: MediaKind) -> Result<Value> {
-        Ok(json!({ "kind": format!("{kind:?}"), "items": [{ "id": "tv-1", "title": "Show" }], "total": 1 }))
+        Ok(
+            json!({ "kind": format!("{kind:?}"), "items": [{ "id": "tv-1", "title": "Show" }], "total": 1 }),
+        )
     }
 
     async fn catalog_delete_preview(&self, id: &str) -> Result<Value> {
@@ -114,7 +116,12 @@ impl ControlPlane for ParityMockControl {
         Ok(json!({ "edited": req }))
     }
 
-    async fn set_tv_season_monitored(&self, id: &str, season: i32, monitored: bool) -> Result<Value> {
+    async fn set_tv_season_monitored(
+        &self,
+        id: &str,
+        season: i32,
+        monitored: bool,
+    ) -> Result<Value> {
         Ok(json!({ "id": id, "season": season, "monitored": monitored }))
     }
 
@@ -220,7 +227,10 @@ impl ControlPlane for ParityMockControl {
         indexer_id: Option<&str>,
         query_params: BTreeMap<String, String>,
     ) -> Result<Value> {
-        let t = query_params.get("t").map(String::as_str).unwrap_or("search");
+        let t = query_params
+            .get("t")
+            .map(String::as_str)
+            .unwrap_or("search");
         let xml = if t == "caps" {
             r#"<?xml version="1.0" encoding="UTF-8"?><caps><searching><search available="yes"/></searching></caps>"#.to_string()
         } else {
@@ -236,7 +246,11 @@ impl ControlPlane for ParityMockControl {
         }))
     }
 
-    async fn torznab_download_request(&self, indexer_id: &str, token: &str) -> Result<(Vec<u8>, String, String)> {
+    async fn torznab_download_request(
+        &self,
+        indexer_id: &str,
+        token: &str,
+    ) -> Result<(Vec<u8>, String, String)> {
         Ok((
             format!("d8:announce10:http://t/ee-{indexer_id}-{token}").into_bytes(),
             "application/x-bittorrent".to_string(),
@@ -259,7 +273,9 @@ impl ControlPlane for ParityMockControl {
     }
 
     async fn preview_naming(&self, kind: MediaKind, patch: Value) -> Result<Value> {
-        Ok(json!({ "kind": format!("{kind:?}"), "preview": "Movie Title (2024)/Movie Title (2024).mkv", "patch": patch }))
+        Ok(
+            json!({ "kind": format!("{kind:?}"), "preview": "Movie Title (2024)/Movie Title (2024).mkv", "patch": patch }),
+        )
     }
 
     async fn list_policy_configs(&self) -> Result<Value> {
@@ -740,7 +756,12 @@ impl ControlPlane for ParityMockControl {
         Ok(json!({ "hash": info_hash, "op": op }))
     }
 
-    async fn bt_rename_file(&self, info_hash: &str, old_path: &str, new_path: &str) -> Result<Value> {
+    async fn bt_rename_file(
+        &self,
+        info_hash: &str,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<Value> {
         Ok(json!({ "hash": info_hash, "old": old_path, "new": new_path }))
     }
 
@@ -834,7 +855,10 @@ impl ControlPlane for ParityMockControl {
         _exp: i64,
         _sig: &str,
     ) -> Result<(Vec<u8>, String)> {
-        Ok((b"\xff\xd8\xff\xe0MOCKJPEG".to_vec(), "image/jpeg".to_string()))
+        Ok((
+            b"\xff\xd8\xff\xe0MOCKJPEG".to_vec(),
+            "image/jpeg".to_string(),
+        ))
     }
 }
 
@@ -896,68 +920,224 @@ async fn parity_01_02_library_tv_movies_import_profiles_and_retention() {
     let (st, _) = parity_state(Some("adm-tok"));
     let app = build_router(st, None);
 
-    let (s, v) = send(&app, "GET", "/api/v1/library/wall", Some("adm-tok"), None, None).await;
+    let (s, v) = send(
+        &app,
+        "GET",
+        "/api/v1/library/wall",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["total"], 1);
 
-    let (s, _) = send(&app, "GET", "/api/v1/library/tv-1/delete-preview", Some("adm-tok"), None, None).await;
+    let (s, _) = send(
+        &app,
+        "GET",
+        "/api/v1/library/tv-1/delete-preview",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
 
-    let (s, v) = send(&app, "DELETE", "/api/v1/library/tv-1", Some("adm-tok"), None, Some(json!({"delete_files": false}))).await;
+    let (s, v) = send(
+        &app,
+        "DELETE",
+        "/api/v1/library/tv-1",
+        Some("adm-tok"),
+        None,
+        Some(json!({"delete_files": false})),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["deleted"], "tv-1");
 
-    let (s, _) = send(&app, "DELETE", "/api/v1/tv/tv-1", Some("adm-tok"), None, None).await;
+    let (s, _) = send(
+        &app,
+        "DELETE",
+        "/api/v1/tv/tv-1",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
-    let (s, _) = send(&app, "DELETE", "/api/v1/movies/mv-1", Some("adm-tok"), None, None).await;
+    let (s, _) = send(
+        &app,
+        "DELETE",
+        "/api/v1/movies/mv-1",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
 
-    let (s, _) = send(&app, "POST", "/api/v1/library/bulk-delete", Some("adm-tok"), None, Some(json!({"ids": ["tv-1", "mv-1"]}))).await;
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/library/bulk-delete",
+        Some("adm-tok"),
+        None,
+        Some(json!({"ids": ["tv-1", "mv-1"]})),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
 
-    let (s, _) = send(&app, "DELETE", "/api/v1/library/tv-1/files/f-1", Some("adm-tok"), None, None).await;
+    let (s, _) = send(
+        &app,
+        "DELETE",
+        "/api/v1/library/tv-1/files/f-1",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
-    let (s, v) = send(&app, "POST", "/api/v1/library/tv-1/files/f-1/probe", Some("adm-tok"), None, None).await;
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/library/tv-1/files/f-1/probe",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["codec"], "hevc");
 
-    let (s, v) = send(&app, "PATCH", "/api/v1/tv/tv-1", Some("adm-tok"), None, Some(json!({"monitored": true}))).await;
+    let (s, v) = send(
+        &app,
+        "PATCH",
+        "/api/v1/tv/tv-1",
+        Some("adm-tok"),
+        None,
+        Some(json!({"monitored": true})),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["patched"]["monitored"], true);
 
-    let (s, _) = send(&app, "POST", "/api/v1/tv/bulk-edit", Some("adm-tok"), None, Some(json!({"ids": ["tv-1"], "monitored": false}))).await;
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/tv/bulk-edit",
+        Some("adm-tok"),
+        None,
+        Some(json!({"ids": ["tv-1"], "monitored": false})),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
-    let (s, _) = send(&app, "POST", "/api/v1/tv/tv-1/seasons/2/monitored", Some("adm-tok"), None, Some(json!({"monitored": true}))).await;
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/tv/tv-1/seasons/2/monitored",
+        Some("adm-tok"),
+        None,
+        Some(json!({"monitored": true})),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
 
-    let (s, v) = send(&app, "PATCH", "/api/v1/movies/mv-1", Some("adm-tok"), None, Some(json!({"minimum_availability": "released", "tags": ["4k"]}))).await;
+    let (s, v) = send(
+        &app,
+        "PATCH",
+        "/api/v1/movies/mv-1",
+        Some("adm-tok"),
+        None,
+        Some(json!({"minimum_availability": "released", "tags": ["4k"]})),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["patched"]["minimum_availability"], "released");
 
-    let (s, _) = send(&app, "GET", "/api/v1/movies/discover", Some("adm-tok"), None, None).await;
+    let (s, _) = send(
+        &app,
+        "GET",
+        "/api/v1/movies/discover",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
-    let (s, _) = send(&app, "GET", "/api/v1/movies/collections/col-1", Some("adm-tok"), None, None).await;
+    let (s, _) = send(
+        &app,
+        "GET",
+        "/api/v1/movies/collections/col-1",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
-    let (s, _) = send(&app, "POST", "/api/v1/movies/collections/sync", Some("adm-tok"), None, None).await;
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/movies/collections/sync",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
 
     for (m, u, b) in [
         ("GET", "/api/v1/import-lists", None),
-        ("POST", "/api/v1/import-lists", Some(json!({"name": "IMDb"}))),
-        ("PUT", "/api/v1/import-lists/il-1", Some(json!({"name": "IMDb"}))),
+        (
+            "POST",
+            "/api/v1/import-lists",
+            Some(json!({"name": "IMDb"})),
+        ),
+        (
+            "PUT",
+            "/api/v1/import-lists/il-1",
+            Some(json!({"name": "IMDb"})),
+        ),
         ("POST", "/api/v1/import-lists/il-1/sync", None),
         ("DELETE", "/api/v1/import-lists/il-1", None),
         ("GET", "/api/v1/import-exclusions", None),
-        ("POST", "/api/v1/import-exclusions", Some(json!({"tmdb_id": 603}))),
+        (
+            "POST",
+            "/api/v1/import-exclusions",
+            Some(json!({"tmdb_id": 603})),
+        ),
         ("DELETE", "/api/v1/import-exclusions/ex-1", None),
-        ("POST", "/api/v1/profiles/delay", Some(json!({"preferred_protocol": "usenet"}))),
-        ("PUT", "/api/v1/profiles/delay/1", Some(json!({"preferred_protocol": "torrent"}))),
+        (
+            "POST",
+            "/api/v1/profiles/delay",
+            Some(json!({"preferred_protocol": "usenet"})),
+        ),
+        (
+            "PUT",
+            "/api/v1/profiles/delay/1",
+            Some(json!({"preferred_protocol": "torrent"})),
+        ),
         ("DELETE", "/api/v1/profiles/delay/1", None),
-        ("POST", "/api/v1/profiles/release", Some(json!({"required": ["hdr"]}))),
-        ("PUT", "/api/v1/profiles/release/1", Some(json!({"required": ["dv"]}))),
+        (
+            "POST",
+            "/api/v1/profiles/release",
+            Some(json!({"required": ["hdr"]})),
+        ),
+        (
+            "PUT",
+            "/api/v1/profiles/release/1",
+            Some(json!({"required": ["dv"]})),
+        ),
         ("DELETE", "/api/v1/profiles/release/1", None),
-        ("POST", "/api/v1/retention/execute", Some(json!({"dry_run": true}))),
-        ("POST", "/api/v1/retention/items/mv-1/exempt", Some(json!({"exempt": true}))),
+        (
+            "POST",
+            "/api/v1/retention/execute",
+            Some(json!({"dry_run": true})),
+        ),
+        (
+            "POST",
+            "/api/v1/retention/items/mv-1/exempt",
+            Some(json!({"exempt": true})),
+        ),
     ] {
         let (st_code, _) = send(&app, m, u, Some("adm-tok"), None, b).await;
         assert!(st_code.is_success(), "{m} {u} returned {st_code}");
@@ -969,32 +1149,77 @@ async fn parity_03_04_prowlarr_torznab_and_recyclarr_409_conflict() {
     let (st, _) = parity_state(Some("adm-tok"));
     let app = build_router(st, None);
 
-    let (s, _) = send(&app, "GET", "/api/v1/indexers/telemetry", Some("adm-tok"), None, None).await;
+    let (s, _) = send(
+        &app,
+        "GET",
+        "/api/v1/indexers/telemetry",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
-    let (s, _) = send(&app, "PATCH", "/api/v1/indexers/idx1", Some("adm-tok"), None, Some(json!({"enabled": false}))).await;
+    let (s, _) = send(
+        &app,
+        "PATCH",
+        "/api/v1/indexers/idx1",
+        Some("adm-tok"),
+        None,
+        Some(json!({"enabled": false})),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
-    let (s, _) = send(&app, "POST", "/api/v1/indexers/idx1/reset-circuit", Some("adm-tok"), None, None).await;
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/indexers/idx1/reset-circuit",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
 
     let resp_bad = app
         .clone()
-        .oneshot(Request::builder().uri("/torznab/all/api?t=caps&apikey=wrong").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/torznab/all/api?t=caps&apikey=wrong")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(resp_bad.status(), StatusCode::UNAUTHORIZED);
 
     let resp_caps = app
         .clone()
-        .oneshot(Request::builder().uri("/torznab/idx1/api?t=search&q=dune&apikey=tz-secret-key").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/torznab/idx1/api?t=search&q=dune&apikey=tz-secret-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(resp_caps.status(), StatusCode::OK);
-    let xml = String::from_utf8(to_bytes(resp_caps.into_body(), 1024 * 1024).await.unwrap().to_vec()).unwrap();
+    let xml = String::from_utf8(
+        to_bytes(resp_caps.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
     assert!(xml.contains("Dune.2021.1080p.BluRay"));
 
     let resp_dl = app
         .clone()
-        .oneshot(Request::builder().uri("/torznab/idx1/download?token=guid-1&apikey=tz-secret-key").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/torznab/idx1/download?token=guid-1&apikey=tz-secret-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(resp_dl.status(), StatusCode::OK);
@@ -1016,29 +1241,92 @@ async fn parity_03_04_prowlarr_torznab_and_recyclarr_409_conflict() {
                     .uri(u)
                     .header("x-api-key", "adm-tok")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(b.map(|v| Body::from(v.to_string())).unwrap_or_else(Body::empty))
+                    .body(
+                        b.map(|v| Body::from(v.to_string()))
+                            .unwrap_or_else(Body::empty),
+                    )
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert!(resp.status().is_success(), "prowlarr {m} {u} returned {}", resp.status());
+        assert!(
+            resp.status().is_success(),
+            "prowlarr {m} {u} returned {}",
+            resp.status()
+        );
     }
 
     // Recyclarr 04: 409 Conflict vs reassign_to=2 -> 200 OK
-    let (s, _) = send(&app, "DELETE", "/api/v1/profiles/quality/1", Some("adm-tok"), None, None).await;
+    let (s, _) = send(
+        &app,
+        "DELETE",
+        "/api/v1/profiles/quality/1",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::CONFLICT);
-    let (s, v) = send(&app, "DELETE", "/api/v1/profiles/quality/1?reassign_to=2", Some("adm-tok"), None, None).await;
+    let (s, v) = send(
+        &app,
+        "DELETE",
+        "/api/v1/profiles/quality/1?reassign_to=2",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["reassigned_to"], "2");
-    let (s, _) = send(&app, "DELETE", "/api/v1/profiles/custom-formats/9", Some("adm-tok"), None, None).await;
+    let (s, _) = send(
+        &app,
+        "DELETE",
+        "/api/v1/profiles/custom-formats/9",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
-    let (s, _) = send(&app, "POST", "/api/v1/naming/movie/preview", Some("adm-tok"), None, Some(json!({"format": "{Movie Title}"}))).await;
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/naming/movie/preview",
+        Some("adm-tok"),
+        None,
+        Some(json!({"format": "{Movie Title}"})),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
-    let (s, _) = send(&app, "GET", "/api/v1/policy/configs", Some("adm-tok"), None, None).await;
+    let (s, _) = send(
+        &app,
+        "GET",
+        "/api/v1/policy/configs",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
-    let (s, _) = send(&app, "POST", "/api/v1/policy/import-yaml", Some("adm-tok"), None, Some(json!({"yaml": "sonarr: {}"}))).await;
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/policy/import-yaml",
+        Some("adm-tok"),
+        None,
+        Some(json!({"yaml": "sonarr: {}"})),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
-    let (s, _) = send(&app, "POST", "/api/v1/policy/bundles/trakt/sync", Some("adm-tok"), None, None).await;
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/policy/bundles/trakt/sync",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
 }
 
@@ -1048,73 +1336,181 @@ async fn parity_05_06_07_08_09_12_routes_and_crossseed_webhook_secret() {
     let app = build_router(st, None);
 
     // Cross-Seed webhook secret enforcement (rejects wrong/missing token, accepts valid token)
-    let (s, _) = send(&app, "POST", "/api/v1/crossseed/webhook", None, None, Some(json!({"name": "X"}))).await;
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/crossseed/webhook",
+        None,
+        None,
+        Some(json!({"name": "X"})),
+    )
+    .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-    let (s, v) = send(&app, "POST", "/api/v1/crossseed/webhook?apikey=adm-tok", None, None, Some(json!({"name": "X"}))).await;
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/crossseed/webhook?apikey=adm-tok",
+        None,
+        None,
+        Some(json!({"name": "X"})),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["webhook_ok"], true);
-    let (s, _) = send(&app, "POST", "/api/v1/crossseed/announce?apikey=adm-tok", None, None, Some(json!({"name": "X"}))).await;
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/crossseed/announce?apikey=adm-tok",
+        None,
+        None,
+        Some(json!({"name": "X"})),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
 
     for (m, u, b) in [
         // 05 Racer
         ("GET", "/api/v1/racer/settings", None),
-        ("PATCH", "/api/v1/racer/settings", Some(json!({"listen_only": true}))),
+        (
+            "PATCH",
+            "/api/v1/racer/settings",
+            Some(json!({"listen_only": true})),
+        ),
         ("GET", "/api/v1/racer/definitions", None),
         ("GET", "/api/v1/racer/networks", None),
-        ("POST", "/api/v1/racer/networks", Some(json!({"server": "irc.test"}))),
+        (
+            "POST",
+            "/api/v1/racer/networks",
+            Some(json!({"server": "irc.test"})),
+        ),
         ("POST", "/api/v1/racer/networks/net-1/reconnect", None),
-        ("POST", "/api/v1/racer/filters/test", Some(json!({"title": "Show.S01E01"}))),
+        (
+            "POST",
+            "/api/v1/racer/filters/test",
+            Some(json!({"title": "Show.S01E01"})),
+        ),
         ("GET", "/api/v1/racer/actions", None),
         ("POST", "/api/v1/racer/actions/act-1/test", None),
         ("GET", "/api/v1/racer/announces", None),
-        ("POST", "/api/v1/racer/announces/ann-1/replay", Some(json!({"dry_run": true}))),
+        (
+            "POST",
+            "/api/v1/racer/announces/ann-1/replay",
+            Some(json!({"dry_run": true})),
+        ),
         // 06 ytdl-sub & Feeds
         ("GET", "/api/v1/youtube/playlists", None),
         ("GET", "/api/v1/youtube/presets", None),
-        ("POST", "/api/v1/youtube/presets", Some(json!({"name": "4k"}))),
-        ("POST", "/api/v1/youtube/presets/preview", Some(json!({"preset": "4k"}))),
-        ("POST", "/api/v1/youtube/cookies", Some(json!({"cookies_txt": "# Netscape"}))),
+        (
+            "POST",
+            "/api/v1/youtube/presets",
+            Some(json!({"name": "4k"})),
+        ),
+        (
+            "POST",
+            "/api/v1/youtube/presets/preview",
+            Some(json!({"preset": "4k"})),
+        ),
+        (
+            "POST",
+            "/api/v1/youtube/cookies",
+            Some(json!({"cookies_txt": "# Netscape"})),
+        ),
         ("DELETE", "/api/v1/youtube/cookies", None),
-        ("POST", "/api/v1/youtube/import-ytdl-sub", Some(json!({"yaml": "presets: {}"}))),
+        (
+            "POST",
+            "/api/v1/youtube/import-ytdl-sub",
+            Some(json!({"yaml": "presets: {}"})),
+        ),
         ("GET", "/api/v1/youtube/progress", None),
         ("GET", "/api/v1/feeds/presets", None),
         ("GET", "/api/v1/feeds/rss", None),
-        ("POST", "/api/v1/feeds/rss", Some(json!({"url": "https://example.invalid/rss"}))),
+        (
+            "POST",
+            "/api/v1/feeds/rss",
+            Some(json!({"url": "https://example.invalid/rss"})),
+        ),
         ("POST", "/api/v1/feeds/rss/rss-1/poll", None),
         ("GET", "/api/v1/feeds/rss/items", None),
         // 07 Cross-Seed
         ("GET", "/api/v1/crossseed/status", None),
         ("GET", "/api/v1/crossseed/link-diagnostics", None),
         ("GET", "/api/v1/crossseed/matches", None),
-        ("POST", "/api/v1/crossseed/search", Some(json!({"dry_run": true}))),
+        (
+            "POST",
+            "/api/v1/crossseed/search",
+            Some(json!({"dry_run": true})),
+        ),
         ("GET", "/api/v1/crossseed/season-packs", None),
-        ("POST", "/api/v1/crossseed/season-packs/plan", Some(json!({"series_id": "tv-1"}))),
+        (
+            "POST",
+            "/api/v1/crossseed/season-packs/plan",
+            Some(json!({"series_id": "tv-1"})),
+        ),
         ("GET", "/api/v1/crossseed/config", None),
         // 08 Guardian & Hygiene
         ("GET", "/api/v1/guardian/rules", None),
-        ("POST", "/api/v1/guardian/rules/automation", Some(json!({"id": "r1"}))),
+        (
+            "POST",
+            "/api/v1/guardian/rules/automation",
+            Some(json!({"id": "r1"})),
+        ),
         ("DELETE", "/api/v1/guardian/rules/automation/r1", None),
-        ("POST", "/api/v1/guardian/automation/run", Some(json!({"dry_run": true}))),
+        (
+            "POST",
+            "/api/v1/guardian/automation/run",
+            Some(json!({"dry_run": true})),
+        ),
         ("GET", "/api/v1/guardian/orphans", None),
         ("POST", "/api/v1/guardian/orphans/scan", None),
-        ("POST", "/api/v1/guardian/orphans/stage", Some(json!({"ids": ["orp-1"]}))),
-        ("POST", "/api/v1/guardian/orphans/purge", Some(json!({"dry_run": true}))),
+        (
+            "POST",
+            "/api/v1/guardian/orphans/stage",
+            Some(json!({"ids": ["orp-1"]})),
+        ),
+        (
+            "POST",
+            "/api/v1/guardian/orphans/purge",
+            Some(json!({"dry_run": true})),
+        ),
         ("POST", "/api/v1/guardian/orphans/orp-1/restore", None),
         ("GET", "/api/v1/hygiene/rules", None),
         ("GET", "/api/v1/hygiene/events", None),
         ("GET", "/api/v1/hygiene/history", None),
-        ("POST", "/api/v1/hygiene/execute", Some(json!({"dry_run": true}))),
+        (
+            "POST",
+            "/api/v1/hygiene/execute",
+            Some(json!({"dry_run": true})),
+        ),
         // 09 Bazarr & PostProcess
         ("GET", "/api/v1/subtitles/wanted", None),
         ("GET", "/api/v1/subtitles/profiles", None),
-        ("POST", "/api/v1/subtitles/profiles", Some(json!({"name": "English"}))),
+        (
+            "POST",
+            "/api/v1/subtitles/profiles",
+            Some(json!({"name": "English"})),
+        ),
         ("GET", "/api/v1/subtitles/providers", None),
-        ("PUT", "/api/v1/subtitles/items/mv-1/profile", Some(json!({"profile_id": "sp-en"}))),
+        (
+            "PUT",
+            "/api/v1/subtitles/items/mv-1/profile",
+            Some(json!({"profile_id": "sp-en"})),
+        ),
         ("GET", "/api/v1/subtitles/items/mv-1/tracks", None),
-        ("POST", "/api/v1/subtitles/items/mv-1/search", Some(json!({"lang": "en"}))),
-        ("POST", "/api/v1/subtitles/download", Some(json!({"id": "hit-1"}))),
-        ("POST", "/api/v1/subtitles/sync", Some(json!({"track_id": "trk-1"}))),
+        (
+            "POST",
+            "/api/v1/subtitles/items/mv-1/search",
+            Some(json!({"lang": "en"})),
+        ),
+        (
+            "POST",
+            "/api/v1/subtitles/download",
+            Some(json!({"id": "hit-1"})),
+        ),
+        (
+            "POST",
+            "/api/v1/subtitles/sync",
+            Some(json!({"track_id": "trk-1"})),
+        ),
         ("GET", "/api/v1/subtitles/blacklist", None),
         ("GET", "/api/v1/subtitles/history", None),
         ("GET", "/api/v1/postprocess/jobs", None),
@@ -1122,15 +1518,35 @@ async fn parity_05_06_07_08_09_12_routes_and_crossseed_webhook_secret() {
         ("POST", "/api/v1/postprocess/jobs/job-1/cancel", None),
         // 12 Kometa
         ("GET", "/api/v1/collections/rules", None),
-        ("POST", "/api/v1/collections/rules", Some(json!({"name": "Top 250"}))),
-        ("POST", "/api/v1/collections/import-yaml", Some(json!({"yaml": "collections: {}"}))),
+        (
+            "POST",
+            "/api/v1/collections/rules",
+            Some(json!({"name": "Top 250"})),
+        ),
+        (
+            "POST",
+            "/api/v1/collections/import-yaml",
+            Some(json!({"yaml": "collections: {}"})),
+        ),
         ("POST", "/api/v1/collections/dry-run", None),
         ("POST", "/api/v1/collections/sync", None),
         ("POST", "/api/v1/collections/sync-plex", None),
         ("GET", "/api/v1/collections/overlays/status", None),
-        ("POST", "/api/v1/collections/overlays/preview", Some(json!({"item_id": "mv-1"}))),
-        ("POST", "/api/v1/collections/overlays/apply", Some(json!({"item_id": "mv-1"}))),
-        ("POST", "/api/v1/collections/overlays/reset", Some(json!({"item_id": "mv-1"}))),
+        (
+            "POST",
+            "/api/v1/collections/overlays/preview",
+            Some(json!({"item_id": "mv-1"})),
+        ),
+        (
+            "POST",
+            "/api/v1/collections/overlays/apply",
+            Some(json!({"item_id": "mv-1"})),
+        ),
+        (
+            "POST",
+            "/api/v1/collections/overlays/reset",
+            Some(json!({"item_id": "mv-1"})),
+        ),
     ] {
         let (st_code, _) = send(&app, m, u, Some("adm-tok"), None, b).await;
         assert!(st_code.is_success(), "{m} {u} returned {st_code}");
@@ -1154,7 +1570,9 @@ async fn parity_10_argon2id_rbac_sessions_requests_issues_and_notifications() {
                 .method("POST")
                 .uri("/api/v1/auth/login")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({"username": "alice", "password": "secret-pw"}).to_string()))
+                .body(Body::from(
+                    json!({"username": "alice", "password": "secret-pw"}).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -1177,13 +1595,37 @@ async fn parity_10_argon2id_rbac_sessions_requests_issues_and_notifications() {
     assert_eq!(me["role"], "requester");
     assert_eq!(me["is_admin"], false);
 
-    let (s, _) = send(&app, "POST", "/api/v1/request", None, Some(cookie), Some(json!({"kind": "movie", "title": "Dune", "tmdb_id": 438631}))).await;
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/request",
+        None,
+        Some(cookie),
+        Some(json!({"kind": "movie", "title": "Dune", "tmdb_id": 438631})),
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED);
     let (s, _) = send(&app, "GET", "/api/v1/requests", None, Some(cookie), None).await;
     assert_eq!(s, StatusCode::OK);
-    let (s, _) = send(&app, "POST", "/api/v1/issues", None, Some(cookie), Some(json!({"kind": "movie", "title": "Dune", "issue_type": "audio"}))).await;
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/issues",
+        None,
+        Some(cookie),
+        Some(json!({"kind": "movie", "title": "Dune", "issue_type": "audio"})),
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED);
-    let (s, _) = send(&app, "GET", "/api/v1/discover/trending", None, Some(cookie), None).await;
+    let (s, _) = send(
+        &app,
+        "GET",
+        "/api/v1/discover/trending",
+        None,
+        Some(cookie),
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
 
     for admin_path in [
@@ -1196,19 +1638,47 @@ async fn parity_10_argon2id_rbac_sessions_requests_issues_and_notifications() {
         "/qbit/api/v2/app/version",
     ] {
         let (s, _) = send(&app, "GET", admin_path, None, Some(cookie), None).await;
-        assert_eq!(s, StatusCode::FORBIDDEN, "expected 403 for requester on {admin_path}");
+        assert_eq!(
+            s,
+            StatusCode::FORBIDDEN,
+            "expected 403 for requester on {admin_path}"
+        );
     }
-    let (s, _) = send(&app, "POST", "/mcp", None, Some(cookie), Some(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))).await;
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/mcp",
+        None,
+        Some(cookie),
+        Some(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"})),
+    )
+    .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
 
     for (m, u, b) in [
         ("GET", "/api/v1/auth/users", None),
-        ("POST", "/api/v1/auth/users", Some(json!({"username": "bob"}))),
+        (
+            "POST",
+            "/api/v1/auth/users",
+            Some(json!({"username": "bob"})),
+        ),
         ("GET", "/api/v1/auth/invites", None),
-        ("POST", "/api/v1/requests/req-1/approve", Some(json!({"quality_profile_id": 1}))),
-        ("POST", "/api/v1/issues/iss-1/resolve", Some(json!({"note": "fixed"}))),
+        (
+            "POST",
+            "/api/v1/requests/req-1/approve",
+            Some(json!({"quality_profile_id": 1})),
+        ),
+        (
+            "POST",
+            "/api/v1/issues/iss-1/resolve",
+            Some(json!({"note": "fixed"})),
+        ),
         ("GET", "/api/v1/notifications/channels", None),
-        ("POST", "/api/v1/notifications/channels", Some(json!({"name": "Discord", "kind": "discord"}))),
+        (
+            "POST",
+            "/api/v1/notifications/channels",
+            Some(json!({"name": "Discord", "kind": "discord"})),
+        ),
         ("GET", "/api/v1/notifications/deliveries", None),
     ] {
         let (s, _) = send(&app, m, u, Some("adm-tok"), None, b).await;
@@ -1227,41 +1697,105 @@ async fn parity_11_and_cleared_sonarr_radarr_compat_routes() {
         ("GET", "/qbit/api/v2/torrents/export?hash=abc123", None),
         ("GET", "/qbit/api/v2/torrents/pieceStates?hash=abc123", None),
         ("GET", "/api/v1/bt/categories", None),
-        ("POST", "/api/v1/bt/categories", Some(json!({"name": "movies", "save_path": "/data/movies"}))),
+        (
+            "POST",
+            "/api/v1/bt/categories",
+            Some(json!({"name": "movies", "save_path": "/data/movies"})),
+        ),
         ("GET", "/api/v1/bt/tags", None),
         ("POST", "/api/v1/bt/tags", Some(json!({"tags": ["4k"]}))),
         ("GET", "/api/v1/transfers/abc123/pieces", None),
-        ("POST", "/api/v1/transfers/abc123/file-prio", Some(json!({"indices": [0], "priority": 7}))),
-        ("POST", "/api/v1/transfers/abc123/sequential", Some(json!({"enabled": true}))),
-        ("POST", "/api/v1/transfers/abc123/first-last", Some(json!({"enabled": true}))),
-        ("POST", "/api/v1/transfers/abc123/share-limits", Some(json!({"ratio_limit": 2.0}))),
+        (
+            "POST",
+            "/api/v1/transfers/abc123/file-prio",
+            Some(json!({"indices": [0], "priority": 7})),
+        ),
+        (
+            "POST",
+            "/api/v1/transfers/abc123/sequential",
+            Some(json!({"enabled": true})),
+        ),
+        (
+            "POST",
+            "/api/v1/transfers/abc123/first-last",
+            Some(json!({"enabled": true})),
+        ),
+        (
+            "POST",
+            "/api/v1/transfers/abc123/share-limits",
+            Some(json!({"ratio_limit": 2.0})),
+        ),
         ("POST", "/api/v1/transfers/abc123/reannounce", None),
-        ("POST", "/api/v1/transfers/abc123/priority", Some(json!({"op": "top"}))),
+        (
+            "POST",
+            "/api/v1/transfers/abc123/priority",
+            Some(json!({"op": "top"})),
+        ),
     ] {
         let (s, _) = send(&app, m, u, Some("adm-tok"), None, b).await;
         assert!(s.is_success(), "qbit/bt {m} {u} returned {s}");
     }
 
     for (m, u, b) in [
-        ("POST", "/sonarr/api/v3/delayprofile", Some(json!({"preferredProtocol": "torrent"}))),
-        ("PUT", "/sonarr/api/v3/delayprofile/1", Some(json!({"preferredProtocol": "usenet"}))),
+        (
+            "POST",
+            "/sonarr/api/v3/delayprofile",
+            Some(json!({"preferredProtocol": "torrent"})),
+        ),
+        (
+            "PUT",
+            "/sonarr/api/v3/delayprofile/1",
+            Some(json!({"preferredProtocol": "usenet"})),
+        ),
         ("DELETE", "/sonarr/api/v3/delayprofile/1", None),
-        ("POST", "/sonarr/api/v3/releaseprofile", Some(json!({"required": ["x265"]}))),
-        ("PUT", "/sonarr/api/v3/releaseprofile/1", Some(json!({"required": ["hdr"]}))),
+        (
+            "POST",
+            "/sonarr/api/v3/releaseprofile",
+            Some(json!({"required": ["x265"]})),
+        ),
+        (
+            "PUT",
+            "/sonarr/api/v3/releaseprofile/1",
+            Some(json!({"required": ["hdr"]})),
+        ),
         ("DELETE", "/sonarr/api/v3/releaseprofile/1", None),
         ("GET", "/sonarr/api/v3/importlist", None),
-        ("POST", "/sonarr/api/v3/importlist", Some(json!({"name": "Trakt"}))),
-        ("PUT", "/sonarr/api/v3/importlist/1", Some(json!({"name": "Trakt"}))),
+        (
+            "POST",
+            "/sonarr/api/v3/importlist",
+            Some(json!({"name": "Trakt"})),
+        ),
+        (
+            "PUT",
+            "/sonarr/api/v3/importlist/1",
+            Some(json!({"name": "Trakt"})),
+        ),
         ("DELETE", "/sonarr/api/v3/importlist/1", None),
         ("GET", "/sonarr/api/v3/importlistexclusion", None),
-        ("POST", "/sonarr/api/v3/importlistexclusion", Some(json!({"tvdbId": 81189}))),
+        (
+            "POST",
+            "/sonarr/api/v3/importlistexclusion",
+            Some(json!({"tvdbId": 81189})),
+        ),
         ("DELETE", "/sonarr/api/v3/importlistexclusion/1", None),
-        ("DELETE", "/sonarr/api/v3/qualityprofile/1?reassign_to=2", None),
+        (
+            "DELETE",
+            "/sonarr/api/v3/qualityprofile/1?reassign_to=2",
+            None,
+        ),
         ("DELETE", "/sonarr/api/v3/customformat/3", None),
         ("DELETE", "/radarr/api/v3/customformat/3", None),
         ("GET", "/radarr/api/v3/importlist", None),
-        ("POST", "/radarr/api/v3/importlist", Some(json!({"name": "IMDb"}))),
-        ("PUT", "/radarr/api/v3/importlist/1", Some(json!({"name": "IMDb"}))),
+        (
+            "POST",
+            "/radarr/api/v3/importlist",
+            Some(json!({"name": "IMDb"})),
+        ),
+        (
+            "PUT",
+            "/radarr/api/v3/importlist/1",
+            Some(json!({"name": "IMDb"})),
+        ),
         ("DELETE", "/radarr/api/v3/importlist/1", None),
     ] {
         let resp = app
@@ -1272,13 +1806,24 @@ async fn parity_11_and_cleared_sonarr_radarr_compat_routes() {
                     .uri(u)
                     .header("x-api-key", "adm-tok")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(b.map(|v| Body::from(v.to_string())).unwrap_or_else(Body::empty))
+                    .body(
+                        b.map(|v| Body::from(v.to_string()))
+                            .unwrap_or_else(Body::empty),
+                    )
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_ne!(resp.status(), StatusCode::NOT_IMPLEMENTED, "{m} {u} still 501");
-        assert!(resp.status().is_success(), "{m} {u} returned {}", resp.status());
+        assert_ne!(
+            resp.status(),
+            StatusCode::NOT_IMPLEMENTED,
+            "{m} {u} still 501"
+        );
+        assert!(
+            resp.status().is_success(),
+            "{m} {u} returned {}",
+            resp.status()
+        );
     }
 
     let resp_409 = app
@@ -1324,7 +1869,10 @@ async fn websocket_forwards_all_11_parity_events() {
         }
     };
     let head = String::from_utf8_lossy(&rx_buf[..hdr_end]).to_string();
-    assert!(head.starts_with("HTTP/1.1 101"), "unexpected WS status: {head}");
+    assert!(
+        head.starts_with("HTTP/1.1 101"),
+        "unexpected WS status: {head}"
+    );
     rx_buf.drain(..hdr_end);
 
     let now = Utc::now();
@@ -1536,7 +2084,10 @@ impl ControlPlane for Fix01MockControl {
         Ok(patch)
     }
 
-    async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<monarr_core::CatalogItem>> {
+    async fn list_library(
+        &self,
+        _kind: Option<MediaKind>,
+    ) -> Result<Vec<monarr_core::CatalogItem>> {
         Ok(vec![monarr_core::CatalogItem {
             id: "lib-dune".into(),
             kind: MediaKind::Movie,
@@ -1579,7 +2130,9 @@ impl ControlPlane for Fix01MockControl {
     }
 
     async fn racer_list_actions(&self) -> Result<Value> {
-        Ok(json!({ "actions": [{ "id": "act-live", "name": "qbit", "action_type": "qbittorrent" }] }))
+        Ok(
+            json!({ "actions": [{ "id": "act-live", "name": "qbit", "action_type": "qbittorrent" }] }),
+        )
     }
 
     async fn racer_upsert_action(&self, req: Value) -> Result<Value> {
@@ -1741,7 +2294,12 @@ impl ControlPlane for Fix01MockControl {
         }))
     }
 
-    async fn plex_auth_pin_check(&self, pin_id: u64, _apply: bool, _server_url: Option<String>) -> Result<Value> {
+    async fn plex_auth_pin_check(
+        &self,
+        pin_id: u64,
+        _apply: bool,
+        _server_url: Option<String>,
+    ) -> Result<Value> {
         Ok(json!({
             "authenticated": true,
             "pin_id": pin_id,
@@ -1784,7 +2342,11 @@ impl ControlPlane for Fix01MockControl {
     }
 }
 
-fn fix01_state(token: Option<&str>, sonarr_key: Option<&str>, radarr_key: Option<&str>) -> WebAppState {
+fn fix01_state(
+    token: Option<&str>,
+    sonarr_key: Option<&str>,
+    radarr_key: Option<&str>,
+) -> WebAppState {
     let mut cfg = WebConfig::default();
     cfg.auth_token = token.map(|s| SecretString::new(s.to_string()));
     cfg.auth_bypass_local_lan = false;
@@ -1803,10 +2365,21 @@ fn fix01_state(token: Option<&str>, sonarr_key: Option<&str>, radarr_key: Option
 
 #[tokio::test]
 async fn fix01_web_api_parity_fixes_verified() {
-    let app = build_router(fix01_state(Some("adm-tok"), Some("sk-1"), Some("rk-1")), None);
+    let app = build_router(
+        fix01_state(Some("adm-tok"), Some("sk-1"), Some("rk-1")),
+        None,
+    );
 
     // 1. All-media catalog wall merges all 11 MediaKinds and strips leading articles
-    let (s, v) = send(&app, "GET", "/api/v1/library/wall", Some("adm-tok"), None, None).await;
+    let (s, v) = send(
+        &app,
+        "GET",
+        "/api/v1/library/wall",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["kind"], "all");
     assert_eq!(v["total"], 4);
@@ -1816,7 +2389,10 @@ async fn fix01_web_api_parity_fixes_verified() {
         .iter()
         .map(|i| i["title"].as_str().unwrap())
         .collect();
-    assert_eq!(titles, vec!["Berserk", "The Matrix", "A Quiet Place", "Zebra Show"]);
+    assert_eq!(
+        titles,
+        vec!["Berserk", "The Matrix", "A Quiet Place", "Zebra Show"]
+    );
 
     // 2. Policy config sync route delegates cleanly
     let (s, v) = send(
@@ -1833,7 +2409,15 @@ async fn fix01_web_api_parity_fixes_verified() {
     assert_eq!(v["dry_run"], true);
 
     // 3. Bazarr fixes: delete track, upload multipart, blacklist, sync, file search, item profile null/disabled, wanted, providers
-    let (s, v) = send(&app, "DELETE", "/api/v1/subtitles/tracks/trk-9", Some("adm-tok"), None, None).await;
+    let (s, v) = send(
+        &app,
+        "DELETE",
+        "/api/v1/subtitles/tracks/trk-9",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["req"]["action"], "delete_track");
     assert_eq!(v["req"]["track_id"], "trk-9");
@@ -1851,31 +2435,62 @@ async fn fix01_web_api_parity_fixes_verified() {
                 .method("POST")
                 .uri("/api/v1/subtitles/files/mf-1/upload")
                 .header(header::AUTHORIZATION, "Bearer adm-tok")
-                .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
                 .body(Body::from(mp_body))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(upload_resp.status(), StatusCode::OK);
-    let upload_v: Value = serde_json::from_slice(&to_bytes(upload_resp.into_body(), 65536).await.unwrap()).unwrap();
+    let upload_v: Value =
+        serde_json::from_slice(&to_bytes(upload_resp.into_body(), 65536).await.unwrap()).unwrap();
     assert_eq!(upload_v["req"]["action"], "manual_upload");
     assert_eq!(upload_v["req"]["lang"], "fr");
     assert_eq!(upload_v["req"]["forced"], true);
     assert_eq!(upload_v["req"]["filename"], "movie.fr.srt");
-    assert!(!upload_v["req"]["content_base64"].as_str().unwrap().is_empty());
+    assert!(!upload_v["req"]["content_base64"]
+        .as_str()
+        .unwrap()
+        .is_empty());
 
-    let (s, v) = send(&app, "POST", "/api/v1/subtitles/tracks/trk-2/blacklist", Some("adm-tok"), None, None).await;
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/subtitles/tracks/trk-2/blacklist",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["req"]["action"], "blacklist_track");
     assert_eq!(v["req"]["track_id"], "trk-2");
 
-    let (s, v) = send(&app, "POST", "/api/v1/subtitles/tracks/trk-2/sync", Some("adm-tok"), None, None).await;
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/subtitles/tracks/trk-2/sync",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["synced"], true);
     assert_eq!(v["req"]["track_id"], "trk-2");
 
-    let (s, v) = send(&app, "POST", "/api/v1/subtitles/files/mf-42/search", Some("adm-tok"), None, None).await;
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/subtitles/files/mf-42/search",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["item_id"], "");
     assert_eq!(v["file_id"], "mf-42");
@@ -1894,21 +2509,65 @@ async fn fix01_web_api_parity_fixes_verified() {
     assert_eq!(encoded_arg["profile_id"], Value::Null);
     assert_eq!(encoded_arg["disabled"], true);
 
-    let (s, v) = send(&app, "GET", "/api/v1/subtitles/wanted?offset=1&limit=1", Some("adm-tok"), None, None).await;
+    let (s, v) = send(
+        &app,
+        "GET",
+        "/api/v1/subtitles/wanted?offset=1&limit=1",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["total"], 2);
     assert_eq!(v["items"].as_array().unwrap().len(), 1);
     assert_eq!(v["items"][0]["lang"], "es");
 
-    let (s, v) = send(&app, "GET", "/api/v1/subtitles/providers", Some("adm-tok"), None, None).await;
+    let (s, v) = send(
+        &app,
+        "GET",
+        "/api/v1/subtitles/providers",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
-    assert!(v["providers"].as_array().unwrap().iter().any(|p| p["provider"] == "gestdown" && p["enabled"] == true));
-    let (s, _) = send(&app, "PUT", "/api/v1/subtitles/providers/opensubtitles", Some("adm-tok"), None, Some(json!({"api_key": "os-key"}))).await;
+    assert!(v["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["provider"] == "gestdown" && p["enabled"] == true));
+    let (s, _) = send(
+        &app,
+        "PUT",
+        "/api/v1/subtitles/providers/opensubtitles",
+        Some("adm-tok"),
+        None,
+        Some(json!({"api_key": "os-key"})),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
-    let (s, v) = send(&app, "POST", "/api/v1/subtitles/providers/gestdown/test", Some("adm-tok"), None, None).await;
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/subtitles/providers/gestdown/test",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["req"]["action"], "test_provider");
-    let (s, _) = send(&app, "POST", "/api/v1/subtitles/providers/unknown/test", Some("adm-tok"), None, None).await;
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/subtitles/providers/unknown/test",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
     // 4. Cross-Seed upload ?dry_run=false, multipart, webhook secret delegation, season-pack migrate
@@ -1925,12 +2584,29 @@ async fn fix01_web_api_parity_fixes_verified() {
         .await
         .unwrap();
     assert_eq!(up_resp.status(), StatusCode::OK);
-    let up_v: Value = serde_json::from_slice(&to_bytes(up_resp.into_body(), 65536).await.unwrap()).unwrap();
+    let up_v: Value =
+        serde_json::from_slice(&to_bytes(up_resp.into_body(), 65536).await.unwrap()).unwrap();
     assert_eq!(up_v["dry_run"], false);
 
-    let (s, _) = send(&app, "POST", "/api/v1/crossseed/webhook?apikey=wrong-secret", None, None, Some(json!({"name": "R"}))).await;
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/crossseed/webhook?apikey=wrong-secret",
+        None,
+        None,
+        Some(json!({"name": "R"})),
+    )
+    .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-    let (s, v) = send(&app, "POST", "/api/v1/crossseed/webhook?apikey=wh-secret-ok", None, None, Some(json!({"name": "R"}))).await;
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/crossseed/webhook?apikey=wh-secret-ok",
+        None,
+        None,
+        Some(json!({"name": "R"})),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["payload"]["_auth_token"], "wh-secret-ok");
     assert_eq!(v["payload"]["payload"]["name"], "R");
@@ -1962,11 +2638,27 @@ async fn fix01_web_api_parity_fixes_verified() {
     assert_eq!(v["config_json"]["category"], "tv");
     assert_eq!(v["config_json"]["max_ratio"], 2.0);
 
-    let (s, v) = send(&app, "POST", "/api/v1/racer/actions/act-live/test", Some("adm-tok"), None, None).await;
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/racer/actions/act-live/test",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["probed"], true);
     assert_eq!(v["req"]["__probe_action_id"], "act-live");
-    let (s, _) = send(&app, "POST", "/api/v1/racer/actions/missing/test", Some("adm-tok"), None, None).await;
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/racer/actions/missing/test",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
     // 6. ytdl-sub body limit (>1 MiB rejected) & Kometa original poster
@@ -1999,7 +2691,10 @@ async fn fix01_web_api_parity_fixes_verified() {
         .unwrap();
     assert_eq!(poster_resp.status(), StatusCode::OK);
     assert_eq!(
-        to_bytes(poster_resp.into_body(), 1024).await.unwrap().as_ref(),
+        to_bytes(poster_resp.into_body(), 1024)
+            .await
+            .unwrap()
+            .as_ref(),
         b"ORIG_JPEG"
     );
 
@@ -2045,7 +2740,8 @@ async fn fix01_web_api_parity_fixes_verified() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let qps: Value = serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+    let qps: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
     assert!(qps[0]["cutoff"].is_number());
     assert!(qps[0]["formatItems"].is_array());
 
@@ -2078,7 +2774,8 @@ async fn fix01_web_api_parity_fixes_verified() {
         .await
         .unwrap();
     assert_eq!(cf_put_ok.status(), StatusCode::OK);
-    let cf_v3: Value = serde_json::from_slice(&to_bytes(cf_put_ok.into_body(), 65536).await.unwrap()).unwrap();
+    let cf_v3: Value =
+        serde_json::from_slice(&to_bytes(cf_put_ok.into_body(), 65536).await.unwrap()).unwrap();
     assert_eq!(cf_v3["id"], 7);
     assert_eq!(cf_v3["includeCustomFormatWhenRenaming"], true);
 
@@ -2123,17 +2820,49 @@ async fn fix01_web_api_parity_fixes_verified() {
         .unwrap()
         .contains("monarr_session=plex-sess-777"));
 
-    let (s, v) = send(&app, "POST", "/api/v1/auth/plex/import-friends", Some("adm-tok"), None, None).await;
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/auth/plex/import-friends",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["imported_count"], 3);
 
     // 10. Request delete owner/pending RBAC, decline reason, sync-availability, discover enrichment, scoring explain
     let req_cookie = "monarr_session=tok-req-a";
-    let (s, _) = send(&app, "DELETE", "/api/v1/requests/req-other-pending", None, Some(req_cookie), None).await;
+    let (s, _) = send(
+        &app,
+        "DELETE",
+        "/api/v1/requests/req-other-pending",
+        None,
+        Some(req_cookie),
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
-    let (s, _) = send(&app, "DELETE", "/api/v1/requests/req-own-approved", None, Some(req_cookie), None).await;
+    let (s, _) = send(
+        &app,
+        "DELETE",
+        "/api/v1/requests/req-own-approved",
+        None,
+        Some(req_cookie),
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
-    let (s, _) = send(&app, "DELETE", "/api/v1/requests/req-own-pending", None, Some(req_cookie), None).await;
+    let (s, _) = send(
+        &app,
+        "DELETE",
+        "/api/v1/requests/req-own-pending",
+        None,
+        Some(req_cookie),
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
 
     let (s, v) = send(
@@ -2148,11 +2877,27 @@ async fn fix01_web_api_parity_fixes_verified() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["req"]["reason"], "Already exists in 4K");
 
-    let (s, v) = send(&app, "POST", "/api/v1/requests/sync-availability", Some("adm-tok"), None, None).await;
+    let (s, v) = send(
+        &app,
+        "POST",
+        "/api/v1/requests/sync-availability",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["req"]["__action"], "sync_availability");
 
-    let (s, g) = send(&app, "GET", "/api/v1/discover/genres?kind=movie", None, Some(req_cookie), None).await;
+    let (s, g) = send(
+        &app,
+        "GET",
+        "/api/v1/discover/genres?kind=movie",
+        None,
+        Some(req_cookie),
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert!(!g["genres"].as_array().unwrap().is_empty());
 
@@ -2195,12 +2940,28 @@ async fn fix01_web_api_parity_fixes_verified() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let (s, _) = send(&app_no_token, "GET", "/api/v1/requests", None, None, None).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-    let (s, _) = send(&app_no_token, "GET", "/sonarr/api/v3/system/status", None, None, None).await;
+    let (s, _) = send(
+        &app_no_token,
+        "GET",
+        "/sonarr/api/v3/system/status",
+        None,
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let (s, me) = send(&app_no_token, "GET", "/api/v1/auth/me", None, None, None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(me["authenticated"], false);
-    let (s, _) = send(&app_no_token, "GET", "/api/v1/requests", None, Some(req_cookie), None).await;
+    let (s, _) = send(
+        &app_no_token,
+        "GET",
+        "/api/v1/requests",
+        None,
+        Some(req_cookie),
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
 }
 

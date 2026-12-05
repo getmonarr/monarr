@@ -8,7 +8,9 @@ use futures::future::join_all;
 use monarr_core::{MediaInfoSummary, MediaKind, MediaSubtitleTrack, MonarrError, Result};
 use monarr_db::rusqlite::{params, OptionalExtension, Row};
 use monarr_db::Database;
-use monarr_kernel::{validate_http_url, HostRateLimiter, HttpClientPool, SharedAdmissionController};
+use monarr_kernel::{
+    validate_http_url, HostRateLimiter, HttpClientPool, SharedAdmissionController,
+};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -318,7 +320,8 @@ pub fn evaluate_profile_for_file(
         if let Some(sc) = matching_sidecar {
             let sc_score = sc.score.unwrap_or(0);
             let within_age_limit = profile.upgrade_days_limit <= 0
-                || (now - sc.created_at) <= ChronoDuration::days(i64::from(profile.upgrade_days_limit));
+                || (now - sc.created_at)
+                    <= ChronoDuration::days(i64::from(profile.upgrade_days_limit));
             let upgrade_candidate = profile.upgrade_enabled
                 && within_age_limit
                 && !sc.hash_matched
@@ -390,7 +393,9 @@ fn map_profile_row(row: &Row<'_>) -> monarr_db::rusqlite::Result<SubtitleLanguag
     })
 }
 
-pub async fn list_subtitle_language_profiles(db: &Database) -> Result<Vec<SubtitleLanguageProfile>> {
+pub async fn list_subtitle_language_profiles(
+    db: &Database,
+) -> Result<Vec<SubtitleLanguageProfile>> {
     db.with_conn(|conn| {
         let mut stmt = conn
             .prepare(
@@ -552,11 +557,9 @@ pub async fn delete_subtitle_language_profile(db: &Database, profile_id: &str) -
         };
         if is_def != 0 {
             let total: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM subtitle_language_profiles",
-                    [],
-                    |r| r.get(0),
-                )
+                .query_row("SELECT COUNT(*) FROM subtitle_language_profiles", [], |r| {
+                    r.get(0)
+                })
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             if total <= 1 {
                 return Err(MonarrError::Policy(
@@ -823,10 +826,7 @@ pub async fn update_subtitle_track_sync_state(
     .await
 }
 
-pub async fn add_to_subtitle_blacklist(
-    db: &Database,
-    entry: &SubtitleBlacklistRow,
-) -> Result<()> {
+pub async fn add_to_subtitle_blacklist(db: &Database, entry: &SubtitleBlacklistRow) -> Result<()> {
     let e = entry.clone();
     db.with_conn(move |conn| {
         conn.execute(
@@ -1095,9 +1095,7 @@ pub async fn upsert_subtitle_provider_state(
     .await
 }
 
-pub async fn list_subtitle_provider_states(
-    db: &Database,
-) -> Result<Vec<SubtitleProviderStateRow>> {
+pub async fn list_subtitle_provider_states(db: &Database) -> Result<Vec<SubtitleProviderStateRow>> {
     db.with_conn(|conn| {
         let mut stmt = conn
             .prepare(
@@ -1351,7 +1349,10 @@ fn extract_release_tokens(raw: &str) -> ReleaseTokens {
 
     let source = if normalized.contains(" remux ") {
         Some("remux")
-    } else if normalized.contains(" bluray ") || normalized.contains(" blu-ray ") || normalized.contains(" bdrip ") {
+    } else if normalized.contains(" bluray ")
+        || normalized.contains(" blu-ray ")
+        || normalized.contains(" bdrip ")
+    {
         Some("bluray")
     } else if normalized.contains(" web-dl ") || normalized.contains(" webdl ") {
         Some("webdl")
@@ -1363,9 +1364,17 @@ fn extract_release_tokens(raw: &str) -> ReleaseTokens {
         None
     };
 
-    let video_codec = if normalized.contains(" x265 ") || normalized.contains(" h265 ") || normalized.contains(" hevc ") || normalized.contains(" h 265 ") {
+    let video_codec = if normalized.contains(" x265 ")
+        || normalized.contains(" h265 ")
+        || normalized.contains(" hevc ")
+        || normalized.contains(" h 265 ")
+    {
         Some("x265")
-    } else if normalized.contains(" x264 ") || normalized.contains(" h264 ") || normalized.contains(" avc ") || normalized.contains(" h 264 ") {
+    } else if normalized.contains(" x264 ")
+        || normalized.contains(" h264 ")
+        || normalized.contains(" avc ")
+        || normalized.contains(" h 264 ")
+    {
         Some("x264")
     } else if normalized.contains(" av1 ") {
         Some("av1")
@@ -1375,7 +1384,10 @@ fn extract_release_tokens(raw: &str) -> ReleaseTokens {
         None
     };
 
-    let resolution = if normalized.contains(" 2160p ") || normalized.contains(" 4k ") || normalized.contains(" uhd ") {
+    let resolution = if normalized.contains(" 2160p ")
+        || normalized.contains(" 4k ")
+        || normalized.contains(" uhd ")
+    {
         Some("2160p")
     } else if normalized.contains(" 1080p ") {
         Some("1080p")
@@ -1411,17 +1423,18 @@ fn extract_release_tokens(raw: &str) -> ReleaseTokens {
         .into_iter()
         .find(|tag| normalized.contains(&format!(" {tag} ")));
 
-    let edition = if normalized.contains(" directors cut ") || normalized.contains(" director s cut ") {
-        Some("directors_cut")
-    } else if normalized.contains(" extended ") {
-        Some("extended")
-    } else if normalized.contains(" imax ") {
-        Some("imax")
-    } else if normalized.contains(" unrated ") {
-        Some("unrated")
-    } else {
-        None
-    };
+    let edition =
+        if normalized.contains(" directors cut ") || normalized.contains(" director s cut ") {
+            Some("directors_cut")
+        } else if normalized.contains(" extended ") {
+            Some("extended")
+        } else if normalized.contains(" imax ") {
+            Some("imax")
+        } else if normalized.contains(" unrated ") {
+            Some("unrated")
+        } else {
+            None
+        };
 
     let stem_no_ext = raw
         .trim()
@@ -1775,9 +1788,14 @@ pub fn score_candidate(
         }
     }
 
-    if candidate.download_count >= 100 || candidate.uploader.as_deref().is_some_and(|u| !u.is_empty())
+    if candidate.download_count >= 100
+        || candidate.uploader.as_deref().is_some_and(|u| !u.is_empty())
     {
-        uploader_points = if candidate.download_count >= 500 { 2 } else { 1 };
+        uploader_points = if candidate.download_count >= 500 {
+            2
+        } else {
+            1
+        };
     }
 
     if !is_episode {
@@ -1850,9 +1868,9 @@ pub fn rank_candidates(
     let mut out: Vec<ScoredSubtitleCandidate> = candidates
         .into_iter()
         .map(|cand| {
-            let blacklisted = blacklist.iter().any(|b| {
-                b.provider == cand.provider && b.provider_sub_id == cand.provider_sub_id
-            });
+            let blacklisted = blacklist
+                .iter()
+                .any(|b| b.provider == cand.provider && b.provider_sub_id == cand.provider_sub_id);
             let breakdown = score_candidate(query, &cand, profile);
             let meets_threshold = !blacklisted
                 && breakdown.disqualified_reason.is_none()
@@ -2092,7 +2110,10 @@ impl OpenSubtitlesV1Provider {
         self.api_key.read().ok().and_then(|g| g.clone())
     }
 
-    async fn ensure_jwt_token(&self, api_key: &str) -> std::result::Result<Option<(String, Option<String>)>, ProviderError> {
+    async fn ensure_jwt_token(
+        &self,
+        api_key: &str,
+    ) -> std::result::Result<Option<(String, Option<String>)>, ProviderError> {
         let (user, pass) = {
             let u = self.username.read().ok().and_then(|g| g.clone());
             let p = self.password.read().ok().and_then(|g| g.clone());
@@ -2148,16 +2169,13 @@ impl OpenSubtitlesV1Provider {
             .and_then(Value::as_str)
             .ok_or_else(|| ProviderError::AuthFailed("OpenSubtitles /login missing token".into()))?
             .to_string();
-        let base_url = val
-            .get("base_url")
-            .and_then(Value::as_str)
-            .map(|b| {
-                if b.starts_with("http") {
-                    b.trim_end_matches('/').to_string()
-                } else {
-                    format!("https://{}/api/v1", b.trim_end_matches('/'))
-                }
-            });
+        let base_url = val.get("base_url").and_then(Value::as_str).map(|b| {
+            if b.starts_with("http") {
+                b.trim_end_matches('/').to_string()
+            } else {
+                format!("https://{}/api/v1", b.trim_end_matches('/'))
+            }
+        });
 
         if let Ok(mut guard) = self.jwt_cache.write() {
             *guard = Some(CachedJwt {
@@ -2186,7 +2204,8 @@ impl OpenSubtitlesV1Provider {
         let state = SubtitleProviderStateRow {
             provider: "opensubtitles".to_string(),
             enabled: prev.as_ref().is_none_or(|p| p.enabled),
-            daily_remaining: daily_remaining.or_else(|| prev.as_ref().and_then(|p| p.daily_remaining)),
+            daily_remaining: daily_remaining
+                .or_else(|| prev.as_ref().and_then(|p| p.daily_remaining)),
             daily_reset_at: daily_reset_at.or_else(|| prev.as_ref().and_then(|p| p.daily_reset_at)),
             backoff_until,
             consecutive_fails: if success {
@@ -2266,7 +2285,10 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
                     HearingImpairedPolicy::Include | HearingImpairedPolicy::Prefer => "include",
                 },
             );
-            qp.append_pair("foreign_parts_only", if q.forced { "only" } else { "exclude" });
+            qp.append_pair(
+                "foreign_parts_only",
+                if q.forced { "only" } else { "exclude" },
+            );
 
             if let Some(ref hash) = q.moviehash {
                 qp.append_pair("moviehash", hash);
@@ -2354,7 +2376,11 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
         if let Some(arr) = val.get("data").and_then(Value::as_array) {
             for item in arr.iter().take(50) {
                 let attrs = item.get("attributes").unwrap_or(&Value::Null);
-                let Some(file_obj) = attrs.get("files").and_then(Value::as_array).and_then(|f| f.first()) else {
+                let Some(file_obj) = attrs
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .and_then(|f| f.first())
+                else {
                     continue;
                 };
                 let Some(file_id) = file_obj.get("file_id").and_then(Value::as_u64) else {
@@ -2543,10 +2569,9 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
         self.persist_quota_state(remaining, reset_at, backoff, None, true)
             .await;
 
-        let link = dl_val
-            .get("link")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ProviderError::InvalidPayload("OpenSubtitles /download missing link".into()))?;
+        let link = dl_val.get("link").and_then(Value::as_str).ok_or_else(|| {
+            ProviderError::InvalidPayload("OpenSubtitles /download missing link".into())
+        })?;
         let resolved_link = if link.starts_with('/') {
             format!("{}{link}", self.base_url)
         } else {
@@ -2682,7 +2707,10 @@ impl SubtitleProvider for SubdlProvider {
         {
             let mut qp = url.query_pairs_mut();
             qp.append_pair("api_key", &api_key);
-            qp.append_pair("languages", &normalize_lang_code(&q.language).to_ascii_uppercase());
+            qp.append_pair(
+                "languages",
+                &normalize_lang_code(&q.language).to_ascii_uppercase(),
+            );
             qp.append_pair(
                 "type",
                 if matches!(q.media_kind, MediaKind::Tv) {
@@ -2915,7 +2943,8 @@ fn parse_podnapisi_xml(xml: &str, default_lang: &str) -> Vec<SubtitleCandidate> 
         let block = &after[..e_idx];
         rest = &after[e_idx + "</subtitle>".len()..];
 
-        let Some(pid) = extract_xml_tag(block, "pid").or_else(|| extract_xml_tag(block, "id")) else {
+        let Some(pid) = extract_xml_tag(block, "pid").or_else(|| extract_xml_tag(block, "id"))
+        else {
             continue;
         };
         let title = extract_xml_tag(block, "title").unwrap_or_default();
@@ -3039,7 +3068,10 @@ impl SubtitleProvider for PodnapisiProvider {
         target_season: Option<i32>,
         target_episode: Option<i32>,
     ) -> std::result::Result<DownloadedSubtitle, ProviderError> {
-        let dl_url = format!("{}/subtitles/{}/download", self.base_url, candidate.download_ref);
+        let dl_url = format!(
+            "{}/subtitles/{}/download",
+            self.base_url, candidate.download_ref
+        );
         let validated = validate_http_url(&dl_url, self.allow_private_endpoints)
             .map_err(|e| ProviderError::Network(e.to_string()))?;
         let resp = self
@@ -3155,8 +3187,8 @@ impl GestdownProvider {
             )));
         }
         let body = read_response_capped(resp, MAX_API_JSON_BYTES).await?;
-        let val: Value =
-            serde_json::from_slice(&body).map_err(|e| ProviderError::InvalidPayload(e.to_string()))?;
+        let val: Value = serde_json::from_slice(&body)
+            .map_err(|e| ProviderError::InvalidPayload(e.to_string()))?;
         let show_uuid = val
             .pointer("/shows/0/id")
             .or_else(|| val.get("id"))
@@ -3280,8 +3312,8 @@ impl SubtitleProvider for GestdownProvider {
         }
 
         let body = read_response_capped(resp, MAX_API_JSON_BYTES).await?;
-        let val: Value =
-            serde_json::from_slice(&body).map_err(|e| ProviderError::InvalidPayload(e.to_string()))?;
+        let val: Value = serde_json::from_slice(&body)
+            .map_err(|e| ProviderError::InvalidPayload(e.to_string()))?;
         let rows = val
             .get("matchingSubtitles")
             .and_then(Value::as_array)
@@ -3568,7 +3600,16 @@ pub fn is_text_subtitle_codec(codec: &str) -> bool {
     let lc = codec.trim().to_ascii_lowercase();
     matches!(
         lc.as_str(),
-        "subrip" | "srt" | "ass" | "ssa" | "webvtt" | "mov_text" | "tx3g" | "s_text/utf8" | "s_text/ass" | "s_text/ssa"
+        "subrip"
+            | "srt"
+            | "ass"
+            | "ssa"
+            | "webvtt"
+            | "mov_text"
+            | "tx3g"
+            | "s_text/utf8"
+            | "s_text/ass"
+            | "s_text/ssa"
     )
 }
 
@@ -3576,10 +3617,7 @@ pub fn build_mediainfo_summary_from_tracks(
     tracks: Vec<MediaSubtitleTrack>,
     probe_source: &str,
 ) -> MediaInfoSummary {
-    let subtitle_languages = tracks
-        .iter()
-        .filter_map(|t| t.language.clone())
-        .collect();
+    let subtitle_languages = tracks.iter().filter_map(|t| t.language.clone()).collect();
     MediaInfoSummary {
         subtitle_languages,
         subtitle_tracks: tracks,
@@ -3734,14 +3772,8 @@ mod tests {
         assert!(wanted.is_empty());
 
         // Without embedded `es`, `es` is wanted and `fr` is still evaluated since `es` cutoff is unmet.
-        let wanted2 = evaluate_profile_for_file(
-            &profile,
-            &["eng".to_string()],
-            &[],
-            &[],
-            false,
-            Utc::now(),
-        );
+        let wanted2 =
+            evaluate_profile_for_file(&profile, &["eng".to_string()], &[], &[], false, Utc::now());
         assert_eq!(wanted2.len(), 2);
         assert_eq!(wanted2[0].lang, "es");
         assert_eq!(wanted2[1].lang, "fr");
@@ -3929,9 +3961,14 @@ mod tests {
         }).await.unwrap();
 
         // Default profile exists from 0021
-        let def = get_default_subtitle_language_profile(&db).await.unwrap().unwrap();
+        let def = get_default_subtitle_language_profile(&db)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(def.id, "default-en");
-        assert!(delete_subtitle_language_profile(&db, "default-en").await.is_err());
+        assert!(delete_subtitle_language_profile(&db, "default-en")
+            .await
+            .is_err());
 
         let custom = SubtitleLanguageProfile {
             id: "prof-es".into(),
@@ -3946,7 +3983,9 @@ mod tests {
             }],
             ..Default::default()
         };
-        upsert_subtitle_language_profile(&db, &custom).await.unwrap();
+        upsert_subtitle_language_profile(&db, &custom)
+            .await
+            .unwrap();
         set_item_subtitle_profile(&db, "ci-1", Some("prof-es"), false)
             .await
             .unwrap();
@@ -3990,7 +4029,13 @@ mod tests {
             updated_at: now,
         };
         upsert_subtitle_track(&db, &track).await.unwrap();
-        assert_eq!(list_subtitle_tracks_for_file(&db, "mf-1").await.unwrap().len(), 1);
+        assert_eq!(
+            list_subtitle_tracks_for_file(&db, "mf-1")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
 
         add_to_subtitle_blacklist(
             &db,
@@ -4008,7 +4053,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(is_subtitle_blacklisted(&db, "mf-1", "opensubtitles", "999").await.unwrap());
+        assert!(is_subtitle_blacklisted(&db, "mf-1", "opensubtitles", "999")
+            .await
+            .unwrap());
 
         record_subtitle_history(
             &db,
@@ -4030,7 +4077,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(list_subtitle_history(&db, Some("ci-1"), 10, 0).await.unwrap().len(), 1);
+        assert_eq!(
+            list_subtitle_history(&db, Some("ci-1"), 10, 0)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
 
         upsert_subtitle_provider_state(
             &db,
@@ -4076,7 +4129,8 @@ mod tests {
                 let (status, body) = if first.starts_with("POST /login") {
                     (
                         "200 OK",
-                        json!({ "token": "jwt-123", "base_url": format!("http://{addr}") }).to_string(),
+                        json!({ "token": "jwt-123", "base_url": format!("http://{addr}") })
+                            .to_string(),
                     )
                 } else if first.starts_with("GET /subtitles") {
                     (
@@ -4144,7 +4198,10 @@ mod tests {
         assert_eq!(res.candidates.len(), 1);
         assert!(res.candidates[0].moviehash_match);
 
-        let dl_err = prov.download(&res.candidates[0], Some(1), Some(1)).await.unwrap_err();
+        let dl_err = prov
+            .download(&res.candidates[0], Some(1), Some(1))
+            .await
+            .unwrap_err();
         assert!(matches!(dl_err, ProviderError::RateLimited { .. }));
         let st = get_subtitle_provider_state(&db, "opensubtitles")
             .await
@@ -4251,12 +4308,18 @@ mod tests {
 
         let s_out = subdl.search(&q).await.unwrap();
         assert_eq!(s_out.candidates.len(), 1);
-        let s_dl = subdl.download(&s_out.candidates[0], None, None).await.unwrap();
+        let s_dl = subdl
+            .download(&s_out.candidates[0], None, None)
+            .await
+            .unwrap();
         assert!(s_dl.content.contains("Zip Hello"));
 
         let p_out = pod.search(&q).await.unwrap();
         assert_eq!(p_out.candidates.len(), 1);
-        let p_dl = pod.download(&p_out.candidates[0], None, None).await.unwrap();
+        let p_dl = pod
+            .download(&p_out.candidates[0], None, None)
+            .await
+            .unwrap();
         assert!(p_dl.content.contains("Zip Hello"));
 
         srv.abort();

@@ -268,7 +268,11 @@ impl FileListAdapter {
                 qp.append_pair("action", "search-torrents");
                 qp.append_pair("type", "imdb");
                 qp.append_pair("query", &imdb);
-            } else if let Some(text) = query.text.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            } else if let Some(text) = query
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
                 qp.append_pair("action", "search-torrents");
                 qp.append_pair("type", "name");
@@ -342,13 +346,8 @@ impl IndexerClient for FileListAdapter {
 
     async fn test_connection(&self) -> Result<String> {
         let (username, passkey) = self.credentials()?;
-        let summary = Self::verify_credentials(
-            &self.http,
-            username,
-            passkey,
-            Some(self.base_url()),
-        )
-        .await?;
+        let summary =
+            Self::verify_credentials(&self.http, username, passkey, Some(self.base_url())).await?;
         let count = summary
             .get("sample_count")
             .and_then(|v| v.as_u64())
@@ -414,7 +413,10 @@ fn parse_bool_one(v: Option<&Value>) -> bool {
 fn normalize_imdb(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let digits = trimmed.strip_prefix("tt").unwrap_or(trimmed);
-    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) || digits.chars().all(|c| c == '0') {
+    if digits.is_empty()
+        || !digits.chars().all(|c| c.is_ascii_digit())
+        || digits.chars().all(|c| c == '0')
+    {
         return None;
     }
     Some(format!("tt{digits}"))
@@ -545,7 +547,11 @@ mod tests {
         let latest = adapter.search(&SearchQuery::default()).await.unwrap();
         assert_eq!(latest.len(), 1);
 
-        assert!(adapter.test_connection().await.unwrap().contains("FileList OK"));
+        assert!(adapter
+            .test_connection()
+            .await
+            .unwrap()
+            .contains("FileList OK"));
 
         let err = FileListAdapter::verify_credentials(
             &test_http(),

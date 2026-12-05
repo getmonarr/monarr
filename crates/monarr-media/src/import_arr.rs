@@ -416,7 +416,10 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].title, "Arrival");
         assert_eq!(stored[0].metadata_json["release_date"], "2017-01-31");
-        assert_eq!(stored[0].metadata_json["minimum_availability"], "in_cinemas");
+        assert_eq!(
+            stored[0].metadata_json["minimum_availability"],
+            "in_cinemas"
+        );
         assert_eq!(stored[0].metadata_json["minimumAvailability"], "inCinemas");
         assert_eq!(stored[0].metadata_json["collection_tmdb_id"], 422837);
         assert_eq!(stored[0].metadata_json["certification"], "PG-13");

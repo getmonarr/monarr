@@ -141,11 +141,7 @@ fn is_restricted_ip(ip: IpAddr) -> bool {
             let seg0 = v6.segments()[0];
             let is_ula = (seg0 & 0xfe00) == 0xfc00;
             let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || is_ula
-                || is_link_local
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
         }
     }
 }
@@ -203,7 +199,10 @@ where
         match op(attempt).await {
             Ok(val) => return Ok(val),
             Err(err) => {
-                let is_retryable = matches!(err, MonarrError::Network(_) | MonarrError::RateLimited { .. });
+                let is_retryable = matches!(
+                    err,
+                    MonarrError::Network(_) | MonarrError::RateLimited { .. }
+                );
                 last_err = Some(err);
                 if !is_retryable || attempt == attempts {
                     break;

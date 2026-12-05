@@ -1151,11 +1151,7 @@ pub trait ControlPlane: Send + Sync {
     // Parity 04: Recyclarr Scoring, Naming Preview & YAML Policy Sync
     // -------------------------------------------------------------------------
 
-    async fn delete_quality_profile(
-        &self,
-        _id: &str,
-        _reassign_to: Option<&str>,
-    ) -> Result<Value> {
+    async fn delete_quality_profile(&self, _id: &str, _reassign_to: Option<&str>) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("policy-sync".into()))
     }
     async fn delete_custom_format(&self, _id: &str) -> Result<Value> {
@@ -1193,11 +1189,7 @@ pub trait ControlPlane: Send + Sync {
     async fn racer_delete_network(&self, _id: &str) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("racer".into()))
     }
-    async fn racer_reconnect_network(
-        &self,
-        _id: &str,
-        _ack_kill_switch: bool,
-    ) -> Result<Value> {
+    async fn racer_reconnect_network(&self, _id: &str, _ack_kill_switch: bool) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("racer".into()))
     }
     async fn racer_list_filters(&self) -> Result<Value> {
@@ -1359,21 +1351,13 @@ pub trait ControlPlane: Send + Sync {
     async fn subtitles_delete_profile(&self, _id: &str) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
     }
-    async fn subtitles_set_item_profile(
-        &self,
-        _item_id: &str,
-        _profile_id: &str,
-    ) -> Result<Value> {
+    async fn subtitles_set_item_profile(&self, _item_id: &str, _profile_id: &str) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
     }
     async fn subtitles_item_tracks(&self, _item_id: &str) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
     }
-    async fn subtitles_search_item(
-        &self,
-        _item_id: &str,
-        _file_id: Option<&str>,
-    ) -> Result<Value> {
+    async fn subtitles_search_item(&self, _item_id: &str, _file_id: Option<&str>) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
     }
     async fn subtitles_download(&self, _req: Value) -> Result<Value> {
@@ -1388,11 +1372,7 @@ pub trait ControlPlane: Send + Sync {
     async fn subtitles_history(&self, _limit: usize) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("media-subtitles".into()))
     }
-    async fn postprocess_list_jobs(
-        &self,
-        _status: Option<&str>,
-        _limit: usize,
-    ) -> Result<Value> {
+    async fn postprocess_list_jobs(&self, _status: Option<&str>, _limit: usize) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("postprocess".into()))
     }
     async fn postprocess_enqueue_job(&self, _req: Value) -> Result<Value> {
@@ -1412,11 +1392,7 @@ pub trait ControlPlane: Send + Sync {
     async fn seerr_auth_check(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("requests".into()))
     }
-    async fn seerr_authenticate_local(
-        &self,
-        _username: &str,
-        _password: &str,
-    ) -> Result<Value> {
+    async fn seerr_authenticate_local(&self, _username: &str, _password: &str) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("requests".into()))
     }
     async fn seerr_validate_session(&self, _token: &str) -> Result<Value> {

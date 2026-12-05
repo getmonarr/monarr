@@ -50,11 +50,7 @@ impl PlexArtworkExt for ArtworkStore {
     }
 }
 
-pub fn create_artwork_cache(
-    dir: PathBuf,
-    max_mb: u64,
-    hmac_secret: &[u8],
-) -> Result<ArtworkCache> {
+pub fn create_artwork_cache(dir: PathBuf, max_mb: u64, hmac_secret: &[u8]) -> Result<ArtworkCache> {
     ArtworkStore::new(dir, max_mb, hmac_secret)
 }
 

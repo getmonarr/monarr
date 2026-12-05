@@ -5,9 +5,7 @@ use crate::decision::{
 };
 use crate::parser::{parse_episode_title, parse_movie_title};
 use crate::profiles::{ArrQualityProfile, DelayProfile, ReleaseProfile};
-use crate::quality::{
-    ArrQuality, IndexerFlags, Language, ProperDownloadTypes, QualityDefinition,
-};
+use crate::quality::{ArrQuality, IndexerFlags, Language, ProperDownloadTypes, QualityDefinition};
 use crate::ScoreExplanation;
 use chrono::{DateTime, Utc};
 use monarr_core::{CatalogItem, MediaKind, MonarrError, Result};
@@ -177,7 +175,9 @@ fn parse_rfc3339_or_now(raw: &str) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
-fn map_quality_profile_row(row: &Row<'_>) -> monarr_db::rusqlite::Result<CanonicalQualityProfileRow> {
+fn map_quality_profile_row(
+    row: &Row<'_>,
+) -> monarr_db::rusqlite::Result<CanonicalQualityProfileRow> {
     let id: String = row.get(0)?;
     let name: String = row.get(1)?;
     let kind_s: String = row.get(2)?;
@@ -217,7 +217,9 @@ fn map_custom_format_row(row: &Row<'_>) -> monarr_db::rusqlite::Result<Canonical
     let specs_s: String = row.get(4)?;
     let updated_s: String = row.get(5)?;
     let trash_id: Option<String> = row.get(6)?;
-    let default_score: Option<i32> = row.get::<_, Option<i64>>(7)?.and_then(|n| i32::try_from(n).ok());
+    let default_score: Option<i32> = row
+        .get::<_, Option<i64>>(7)?
+        .and_then(|n| i32::try_from(n).ok());
     let managed_by_raw: Option<String> = row.get(8)?;
     let trash_scores_s: Option<String> = row.get(9)?;
 
@@ -296,10 +298,7 @@ fn map_policy_sync_state_row(
     })
 }
 
-fn exec_upsert_quality_profile(
-    conn: &Connection,
-    r: &CanonicalQualityProfileRow,
-) -> Result<()> {
+fn exec_upsert_quality_profile(conn: &Connection, r: &CanonicalQualityProfileRow) -> Result<()> {
     let pj = serde_json::to_string(&r.profile).map_err(|e| MonarrError::Database(e.to_string()))?;
     conn.execute(
         "INSERT INTO quality_profiles (id, name, kind, source_app, profile_json, updated_at, trash_id, score_set, managed_by)
@@ -332,8 +331,8 @@ fn exec_upsert_quality_profile(
 fn exec_upsert_custom_format(conn: &Connection, r: &CanonicalCustomFormatRow) -> Result<()> {
     let sj = serde_json::to_string(&r.specifications)
         .map_err(|e| MonarrError::Database(e.to_string()))?;
-    let tsj = serde_json::to_string(&r.trash_scores)
-        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    let tsj =
+        serde_json::to_string(&r.trash_scores).map_err(|e| MonarrError::Database(e.to_string()))?;
     conn.execute(
         "INSERT INTO custom_formats (id, name, kind, include_when_renaming, specs_json, updated_at, trash_id, default_score, managed_by, trash_scores_json)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
@@ -364,10 +363,7 @@ fn exec_upsert_custom_format(conn: &Connection, r: &CanonicalCustomFormatRow) ->
     Ok(())
 }
 
-fn exec_upsert_policy_sync_state(
-    conn: &Connection,
-    r: &CanonicalPolicySyncStateRow,
-) -> Result<()> {
+fn exec_upsert_policy_sync_state(conn: &Connection, r: &CanonicalPolicySyncStateRow) -> Result<()> {
     let diff_s = serde_json::to_string(&r.last_diff_json)
         .map_err(|e| MonarrError::Database(e.to_string()))?;
     let file_shas_s =
@@ -533,9 +529,9 @@ fn scrub_custom_format_from_profiles(
     let mut scrubbed = 0usize;
     for mut row in profiles {
         let before = row.profile.format_scores.len();
-        row.profile
-            .format_scores
-            .retain(|k, _| !key_set.contains(k) && !key_set.iter().any(|del| del.eq_ignore_ascii_case(k)));
+        row.profile.format_scores.retain(|k, _| {
+            !key_set.contains(k) && !key_set.iter().any(|del| del.eq_ignore_ascii_case(k))
+        });
         if row.profile.format_scores.len() != before {
             row.updated_at = Utc::now();
             exec_upsert_quality_profile(conn, &row)?;
@@ -886,7 +882,10 @@ pub async fn list_policy_sync_configs(
     .await
 }
 
-pub async fn get_policy_sync_config(db: &Database, id: &str) -> Result<Option<PolicySyncConfigRow>> {
+pub async fn get_policy_sync_config(
+    db: &Database,
+    id: &str,
+) -> Result<Option<PolicySyncConfigRow>> {
     let id_owned = id.to_string();
     db.with_conn(move |conn| {
         conn.query_row(
@@ -1787,7 +1786,9 @@ pub fn builtin_trash_custom_formats(kind: MediaKind) -> Vec<CanonicalCustomForma
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decision::{score_explanation_from_decision, DownloadRejection, DownloadRejectionReason};
+    use crate::decision::{
+        score_explanation_from_decision, DownloadRejection, DownloadRejectionReason,
+    };
     use crate::quality::QualityModel;
 
     #[test]
@@ -1799,12 +1800,18 @@ mod tests {
             ]
         });
         let defs = parse_trash_quality_sizes_json(&raw, MediaKind::Movie, Some(0.5)).unwrap();
-        let bd = defs.iter().find(|d| d.quality == ArrQuality::Bluray1080p).unwrap();
+        let bd = defs
+            .iter()
+            .find(|d| d.quality == ArrQuality::Bluray1080p)
+            .unwrap();
         assert_eq!(bd.min_size, Some(4.0));
         assert_eq!(bd.max_size, Some(150.0));
         assert_eq!(bd.preferred_size, Some(77.0)); // 4.0 + (150.0 - 4.0) * 0.5
 
-        let remux = defs.iter().find(|d| d.quality == ArrQuality::Remux2160p).unwrap();
+        let remux = defs
+            .iter()
+            .find(|d| d.quality == ArrQuality::Remux2160p)
+            .unwrap();
         assert_eq!(remux.max_size, None);
     }
 
@@ -1819,7 +1826,10 @@ mod tests {
                 revision: Default::default(),
             },
             custom_format_score: -9500,
-            matched_custom_formats: vec![("TrueHD ATMOS".into(), 500), ("Bad Group".into(), -10000)],
+            matched_custom_formats: vec![
+                ("TrueHD ATMOS".into(), 500),
+                ("Bad Group".into(), -10000),
+            ],
             indexer_flags: 0,
             rejections: vec![DownloadRejection::permanent(
                 DownloadRejectionReason::CustomFormatMinimumScore,
@@ -1834,4 +1844,3 @@ mod tests {
         assert_eq!(exp.reject_reasons.len(), 1);
     }
 }
-

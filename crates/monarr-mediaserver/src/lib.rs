@@ -23,8 +23,8 @@ pub use subtitles::{
     decode_subtitle_bytes_to_utf8, discover_all_sidecars, normalize_lang_code,
     parse_sidecar_filename, probe_container_embedded_subtitles, probe_embedded_tracks_cached,
     rename_sidecars_for_media_file, retime_srt_fps, shift_srt_timestamps, strip_sdh_hi_tags,
-    validate_sidecar_target_path, validate_subtitle_content, write_sidecar_atomic,
-    DecodedSubtitle, EmbeddedProbeResult, ParsedSidecarMetadata, SidecarSubtitleFormat,
+    validate_sidecar_target_path, validate_subtitle_content, write_sidecar_atomic, DecodedSubtitle,
+    EmbeddedProbeResult, ParsedSidecarMetadata, SidecarSubtitleFormat,
 };
 pub use worker::{
     cancel_postprocess_job, claim_next_postprocess_job, complete_postprocess_job,
@@ -311,7 +311,10 @@ impl MediaServerEngine {
         let mut router = Router::new()
             .route("/Videos/{id}/stream", get(stream_media_handler))
             .route("/Videos/{id}/subtitles", get(list_subtitles_handler))
-            .route("/Videos/{id}/subtitles/{index}", get(serve_subtitle_handler))
+            .route(
+                "/Videos/{id}/subtitles/{index}",
+                get(serve_subtitle_handler),
+            )
             .route("/Videos/{id}/media-info", get(media_info_handler))
             .route("/Videos/{id}/hls/start", post(hls_start_handler))
             .route("/Videos/{id}/hls/master.m3u8", get(hls_master_handler))
@@ -321,7 +324,10 @@ impl MediaServerEngine {
                 "/hls/sessions/{session_id}",
                 get(inspect_hls_session_handler).delete(terminate_hls_session_handler),
             )
-            .route("/hls/sessions/{session_id}/seek", post(seek_hls_session_handler))
+            .route(
+                "/hls/sessions/{session_id}/seek",
+                post(seek_hls_session_handler),
+            )
             .route(
                 "/hls/sessions/{session_id}/stop",
                 post(terminate_hls_session_handler),
@@ -522,7 +528,11 @@ fn extract_presented_token(headers: &HeaderMap) -> std::result::Result<Option<St
                 return Ok(Some(tok));
             }
             if hname == "authorization" {
-                if let Some(rest) = s.trim().strip_prefix("Bearer ").or_else(|| s.trim().strip_prefix("bearer ")) {
+                if let Some(rest) = s
+                    .trim()
+                    .strip_prefix("Bearer ")
+                    .or_else(|| s.trim().strip_prefix("bearer "))
+                {
                     let tok = rest.trim();
                     if !tok.is_empty() {
                         return Ok(Some(tok.to_string()));
@@ -534,7 +544,9 @@ fn extract_presented_token(headers: &HeaderMap) -> std::result::Result<Option<St
     Ok(None)
 }
 
-fn extract_asserted_uid_headers(headers: &HeaderMap) -> std::result::Result<Option<String>, Response> {
+fn extract_asserted_uid_headers(
+    headers: &HeaderMap,
+) -> std::result::Result<Option<String>, Response> {
     let mut found: Option<String> = None;
     for hname in ["x-monarr-user", "x-user-id", "x-emby-user-id"] {
         if let Some(val) = headers.get(hname) {
@@ -568,7 +580,9 @@ fn extract_asserted_uid_headers(headers: &HeaderMap) -> std::result::Result<Opti
                     if prev != &uid {
                         return Err((
                             StatusCode::FORBIDDEN,
-                            Json(serde_json::json!({ "error": "conflicting user identity headers" })),
+                            Json(
+                                serde_json::json!({ "error": "conflicting user identity headers" }),
+                            ),
                         )
                             .into_response());
                     }
@@ -582,10 +596,7 @@ fn extract_asserted_uid_headers(headers: &HeaderMap) -> std::result::Result<Opti
     Ok(found)
 }
 
-fn verify_token<'a>(
-    srv: &'a MediaServerEngine,
-    presented: &str,
-) -> Option<&'a Option<String>> {
+fn verify_token<'a>(srv: &'a MediaServerEngine, presented: &str) -> Option<&'a Option<String>> {
     let mut matched = None;
     for (tok, bound_uid) in srv.auth_tokens.iter() {
         if ct_eq(tok.as_bytes(), presented.as_bytes()) {
@@ -1125,7 +1136,12 @@ async fn media_info_handler(
         )
             .into_response();
     };
-    let progress = srv.db.get_watch_progress(&id, &profile).await.ok().flatten();
+    let progress = srv
+        .db
+        .get_watch_progress(&id, &profile)
+        .await
+        .ok()
+        .flatten();
     let path = file_entry.path.clone();
     let tracks = tokio::task::spawn_blocking(move || discover_subtitles(&path))
         .await
@@ -2153,7 +2169,8 @@ mod tests {
             Duration::from_secs(60),
             hls_base.path(),
         ));
-        let srv = MediaServerEngine::new(MediaServerConfig::default(), db).with_hls_manager(hls_mgr.clone());
+        let srv = MediaServerEngine::new(MediaServerConfig::default(), db)
+            .with_hls_manager(hls_mgr.clone());
         let app = srv.router();
 
         // Start session 1
@@ -2270,14 +2287,19 @@ mod tests {
     async fn byte_range_edge_cases_follow_rfc9110() {
         assert_eq!(parse_byte_range("bytes=-0", 100), None);
         assert_eq!(parse_byte_range("bytes=-5", 100), Some((95, 99)));
-        assert_eq!(parse_byte_range("bytes=10-", 10_000_000), Some((10, 9_999_999)));
+        assert_eq!(
+            parse_byte_range("bytes=10-", 10_000_000),
+            Some((10, 9_999_999))
+        );
         assert_eq!(parse_byte_range("bytes=100-200", 100), None);
         assert_eq!(parse_byte_range("bytes=0-1, 2-3", 100), None);
 
         let dir = tempdir().unwrap();
         let db = Database::open_in_memory().unwrap();
         let media_path = dir.path().join("range.mp4");
-        tokio::fs::write(&media_path, b"0123456789abcdef").await.unwrap();
+        tokio::fs::write(&media_path, b"0123456789abcdef")
+            .await
+            .unwrap();
         seed_media_item(&db, "cat_r", "RangeTest", "mf_rng", media_path, 16, 1).await;
 
         let srv = MediaServerEngine::new(MediaServerConfig::default(), db);
@@ -2353,7 +2375,9 @@ mod tests {
             r_open.headers().get(header::CONTENT_RANGE).unwrap(),
             "bytes 10-15/16"
         );
-        let body = axum::body::to_bytes(r_open.into_body(), 1024).await.unwrap();
+        let body = axum::body::to_bytes(r_open.into_body(), 1024)
+            .await
+            .unwrap();
         assert_eq!(&body[..], b"abcdef");
     }
 
@@ -2391,7 +2415,11 @@ mod tests {
                 "/Sessions/monarr-hls-1-1/Playing/Seek",
                 Body::from(r#"{"position_secs":10.0}"#),
             ),
-            ("POST", "/Sessions/monarr-hls-1-1/Playing/Stopped", Body::empty()),
+            (
+                "POST",
+                "/Sessions/monarr-hls-1-1/Playing/Stopped",
+                Body::empty(),
+            ),
         ] {
             let res = app
                 .clone()
@@ -2537,8 +2565,16 @@ mod tests {
                 format!("/Sessions/{alice_sid}/Playing/Seek"),
                 Body::from(r#"{"position_secs": 30.0}"#),
             ),
-            ("DELETE", format!("/hls/sessions/{alice_sid}"), Body::empty()),
-            ("POST", format!("/hls/sessions/{alice_sid}/stop"), Body::empty()),
+            (
+                "DELETE",
+                format!("/hls/sessions/{alice_sid}"),
+                Body::empty(),
+            ),
+            (
+                "POST",
+                format!("/hls/sessions/{alice_sid}/stop"),
+                Body::empty(),
+            ),
             ("DELETE", format!("/Sessions/{alice_sid}"), Body::empty()),
             (
                 "POST",
@@ -2686,7 +2722,11 @@ mod tests {
                 .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED, "expected 401 for {uri}");
+            assert_eq!(
+                unauth.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for {uri}"
+            );
 
             let forged_header = app
                 .clone()
@@ -2716,7 +2756,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(ok.status(), StatusCode::OK, "expected 200 with valid token for {uri}");
+            assert_eq!(
+                ok.status(),
+                StatusCode::OK,
+                "expected 200 with valid token for {uri}"
+            );
         }
     }
 
@@ -2757,7 +2801,10 @@ mod tests {
         let outcomes = srv.notify_external_refresh().await;
         assert_eq!(outcomes.len(), 3);
         for (name, res) in outcomes {
-            assert!(res.is_err(), "expected SSRF rejection for {name}, got {res:?}");
+            assert!(
+                res.is_err(),
+                "expected SSRF rejection for {name}, got {res:?}"
+            );
         }
     }
 }

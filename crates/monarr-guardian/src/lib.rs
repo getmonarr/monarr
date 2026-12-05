@@ -18,9 +18,9 @@ pub use share_limits::{
     is_hnr_satisfied_with_rules, match_share_limit_rule, CleanupDisposition, ShareLimitEvaluation,
 };
 pub use store::{
-    AutomationAction, AutomationMatcher, AutomationRuleRecord, CleanuperrAuditRecord,
-    GuardianRuleSet, GuardianStore, OrphanRecycleRecord, ProtectedInodeContext,
-    ShareLimitRuleRecord, TrackerRuleRecord, builtin_tracker_presets, nas_tv_nohl_cleanup_preset,
+    builtin_tracker_presets, nas_tv_nohl_cleanup_preset, AutomationAction, AutomationMatcher,
+    AutomationRuleRecord, CleanuperrAuditRecord, GuardianRuleSet, GuardianStore,
+    OrphanRecycleRecord, ProtectedInodeContext, ShareLimitRuleRecord, TrackerRuleRecord,
 };
 pub use tagging::{
     is_transfer_linked, plan_transfer_tags_and_category, remove_transfer_with_verified_cleanup,
@@ -155,7 +155,10 @@ impl GuardianEngine {
     }
 
     pub fn set_mutation_policy(&self, policy: MutationPolicy) {
-        *self.mutation_policy.write().unwrap_or_else(|e| e.into_inner()) = policy;
+        *self
+            .mutation_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = policy;
     }
 
     pub fn mutation_policy(&self) -> MutationPolicy {
@@ -921,26 +924,25 @@ impl GuardianEngine {
             }
 
             if !dry_run {
-                let remove_res = if let Some(tr) =
-                    live_transfers.get(&entry.info_hash.to_ascii_lowercase())
-                {
-                    tagging::remove_transfer_with_verified_cleanup(
-                        &self.transfers,
-                        &self.db,
-                        tr,
-                        effective_policy,
-                    )
-                    .await
-                    .map(|_| ())
-                } else {
-                    self.transfers
-                        .control_transfer(
-                            &entry.info_hash,
-                            TransferAction::Remove,
+                let remove_res =
+                    if let Some(tr) = live_transfers.get(&entry.info_hash.to_ascii_lowercase()) {
+                        tagging::remove_transfer_with_verified_cleanup(
+                            &self.transfers,
+                            &self.db,
+                            tr,
                             effective_policy,
                         )
                         .await
-                };
+                        .map(|_| ())
+                    } else {
+                        self.transfers
+                            .control_transfer(
+                                &entry.info_hash,
+                                TransferAction::Remove,
+                                effective_policy,
+                            )
+                            .await
+                    };
                 if let Err(e) = remove_res {
                     warn!(hash = %entry.info_hash, error = %e, "guardian prune failed");
                     skipped.push(format!("{}: error {e}", entry.info_hash));
@@ -1015,11 +1017,8 @@ impl GuardianEngine {
         let rules = self.reload_rules_from_db().await?;
         let cfg = self.config();
         let mutation_policy = self.mutation_policy();
-        let runner = TransferAutomation::new(
-            self.store(),
-            self.transfers.clone(),
-            self.events.clone(),
-        );
+        let runner =
+            TransferAutomation::new(self.store(), self.transfers.clone(), self.events.clone());
         runner
             .run_pass(&cfg, &rules, &mutation_policy, dry_run_override)
             .await
@@ -1066,7 +1065,9 @@ impl GuardianEngine {
     pub async fn restore_orphan(&self, id: &str) -> Result<OrphanRecycleRecord> {
         let cfg = self.config();
         let policy = self.mutation_policy();
-        self.orphan_manager().restore_orphan(id, &cfg, &policy).await
+        self.orphan_manager()
+            .restore_orphan(id, &cfg, &policy)
+            .await
     }
 }
 
@@ -1162,10 +1163,8 @@ pub fn infer_btn_torrent_kind(t: &TransferInfo) -> BtnTorrentKind {
         }
         false
     };
-    let is_season_token = |tok: &str| -> bool {
-        tok.strip_prefix('s')
-            .is_some_and(|rest| is_digits(rest, 2))
-    };
+    let is_season_token =
+        |tok: &str| -> bool { tok.strip_prefix('s').is_some_and(|rest| is_digits(rest, 2)) };
 
     for (idx, tok) in tokens.iter().enumerate() {
         if is_episode_token(tok) {
@@ -1184,11 +1183,7 @@ pub fn infer_btn_torrent_kind(t: &TransferInfo) -> BtnTorrentKind {
         if is_season_token(tok) || *tok == "complete" {
             return BtnTorrentKind::SeasonPack;
         }
-        if *tok == "season"
-            && tokens
-                .get(idx + 1)
-                .is_some_and(|next| is_digits(next, 2))
-        {
+        if *tok == "season" && tokens.get(idx + 1).is_some_and(|next| is_digits(next, 2)) {
             return BtnTorrentKind::SeasonPack;
         }
     }
@@ -1984,7 +1979,10 @@ mod tests {
             0,
         );
         assert!(
-            stalled.alerts.iter().any(|a| a.contains("9h BTN heartbeat")),
+            stalled
+                .alerts
+                .iter()
+                .any(|a| a.contains("9h BTN heartbeat")),
             "stalled torrent should alert: {:?}",
             stalled.alerts
         );
@@ -2004,7 +2002,9 @@ mod tests {
 
         let mut ep = sample_transfer(10, 1.0, None);
         ep.files.clear();
-        ep.name = "Animal.Control.S05E08.Boas.and.Spiders.720p.AMZN.WEB-DL.DDP5.1.H.264-Kitsune.mkv".into();
+        ep.name =
+            "Animal.Control.S05E08.Boas.and.Spiders.720p.AMZN.WEB-DL.DDP5.1.H.264-Kitsune.mkv"
+                .into();
         assert_eq!(infer_btn_torrent_kind(&ep), BtnTorrentKind::Episode);
     }
 
@@ -2372,7 +2372,10 @@ mod tests {
             .find(|d| d.info_hash == "h-unlinked")
             .unwrap();
         assert_eq!(d_unlinked.add_tags, vec!["noHL".to_string()]);
-        assert_eq!(d_unlinked.share_limit_rule.as_deref(), Some("tv_noHL_cleanup"));
+        assert_eq!(
+            d_unlinked.share_limit_rule.as_deref(),
+            Some("tv_noHL_cleanup")
+        );
         let d_linked = dry_rep
             .diffs
             .iter()
@@ -2906,7 +2909,11 @@ mod tests {
 
         let selected = vec!["HASH_B".to_string()];
         let res = g
-            .prune_selected(Some(false), Some(DeletePolicy::SafeHardlink), Some(&selected))
+            .prune_selected(
+                Some(false),
+                Some(DeletePolicy::SafeHardlink),
+                Some(&selected),
+            )
             .await
             .unwrap();
         assert!(!res.dry_run);

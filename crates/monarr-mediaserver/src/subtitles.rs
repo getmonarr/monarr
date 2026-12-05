@@ -1,7 +1,7 @@
 use chrono::Utc;
 use encoding_rs::{
-    Encoding, EUC_KR, GBK, SHIFT_JIS, UTF_16BE, UTF_16LE, WINDOWS_1250, WINDOWS_1251,
-    WINDOWS_1252, WINDOWS_1253, WINDOWS_1254, WINDOWS_1255, WINDOWS_1256,
+    Encoding, EUC_KR, GBK, SHIFT_JIS, UTF_16BE, UTF_16LE, WINDOWS_1250, WINDOWS_1251, WINDOWS_1252,
+    WINDOWS_1253, WINDOWS_1254, WINDOWS_1255, WINDOWS_1256,
 };
 use monarr_core::{
     mediainfo_fingerprint, MediaInfoSummary, MediaSubtitleTrack, MonarrError, Result,
@@ -64,7 +64,12 @@ impl SidecarSubtitleFormat {
     }
 
     pub fn parse_extension(ext: &str) -> Option<Self> {
-        match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        match ext
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "srt" => Some(Self::Srt),
             "ass" => Some(Self::Ass),
             "ssa" => Some(Self::Ssa),
@@ -240,10 +245,7 @@ pub fn canonical_sidecar_filename(
     ext: &str,
 ) -> String {
     let norm_lang = normalize_lang_code(lang);
-    let clean_ext = ext
-        .trim()
-        .trim_start_matches('.')
-        .to_ascii_lowercase();
+    let clean_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
     let ext_final = if SidecarSubtitleFormat::parse_extension(&clean_ext).is_some() {
         clean_ext
     } else {
@@ -569,7 +571,10 @@ fn convert_timestamp_token(token: &str) -> String {
 }
 
 pub fn parse_srt_timestamp_ms(token: &str) -> Option<i64> {
-    let (hms, ms_str) = token.trim().split_once(',').or_else(|| token.trim().split_once('.'))?;
+    let (hms, ms_str) = token
+        .trim()
+        .split_once(',')
+        .or_else(|| token.trim().split_once('.'))?;
     if !is_srt_timestamp_token(token.trim()) {
         return None;
     }
@@ -787,7 +792,9 @@ pub fn retime_srt_fps(srt: &str, src_fps: f64, dst_fps: f64) -> Result<String> {
     let ratio = src_fps / dst_fps;
     let mut cues = parse_srt_cues(srt);
     if cues.is_empty() {
-        return Err(MonarrError::Parse("no valid SRT cues found to retime".into()));
+        return Err(MonarrError::Parse(
+            "no valid SRT cues found to retime".into(),
+        ));
     }
     for cue in &mut cues {
         cue.start_ms = ((cue.start_ms as f64) * ratio).round().max(0.0) as i64;
@@ -825,15 +832,14 @@ fn strip_speaker_prefix(line: &str) -> String {
 
     if let Some((speaker, tail)) = rest.split_once(':') {
         let sp = speaker.trim();
-        let sp_clean = sp
-            .trim_start_matches("<i>")
-            .trim_end_matches("</i>")
-            .trim();
+        let sp_clean = sp.trim_start_matches("<i>").trim_end_matches("</i>").trim();
         let looks_like_speaker = !sp_clean.is_empty()
             && sp_clean.len() <= 28
-            && sp_clean
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, ' ' | '.' | '\'' | '-' | '#'))
+            && sp_clean.chars().all(|c| {
+                c.is_ascii_uppercase()
+                    || c.is_ascii_digit()
+                    || matches!(c, ' ' | '.' | '\'' | '-' | '#')
+            })
             && sp_clean.chars().any(|c| c.is_ascii_alphabetic());
         if looks_like_speaker {
             let clean_tail = tail.trim_start();
@@ -884,20 +890,13 @@ fn clean_sdh_line(raw: &str) -> Option<String> {
 pub fn strip_sdh_hi_tags(srt: &str) -> String {
     let cues = parse_srt_cues(srt);
     if cues.is_empty() {
-        let kept: Vec<String> = srt
-            .lines()
-            .filter_map(clean_sdh_line)
-            .collect();
+        let kept: Vec<String> = srt.lines().filter_map(clean_sdh_line).collect();
         return kept.join("\n");
     }
 
     let mut cleaned_cues = Vec::with_capacity(cues.len());
     for mut cue in cues {
-        let lines: Vec<String> = cue
-            .lines
-            .iter()
-            .filter_map(|l| clean_sdh_line(l))
-            .collect();
+        let lines: Vec<String> = cue.lines.iter().filter_map(|l| clean_sdh_line(l)).collect();
         if !lines.is_empty() {
             cue.lines = lines;
             cleaned_cues.push(cue);
@@ -1001,7 +1000,12 @@ pub fn file_mediainfo_fingerprint(path: &Path) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Some(mediainfo_fingerprint(meta.dev(), meta.ino(), meta.len(), mtime))
+        Some(mediainfo_fingerprint(
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            mtime,
+        ))
     }
     #[cfg(not(unix))]
     {
@@ -1062,16 +1066,14 @@ pub async fn probe_embedded_tracks_cached(
 
     // Cache miss or stale fingerprint: run bounded pure-Rust MKV/MP4 header probe.
     let probe_path = video_path.to_path_buf();
-    let tracks = tokio::task::spawn_blocking(move || probe_container_embedded_subtitles(&probe_path))
-        .await
-        .map_err(|e| MonarrError::Internal(format!("container probe task failed: {e}")))?;
+    let tracks =
+        tokio::task::spawn_blocking(move || probe_container_embedded_subtitles(&probe_path))
+            .await
+            .map_err(|e| MonarrError::Internal(format!("container probe task failed: {e}")))?;
 
     let mut summary = MediaInfoSummary {
         probe_source: "container_header".to_string(),
-        subtitle_languages: tracks
-            .iter()
-            .filter_map(|t| t.language.clone())
-            .collect(),
+        subtitle_languages: tracks.iter().filter_map(|t| t.language.clone()).collect(),
         subtitle_tracks: tracks.clone(),
         ..Default::default()
     };
@@ -1217,7 +1219,9 @@ fn detect_flags_from_track_name(name: &str) -> (bool, bool) {
     let hi = lower.contains("sdh")
         || lower.contains("hearing impaired")
         || lower.contains("closed caption")
-        || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "cc" || t == "hi");
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|t| t == "cc" || t == "hi");
     (forced, hi)
 }
 
@@ -1276,7 +1280,9 @@ fn parse_mkv_track_entry(entry: &[u8]) -> Option<MediaSubtitleTrack> {
             }
             0x83 if payload.len() == 1 && payload[0] == 0x11 => is_sub = true,
             0x86 => {
-                let raw_codec = String::from_utf8_lossy(payload).trim_matches('\0').to_string();
+                let raw_codec = String::from_utf8_lossy(payload)
+                    .trim_matches('\0')
+                    .to_string();
                 if !raw_codec.is_empty() {
                     codec = raw_codec;
                 }
@@ -1285,7 +1291,10 @@ fn parse_mkv_track_entry(entry: &[u8]) -> Option<MediaSubtitleTrack> {
             0x55AA => flag_forced = read_ebml_uint(payload) != 0,
             0x55AB => flag_hi = read_ebml_uint(payload) != 0,
             0x536E => {
-                let s = String::from_utf8_lossy(payload).trim_matches('\0').trim().to_string();
+                let s = String::from_utf8_lossy(payload)
+                    .trim_matches('\0')
+                    .trim()
+                    .to_string();
                 if !s.is_empty() {
                     let (name_forced, name_hi) = detect_flags_from_track_name(&s);
                     flag_forced |= name_forced;
@@ -1294,13 +1303,17 @@ fn parse_mkv_track_entry(entry: &[u8]) -> Option<MediaSubtitleTrack> {
                 }
             }
             0x22B59C => {
-                let s = String::from_utf8_lossy(payload).trim_matches('\0').to_string();
+                let s = String::from_utf8_lossy(payload)
+                    .trim_matches('\0')
+                    .to_string();
                 if !s.is_empty() {
                     lang = Some(normalize_lang_code(&s));
                 }
             }
             0x22B59D => {
-                let s = String::from_utf8_lossy(payload).trim_matches('\0').to_string();
+                let s = String::from_utf8_lossy(payload)
+                    .trim_matches('\0')
+                    .to_string();
                 if !s.is_empty() {
                     bcp47 = Some(normalize_lang_code(&s));
                 }
@@ -1486,7 +1499,10 @@ fn collect_mp4_trak_subtitle(trak: &[u8], out: &mut Vec<MediaSubtitleTrack>) {
                     break;
                 };
                 if &ut == b"name" {
-                    let s = String::from_utf8_lossy(up).trim_matches('\0').trim().to_string();
+                    let s = String::from_utf8_lossy(up)
+                        .trim_matches('\0')
+                        .trim()
+                        .to_string();
                     if !s.is_empty() {
                         let (nf, nhi) = detect_flags_from_track_name(&s);
                         forced |= nf;
@@ -1561,7 +1577,10 @@ pub fn validate_sidecar_target_path(video_path: &Path, sidecar_path: &Path) -> R
         ));
     }
 
-    let video_name = video_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let video_name = video_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
     let sidecar_name = sidecar_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1701,7 +1720,8 @@ mod tests {
         let srt = "\u{feff}1\r\n00:00:01,000 --> 00:00:04,500\r\nHello, world!\r\nSecond line, still comma.\r\n\r\n2\r\n0:00:05,250 --> 00:00:08,5\r\n42\r\n";
         let vtt = srt_to_webvtt(srt);
         assert!(vtt.starts_with("WEBVTT\n\n"));
-        assert!(vtt.contains("00:00:01.000 --> 00:00:04.500\nHello, world!\nSecond line, still comma.\n"));
+        assert!(vtt
+            .contains("00:00:01.000 --> 00:00:04.500\nHello, world!\nSecond line, still comma.\n"));
         assert!(vtt.contains("00:00:05.250 --> 00:00:08.500\n42\n"));
         assert!(!vtt.contains("\r"));
     }
@@ -1840,7 +1860,15 @@ JOHN: (SIGHS) l'm here , l think | know .
         entry.extend_from_slice(b"en-US");
         entry.extend_from_slice(&[0x53, 0x6E, 0x8B]); // Name len 11
         entry.extend_from_slice(b"English SDH");
-        let mut mkv = vec![0x1A, 0x45, 0xDF, 0xA3, 0x80, 0xAE, 0x80 | (entry.len() as u8)];
+        let mut mkv = vec![
+            0x1A,
+            0x45,
+            0xDF,
+            0xA3,
+            0x80,
+            0xAE,
+            0x80 | (entry.len() as u8),
+        ];
         mkv.extend_from_slice(&entry);
         let mkv_path = dir.path().join("flags.mkv");
         std::fs::write(&mkv_path, &mkv).unwrap();
@@ -1896,7 +1924,9 @@ JOHN: (SIGHS) l'm here , l think | know .
         std::fs::write(&video, b"video").unwrap();
 
         // Reject traversal, video overwrite, and unrelated prefix.
-        assert!(validate_sidecar_target_path(&video, &dir.path().join("../escape.en.srt")).is_err());
+        assert!(
+            validate_sidecar_target_path(&video, &dir.path().join("../escape.en.srt")).is_err()
+        );
         assert!(validate_sidecar_target_path(&video, &video).is_err());
         assert!(validate_sidecar_target_path(&video, &dir.path().join("Other.en.srt")).is_err());
         assert!(validate_sidecar_target_path(&video, &dir.path().join("Film.en.exe")).is_err());

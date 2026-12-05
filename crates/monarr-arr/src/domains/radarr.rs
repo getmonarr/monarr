@@ -32,8 +32,10 @@ mod once_cell_or_std {
     pub(super) fn re_multipart() -> &'static Regex {
         static RE: OnceLock<Regex> = OnceLock::new();
         RE.get_or_init(|| {
-            Regex::new(r"(?i)(?:^|[\s._\-\(\[])(cd|disc|disk|part|pt)\s*0*([1-9])(?:$|[\s._\-\)\]])")
-                .unwrap()
+            Regex::new(
+                r"(?i)(?:^|[\s._\-\(\[])(cd|disc|disk|part|pt)\s*0*([1-9])(?:$|[\s._\-\)\]])",
+            )
+            .unwrap()
         })
     }
 }
@@ -339,78 +341,78 @@ impl RadarrMovieMeta {
                 obj.remove("physicalRelease");
             }
         }
-        let mut meta =
-            serde_json::from_value::<Self>(normalized_json).unwrap_or_else(|_| {
-                let mut fallback = Self::default();
-                let obj = &item.metadata_json;
-                fallback.tmdb_id = obj.get("tmdb_id").and_then(Value::as_u64);
-                fallback.imdb_id = obj
-                    .get("imdb_id")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                fallback.original_title = obj
-                    .get("original_title")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                fallback.runtime = obj
-                    .get("runtime")
-                    .or_else(|| obj.get("runtime_mins"))
-                    .or_else(|| obj.get("runtimeMins"))
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(0);
-                fallback.in_cinemas = parse_date_opt(
-                    obj.get("in_cinemas").or_else(|| obj.get("inCinemas")),
-                );
-                fallback.digital_release = parse_date_opt(
-                    obj.get("digital_release").or_else(|| obj.get("digitalRelease")),
-                );
-                fallback.physical_release = parse_date_opt(
-                    obj.get("physical_release").or_else(|| obj.get("physicalRelease")),
-                );
-                fallback.certification = obj
-                    .get("certification")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                fallback.studio = obj
-                    .get("studio")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                fallback.overview = obj
-                    .get("overview")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                fallback.poster_url = obj
-                    .get("poster_url")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                fallback.fanart_url = obj
-                    .get("fanart_url")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                fallback.collection_tmdb_id = obj.get("collection_tmdb_id").and_then(Value::as_u64);
-                fallback.collection_title = obj
-                    .get("collection_title")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                fallback.availability_delay_days = obj
-                    .get("availability_delay_days")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                fallback.allow_hardcoded_subs = obj
-                    .get("allow_hardcoded_subs")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                fallback.edition = obj
-                    .get("edition")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                fallback.release_group = obj
-                    .get("release_group")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                fallback
-            });
+        let mut meta = serde_json::from_value::<Self>(normalized_json).unwrap_or_else(|_| {
+            let mut fallback = Self::default();
+            let obj = &item.metadata_json;
+            fallback.tmdb_id = obj.get("tmdb_id").and_then(Value::as_u64);
+            fallback.imdb_id = obj
+                .get("imdb_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            fallback.original_title = obj
+                .get("original_title")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            fallback.runtime = obj
+                .get("runtime")
+                .or_else(|| obj.get("runtime_mins"))
+                .or_else(|| obj.get("runtimeMins"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            fallback.in_cinemas =
+                parse_date_opt(obj.get("in_cinemas").or_else(|| obj.get("inCinemas")));
+            fallback.digital_release = parse_date_opt(
+                obj.get("digital_release")
+                    .or_else(|| obj.get("digitalRelease")),
+            );
+            fallback.physical_release = parse_date_opt(
+                obj.get("physical_release")
+                    .or_else(|| obj.get("physicalRelease")),
+            );
+            fallback.certification = obj
+                .get("certification")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            fallback.studio = obj
+                .get("studio")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            fallback.overview = obj
+                .get("overview")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            fallback.poster_url = obj
+                .get("poster_url")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            fallback.fanart_url = obj
+                .get("fanart_url")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            fallback.collection_tmdb_id = obj.get("collection_tmdb_id").and_then(Value::as_u64);
+            fallback.collection_title = obj
+                .get("collection_title")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            fallback.availability_delay_days = obj
+                .get("availability_delay_days")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            fallback.allow_hardcoded_subs = obj
+                .get("allow_hardcoded_subs")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            fallback.edition = obj
+                .get("edition")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            fallback.release_group = obj
+                .get("release_group")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            fallback
+        });
         if meta.in_cinemas.is_none() {
             meta.in_cinemas = parse_date_opt(item.metadata_json.get("inCinemas"));
         }
@@ -873,7 +875,10 @@ impl RadarrDomain {
             })
             .collect();
         eligible.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
-        eligible.into_iter().map(|(cf, _)| cf.name.clone()).collect()
+        eligible
+            .into_iter()
+            .map(|(cf, _)| cf.name.clone())
+            .collect()
     }
 
     /// Expand standard Radarr `{MediaInfo ...}` tokens in a naming template (preserving
@@ -899,9 +904,7 @@ impl RadarrDomain {
                 && raw_inner.len() >= 2
             {
                 ("[", &raw_inner[1..raw_inner.len() - 1], "]")
-            } else if raw_inner.starts_with('(')
-                && raw_inner.ends_with(')')
-                && raw_inner.len() >= 2
+            } else if raw_inner.starts_with('(') && raw_inner.ends_with(')') && raw_inner.len() >= 2
             {
                 ("(", &raw_inner[1..raw_inner.len() - 1], ")")
             } else if let Some(rest) = raw_inner.strip_prefix('-') {
@@ -929,7 +932,9 @@ impl RadarrDomain {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        let hint = release_title.filter(|s| !s.trim().is_empty()).unwrap_or(filename);
+        let hint = release_title
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(filename);
         let parsed = parse_movie_title(hint);
 
         let path_lower = path.to_string_lossy().to_ascii_lowercase();
@@ -962,7 +967,10 @@ impl RadarrDomain {
             .captures(filename)
             .or_else(|| once_cell_or_std::re_multipart().captures(hint))
         {
-            let kind = cap.get(1).map(|m| m.as_str().to_ascii_lowercase()).unwrap_or_default();
+            let kind = cap
+                .get(1)
+                .map(|m| m.as_str().to_ascii_lowercase())
+                .unwrap_or_default();
             let num = cap.get(2).and_then(|m| m.as_str().parse::<u32>().ok());
             if let Some(n) = num {
                 let norm_kind = match kind.as_str() {
@@ -1138,16 +1146,25 @@ fn lookup_mediainfo_token_value(
 ) -> String {
     let key_l = key.to_ascii_lowercase();
     if key_l == "mediainfo 3d" {
-        return if is_3d { "3D".to_string() } else { String::new() };
+        return if is_3d {
+            "3D".to_string()
+        } else {
+            String::new()
+        };
     }
     let Some(mi) = mediainfo else {
         return String::new();
     };
     match key_l.as_str() {
         "mediainfo videocodec" => format_mediainfo_video_codec(mi),
-        "mediainfo videobitdepth" => mi.video_bit_depth.map(|d| format!("{d}bit")).unwrap_or_default(),
+        "mediainfo videobitdepth" => mi
+            .video_bit_depth
+            .map(|d| format!("{d}bit"))
+            .unwrap_or_default(),
         "mediainfo videodynamicrange" => mi.video_dynamic_range.clone().unwrap_or_default(),
-        "mediainfo videodynamicrangetype" => mi.video_dynamic_range_type.clone().unwrap_or_default(),
+        "mediainfo videodynamicrangetype" => {
+            mi.video_dynamic_range_type.clone().unwrap_or_default()
+        }
         "mediainfo audiocodec" => format_mediainfo_audio_codec(mi),
         "mediainfo audiochannels" => mi.audio_channels.clone().unwrap_or_default(),
         "mediainfo audiolanguages" => mi

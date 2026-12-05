@@ -71,7 +71,11 @@ fn backoff_secs_for_failures(failure_count: i64) -> i64 {
     }
 }
 
-fn merge_str_if_empty(obj: &mut serde_json::Map<String, Value>, key: &str, val: Option<&str>) -> bool {
+fn merge_str_if_empty(
+    obj: &mut serde_json::Map<String, Value>,
+    key: &str,
+    val: Option<&str>,
+) -> bool {
     let Some(v) = val.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
@@ -87,7 +91,11 @@ fn merge_str_if_empty(obj: &mut serde_json::Map<String, Value>, key: &str, val: 
     }
 }
 
-fn merge_u64_if_missing(obj: &mut serde_json::Map<String, Value>, key: &str, val: Option<u64>) -> bool {
+fn merge_u64_if_missing(
+    obj: &mut serde_json::Map<String, Value>,
+    key: &str,
+    val: Option<u64>,
+) -> bool {
     let Some(v) = val.filter(|n| *n > 0) else {
         return false;
     };
@@ -123,8 +131,9 @@ fn item_media_dirs(item: &CatalogItem, files: &[monarr_db::MediaFileEntry]) -> V
 }
 
 fn validate_path_within_roots(path: &Path, roots: &[PathBuf]) -> Result<()> {
-    let canon = std::fs::canonicalize(path)
-        .map_err(|_| MonarrError::NotFound(format!("sidecar '{}' does not exist", path.display())))?;
+    let canon = std::fs::canonicalize(path).map_err(|_| {
+        MonarrError::NotFound(format!("sidecar '{}' does not exist", path.display()))
+    })?;
     for root in roots {
         if let Ok(canon_root) = std::fs::canonicalize(root) {
             if canon.starts_with(&canon_root) {
@@ -180,7 +189,10 @@ impl MediaManager {
     }
 
     pub fn set_artwork_store(&self, store: Arc<ArtworkStore>) {
-        let mut g = self.artwork_store.write().unwrap_or_else(|e| e.into_inner());
+        let mut g = self
+            .artwork_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         *g = Some(store);
     }
 
@@ -199,7 +211,10 @@ impl MediaManager {
             self.media_cfg().artwork_cache_max_mb,
             b"monarr-fallback-artwork-key",
         )?);
-        let mut g = self.artwork_store.write().unwrap_or_else(|e| e.into_inner());
+        let mut g = self
+            .artwork_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         Ok(g.get_or_insert(fallback).clone())
     }
 
@@ -222,7 +237,11 @@ impl MediaManager {
     pub async fn metadata_status(&self) -> Result<Value> {
         let cfg = self.media_cfg();
         let coverage = self.db.metadata_coverage_stats().await?;
-        let states = self.db.list_metadata_sync_states().await.unwrap_or_default();
+        let states = self
+            .db
+            .list_metadata_sync_states()
+            .await
+            .unwrap_or_default();
         let failed_count = states.iter().filter(|s| s.failure_count > 0).count();
         Ok(json!({
             "tmdb_configured": self.has_tmdb_api_key(),
@@ -530,11 +549,7 @@ impl MediaManager {
 
         // Hydrate immediately if network/key hints are available; ignore transient errors on add.
         let _ = self.refresh_item_metadata(&item.id, true).await;
-        Ok(self
-            .db
-            .get_catalog_item(&item.id)
-            .await?
-            .unwrap_or(item))
+        Ok(self.db.get_catalog_item(&item.id).await?.unwrap_or(item))
     }
 
     pub async fn refresh_item_metadata(
@@ -542,14 +557,17 @@ impl MediaManager {
         item_id: &str,
         force: bool,
     ) -> Result<MetadataRefreshItemReport> {
-        let mut item = self
-            .db
-            .get_catalog_item(item_id)
-            .await?
-            .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
+        let mut item =
+            self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
+                MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
+            })?;
 
         let now = Utc::now();
-        let prev_sync = self.db.get_metadata_sync_state(item_id).await.unwrap_or(None);
+        let prev_sync = self
+            .db
+            .get_metadata_sync_state(item_id)
+            .await
+            .unwrap_or(None);
         if !force {
             if let Some(ref st) = prev_sync {
                 if let Some(next_dt) = st.next_retry_at {
@@ -575,7 +593,11 @@ impl MediaManager {
         let mut fanart_updated = false;
         let mut last_error: Option<String> = None;
 
-        let ext_ids = self.db.list_external_ids(&item.id).await.unwrap_or_default();
+        let ext_ids = self
+            .db
+            .list_external_ids(&item.id)
+            .await
+            .unwrap_or_default();
         let mut tmdb_id = ext_ids
             .iter()
             .find(|e| e.scheme == ExternalIdScheme::Tmdb)
@@ -633,10 +655,8 @@ impl MediaManager {
                             }
                         }
                     } else {
-                        last_error = Some(format!(
-                            "no TMDB match found for movie '{}'",
-                            item.title
-                        ));
+                        last_error =
+                            Some(format!("no TMDB match found for movie '{}'", item.title));
                     }
                 }
             }
@@ -661,9 +681,8 @@ impl MediaManager {
                 if let Some(tmdb) = self.tmdb_client() {
                     if tmdb_id.is_none() {
                         if let Some(tid) = tvdb_id {
-                            if let Ok(found) = tmdb
-                                .find_by_external_id(&tid.to_string(), "tvdb_id")
-                                .await
+                            if let Ok(found) =
+                                tmdb.find_by_external_id(&tid.to_string(), "tvdb_id").await
                             {
                                 tmdb_id = found.tv_id;
                             }
@@ -712,7 +731,11 @@ impl MediaManager {
 
         // Fallback: sidecar files on disk (if readable), then Plex artwork if linked.
         if self.media_cfg().artwork_sidecar_read {
-            let files = self.db.list_media_files(Some(item.id.clone())).await.unwrap_or_default();
+            let files = self
+                .db
+                .list_media_files(Some(item.id.clone()))
+                .await
+                .unwrap_or_default();
             for dir in item_media_dirs(&item, &files) {
                 for kind in ["poster", "fanart"] {
                     if self
@@ -907,7 +930,10 @@ impl MediaManager {
                     .and_then(Value::as_array)
                     .is_none_or(Vec::is_empty)
             {
-                obj.insert("alternative_titles".to_string(), json!(det.alternative_titles));
+                obj.insert(
+                    "alternative_titles".to_string(),
+                    json!(det.alternative_titles),
+                );
                 changed = true;
             }
             if obj.get("in_cinemas").is_none() {
@@ -933,11 +959,8 @@ impl MediaManager {
             }
             if let Some(cid) = det.collection_tmdb_id {
                 changed |= merge_u64_if_missing(obj, "collection_tmdb_id", Some(cid));
-                changed |= merge_str_if_empty(
-                    obj,
-                    "collection_title",
-                    det.collection_title.as_deref(),
-                );
+                changed |=
+                    merge_str_if_empty(obj, "collection_title", det.collection_title.as_deref());
             }
             changed |= merge_str_if_empty(obj, "poster_url", det.poster_url.as_deref());
             changed |= merge_str_if_empty(obj, "fanart_url", det.fanart_url.as_deref());
@@ -1206,7 +1229,11 @@ impl MediaManager {
 
         let items = self.db.list_catalog_items(kind).await?;
         let artwork_rows = self.db.list_all_catalog_artwork().await.unwrap_or_default();
-        let sync_rows = self.db.list_metadata_sync_states().await.unwrap_or_default();
+        let sync_rows = self
+            .db
+            .list_metadata_sync_states()
+            .await
+            .unwrap_or_default();
         let mut poster_set = HashSet::new();
         let mut fanart_set = HashSet::new();
         for a in artwork_rows {
@@ -1344,13 +1371,16 @@ impl MediaManager {
 
     pub async fn artwork_candidates(&self, item_id: &str, kind_raw: &str) -> Result<Value> {
         let kind = ArtworkKind::parse(kind_raw, -1)?;
-        let item = self
-            .db
-            .get_catalog_item(item_id)
-            .await?
-            .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
+        let item =
+            self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
+                MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
+            })?;
         let store = self.artwork_store()?;
-        let stored_rows = self.db.list_catalog_artwork_for_item(item_id).await.unwrap_or_default();
+        let stored_rows = self
+            .db
+            .list_catalog_artwork_for_item(item_id)
+            .await
+            .unwrap_or_default();
         let current_row = stored_rows
             .iter()
             .find(|r| r.kind == kind.as_str() && r.season_number == -1)
@@ -1380,7 +1410,11 @@ impl MediaManager {
 
         // Local sidecar candidate
         if self.media_cfg().artwork_sidecar_read {
-            let files = self.db.list_media_files(Some(item.id.clone())).await.unwrap_or_default();
+            let files = self
+                .db
+                .list_media_files(Some(item.id.clone()))
+                .await
+                .unwrap_or_default();
             for dir in item_media_dirs(&item, &files) {
                 if let Some(sc) = detect_sidecar_artwork(&dir, kind.as_str()) {
                     let sref = sc.to_string_lossy().to_string();
@@ -1419,12 +1453,7 @@ impl MediaManager {
                         source: "plex".to_string(),
                         kind: kind.as_str().to_string(),
                         source_ref: p.to_string(),
-                        preview_url: store.sign_url_full(
-                            item_id,
-                            kind.as_str(),
-                            -1,
-                            Some("plex"),
-                        ),
+                        preview_url: store.sign_url_full(item_id, kind.as_str(), -1, Some("plex")),
                         width: None,
                         height: None,
                         vote_average: None,
@@ -1505,11 +1534,10 @@ impl MediaManager {
     ) -> Result<Value> {
         let kind = ArtworkKind::parse(kind_raw, season)?;
         let season_eff = kind.season_number();
-        let mut item = self
-            .db
-            .get_catalog_item(item_id)
-            .await?
-            .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
+        let mut item =
+            self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
+                MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
+            })?;
 
         let store = self.artwork_store()?;
         if unpin {
@@ -1537,7 +1565,11 @@ impl MediaManager {
             }
             "sidecar" => {
                 let cfg = self.media_cfg();
-                let files = self.db.list_media_files(Some(item.id.clone())).await.unwrap_or_default();
+                let files = self
+                    .db
+                    .list_media_files(Some(item.id.clone()))
+                    .await
+                    .unwrap_or_default();
                 let mut roots = item_media_dirs(&item, &files);
                 roots.push(cfg.tv_root);
                 roots.push(cfg.movie_root);
@@ -1552,7 +1584,10 @@ impl MediaManager {
         }
 
         let cache_key = if src_norm == "plex" {
-            format!("plex-pinned:{item_id}:{}:{season_eff}:{sref}", kind.as_str())
+            format!(
+                "plex-pinned:{item_id}:{}:{season_eff}:{sref}",
+                kind.as_str()
+            )
         } else {
             format!("{item_id}:{}:{season_eff}:{src_norm}:{sref}", kind.as_str())
         };
@@ -1574,7 +1609,11 @@ impl MediaManager {
         self.db.upsert_catalog_artwork(&row, false).await?;
 
         let signed_url = store.sign_url_for(item_id, kind.as_str(), season_eff);
-        if season_eff < 0 && matches!(src_norm.as_str(), "tmdb" | "tvmaze" | "custom" | "arr_legacy")
+        if season_eff < 0
+            && matches!(
+                src_norm.as_str(),
+                "tmdb" | "tvmaze" | "custom" | "arr_legacy"
+            )
         {
             if let Some(obj) = item.metadata_json.as_object_mut() {
                 let key = if kind == ArtworkKind::Fanart {
@@ -1622,17 +1661,22 @@ impl MediaManager {
             return plex_fetcher().await;
         }
 
-        let item = self
-            .db
-            .get_catalog_item(item_id)
-            .await?
-            .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
+        let item =
+            self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
+                MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
+            })?;
 
         if src_ov.as_deref() == Some("sidecar") {
             if !self.media_cfg().artwork_sidecar_read {
-                return Err(MonarrError::Policy("local sidecar artwork reading is disabled".into()));
+                return Err(MonarrError::Policy(
+                    "local sidecar artwork reading is disabled".into(),
+                ));
             }
-            let files = self.db.list_media_files(Some(item.id.clone())).await.unwrap_or_default();
+            let files = self
+                .db
+                .list_media_files(Some(item.id.clone()))
+                .await
+                .unwrap_or_default();
             for dir in item_media_dirs(&item, &files) {
                 if let Some(sc) = detect_sidecar_artwork(&dir, kind.as_str()) {
                     return read_sidecar_bytes(&sc);
@@ -1688,14 +1732,16 @@ impl MediaManager {
                 .filter(|s| s.starts_with("https://"))
             {
                 let ckey = format!("{item_id}:{}:-1:meta:{url}", kind.as_str());
-                return self
-                    .fetch_remote_artwork_cached(&store, &ckey, url)
-                    .await;
+                return self.fetch_remote_artwork_cached(&store, &ckey, url).await;
             }
         }
 
         if season_eff < 0 && self.media_cfg().artwork_sidecar_read {
-            let files = self.db.list_media_files(Some(item.id.clone())).await.unwrap_or_default();
+            let files = self
+                .db
+                .list_media_files(Some(item.id.clone()))
+                .await
+                .unwrap_or_default();
             for dir in item_media_dirs(&item, &files) {
                 if let Some(sc) = detect_sidecar_artwork(&dir, kind.as_str()) {
                     return read_sidecar_bytes(&sc);
@@ -1737,7 +1783,11 @@ impl MediaManager {
                         "local sidecar artwork reading is disabled".into(),
                     ));
                 }
-                let files = self.db.list_media_files(Some(item.id.clone())).await.unwrap_or_default();
+                let files = self
+                    .db
+                    .list_media_files(Some(item.id.clone()))
+                    .await
+                    .unwrap_or_default();
                 let mut roots = item_media_dirs(item, &files);
                 roots.push(cfg.tv_root);
                 roots.push(cfg.movie_root);
@@ -1746,15 +1796,19 @@ impl MediaManager {
                 read_sidecar_bytes(p)
             }
             _ => {
-                let ckey = cache_key_opt
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| format!("{}:{}:{source}:{source_ref}", item.id, kind.as_str()));
+                let ckey = cache_key_opt.map(ToOwned::to_owned).unwrap_or_else(|| {
+                    format!("{}:{}:{source}:{source_ref}", item.id, kind.as_str())
+                });
                 let res = self
                     .fetch_remote_artwork_cached(store, &ckey, source_ref)
                     .await;
                 if let Ok((ref bytes, ref ct)) = res {
                     if self.media_cfg().artwork_sidecar_write {
-                        let files = self.db.list_media_files(Some(item.id.clone())).await.unwrap_or_default();
+                        let files = self
+                            .db
+                            .list_media_files(Some(item.id.clone()))
+                            .await
+                            .unwrap_or_default();
                         if let Some(dir) = item_media_dirs(item, &files).into_iter().next() {
                             let _ = monarr_storage::artwork::write_sidecar_atomic(
                                 &dir,
@@ -1808,7 +1862,9 @@ impl MediaManager {
 async fn read_bounded_remote_artwork(mut resp: reqwest::Response) -> Result<Vec<u8>> {
     if let Some(len) = resp.content_length() {
         if len > MAX_ARTWORK_BYTES as u64 {
-            return Err(MonarrError::Parse("remote artwork exceeds 10 MiB limit".into()));
+            return Err(MonarrError::Parse(
+                "remote artwork exceeds 10 MiB limit".into(),
+            ));
         }
     }
     let initial_cap = resp
@@ -1822,7 +1878,9 @@ async fn read_bounded_remote_artwork(mut resp: reqwest::Response) -> Result<Vec<
         .map_err(|e| MonarrError::Network(format!("artwork body read failed: {e}")))?
     {
         if buf.len().saturating_add(chunk.len()) > MAX_ARTWORK_BYTES {
-            return Err(MonarrError::Parse("remote artwork exceeds 10 MiB limit".into()));
+            return Err(MonarrError::Parse(
+                "remote artwork exceeds 10 MiB limit".into(),
+            ));
         }
         buf.extend_from_slice(&chunk);
     }
@@ -2003,13 +2061,17 @@ mod tests {
             events,
         );
         mgr.set_tmdb_api_key(Some(SecretString::new("tmdb-v3-test-key")));
-        let art_store = Arc::new(ArtworkStore::new(dir.path().join("art_cache"), 8, b"test-hmac").unwrap());
+        let art_store =
+            Arc::new(ArtworkStore::new(dir.path().join("art_cache"), 8, b"test-hmac").unwrap());
         mgr.set_artwork_store(art_store);
 
         assert_eq!(mgr.verify_tmdb_api_key().await.unwrap(), "TMDB Connected");
 
         // 1. Live movie lookup
-        let lookup = mgr.metadata_lookup(MediaKind::Movie, "Arrival", Some(2016)).await.unwrap();
+        let lookup = mgr
+            .metadata_lookup(MediaKind::Movie, "Arrival", Some(2016))
+            .await
+            .unwrap();
         let cands = lookup["candidates"].as_array().unwrap();
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0]["tmdb_id"], 329865);
@@ -2052,7 +2114,10 @@ mod tests {
         assert_eq!(cols[0].title, "Arrival Collection");
 
         // 3. Re-lookup marks in_library = true
-        let lookup2 = mgr.metadata_lookup(MediaKind::Movie, "Arrival", Some(2016)).await.unwrap();
+        let lookup2 = mgr
+            .metadata_lookup(MediaKind::Movie, "Arrival", Some(2016))
+            .await
+            .unwrap();
         assert!(lookup2["candidates"][0]["in_library"].as_bool().unwrap());
 
         // 4. Artwork candidates + Pin custom poster & verify refresh doesn't overwrite pinned poster
@@ -2073,13 +2138,27 @@ mod tests {
         assert_eq!(pin_res["status"], "pinned");
 
         mgr.refresh_item_metadata(&item.id, true).await.unwrap();
-        let stored_art = db.get_catalog_artwork(&item.id, "poster", -1).await.unwrap().unwrap();
+        let stored_art = db
+            .get_catalog_artwork(&item.id, "poster", -1)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(stored_art.pinned);
-        assert_eq!(stored_art.source_ref, "https://image.tmdb.org/t/p/w342/arrival-p2.jpg");
+        assert_eq!(
+            stored_art.source_ref,
+            "https://image.tmdb.org/t/p/w342/arrival-p2.jpg"
+        );
 
         // 5. Fetch local sidecar fanart through unified artwork byte resolver + verify SSRF guard on pin
         let ssrf = mgr
-            .artwork_pin(&item.id, "poster", "custom", "http://169.254.169.254/latest", -1, false)
+            .artwork_pin(
+                &item.id,
+                "poster",
+                "custom",
+                "http://169.254.169.254/latest",
+                -1,
+                false,
+            )
             .await;
         assert!(ssrf.is_err());
 
@@ -2188,6 +2267,9 @@ mod tests {
             .await
             .unwrap();
         let err = read_bounded_remote_artwork(resp_over).await.unwrap_err();
-        assert!(err.to_string().contains("10 MiB limit"), "unexpected err: {err}");
+        assert!(
+            err.to_string().contains("10 MiB limit"),
+            "unexpected err: {err}"
+        );
     }
 }

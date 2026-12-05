@@ -14,22 +14,20 @@ use chrono::{DateTime, Utc};
 use monarr_clients::TransferRouter;
 use monarr_core::config::{ArrAppKind, ArrSourceConfig, MediaConfig, MutationPolicy};
 use monarr_core::{
-    AddTransferRequest, AnnounceDownloadResolver, BindingMatchSource,
-    CatalogItem, CatalogNode, CatalogNodeKind, EventBus, ExternalIdRef, ExternalIdScheme,
-    GrabHistoryRecord, ImportMode, IrcAnnounceLocator, MediaInfoSummary, MediaKind, Module,
-    ModuleId, MonarrError, MonarrEvent, NodeStatus, ProvenanceFileSummary,
-    ProvenanceTransferSummary, ProvenanceView, ReleaseCandidate, Result, SafetyVerdict, SearchQuery,
-    TransferBackend, TransferBinding, TransferBindingState, TransferDetailView, TransferFile,
-    TransferFileBinding, TransferFilePriority, TransferInfo, TransferSource, TransferState,
-    DEFAULT_MAX_TORRENT_BYTES,
+    AddTransferRequest, AnnounceDownloadResolver, BindingMatchSource, CatalogItem, CatalogNode,
+    CatalogNodeKind, EventBus, ExternalIdRef, ExternalIdScheme, GrabHistoryRecord, ImportMode,
+    IrcAnnounceLocator, MediaInfoSummary, MediaKind, Module, ModuleId, MonarrError, MonarrEvent,
+    NodeStatus, ProvenanceFileSummary, ProvenanceTransferSummary, ProvenanceView, ReleaseCandidate,
+    Result, SafetyVerdict, SearchQuery, TransferBackend, TransferBinding, TransferBindingState,
+    TransferDetailView, TransferFile, TransferFileBinding, TransferFilePriority, TransferInfo,
+    TransferSource, TransferState, DEFAULT_MAX_TORRENT_BYTES,
 };
 use monarr_db::{Database, MediaFileEntry};
 use monarr_indexers::IndexerHub;
 use monarr_scoring::{
     calculate_matching_custom_formats, custom_format_names_for_renaming,
-    evaluate_candidate_canonical, parse_movie_title,
-    CustomFormatInput, IndexerFlags, MediaInfoTokens, QualityProfile, ReleaseType,
-    ScoreExplanation,
+    evaluate_candidate_canonical, parse_movie_title, CustomFormatInput, IndexerFlags,
+    MediaInfoTokens, QualityProfile, ReleaseType, ScoreExplanation,
 };
 use monarr_storage::StorageEngine;
 use serde::{Deserialize, Serialize};
@@ -134,8 +132,7 @@ pub struct MediaManager {
     pub(crate) artwork_store: Arc<std::sync::RwLock<Option<Arc<monarr_storage::ArtworkStore>>>>,
     pub(crate) stream_deferral_flag: Arc<std::sync::RwLock<Option<Arc<AtomicBool>>>>,
     pub(crate) irc_announce_seen: Arc<std::sync::Mutex<HashMap<String, DateTime<Utc>>>>,
-    pub(crate) announce_resolver:
-        Arc<std::sync::RwLock<Option<Arc<dyn AnnounceDownloadResolver>>>>,
+    pub(crate) announce_resolver: Arc<std::sync::RwLock<Option<Arc<dyn AnnounceDownloadResolver>>>>,
     db: Database,
     storage: StorageEngine,
     indexers: IndexerHub,
@@ -226,10 +223,7 @@ impl MediaManager {
     }
 
     pub fn media_cfg(&self) -> MediaConfig {
-        self.cfg
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn update_media_config(&self, next: MediaConfig) {
@@ -383,11 +377,10 @@ impl MediaManager {
         item_id: &str,
         profile_override: Option<&str>,
     ) -> Result<Vec<RankedCandidate>> {
-        let item = self
-            .db
-            .get_catalog_item(item_id)
-            .await?
-            .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
+        let item =
+            self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
+                MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
+            })?;
 
         let query = SearchQuery {
             text: Some(match item.year {
@@ -654,23 +647,18 @@ impl MediaManager {
         mediainfo_override: Option<MediaInfoSummary>,
         update_item_status: bool,
     ) -> Result<MediaImportResult> {
-        let mut item = self
-            .db
-            .get_catalog_item(item_id)
-            .await?
-            .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
+        let mut item =
+            self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
+                MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
+            })?;
 
         let source_size = std::fs::metadata(source_path).map(|m| m.len()).unwrap_or(0);
         let eval = match eval_override {
             Some(e) => e,
             None => {
-                let (_decision, exp) = evaluate_candidate_canonical(
-                    &self.db,
-                    &item,
-                    release_title,
-                    source_size,
-                )
-                .await?;
+                let (_decision, exp) =
+                    evaluate_candidate_canonical(&self.db, &item, release_title, source_size)
+                        .await?;
                 exp
             }
         };
@@ -749,7 +737,8 @@ impl MediaManager {
                         .list_catalog_nodes(&item.id)
                         .await
                         .unwrap_or_default();
-                    let meta = monarr_arr::domains::sonarr::SonarrSeriesMeta::from_catalog_item(&item);
+                    let meta =
+                        monarr_arr::domains::sonarr::SonarrSeriesMeta::from_catalog_item(&item);
                     let tvdb_id = match meta.tvdb_id {
                         Some(id) => Some(id),
                         None => self
@@ -767,12 +756,13 @@ impl MediaManager {
                         .await
                         .unwrap_or_default();
                     let parsed = monarr_scoring::parse_episode_title(release_title);
-                    let ep_ids = monarr_arr::domains::sonarr::SonarrDomain::resolve_file_to_episodes(
-                        &parsed,
-                        &nodes,
-                        &scene_mappings,
-                        meta.use_scene_numbering,
-                    );
+                    let ep_ids =
+                        monarr_arr::domains::sonarr::SonarrDomain::resolve_file_to_episodes(
+                            &parsed,
+                            &nodes,
+                            &scene_mappings,
+                            meta.use_scene_numbering,
+                        );
                     matched_tv_ep_ids = ep_ids.clone();
                     let target_eps: Vec<CatalogNode> = nodes
                         .into_iter()
@@ -1163,10 +1153,9 @@ impl MediaManager {
             sibling_info_hashes.sort();
 
             let hnr_locked = sibling_info_hashes.iter().any(|hl| {
-                bindings
-                    .iter()
-                    .any(|b| b.info_hash.eq_ignore_ascii_case(hl) && b.hnr_protected && !b.blocklisted)
-                    || live_transfers.get(hl).is_some_and(|t| t.is_private)
+                bindings.iter().any(|b| {
+                    b.info_hash.eq_ignore_ascii_case(hl) && b.hnr_protected && !b.blocklisted
+                }) || live_transfers.get(hl).is_some_and(|t| t.is_private)
             });
             if hnr_locked {
                 any_hnr_locked = true;
@@ -1251,7 +1240,11 @@ impl MediaManager {
         let mut to_upsert = Vec::new();
 
         for (pos, tf) in files.iter().enumerate() {
-            let file_index = if tf.index == 0 && pos > 0 { pos } else { tf.index };
+            let file_index = if tf.index == 0 && pos > 0 {
+                pos
+            } else {
+                tf.index
+            };
             let rel = tf
                 .path
                 .file_name()
@@ -1291,7 +1284,8 @@ impl MediaManager {
             });
 
             let (match_source, confidence) = if catalog_node_id.is_some() {
-                let src = if default_source == BindingMatchSource::GrabExact && importable_count > 1 {
+                let src = if default_source == BindingMatchSource::GrabExact && importable_count > 1
+                {
                     BindingMatchSource::MetainfoSlot
                 } else {
                     default_source
@@ -1334,7 +1328,11 @@ impl MediaManager {
         let ih = info_hash.trim().to_ascii_lowercase();
         let bindings = self.db.find_transfer_bindings_by_hash(&ih).await?;
         let file_bindings = self.db.list_transfer_file_bindings_by_hash(&ih).await?;
-        let all_bindings = self.db.list_all_transfer_bindings().await.unwrap_or_default();
+        let all_bindings = self
+            .db
+            .list_all_transfer_bindings()
+            .await
+            .unwrap_or_default();
         let live_transfers: HashMap<String, TransferInfo> = self
             .transfers
             .list_transfers()
@@ -1378,7 +1376,11 @@ impl MediaManager {
         let mut files_json = Vec::with_capacity(live_detail.info.files.len());
 
         for (pos, tf) in live_detail.info.files.iter().enumerate() {
-            let file_index = if tf.index == 0 && pos > 0 { pos } else { tf.index };
+            let file_index = if tf.index == 0 && pos > 0 {
+                pos
+            } else {
+                tf.index
+            };
             let fb = fb_by_idx.get(&file_index).copied();
             let disk_id = if tf.path.exists() {
                 StorageEngine::inspect_file(&tf.path).ok()
@@ -1387,8 +1389,14 @@ impl MediaManager {
             };
             let nlink = disk_id.as_ref().map(|d| d.nlink).unwrap_or(1);
             max_nlink = max_nlink.max(nlink);
-            let dev = disk_id.as_ref().map(|d| d.dev).or_else(|| fb.and_then(|x| x.dev));
-            let ino = disk_id.as_ref().map(|d| d.ino).or_else(|| fb.and_then(|x| x.ino));
+            let dev = disk_id
+                .as_ref()
+                .map(|d| d.dev)
+                .or_else(|| fb.and_then(|x| x.dev));
+            let ino = disk_id
+                .as_ref()
+                .map(|d| d.ino)
+                .or_else(|| fb.and_then(|x| x.ino));
 
             let mut file_siblings = Vec::new();
             if let (Some(d), Some(i)) = (dev, ino) {
@@ -1420,14 +1428,16 @@ impl MediaManager {
                         "status": n.status.as_str(),
                     })
                 });
-            let item_summary = fb.and_then(|x| item_meta.get(&x.catalog_item_id)).map(|it| {
-                serde_json::json!({
-                    "id": it.id,
-                    "kind": it.kind.as_str(),
-                    "title": it.title,
-                    "year": it.year,
-                })
-            });
+            let item_summary = fb
+                .and_then(|x| item_meta.get(&x.catalog_item_id))
+                .map(|it| {
+                    serde_json::json!({
+                        "id": it.id,
+                        "kind": it.kind.as_str(),
+                        "title": it.title,
+                        "year": it.year,
+                    })
+                });
 
             files_json.push(serde_json::json!({
                 "file_index": file_index,
@@ -1456,9 +1466,9 @@ impl MediaManager {
             || bindings.iter().any(|b| b.hnr_protected && !b.blocklisted);
         let sibling_hnr = sibling_vec.iter().any(|sh| {
             live_transfers.get(sh).is_some_and(|t| t.is_private)
-                || all_bindings
-                    .iter()
-                    .any(|b| b.info_hash.eq_ignore_ascii_case(sh) && b.hnr_protected && !b.blocklisted)
+                || all_bindings.iter().any(|b| {
+                    b.info_hash.eq_ignore_ascii_case(sh) && b.hnr_protected && !b.blocklisted
+                })
         });
         let mut safety = build_safety_verdict(max_nlink, self_hnr || sibling_hnr);
         if !sibling_vec.is_empty() {
@@ -1500,9 +1510,10 @@ impl MediaManager {
         slots: Vec<(usize, Option<String>)>,
         node_ids: Vec<String>,
     ) -> Result<Value> {
-        let item = self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
-            MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
-        })?;
+        let item =
+            self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
+                MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
+            })?;
         self.ensure_domain_mutation_allowed(item.kind, "bind_transfer_files")?;
 
         let ih = info_hash.trim().to_ascii_lowercase();
@@ -1577,9 +1588,13 @@ impl MediaManager {
         } else {
             let mut file_rows = Vec::new();
             for (file_index, node_id) in slots {
-                let tf = detail
-                    .as_ref()
-                    .and_then(|d| d.info.files.iter().find(|f| f.index == file_index).or_else(|| d.info.files.get(file_index)));
+                let tf = detail.as_ref().and_then(|d| {
+                    d.info
+                        .files
+                        .iter()
+                        .find(|f| f.index == file_index)
+                        .or_else(|| d.info.files.get(file_index))
+                });
                 let rel = tf
                     .and_then(|f| f.path.file_name().and_then(|s| s.to_str()))
                     .map(str::to_string)
@@ -1623,9 +1638,10 @@ impl MediaManager {
         node_id: &str,
         priority: TransferFilePriority,
     ) -> Result<Value> {
-        let item = self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
-            MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
-        })?;
+        let item =
+            self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
+                MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
+            })?;
         self.ensure_domain_mutation_allowed(item.kind, "set_node_file_priority")?;
 
         let mut matching = self.db.list_transfer_file_bindings_by_node(node_id).await?;
@@ -3002,8 +3018,7 @@ fn resolve_search_roots(
 }
 
 fn has_parent_dir_component(path: &Path) -> bool {
-    path.components()
-        .any(|c| matches!(c, Component::ParentDir))
+    path.components().any(|c| matches!(c, Component::ParentDir))
 }
 
 fn resolve_path_for_containment(path: &Path) -> PathBuf {
@@ -3963,8 +3978,8 @@ mod tests {
         .await
         .unwrap();
         let naming = monarr_scoring::RadarrNamingConfig {
-            standard_movie_format: "{Movie Title} ({Release Year}) {[Custom Formats]} {Quality Full}"
-                .into(),
+            standard_movie_format:
+                "{Movie Title} ({Release Year}) {[Custom Formats]} {Quality Full}".into(),
             ..Default::default()
         };
         db.upsert_naming_config(MediaKind::Movie, &serde_json::to_value(&naming).unwrap())
@@ -5239,7 +5254,18 @@ fn is_importable_file(path: &Path) -> bool {
         .unwrap_or_default();
     if !matches!(
         ext.as_str(),
-        "mkv" | "mp4" | "avi" | "mov" | "m4v" | "ts" | "flac" | "mp3" | "epub" | "cbz" | "cbr" | "srt"
+        "mkv"
+            | "mp4"
+            | "avi"
+            | "mov"
+            | "m4v"
+            | "ts"
+            | "flac"
+            | "mp3"
+            | "epub"
+            | "cbz"
+            | "cbr"
+            | "srt"
     ) {
         return false;
     }

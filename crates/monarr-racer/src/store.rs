@@ -34,7 +34,13 @@ pub fn generate_announce_id() -> String {
     let digest = hasher.finalize();
     format!(
         "ann-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:x}",
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6],
+        digest[0],
+        digest[1],
+        digest[2],
+        digest[3],
+        digest[4],
+        digest[5],
+        digest[6],
         digest[7] & 0x0f
     )
 }
@@ -266,16 +272,22 @@ pub struct RacerAnnounceStats {
 pub fn validate_network_upsert(req: &RacerNetworkUpsert) -> Result<()> {
     let has_ctrl = |s: &str| s.chars().any(|c| matches!(c, '\r' | '\n' | '\0'));
     if req.name.trim().is_empty() || has_ctrl(&req.name) {
-        return Err(MonarrError::Parse("network 'name' is required and cannot contain control chars".into()));
+        return Err(MonarrError::Parse(
+            "network 'name' is required and cannot contain control chars".into(),
+        ));
     }
     if req.server.trim().is_empty() || has_ctrl(&req.server) {
-        return Err(MonarrError::Parse("network 'server' is required and cannot contain control chars".into()));
+        return Err(MonarrError::Parse(
+            "network 'server' is required and cannot contain control chars".into(),
+        ));
     }
     if req.port == 0 {
         return Err(MonarrError::Parse("network 'port' must be > 0".into()));
     }
     if req.nick.trim().is_empty() || has_ctrl(&req.nick) {
-        return Err(MonarrError::Parse("network 'nick' is required and cannot contain control chars".into()));
+        return Err(MonarrError::Parse(
+            "network 'nick' is required and cannot contain control chars".into(),
+        ));
     }
     match req.auth_method.trim().to_ascii_lowercase().as_str() {
         "none" | "nickserv" | "sasl_plain" | "sasl_external" | "server_pass" => {}
@@ -287,7 +299,9 @@ pub fn validate_network_upsert(req: &RacerNetworkUpsert) -> Result<()> {
     }
     for chan in &req.channels {
         if has_ctrl(chan) || chan.trim().is_empty() {
-            return Err(MonarrError::Parse("channel names cannot be empty or contain control chars".into()));
+            return Err(MonarrError::Parse(
+                "channel names cannot be empty or contain control chars".into(),
+            ));
         }
         if is_blocked_btn_support_channel(chan) {
             return Err(MonarrError::Policy(
@@ -295,7 +309,11 @@ pub fn validate_network_upsert(req: &RacerNetworkUpsert) -> Result<()> {
             ));
         }
     }
-    if let Some(ref bot) = req.announce_bots.iter().find(|b| b.eq_ignore_ascii_case("cableguy")) {
+    if let Some(ref bot) = req
+        .announce_bots
+        .iter()
+        .find(|b| b.eq_ignore_ascii_case("cableguy"))
+    {
         return Err(MonarrError::Policy(format!(
             "forbidden IRC bot '{bot}' rejected by policy"
         )));
@@ -336,7 +354,15 @@ pub fn validate_action_upsert(req: &RacerActionUpsert) -> Result<()> {
         }
     }
     if let Some(obj) = req.config_json.as_object() {
-        for forbidden_key in ["api_key", "apikey", "password", "passkey", "authkey", "torrent_pass", "rss_key"] {
+        for forbidden_key in [
+            "api_key",
+            "apikey",
+            "password",
+            "passkey",
+            "authkey",
+            "torrent_pass",
+            "rss_key",
+        ] {
             if let Some(v) = obj.get(forbidden_key).and_then(Value::as_str) {
                 if !v.trim().is_empty() && !v.starts_with("${secret:") {
                     return Err(MonarrError::Policy(format!(
@@ -372,7 +398,12 @@ impl RacerStore {
         &self.db
     }
 
-    async fn seal_vault_if_present(&self, key: &str, secret: &SecretString, label: &str) -> Result<()> {
+    async fn seal_vault_if_present(
+        &self,
+        key: &str,
+        secret: &SecretString,
+        label: &str,
+    ) -> Result<()> {
         let plain = secret.expose_secret().trim();
         if plain.is_empty() {
             return Ok(());
@@ -384,7 +415,9 @@ impl RacerStore {
         })?;
         let (ct, nonce) = vault.seal(key, plain)?;
         let hint = mask_secret_hint(plain);
-        self.db.upsert_vault_secret(key, &ct, &nonce, label, &hint).await
+        self.db
+            .upsert_vault_secret(key, &ct, &nonce, label, &hint)
+            .await
     }
 
     pub async fn get_listen_only(&self, default_val: bool) -> Result<bool> {
@@ -470,8 +503,12 @@ impl RacerStore {
                 let slot = vault_secret_key
                     .clone()
                     .unwrap_or_else(|| format!("irc.{id}.{auth_method}_password"));
-                self.seal_vault_if_present(&slot, pw, &format!("IRC {} ({})", req.name, auth_method))
-                    .await?;
+                self.seal_vault_if_present(
+                    &slot,
+                    pw,
+                    &format!("IRC {} ({})", req.name, auth_method),
+                )
+                .await?;
                 vault_secret_key = Some(slot);
             }
         }
@@ -488,7 +525,10 @@ impl RacerStore {
             name: req.name.trim().to_string(),
             enabled: req.enabled,
             definition_id: req.definition_id.trim().to_ascii_lowercase(),
-            indexer_id: req.indexer_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            indexer_id: req
+                .indexer_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             server: req.server.trim().to_string(),
             port: req.port,
             use_tls: req.use_tls,
@@ -508,7 +548,9 @@ impl RacerStore {
                 .filter(|b| !b.is_empty())
                 .collect(),
             reconnect_delay_secs: req.reconnect_delay_secs.max(1),
-            max_reconnect_delay_secs: req.max_reconnect_delay_secs.max(req.reconnect_delay_secs.max(1)),
+            max_reconnect_delay_secs: req
+                .max_reconnect_delay_secs
+                .max(req.reconnect_delay_secs.max(1)),
             source: req.source.trim().to_string(),
             updated_at: Utc::now(),
         };
@@ -787,8 +829,12 @@ impl RacerStore {
         if let Some(ref api_key) = req.api_key {
             if !api_key.expose_secret().trim().is_empty() {
                 let slot = format!("racer.action.{id}.api_key");
-                self.seal_vault_if_present(&slot, api_key, &format!("Racer action {} API key", req.name))
-                    .await?;
+                self.seal_vault_if_present(
+                    &slot,
+                    api_key,
+                    &format!("Racer action {} API key", req.name),
+                )
+                .await?;
                 if let Some(obj) = cfg_json.as_object_mut() {
                     obj.insert("vault_api_key".to_string(), Value::String(slot));
                 }
@@ -1132,7 +1178,9 @@ impl RacerStore {
     }
 }
 
-fn map_network_row(row: &monarr_db::rusqlite::Row<'_>) -> monarr_db::rusqlite::Result<RacerNetworkRow> {
+fn map_network_row(
+    row: &monarr_db::rusqlite::Row<'_>,
+) -> monarr_db::rusqlite::Result<RacerNetworkRow> {
     let chans_s: String = row.get(11)?;
     let bots_s: String = row.get(12)?;
     let upd_s: String = row.get(16)?;
@@ -1159,7 +1207,9 @@ fn map_network_row(row: &monarr_db::rusqlite::Row<'_>) -> monarr_db::rusqlite::R
     })
 }
 
-fn map_action_row(row: &monarr_db::rusqlite::Row<'_>) -> monarr_db::rusqlite::Result<RacerActionRow> {
+fn map_action_row(
+    row: &monarr_db::rusqlite::Row<'_>,
+) -> monarr_db::rusqlite::Result<RacerActionRow> {
     let cfg_s: String = row.get(11)?;
     let upd_s: String = row.get(12)?;
     let max_grabs: Option<i64> = row.get(8)?;
@@ -1182,7 +1232,9 @@ fn map_action_row(row: &monarr_db::rusqlite::Row<'_>) -> monarr_db::rusqlite::Re
     })
 }
 
-fn map_announce_row(row: &monarr_db::rusqlite::Row<'_>) -> monarr_db::rusqlite::Result<RacerAnnounceRow> {
+fn map_announce_row(
+    row: &monarr_db::rusqlite::Row<'_>,
+) -> monarr_db::rusqlite::Result<RacerAnnounceRow> {
     let summary_s: String = row.get(17)?;
     let created_s: String = row.get(18)?;
     Ok(RacerAnnounceRow {

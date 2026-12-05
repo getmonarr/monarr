@@ -217,7 +217,10 @@ impl ArrQualityProfile {
     }
 
     /// Calculate score for canonical Custom Formats carrying explicit `trash_id`.
-    pub fn calculate_custom_format_score_canonical(&self, matched: &[&CanonicalCustomFormat]) -> i32 {
+    pub fn calculate_custom_format_score_canonical(
+        &self,
+        matched: &[&CanonicalCustomFormat],
+    ) -> i32 {
         matched
             .iter()
             .map(|cf| self.score_for_custom_format(&cf.format, cf.trash_id.as_deref()))
@@ -601,7 +604,11 @@ impl ArrQualityProfile {
                     return Some(item.id);
                 }
             }
-            if item.items.iter().any(|q| q.title().eq_ignore_ascii_case(needle)) {
+            if item
+                .items
+                .iter()
+                .any(|q| q.title().eq_ignore_ascii_case(needle))
+            {
                 return Some(item.id);
             }
         }
@@ -726,7 +733,13 @@ impl ArrQualityProfile {
             .filter(|s| !s.is_empty());
         let id = trash_id
             .map(|tid| format!("trash:{}:{tid}", kind.as_str()))
-            .unwrap_or_else(|| format!("trash:{}:{}", kind.as_str(), name.to_ascii_lowercase().replace(' ', "-")));
+            .unwrap_or_else(|| {
+                format!(
+                    "trash:{}:{}",
+                    kind.as_str(),
+                    name.to_ascii_lowercase().replace(' ', "-")
+                )
+            });
 
         let score_set = score_set_override
             .or_else(|| obj.get("trash_score_set").and_then(Value::as_str))
@@ -831,9 +844,11 @@ impl ArrQualityProfile {
         let language = obj
             .get("language")
             .and_then(|lv| {
-                lv.as_str()
-                    .map(Language::from_name)
-                    .or_else(|| lv.get("name").and_then(Value::as_str).map(Language::from_name))
+                lv.as_str().map(Language::from_name).or_else(|| {
+                    lv.get("name")
+                        .and_then(Value::as_str)
+                        .map(Language::from_name)
+                })
             })
             .or(Some(Language::Any));
 
@@ -1361,7 +1376,10 @@ mod tests {
         let items = v3["items"].as_array().unwrap();
         let bluray_item = items
             .iter()
-            .find(|it| it.pointer("/quality/id").and_then(Value::as_u64) == Some(u64::from(ArrQuality::Bluray720p.radarr_id())))
+            .find(|it| {
+                it.pointer("/quality/id").and_then(Value::as_u64)
+                    == Some(u64::from(ArrQuality::Bluray720p.radarr_id()))
+            })
             .expect("single Bluray-720p item must retain quality object");
         assert!(bluray_item["items"].as_array().unwrap().is_empty());
 

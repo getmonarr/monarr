@@ -100,7 +100,9 @@ fn header_or_query_key_matches(
     false
 }
 
-fn has_non_empty_secret(opt: &Option<monarr_core::SecretString>) -> Option<&monarr_core::SecretString> {
+fn has_non_empty_secret(
+    opt: &Option<monarr_core::SecretString>,
+) -> Option<&monarr_core::SecretString> {
     opt.as_ref()
         .filter(|s| !s.expose_secret().trim().is_empty())
 }
@@ -233,7 +235,11 @@ pub async fn tags_create(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    match st.control.arr_compat_tag_create(domain.as_str(), &label).await {
+    match st
+        .control
+        .arr_compat_tag_create(domain.as_str(), &label)
+        .await
+    {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -341,11 +347,10 @@ pub fn normalize_quality_profile_v3(
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| compat_id.to_string());
-    let name = val
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("Default");
-    let mut out = if let Ok(qp) = ArrQualityProfile::from_canonical_or_legacy_json(val, &raw_id, name, kind) {
+    let name = val.get("name").and_then(Value::as_str).unwrap_or("Default");
+    let mut out = if let Ok(qp) =
+        ArrQualityProfile::from_canonical_or_legacy_json(val, &raw_id, name, kind)
+    {
         qp.to_arr_v3_json(compat_id, cfs)
     } else {
         val.clone()
@@ -427,8 +432,7 @@ pub async fn quality_profiles_list(
                 .map(|ccf| (cid, ccf.format))
         })
         .collect();
-    let cf_refs: Vec<(u64, &CustomFormat)> =
-        parsed_cfs.iter().map(|(id, cf)| (*id, cf)).collect();
+    let cf_refs: Vec<(u64, &CustomFormat)> = parsed_cfs.iter().map(|(id, cf)| (*id, cf)).collect();
     let normalized: Vec<Value> = arr
         .iter()
         .enumerate()
@@ -462,11 +466,7 @@ pub async fn command_get(
     if !check_arr_auth(&st.cfg, domain, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    match st
-        .control
-        .arr_compat_command_get(domain.as_str(), id)
-        .await
-    {
+    match st.control.arr_compat_command_get(domain.as_str(), id).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
     }
@@ -561,10 +561,7 @@ pub(crate) async fn queue_status_for_domain(
                 continue;
             }
             if t.progress >= 1.0
-                || matches!(
-                    t.state,
-                    TransferState::Seeding | TransferState::Completed
-                )
+                || matches!(t.state, TransferState::Seeding | TransferState::Completed)
             {
                 continue;
             }
@@ -607,9 +604,7 @@ pub(crate) async fn health_list(
                     if !enabled {
                         continue;
                     }
-                    let circuit_open = idx
-                        .get("circuit_open_until")
-                        .is_some_and(|v| !v.is_null());
+                    let circuit_open = idx.get("circuit_open_until").is_some_and(|v| !v.is_null());
                     let last_err = idx
                         .get("last_error")
                         .and_then(Value::as_str)
@@ -710,7 +705,12 @@ pub(crate) fn paginate_arr_response(mut val: Value, page: usize, page_size: usiz
                 .map(|n| n as usize)
                 .unwrap_or(records.len())
                 .max(records.len());
-            let sliced: Vec<Value> = records.iter().skip(offset).take(page_size).cloned().collect();
+            let sliced: Vec<Value> = records
+                .iter()
+                .skip(offset)
+                .take(page_size)
+                .cloned()
+                .collect();
             map.insert("records".to_string(), Value::Array(sliced));
             map.insert("page".to_string(), json!(page));
             map.insert("pageSize".to_string(), json!(page_size));
@@ -873,7 +873,10 @@ pub async fn config_naming_put(
         return unauth_response();
     }
     if !body.is_object() {
-        return json_err(StatusCode::BAD_REQUEST, "naming config body must be a JSON object");
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "naming config body must be a JSON object",
+        );
     }
     let (normalized_store, arr_resp) = match domain {
         ArrCompatDomain::Sonarr => {
@@ -914,7 +917,11 @@ pub async fn config_host_get(
     if !check_arr_auth(&st.cfg, domain, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let cfg_val = st.control.get_redacted_config().await.unwrap_or(Value::Null);
+    let cfg_val = st
+        .control
+        .get_redacted_config()
+        .await
+        .unwrap_or(Value::Null);
     let instance_name = cfg_val
         .pointer("/general/instance_name")
         .and_then(Value::as_str)
@@ -931,7 +938,12 @@ pub async fn config_host_get(
         .cfg
         .bind_addr
         .rsplit_once(':')
-        .map(|(h, p)| (if h.is_empty() { "*" } else { h }, p.parse::<u16>().unwrap_or(8787)))
+        .map(|(h, p)| {
+            (
+                if h.is_empty() { "*" } else { h },
+                p.parse::<u16>().unwrap_or(8787),
+            )
+        })
         .unwrap_or(("*", 8787));
     let auth_method = derive_authentication_mode(&st.cfg, domain);
     let auth_required = if auth_method == "none" {
@@ -999,7 +1011,11 @@ pub async fn config_mediamanagement_get(
     if !check_arr_auth(&st.cfg, domain, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let cfg_val = st.control.get_redacted_config().await.unwrap_or(Value::Null);
+    let cfg_val = st
+        .control
+        .get_redacted_config()
+        .await
+        .unwrap_or(Value::Null);
     let copy_using_hardlinks = cfg_val
         .pointer("/storage/preserve_hardlinks_default")
         .and_then(Value::as_bool)
@@ -1029,12 +1045,18 @@ pub async fn config_mediamanagement_get(
     if let Some(obj) = out.as_object_mut() {
         match domain {
             ArrCompatDomain::Sonarr => {
-                obj.insert("autoUnmonitorPreviouslyDownloadedEpisodes".into(), json!(false));
+                obj.insert(
+                    "autoUnmonitorPreviouslyDownloadedEpisodes".into(),
+                    json!(false),
+                );
                 obj.insert("createEmptySeriesFolders".into(), json!(false));
                 obj.insert("episodeTitleRequired".into(), json!("always"));
             }
             ArrCompatDomain::Radarr => {
-                obj.insert("autoUnmonitorPreviouslyDownloadedMovies".into(), json!(false));
+                obj.insert(
+                    "autoUnmonitorPreviouslyDownloadedMovies".into(),
+                    json!(false),
+                );
                 obj.insert("createEmptyMovieFolders".into(), json!(false));
             }
         }
@@ -1065,7 +1087,11 @@ pub(crate) async fn download_clients_list(
     if !check_arr_auth(&st.cfg, domain, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let cfg_val = st.control.get_redacted_config().await.unwrap_or(Value::Null);
+    let cfg_val = st
+        .control
+        .get_redacted_config()
+        .await
+        .unwrap_or(Value::Null);
     let status_val = cache.get_status_value(&st).await.unwrap_or(Value::Null);
     let category_field = match domain {
         ArrCompatDomain::Sonarr => "tvCategory",
@@ -1086,7 +1112,11 @@ pub(crate) async fn download_clients_list(
     let mut next_id: u64 = 1;
 
     let mut push_qbit = |qb: &Value, fallback_name: &str| {
-        let Some(url_str) = qb.get("url").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+        let Some(url_str) = qb
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
             return;
         };
         let (host, port, use_ssl, url_base) = parse_host_port_ssl(url_str, 8080);
@@ -1261,10 +1291,7 @@ pub(crate) async fn download_clients_list(
                 } else {
                     "torrent"
                 };
-                let name = c
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or(kind);
+                let name = c.get("name").and_then(Value::as_str).unwrap_or(kind);
                 clients_out.push(json!({
                     "id": idx + 1,
                     "enable": true,
@@ -1297,7 +1324,11 @@ pub async fn notifications_list(
     if !check_arr_auth(&st.cfg, domain, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let cfg_val = st.control.get_redacted_config().await.unwrap_or(Value::Null);
+    let cfg_val = st
+        .control
+        .get_redacted_config()
+        .await
+        .unwrap_or(Value::Null);
     let channels = cfg_val
         .pointer("/arr/notifications/channels")
         .and_then(Value::as_array)
@@ -1310,10 +1341,7 @@ pub async fn notifications_list(
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or("Notification");
-        let kind = ch
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("webhook");
+        let kind = ch.get("kind").and_then(Value::as_str).unwrap_or("webhook");
         let enabled = ch.get("enabled").and_then(Value::as_bool).unwrap_or(false);
         let raw_target = ch.get("target").and_then(Value::as_str).unwrap_or("");
         let safe_target = if raw_target.trim().starts_with("http://")
