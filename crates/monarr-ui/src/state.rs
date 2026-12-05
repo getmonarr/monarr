@@ -313,6 +313,8 @@ pub struct AppState {
     pub pr_merge_target: RwSignal<Option<Value>>,
     pub globe_hash_filter: RwSignal<Option<String>>,
     pub globe_backend_filter: RwSignal<Option<String>>,
+    pub dl_rate_bps: RwSignal<u64>,
+    pub ul_rate_bps: RwSignal<u64>,
     pub refresh_tick: RwSignal<u64>,
 }
 
@@ -356,6 +358,8 @@ impl AppState {
             pr_merge_target: RwSignal::new(None),
             globe_hash_filter: RwSignal::new(None),
             globe_backend_filter: RwSignal::new(None),
+            dl_rate_bps: RwSignal::new(0),
+            ul_rate_bps: RwSignal::new(0),
             refresh_tick: RwSignal::new(0),
         }
     }

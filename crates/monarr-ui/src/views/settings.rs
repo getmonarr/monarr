@@ -95,7 +95,10 @@ fn IndexersWorkspace() -> impl IntoView {
                 {move || indexers.get().into_iter().map(|idx| {
                     let id = s_field(&idx, &["id"]).to_string();
                     let name = s_field(&idx, &["name"]).to_string();
-                    let url = s_field(&idx, &["base_url", "url"]).to_string();
+                    let url = s_field(&idx, &["redacted_url", "domain", "base_url", "url"]).to_string();
+                    let stats = idx.get("stats");
+                    let queries = stats.map(|s| i_field(s, &["queries"])).unwrap_or(0);
+                    let avg_ms = stats.map(|s| i_field(s, &["avgResponseTimeMs"])).unwrap_or(0);
                     let enabled = b_field(&idx, &["enabled"]);
                     let id_t = id.clone();
                     let id_c = id.clone();
@@ -103,9 +106,12 @@ fn IndexersWorkspace() -> impl IntoView {
                     view! {
                         <div class="card">
                             <div class="row">
-                                <div>
+                                <div style="min-width:0;">
                                     <strong class="sensitive-text">{name}</strong>
                                     <div class="field-hint trunc sensitive-text">{url}</div>
+                                    {(queries > 0 || avg_ms > 0).then(|| view! {
+                                        <div class="field-hint mono">{format!("{queries} queries · avg {avg_ms} ms")}</div>
+                                    })}
                                 </div>
                                 <StatusBadge tone=if enabled { "ok" } else { "info" } label=if enabled { "Enabled".to_string() } else { "Disabled".to_string() } />
                             </div>
@@ -240,14 +246,31 @@ fn ProfilesWorkspace() -> impl IntoView {
                 <div class="card">
                     <div class="card-title">{move || format!("Quality Profiles ({})", qp.get().len())}</div>
                     {move || qp.get().into_iter().map(|p| {
-                        view! { <div class="subbox row"><strong>{s_field(&p, &["name"]).to_string()}</strong><span class="badge">{s_field(&p, &["cutoff"]).to_string()}</span></div> }
+                        let cutoff_str = s_field(&p, &["cutoff"]).to_string();
+                        let badge = if !cutoff_str.is_empty() {
+                            cutoff_str
+                        } else {
+                            let score = p
+                                .get("profile_json")
+                                .map(|pj| i_field(pj, &["cutoff_format_score", "cutoff_id"]))
+                                .unwrap_or(0);
+                            if score != 0 { format!("Cutoff {score}") } else { "Active".to_string() }
+                        };
+                        view! { <div class="subbox row"><strong>{s_field(&p, &["name"]).to_string()}</strong><span class="badge">{badge}</span></div> }
                     }).collect_view()}
                 </div>
                 <div class="card">
                     <div class="card-title">{move || format!("Custom Formats ({})", cfs.get().len())}</div>
                     <div class="stack" style="max-height:280px;overflow-y:auto;">
                         {move || cfs.get().into_iter().map(|c| {
-                            view! { <div class="subbox row"><strong>{s_field(&c, &["name"]).to_string()}</strong><span class="badge mono">{i_field(&c, &["score", "default_score"]).to_string()}</span></div> }
+                            let score = i_field(&c, &["score", "default_score"]);
+                            let badge = if score != 0 {
+                                score.to_string()
+                            } else {
+                                let specs = arr_field(&c, &["specs_json", "specifications"]).len();
+                                format!("{specs} specs")
+                            };
+                            view! { <div class="subbox row"><strong>{s_field(&c, &["name"]).to_string()}</strong><span class="badge mono">{badge}</span></div> }
                         }).collect_view()}
                     </div>
                 </div>

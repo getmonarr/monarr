@@ -38,9 +38,23 @@ pub fn AdminShell(children: Children) -> impl IntoView {
             .filter(|m| b_field(m, &["running", "enabled"]))
             .count();
         let total = app.modules.get().len();
-        let dl = i_field(&st, &["dl_rate_bps", "download_rate_bps"]).max(0) as u64;
-        let ul = i_field(&st, &["ul_rate_bps", "upload_rate_bps"]).max(0) as u64;
-        let read_only = b_field(&st, &["mutations_locked", "shadow_read_only", "read_only"]);
+        let dl = app
+            .dl_rate_bps
+            .get()
+            .max(i_field(&st, &["dl_rate_bps", "download_rate_bps"]).max(0) as u64);
+        let ul = app
+            .ul_rate_bps
+            .get()
+            .max(i_field(&st, &["ul_rate_bps", "upload_rate_bps"]).max(0) as u64);
+        let read_only = b_field(
+            &st,
+            &[
+                "runtime_mutations_locked",
+                "mutations_locked",
+                "shadow_read_only",
+                "read_only",
+            ],
+        );
         (running, total, dl, ul, read_only)
     };
 
@@ -420,6 +434,21 @@ pub fn hydrate_shell(app: AppState) {
         if let Ok(v) = api_get("/api/v1/tv-alerts").await {
             app.tv_alerts
                 .set(arr_field(&v, &["alerts", "items"]).to_vec());
+        }
+        if let Ok(v) = api_get("/api/v1/transfers").await {
+            let mut dl = 0u64;
+            let mut ul = 0u64;
+            for t in arr_field(&v, &["transfers", "items"]) {
+                dl = dl.saturating_add(
+                    i_field(t, &["download_rate_bps", "dl_speed_bps", "download_rate"]).max(0)
+                        as u64,
+                );
+                ul = ul.saturating_add(
+                    i_field(t, &["upload_rate_bps", "ul_speed_bps", "upload_rate"]).max(0) as u64,
+                );
+            }
+            app.dl_rate_bps.set(dl);
+            app.ul_rate_bps.set(ul);
         }
     });
 }

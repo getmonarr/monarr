@@ -418,12 +418,170 @@ pub fn b_field(v: &Value, keys: &[&str]) -> bool {
 }
 
 pub fn arr_field<'a>(v: &'a Value, keys: &[&str]) -> &'a [Value] {
+    if let Some(a) = v.as_array() {
+        return a.as_slice();
+    }
     for k in keys {
         if let Some(a) = v.get(*k).and_then(|x| x.as_array()) {
             return a.as_slice();
         }
     }
     &[]
+}
+
+pub fn strip_html_noise(raw: &str) -> String {
+    let cleaned = raw
+        .trim()
+        .strip_prefix("bfont")
+        .map(str::trim_start)
+        .unwrap_or(raw.trim());
+    let mut out = String::with_capacity(cleaned.len());
+    let mut in_tag = false;
+    for c in cleaned.chars() {
+        if c == '<' {
+            in_tag = true;
+            continue;
+        }
+        if c == '>' {
+            in_tag = false;
+            continue;
+        }
+        if !in_tag {
+            out.push(c);
+        }
+    }
+    // Strip leading `color="#..."` attribute fragment if unbracketed (e.g., `bfont color="#666666"Shout Factory`)
+    let mut s = out.trim().to_string();
+    if let Some(rest) = s.strip_prefix("color=\"") {
+        if let Some(end_q) = rest.find('"') {
+            s = rest[end_q + 1..].trim().to_string();
+        }
+    }
+    s
+}
+
+pub fn short_iso_time(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 16 && t.as_bytes().get(10) == Some(&b'T') {
+        return format!("{} {}", &t[..10], &t[11..16]);
+    }
+    if t.len() >= 10 {
+        return t[..10].to_string();
+    }
+    t.to_string()
+}
+
+pub fn schedule_date_str(v: &Value) -> String {
+    let direct = s_field(
+        v,
+        &[
+            "release_date",
+            "air_date_utc",
+            "release_time_utc",
+            "air_date",
+            "date",
+            "premiere_date",
+        ],
+    );
+    if direct.len() >= 10 {
+        return direct[..10].to_string();
+    }
+    if let Some(first_ms) = v
+        .get("milestones")
+        .and_then(|m| m.as_array())
+        .and_then(|a| a.first())
+    {
+        let ms_d = s_field(
+            first_ms,
+            &[
+                "release_time_utc",
+                "release_date",
+                "air_date",
+                "air_date_utc",
+            ],
+        );
+        if ms_d.len() >= 10 {
+            return ms_d[..10].to_string();
+        }
+    }
+    String::new()
+}
+
+pub fn schedule_detail_str(v: &Value) -> String {
+    let season = i_field(v, &["season"]);
+    let episode = i_field(v, &["episode"]);
+    let series = s_field(v, &["series_title"]);
+    let title = s_field(v, &["title"]);
+    let ep_title = s_field(v, &["episode_title"]);
+    let net = strip_html_noise(s_field(v, &["network"]));
+    let milestone = s_field(
+        v,
+        &["premiere_kind", "milestone", "event_type", "release_type"],
+    );
+
+    let mut parts: Vec<String> = Vec::new();
+    if season > 0 || episode > 0 {
+        parts.push(format!("S{season:02}E{episode:02}"));
+    }
+    if !ep_title.is_empty() {
+        parts.push(ep_title.to_string());
+    } else if !series.is_empty() && !title.is_empty() && title != series {
+        parts.push(title.to_string());
+    }
+    if !net.is_empty() {
+        parts.push(net);
+    }
+    if parts.is_empty() && !milestone.is_empty() {
+        parts.push(milestone.replace('_', " "));
+    }
+    parts.join(" · ")
+}
+
+pub fn format_event_summary(ev: &Value) -> (String, String, String) {
+    let kind = s_field(ev, &["event_type", "kind", "type"]);
+    let kind_out = if kind.is_empty() {
+        "event".to_string()
+    } else {
+        kind.to_string()
+    };
+    let ts_raw = s_field(ev, &["at", "timestamp", "created_at", "ts"]);
+    let ts_out = if ts_raw.len() >= 19 && ts_raw.as_bytes().get(10) == Some(&b'T') {
+        ts_raw[11..19].to_string()
+    } else {
+        short_iso_time(ts_raw)
+    };
+    let direct = s_field(ev, &["message", "title", "summary"]);
+    if !direct.is_empty() {
+        return (kind_out, ts_out, direct.to_string());
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(obj) = ev.as_object() {
+        for (k, val) in obj {
+            if matches!(
+                k.as_str(),
+                "type" | "event_type" | "kind" | "at" | "timestamp" | "created_at" | "ts"
+            ) || val.is_null()
+            {
+                continue;
+            }
+            let rendered = match val {
+                Value::String(s) if !s.is_empty() => s.clone(),
+                Value::Bool(b) => b.to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            parts.push(format!("{}: {rendered}", k.replace('_', " ")));
+            if parts.len() >= 5 {
+                break;
+            }
+        }
+    }
+    let msg_out = if parts.is_empty() {
+        kind_out.replace('_', " ")
+    } else {
+        parts.join(" · ")
+    };
+    (kind_out, ts_out, msg_out)
 }
 
 pub fn item_poster_url(v: &Value) -> String {

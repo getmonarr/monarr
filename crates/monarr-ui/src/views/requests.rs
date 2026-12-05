@@ -1,5 +1,5 @@
 use crate::api::{
-    api_delete, api_get, api_patch, api_post, arr_field, i_field, s_field, url_encode,
+    api_delete, api_get, api_patch, api_post, arr_field, b_field, i_field, s_field, url_encode,
 };
 use crate::components::primitives::{EmptyState, SensitiveText, StatusBadge};
 use crate::state::{AppState, RequestsTab, Route};
@@ -106,8 +106,17 @@ pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
                     <span class="badge info">
                         {move || {
                             let q = quota.get();
-                            if q.is_null() { "Quota: —".to_string() }
-                            else { format!("Remaining: MV {} · TV {}", i_field(&q, &["movie_remaining", "movies_remaining"]), i_field(&q, &["tv_remaining"])) }
+                            if q.is_null() {
+                                "Quota: —".to_string()
+                            } else if b_field(&q, &["unlimited"]) {
+                                "Quota: Unlimited".to_string()
+                            } else {
+                                let mv_rem = i_field(&q, &["movie_remaining", "movies_remaining"]);
+                                let tv_rem = i_field(&q, &["tv_remaining"]);
+                                let mv_rem = if mv_rem > 0 { mv_rem } else { (i_field(&q, &["movie_limit"]) - i_field(&q, &["movie_used"])).max(0) };
+                                let tv_rem = if tv_rem > 0 { tv_rem } else { (i_field(&q, &["tv_limit"]) - i_field(&q, &["tv_used"])).max(0) };
+                                format!("Remaining: MV {mv_rem} · TV {tv_rem}")
+                            }
                         }}
                     </span>
                     <input
