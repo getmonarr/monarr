@@ -1378,3 +1378,200 @@ async fn hdhr_lan_unauthed_enforces_direct_lan_and_rejects_proxy_headers_and_hls
     let resp_pub = app.clone().oneshot(req_pub).await.unwrap();
     assert_eq!(resp_pub.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn cross_branch_ui_web_additive_json_contracts_hold() {
+    let dir = tempdir().unwrap();
+    let engine = build_test_engine(LiveTvModuleConfig::default(), dir.path());
+
+    // 1. upsert_live_channel accepts Studio UI payload (no legacy id/number/source_url)
+    let studio_ch = engine
+        .upsert_live_channel(json!({
+            "name": "Studio News",
+            "channel_number": 55.0,
+            "epg_match_mode": "dummy",
+            "dummy_epg_block_mins": 60,
+            "enabled": true,
+        }))
+        .await
+        .unwrap();
+    let ch_id = studio_ch["channel"]["id"].as_str().unwrap().to_string();
+    assert_eq!(studio_ch["channel"]["name"], "Studio News");
+
+    // 2. Xtream source accepts `url` without `server_url` and populates Vault `server_url`
+    engine
+        .livetv_upsert_source(json!({
+            "id": "xc-url-alias",
+            "name": "XC Alias",
+            "kind": "xtream",
+            "url": "https://xc.example.test:8080",
+            "username": "u1",
+            "password": "p1",
+        }))
+        .await
+        .unwrap();
+    let loaded = monarr_livetv::ingest::load_source_secret(
+        engine.db(),
+        engine.vault(),
+        "livetv.source.xc-url-alias",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        loaded.server_url.as_deref(),
+        Some("https://xc.example.test:8080")
+    );
+
+    // 3. livetv_list_channel_profiles returns both `profiles` and `channel_profiles` with flattened fields
+    engine
+        .livetv_upsert_channel_profile(json!({ "id": "cp-main", "name": "Main Lineup" }))
+        .await
+        .unwrap();
+    let profs = engine.livetv_list_channel_profiles().await.unwrap();
+    assert_eq!(profs["profiles"][0]["id"], "cp-main");
+    assert_eq!(profs["profiles"][0]["name"], "Main Lineup");
+    assert_eq!(profs["channel_profiles"][0]["profile"]["id"], "cp-main");
+
+    // 4. livetv_epg_guide accepts `start`/`hours` and nests `programmes` on each channel
+    let now_ts = Utc::now().timestamp();
+    let guide = engine
+        .livetv_epg_guide(json!({ "start": now_ts, "hours": 3 }))
+        .await
+        .unwrap();
+    assert_eq!(guide["start_utc"], now_ts);
+    let ch_entry = guide["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == ch_id)
+        .unwrap();
+    assert!(
+        !ch_entry["programmes"].as_array().unwrap().is_empty(),
+        "nested channel programmes array must be populated"
+    );
+    assert!(guide["programmes"][&ch_id].is_array());
+
+    // 5. livetv_epg_automatch_preview tier counts + apply accepts `matches` w/ `proposed_epg_channel_id`
+    let now_s = Utc::now().to_rfc3339();
+    engine
+        .db()
+        .upsert_livetv_epg_source(&LiveTvEpgSourceRow {
+            id: "epg-c".into(),
+            name: "Contract EPG".into(),
+            kind: "xmltv_file".into(),
+            source_id: None,
+            vault_secret_key: None,
+            url_hint: None,
+            priority: 1,
+            refresh_interval_secs: 3600,
+            retention_past_hours: 4,
+            retention_future_hours: 168,
+            ingest_matched_only: false,
+            allow_private_ip: false,
+            enabled: true,
+            etag: None,
+            last_modified: None,
+            last_sync_at: None,
+            last_channel_count: 0,
+            last_programme_count: 0,
+            last_error: None,
+            created_at: now_s.clone(),
+            updated_at: now_s,
+        })
+        .await
+        .unwrap();
+    engine
+        .db()
+        .upsert_livetv_epg_channels_batch(&[monarr_db::livetv::LiveTvEpgChannelRow {
+            id: "ec-cnn".into(),
+            epg_source_id: "epg-c".into(),
+            xmltv_id: "CNN.us".into(),
+            display_name: "CNN HD".into(),
+            normalized_name: "cnn".into(),
+            icon_url_hint: None,
+        }])
+        .await
+        .unwrap();
+    let auto_ch = engine
+        .livetv_upsert_channel(
+            json!({ "id": "ch-cnn", "name": "US: CNN HD", "epg_match_mode": "auto" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auto_ch["channel"]["id"], "ch-cnn");
+
+    let prev = engine
+        .livetv_epg_automatch_preview(json!({}))
+        .await
+        .unwrap();
+    assert_eq!(prev["tier1_count"], 0);
+    assert_eq!(prev["tier2_count"], 1);
+    assert_eq!(prev["tier3_count"], 0);
+    assert_eq!(prev["unmatched_count"], 0);
+
+    let applied = engine
+        .livetv_epg_automatch_apply(json!({
+            "matches": [{ "channel_id": "ch-cnn", "proposed_epg_channel_id": "ec-cnn" }]
+        }))
+        .await
+        .unwrap();
+    assert_eq!(applied["applied"], 1);
+
+    // 6. livetv_upsert_client with explicit `xc_username: null` still generates XC creds + top-level aliases
+    let created_cli = engine
+        .livetv_upsert_client(json!({
+            "name": "UI Client",
+            "xc_username": null,
+            "allow_xc": true,
+        }))
+        .await
+        .unwrap();
+    let cli_id = created_cli["client"]["id"].as_str().unwrap().to_string();
+    assert!(created_cli["raw_token"]
+        .as_str()
+        .unwrap()
+        .starts_with("ltv_"));
+    assert_eq!(created_cli["raw_token"], created_cli["token_once"]);
+    assert!(created_cli["xc_username"]
+        .as_str()
+        .unwrap()
+        .starts_with("u_"));
+    assert!(created_cli["raw_xc_password"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert_eq!(
+        created_cli["raw_xc_password"],
+        created_cli["xc_password_once"]
+    );
+
+    let rotated = engine.livetv_rotate_client(&cli_id).await.unwrap();
+    assert_eq!(rotated["raw_token"], rotated["token_once"]);
+    assert_eq!(rotated["raw_xc_password"], rotated["xc_password_once"]);
+    assert!(rotated["xc_username"].as_str().unwrap().starts_with("u_"));
+
+    // 7. livetv_endpoints_preview exposes top-level `hdhr_url`, `m3u_url`, `xmltv_url`, `xc_url`
+    let eps = engine
+        .livetv_endpoints_preview(Some(&cli_id), Some("http://192.168.1.10:8787"))
+        .await
+        .unwrap();
+    assert!(eps["hdhr_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("http://192.168.1.10:8787/hdhr/ltv_"));
+    assert!(eps["m3u_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("http://192.168.1.10:8787/livetv/m3u/ltv_"));
+    assert!(eps["xmltv_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("http://192.168.1.10:8787/livetv/epg/ltv_"));
+    assert_eq!(eps["xc_url"], "http://192.168.1.10:8787/xc");
+
+    // 8. livetv_list_sessions includes `sessions` array alongside `channels` and `clients`
+    let sess = engine.livetv_list_sessions().await.unwrap();
+    assert!(sess["sessions"].is_array());
+    assert!(sess["channels"].is_array());
+    assert!(sess["clients"].is_array());
+}

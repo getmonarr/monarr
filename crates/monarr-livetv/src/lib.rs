@@ -327,8 +327,10 @@ impl LiveTvEngine {
     }
 
     pub async fn upsert_live_channel(&self, req: Value) -> Result<Value> {
-        let ch: LiveChannelSpec = serde_json::from_value(req)
-            .map_err(|e| MonarrError::Parse(format!("invalid channel payload: {e}")))?;
+        let Ok(ch) = serde_json::from_value::<LiveChannelSpec>(req.clone()) else {
+            // Additive Studio UI payloads ({ name, channel_number, group_id, ... }) delegate cleanly.
+            return self.livetv_upsert_channel(req).await;
+        };
         let now = Utc::now().to_rfc3339();
         let _ = self.mirror_legacy_channel_spec(&ch, &now).await;
 
@@ -555,6 +557,9 @@ impl LiveTvEngine {
                     .ok()
                     .and_then(|p| p.host_str().map(str::to_string))
                     .or(host_hint);
+                if kind == "xtream" && server_url_in.is_none() {
+                    payload.server_url = Some(u.clone());
+                }
                 payload.url = Some(u);
             }
             if let Some(fp) = file_path_in {
@@ -1088,13 +1093,24 @@ impl LiveTvEngine {
             let items = self.db.list_livetv_channel_profile_items(&p.id).await?;
             let count = items.len();
             enriched.push(json!({
+                "id": p.id,
+                "name": p.name,
+                "description": p.description,
+                "default_stream_profile_id": p.default_stream_profile_id,
+                "hdhr_tuner_cap": p.hdhr_tuner_cap,
+                "is_hdhr_default": p.is_hdhr_default,
+                "created_at": p.created_at,
+                "updated_at": p.updated_at,
                 "profile": p,
                 "channel_count": count,
                 "plex_channel_limit_warning": count > 480,
                 "items": items,
             }));
         }
-        Ok(json!({ "channel_profiles": enriched }))
+        Ok(json!({
+            "profiles": enriched,
+            "channel_profiles": enriched,
+        }))
     }
 
     pub async fn livetv_upsert_channel_profile(&self, req: Value) -> Result<Value> {
@@ -1456,6 +1472,7 @@ impl LiveTvEngine {
         let now_utc = Utc::now().timestamp();
         let start_utc = query
             .get("start_utc")
+            .or_else(|| query.get("start"))
             .and_then(Value::as_i64)
             .unwrap_or(now_utc);
         let hours = query
@@ -1465,6 +1482,8 @@ impl LiveTvEngine {
             .clamp(1, 168);
         let end_utc = query
             .get("end_utc")
+            .or_else(|| query.get("stop_utc"))
+            .or_else(|| query.get("stop"))
             .and_then(Value::as_i64)
             .unwrap_or_else(|| start_utc.saturating_add(hours * 3600));
         let limit = query
@@ -1510,10 +1529,24 @@ impl LiveTvEngine {
 
         let progs =
             resolve_programmes_for_channels(&self.db, &channels, start_utc, end_utc, limit).await?;
+        let enriched_channels: Vec<Value> = channels
+            .iter()
+            .map(|ch| {
+                let mut val = serde_json::to_value(ch).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    let ch_progs = progs.get(&ch.id).cloned().unwrap_or_default();
+                    obj.insert(
+                        "programmes".into(),
+                        serde_json::to_value(ch_progs).unwrap_or_else(|_| json!([])),
+                    );
+                }
+                val
+            })
+            .collect();
         Ok(json!({
             "start_utc": start_utc,
             "end_utc": end_utc,
-            "channels": channels,
+            "channels": enriched_channels,
             "programmes": progs,
         }))
     }
@@ -1592,12 +1625,19 @@ impl LiveTvEngine {
     }
 
     pub async fn livetv_epg_automatch_apply(&self, req: Value) -> Result<Value> {
-        let explicit: Option<Vec<(String, String)>> =
-            req.get("assignments").and_then(Value::as_array).map(|a| {
+        let explicit: Option<Vec<(String, String)>> = req
+            .get("assignments")
+            .or_else(|| req.get("matches"))
+            .and_then(Value::as_array)
+            .map(|a| {
                 a.iter()
                     .filter_map(|item| {
                         let cid = item.get("channel_id")?.as_str()?.to_string();
-                        let eid = item.get("epg_channel_id")?.as_str()?.to_string();
+                        let eid = item
+                            .get("proposed_epg_channel_id")
+                            .or_else(|| item.get("epg_channel_id"))?
+                            .as_str()?
+                            .to_string();
                         Some((cid, eid))
                     })
                     .collect()
@@ -1649,10 +1689,18 @@ impl LiveTvEngine {
             .and_then(Value::as_bool)
             .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.allow_xc));
 
-        let xc_username = if req.get("xc_username").is_some() {
-            opt_nonempty_str(req.get("xc_username"))
+        let explicit_xc_username = opt_nonempty_str(req.get("xc_username"));
+        let xc_username = if let Some(u) = explicit_xc_username {
+            Some(u)
         } else if let Some(ref ex) = existing {
-            ex.xc_username.clone()
+            if req
+                .get("xc_username")
+                .is_some_and(|v| v.as_str().is_some_and(|s| s.trim().is_empty()))
+            {
+                None
+            } else {
+                ex.xc_username.clone()
+            }
         } else if allow_xc {
             Some(format!("u_{}", &Uuid::new_v4().simple().to_string()[..10]))
         } else {
@@ -1752,7 +1800,10 @@ impl LiveTvEngine {
         Ok(json!({
             "client": row,
             "token_once": raw_token_once,
+            "raw_token": raw_token_once,
+            "xc_username": row.xc_username,
             "xc_password_once": xc_password_once,
+            "raw_xc_password": xc_password_once,
         }))
     }
 
@@ -1778,7 +1829,10 @@ impl LiveTvEngine {
         Ok(json!({
             "client": row,
             "token_once": raw_token,
+            "raw_token": raw_token,
+            "xc_username": row.xc_username,
             "xc_password_once": xc_password_once,
+            "raw_xc_password": xc_password_once,
         }))
     }
 
@@ -1824,23 +1878,32 @@ impl LiveTvEngine {
             .and_then(|c| c.xc_username.clone())
             .unwrap_or_else(|| "<XC_USERNAME>".into());
 
+        let hdhr_base = format!("{base}/hdhr/{token_placeholder}");
+        let m3u_url = format!("{base}/livetv/m3u/{token_placeholder}");
+        let xmltv_url = format!("{base}/livetv/epg/{token_placeholder}.xml");
+        let xc_url = format!("{base}/xc");
+
         Ok(json!({
             "base_url": base,
             "hdhr_device_id": device_id,
             "hdhr_allow_lan_unauthenticated": self.cfg.hdhr_allow_lan_unauthenticated,
             "client": client,
+            "hdhr_url": hdhr_base,
+            "m3u_url": m3u_url,
+            "xmltv_url": xmltv_url,
+            "xc_url": xc_url,
             "endpoints": {
                 "hdhr_discover": format!("{base}/hdhr/{token_placeholder}/discover.json"),
-                "hdhr_base": format!("{base}/hdhr/{token_placeholder}"),
+                "hdhr_base": hdhr_base,
                 "hdhr_lan_base": if self.cfg.hdhr_allow_lan_unauthenticated {
                     Some(format!("{base}/hdhr"))
                 } else {
                     None
                 },
-                "m3u": format!("{base}/livetv/m3u/{token_placeholder}"),
-                "xmltv": format!("{base}/livetv/epg/{token_placeholder}.xml"),
+                "m3u": m3u_url,
+                "xmltv": xmltv_url,
                 "xmltv_gz": format!("{base}/livetv/epg/{token_placeholder}.xml.gz"),
-                "xc_server": format!("{base}/xc"),
+                "xc_server": xc_url,
                 "xc_username": xc_user,
                 "xc_player_api": format!("{base}/xc/player_api.php"),
                 "jellyfin_livetv": format!("{base}/media/LiveTv/Info"),

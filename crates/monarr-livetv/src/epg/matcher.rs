@@ -23,6 +23,10 @@ pub struct EpgAutoMatchPreview {
     pub evaluated_channels: usize,
     pub skipped_protected: usize,
     pub matched_count: usize,
+    pub tier1_count: usize,
+    pub tier2_count: usize,
+    pub tier3_count: usize,
+    pub unmatched_count: usize,
     pub proposals: Vec<EpgAutoMatchProposal>,
 }
 
@@ -299,10 +303,21 @@ pub async fn preview_automatch(
         }
     }
 
+    let tier1_count = proposals.iter().filter(|p| p.tier == 1).count();
+    let tier2_count = proposals.iter().filter(|p| p.tier == 2).count();
+    let tier3_count = proposals.iter().filter(|p| p.tier == 3).count();
+    let unmatched_count = evaluated
+        .saturating_sub(skipped_protected)
+        .saturating_sub(proposals.len());
+
     Ok(EpgAutoMatchPreview {
         evaluated_channels: evaluated,
         skipped_protected,
         matched_count: proposals.len(),
+        tier1_count,
+        tier2_count,
+        tier3_count,
+        unmatched_count,
         proposals,
     })
 }

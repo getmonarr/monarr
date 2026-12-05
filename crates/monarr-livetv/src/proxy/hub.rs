@@ -62,6 +62,7 @@ pub struct ChannelSessionSnapshot {
     pub bitrate_bps: u64,
     pub bytes_total: u64,
     pub failovers_total: u64,
+    pub buffer_fill_pct: u8,
     pub started_at: DateTime<Utc>,
 }
 
@@ -153,6 +154,11 @@ impl ChannelSession {
             bitrate_bps: self.bitrate_bps.load(Ordering::Relaxed),
             bytes_total: self.bytes_total.load(Ordering::Relaxed),
             failovers_total: self.failovers_total.load(Ordering::Relaxed),
+            buffer_fill_pct: self
+                .prebuffer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .fill_pct(),
             started_at: self.started_at,
         }
     }
@@ -1007,10 +1013,38 @@ impl StreamHub {
 
     pub async fn list_sessions_json(&self) -> Value {
         let snap = self.telemetry_snapshot().await;
+        let sessions: Vec<Value> = snap
+            .channels
+            .iter()
+            .map(|ch| {
+                let matching_clients: Vec<&ClientSessionInfo> = snap
+                    .clients
+                    .iter()
+                    .filter(|c| c.channel_id == ch.channel_id && c.profile_id == ch.profile_id)
+                    .collect();
+                json!({
+                    "channel_id": ch.channel_id,
+                    "channel_name": ch.channel_name,
+                    "profile_id": ch.profile_id,
+                    "state": ch.state,
+                    "active_stream_id": ch.active_stream_id,
+                    "active_source_id": ch.active_source_id,
+                    "client_count": ch.client_count,
+                    "bitrate_bps": ch.bitrate_bps,
+                    "bytes_total": ch.bytes_total,
+                    "failover_count": ch.failovers_total,
+                    "failovers_total": ch.failovers_total,
+                    "buffer_fill_pct": ch.buffer_fill_pct,
+                    "started_at": ch.started_at,
+                    "clients": matching_clients,
+                })
+            })
+            .collect();
         json!({
             "active_channels": snap.active_channels,
             "active_clients": snap.active_clients,
             "total_bitrate_bps": snap.total_bitrate_bps,
+            "sessions": sessions,
             "channels": snap.channels,
             "clients": snap.clients,
             "provider_slots": snap.provider_slots,

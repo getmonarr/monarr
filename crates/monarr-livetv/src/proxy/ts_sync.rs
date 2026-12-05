@@ -244,4 +244,20 @@ impl TsPrebuffer {
     pub fn clear(&mut self) {
         self.chunks.clear();
     }
+
+    pub fn len(&self) -> usize {
+        self.chunks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    pub fn fill_pct(&self) -> u8 {
+        if self.max_chunks == 0 {
+            0
+        } else {
+            ((self.chunks.len().saturating_mul(100)) / self.max_chunks).min(100) as u8
+        }
+    }
 }
