@@ -334,9 +334,6 @@ fn AutomationWorkspace() -> impl IntoView {
             if let Ok(v) = api_get("/api/v1/racer/status").await {
                 racer_st.set(v);
             }
-            if let Ok(v) = api_get("/api/v1/postprocess/jobs").await {
-                jobs.set(arr_field(&v, &["jobs", "items"]).to_vec());
-            }
             if let Ok(v) = api_get("/api/v1/retention/queue").await {
                 retention_q.set(arr_field(&v, &["queue", "items"]).to_vec());
             }
@@ -349,10 +346,16 @@ fn AutomationWorkspace() -> impl IntoView {
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
         let notif_ok = app.is_module_running("notifications");
+        let ms_ok = app.is_module_running("media-server");
         spawn_local(async move {
             if notif_ok {
                 if let Ok(v) = api_get("/api/v1/notifications").await {
                     notifs.set(arr_field(&v, &["channels", "notifications", "items"]).to_vec());
+                }
+            }
+            if ms_ok {
+                if let Ok(v) = api_get("/api/v1/postprocess/jobs").await {
+                    jobs.set(arr_field(&v, &["jobs", "items"]).to_vec());
                 }
             }
         });

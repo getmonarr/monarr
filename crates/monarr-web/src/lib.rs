@@ -2124,6 +2124,14 @@ async fn api_web_telemetry_client_error(
     if body.message.trim().is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "message is required");
     }
+    let lower = body.message.to_ascii_lowercase();
+    if lower.contains("503")
+        && (lower.contains("disabled or unavailable")
+            || lower.contains("not compiled")
+            || lower.contains("module unavailable"))
+    {
+        return Json(json!({ "ok": true, "ignored": "module_unavailable" })).into_response();
+    }
     tel.record_client_error(&body);
     let sev = body.severity.as_deref().unwrap_or("error");
     let kind = body.kind.as_deref().unwrap_or("client_error");
@@ -14982,6 +14990,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(errs_after_json["total_count"], 0);
+
+        let ce_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/web/telemetry/client-error")
+                    .header(header::AUTHORIZATION, "Bearer sec-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "kind": "wasm_ui_error",
+                            "message": "HTTP 503: module 'postprocess' is disabled or unavailable",
+                            "tab": "/api/v1/postprocess/jobs"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ce_resp.status(), StatusCode::OK);
+        let ce_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(ce_resp.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ce_json["ignored"], "module_unavailable");
+        let errs_after_ce = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/web/errors")
+                    .header(header::AUTHORIZATION, "Bearer sec-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let errs_after_ce_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(errs_after_ce.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(errs_after_ce_json["total_count"], 0);
 
         // Outbound assistant diagnose & auto-remediate payloads redact secret keys and URLs.
         let diag = app

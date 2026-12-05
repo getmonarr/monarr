@@ -159,6 +159,12 @@ pub async fn api_req(method: &str, path: &str, body: Option<Value>) -> Result<Va
     };
 
     if !(200..300).contains(&status) {
+        let mod_unavail_hdr = resp
+            .headers()
+            .get("x-monarr-module-unavailable")
+            .ok()
+            .flatten()
+            .is_some();
         let msg = parsed
             .get("error")
             .or_else(|| parsed.get("message"))
@@ -171,7 +177,13 @@ pub async fn api_req(method: &str, path: &str, body: Option<Value>) -> Result<Va
                     text.chars().take(240).collect()
                 }
             });
-        if status >= 500 && !path.contains("/web/telemetry/") {
+        let lower = msg.to_ascii_lowercase();
+        let is_module_disabled = status == 503
+            && (mod_unavail_hdr
+                || lower.contains("disabled or unavailable")
+                || lower.contains("not compiled")
+                || lower.contains("module unavailable"));
+        if status >= 500 && !is_module_disabled && !path.contains("/web/telemetry/") {
             report_client_error(path, &format!("HTTP {status}: {msg}"));
         }
         return Err(ApiError {
