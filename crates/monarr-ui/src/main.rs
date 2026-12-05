@@ -101,6 +101,7 @@ fn App() -> impl IntoView {
                         "g" => app.navigate(Route::Globe),
                         "x" => app.navigate(Route::Ops(OpsTab::Guardian)),
                         "s" => app.navigate(Route::Settings(SettingsTab::Indexers)),
+                        "t" => app.navigate(Route::Settings(SettingsTab::Transition)),
                         _ => {}
                     }
                 } else if key.eq_ignore_ascii_case("g") && !ev.meta_key() && !ev.ctrl_key() {

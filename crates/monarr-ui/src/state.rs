@@ -134,6 +134,7 @@ pub enum SettingsTab {
     Profiles,
     Vault,
     Setup,
+    Transition,
     System,
 }
 
@@ -177,6 +178,7 @@ impl Route {
                 SettingsTab::Profiles => "/settings/profiles",
                 SettingsTab::Vault => "/settings/vault",
                 SettingsTab::Setup => "/settings/setup",
+                SettingsTab::Transition => "/settings/transition",
                 SettingsTab::System => "/settings/system",
             }
             .to_string(),
@@ -208,7 +210,8 @@ impl Route {
                 "indexers" => Route::Settings(SettingsTab::Indexers),
                 "rules" => Route::Settings(SettingsTab::Profiles),
                 "vault" => Route::Settings(SettingsTab::Vault),
-                "modules" | "transition" => Route::Settings(SettingsTab::Setup),
+                "modules" => Route::Settings(SettingsTab::Setup),
+                "transition" => Route::Settings(SettingsTab::Transition),
                 "config" => Route::Settings(SettingsTab::System),
                 _ => Route::Overview,
             };
@@ -260,6 +263,8 @@ impl Route {
             Route::Settings(SettingsTab::Vault)
         } else if p == "/settings/setup" {
             Route::Settings(SettingsTab::Setup)
+        } else if p == "/settings/transition" {
+            Route::Settings(SettingsTab::Transition)
         } else if p == "/settings/system" {
             Route::Settings(SettingsTab::System)
         } else if p.starts_with("/settings") {
@@ -291,6 +296,7 @@ impl Route {
             Route::Settings(SettingsTab::Profiles) => "Settings · Profiles & Naming",
             Route::Settings(SettingsTab::Vault) => "Settings · Secrets Vault",
             Route::Settings(SettingsTab::Setup) => "Settings · Setup & Modules",
+            Route::Settings(SettingsTab::Transition) => "Settings · Transition Studio",
             Route::Settings(SettingsTab::System) => "Settings · System & MCP",
         }
     }

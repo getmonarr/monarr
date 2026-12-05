@@ -22,6 +22,7 @@ pub fn SettingsView(tab: Signal<SettingsTab>) -> impl IntoView {
                       (SettingsTab::Profiles, "Profiles, Naming & Lists"),
                       (SettingsTab::Vault, "Secrets Vault"),
                       (SettingsTab::Setup, "Setup, Modules & *arr Port"),
+                      (SettingsTab::Transition, "Transition Studio"),
                       (SettingsTab::System, "System & MCP")]
                         .into_iter()
                         .map(|(t, lbl)| {
@@ -42,6 +43,7 @@ pub fn SettingsView(tab: Signal<SettingsTab>) -> impl IntoView {
                 SettingsTab::Profiles => view! { <ProfilesWorkspace /> }.into_any(),
                 SettingsTab::Vault => view! { <VaultWorkspace /> }.into_any(),
                 SettingsTab::Setup => view! { <SetupWorkspace /> }.into_any(),
+                SettingsTab::Transition => view! { <crate::views::transition::TransitionWorkspace /> }.into_any(),
                 SettingsTab::System => view! { <SystemWorkspace /> }.into_any(),
             }}
         </div>
@@ -498,6 +500,7 @@ fn SetupWorkspace() -> impl IntoView {
                         <div class="card-sub">"Probe companion services and ingest catalogs, profiles, CFs & indexers safely"</div>
                     </div>
                     <div class="flex">
+                        <button class="btn sm" type="button" on:click=move |_| app.navigate(Route::Settings(SettingsTab::Transition))>"Open Transition Studio"</button>
                         <button class="btn sm" type="button" on:click=move |_| app.trigger_refresh()>"Scan Stack"</button>
                         <button class="btn sm primary" type="button" on:click=move |_| {
                             spawn_local(async move {

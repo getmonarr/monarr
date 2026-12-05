@@ -6,3 +6,4 @@ pub mod pipeline;
 pub mod requests;
 pub mod schedule;
 pub mod settings;
+pub mod transition;
