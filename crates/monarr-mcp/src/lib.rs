@@ -3,7 +3,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use monarr_core::config::McpConfig;
 use monarr_core::{Module, ModuleId, MonarrError, Result};
 use monarr_db::Database;
-use monarr_kernel::ControlPlane;
+use monarr_kernel::{ControlPlane, McpHttpBridge};
 use rand::RngCore;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -655,6 +655,21 @@ fn redact_tool_output(tool_name: &str, val: &mut Value) {
     monarr_core::secret::redact_json_secrets(val);
     if let (Some(tok), Some(obj)) = (preserved_confirm, val.as_object_mut()) {
         obj.insert("confirm_token".into(), tok);
+    }
+}
+
+#[async_trait]
+impl McpHttpBridge for McpServer {
+    fn auth_token(&self) -> Option<&monarr_core::SecretString> {
+        McpServer::auth_token(self)
+    }
+
+    fn max_message_bytes(&self) -> usize {
+        MAX_MCP_MESSAGE_BYTES
+    }
+
+    async fn handle_jsonrpc_bytes(&self, body: &[u8]) -> Option<Value> {
+        McpServer::handle_jsonrpc_bytes(self, body).await
     }
 }
 

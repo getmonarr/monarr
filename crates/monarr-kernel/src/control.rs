@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use monarr_core::{
     AddTransferRequest, CatalogItem, DeletePolicy, MediaKind, ModuleDescriptor, ModuleId,
-    MonarrError, Result, SearchQuery, TransferAction, TransferInfo,
+    MonarrError, Result, SearchQuery, SecretString, TransferAction, TransferInfo,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -1754,4 +1754,13 @@ pub trait ControlPlane: Send + Sync {
     async fn livetv_vod_sync(&self, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("live-tv".into()))
     }
+}
+
+/// Decoupled HTTP transport bridge for Streamable HTTP `/mcp` so `monarr-web`
+/// does not depend on `monarr-mcp` at compile time.
+#[async_trait]
+pub trait McpHttpBridge: Send + Sync {
+    fn auth_token(&self) -> Option<&SecretString>;
+    fn max_message_bytes(&self) -> usize;
+    async fn handle_jsonrpc_bytes(&self, body: &[u8]) -> Option<Value>;
 }

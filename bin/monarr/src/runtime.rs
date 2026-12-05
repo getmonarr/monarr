@@ -85,7 +85,7 @@ use monarr_guardian::{CleanuperrRunner, GuardianEngine};
 use monarr_horizon::{HorizonEngine, ResolveConflictInput};
 #[cfg(feature = "indexers")]
 use monarr_indexers::IndexerHub;
-#[cfg(any(feature = "mcp", feature = "web"))]
+#[cfg(feature = "mcp")]
 use monarr_mcp::McpServer;
 #[cfg(any(feature = "media-tv", feature = "media-movies"))]
 use monarr_media::{AddCatalogRequest, AddItemMetadataHints, DiscoverLibraryRequest, MediaManager};
@@ -1465,13 +1465,9 @@ impl MonarrRuntime {
             let media_router = None;
 
             #[cfg(feature = "mcp")]
-            let mcp_opt = Some(mcp_server);
+            let mcp_opt: Option<Arc<dyn monarr_kernel::McpHttpBridge>> = Some(Arc::new(mcp_server));
             #[cfg(not(feature = "mcp"))]
-            let mcp_opt = Some(McpServer::with_config_and_db(
-                Arc::clone(&runtime) as Arc<dyn ControlPlane>,
-                cfg.mcp.clone(),
-                runtime.db.clone(),
-            ));
+            let mcp_opt: Option<Arc<dyn monarr_kernel::McpHttpBridge>> = None;
 
             let web_mod = WebServerModule::with_live_config(
                 WebAppState {

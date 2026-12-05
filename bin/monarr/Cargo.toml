@@ -91,7 +91,7 @@ live-tv = ["dep:monarr-arr", "monarr-arr/dispatcharr"]
 mediaserver = ["dep:monarr-mediaserver"]
 plex = ["dep:monarr-plex"]
 horizon = ["dep:monarr-horizon"]
-web = ["dep:monarr-web", "dep:monarr-mcp"]
+web = ["dep:monarr-web"]
 mcp = ["dep:monarr-mcp"]
 
 [dependencies]

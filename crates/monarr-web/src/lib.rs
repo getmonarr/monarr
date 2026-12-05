@@ -26,8 +26,7 @@ use monarr_core::{
     ModuleId, MonarrError, MonarrEvent, Result, SearchQuery, SecretString, TransferAction,
     TransferInfo, TransferSource, TransferState,
 };
-use monarr_kernel::ControlPlane;
-use monarr_mcp::McpServer;
+use monarr_kernel::{ControlPlane, McpHttpBridge};
 use monarr_scoring::{parse_episode_title, parse_movie_title};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -44,7 +43,7 @@ use tracing::{info, warn};
 pub struct WebAppState {
     pub cfg: WebConfig,
     pub control: Arc<dyn ControlPlane>,
-    pub mcp: Option<McpServer>,
+    pub mcp: Option<Arc<dyn McpHttpBridge>>,
     pub events: EventBus,
 }
 
@@ -6915,13 +6914,11 @@ async fn mcp_http_handler(
             "Content-Type must be application/json",
         );
     }
-    if body.len() > monarr_mcp::MAX_MCP_MESSAGE_BYTES {
+    let max_bytes = mcp.max_message_bytes();
+    if body.len() > max_bytes {
         return json_err(
             StatusCode::PAYLOAD_TOO_LARGE,
-            format!(
-                "MCP JSON-RPC payload exceeds {} byte limit",
-                monarr_mcp::MAX_MCP_MESSAGE_BYTES
-            ),
+            format!("MCP JSON-RPC payload exceeds {max_bytes} byte limit"),
         );
     }
     match mcp.handle_jsonrpc_bytes(&body).await {
@@ -7542,6 +7539,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use monarr_core::{ModuleDescriptor, ModuleState, MonarrConfig, SecretString, TransferInfo};
+    use monarr_mcp::McpServer;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::RwLock;
     use tower::ServiceExt;
@@ -8492,7 +8490,7 @@ mod tests {
                 ..Default::default()
             },
             control,
-            mcp: Some(mcp),
+            mcp: Some(Arc::new(mcp)),
             events: EventBus::default(),
         };
         let app = build_router(state, None);
@@ -11543,7 +11541,7 @@ mod tests {
         let state = WebAppState {
             cfg: monarr_cfg.web.clone(),
             control,
-            mcp: Some(mcp),
+            mcp: Some(Arc::new(mcp)),
             events: EventBus::default(),
         };
         let media_router = Router::new().route("/test.mkv", get(|| async { "ok" }));
@@ -15305,7 +15303,7 @@ mod tests {
                 ..Default::default()
             },
             control,
-            mcp: Some(mcp),
+            mcp: Some(Arc::new(mcp)),
             events: EventBus::default(),
         };
         let app = build_router(state, None);
@@ -15424,6 +15422,66 @@ mod tests {
         let locked_resp = app.oneshot(locked_req).await.unwrap();
         assert_eq!(locked_resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(locked_resp.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    #[tokio::test]
+    async fn mcp_http_returns_503_with_unavailable_header_when_bridge_absent() {
+        let control: Arc<dyn ControlPlane> =
+            Arc::new(TestControl::with_cfg(MonarrConfig::default()));
+        let state = WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("secret-token")),
+                enable_ui: false,
+                enable_mcp_http: true,
+                ..Default::default()
+            },
+            control,
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let app = build_router(state, None);
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let unavail = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unavail.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            unavail
+                .headers()
+                .get("x-monarr-module-unavailable")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(
+            unavail
+                .headers()
+                .get("x-monarr-module-state")
+                .and_then(|v| v.to_str().ok()),
+            Some("not_compiled")
+        );
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@ pub mod scheduler;
 pub use admission::{
     AdmissionKind, AdmissionPermit, AdmissionSnapshot, AdmissionTier, SharedAdmissionController,
 };
-pub use control::ControlPlane;
+pub use control::{ControlPlane, McpHttpBridge};
 pub use ffmpeg::{
     build_live_remux_args, build_live_transcode_hls_args, build_live_transcode_ts_args,
     hwaccel_h264_encoder, hwaccel_input_args, is_valid_hls_segment_name, normalize_audio_codec,

@@ -17,7 +17,6 @@ chrono.workspace = true
 flate2.workspace = true
 monarr-core.workspace = true
 monarr-kernel.workspace = true
-monarr-mcp.workspace = true
 monarr-scoring.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -34,4 +33,5 @@ flate2.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+monarr-mcp.workspace = true
 tower.workspace = true
