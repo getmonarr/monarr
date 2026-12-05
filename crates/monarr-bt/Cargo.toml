@@ -9,7 +9,7 @@ license.workspace = true
 workspace = true
 
 [features]
-default = []
+default = ["bt-public-discovery"]
 bt-public-discovery = []
 
 [dependencies]

@@ -54,18 +54,7 @@ impl SwarmPolicy {
                 webseed_enabled: false,
                 allow_fallback_trackers: false,
             }
-        } else if strict_mode || !crate::PUBLIC_DISCOVERY_COMPILED {
-            if !crate::PUBLIC_DISCOVERY_COMPILED
-                && (cfg.enable_dht_public
-                    || cfg.enable_pex_public
-                    || cfg.enable_lsd_public
-                    || cfg.enable_webseeds_public
-                    || cfg.private_tracker_mode == PrivateTrackerMode::PublicAllowed)
-            {
-                warn!(
-                    "public discovery features are not compiled in (bt-public-discovery disabled); ignoring public discovery config flags"
-                );
-            }
+        } else if strict_mode {
             Self {
                 is_private: false,
                 dht_enabled: false,
@@ -115,61 +104,6 @@ fn host_matches_domain(host: &str, domain: &str) -> bool {
     let h = host.trim().to_ascii_lowercase();
     let d = domain.trim().to_ascii_lowercase();
     !d.is_empty() && (h == d || h.ends_with(&format!(".{d}")))
-}
-
-/// Heuristic detector for private tracker announce URLs carrying passkeys/auth tokens.
-pub fn looks_like_private_tracker_url(raw_url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
-        return false;
-    };
-    if let Some(host) = parsed.host_str() {
-        if STRICT_WHITELIST_TRACKER_DOMAINS
-            .iter()
-            .any(|restricted| host_matches_domain(host, restricted))
-        {
-            return true;
-        }
-    }
-    for (k, v) in parsed.query_pairs() {
-        let kl = k.to_ascii_lowercase();
-        if matches!(kl.as_str(), "passkey" | "pid" | "authkey" | "torrent_pass") && !v.is_empty() {
-            return true;
-        }
-    }
-    for seg in parsed.path().split('/') {
-        if seg.len() >= 24
-            && seg
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            && seg.bytes().any(|b| b.is_ascii_digit())
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Returns `true` if a torrent is private (`private=1`), targets a strict-whitelist domain,
-/// or carries a private-tracker passkey announce URL.
-pub fn is_private_or_restricted_torrent(meta: &TorrentMetainfo) -> bool {
-    meta.is_private
-        || has_strict_whitelist_domain(meta)
-        || meta
-            .all_announce_urls()
-            .iter()
-            .any(|u| looks_like_private_tracker_url(u))
-}
-
-/// Hard-block private torrents and private trackers whenever the binary was compiled
-/// with `bt-public-discovery` (benchmark-only builds must never contact private trackers).
-pub fn check_public_discovery_quarantine(meta: &TorrentMetainfo) -> Result<()> {
-    if crate::PUBLIC_DISCOVERY_COMPILED && is_private_or_restricted_torrent(meta) {
-        return Err(MonarrError::Policy(
-            "private torrent/tracker hard-blocked: binary compiled with bt-public-discovery (benchmark-only)"
-                .to_string(),
-        ));
-    }
-    Ok(())
 }
 
 /// Fail-closed interlock preventing unapproved `native_bt` announces to strict-whitelist private trackers.
@@ -369,17 +303,7 @@ mod tests {
             ..Default::default()
         };
         let pub_pol = SwarmPolicy::derive_with_strict(&pub_meta, &cfg, false);
-        #[cfg(feature = "bt-public-discovery")]
         assert!(pub_pol.dht_enabled && pub_pol.pex_enabled && pub_pol.bep10_enabled);
-        #[cfg(not(feature = "bt-public-discovery"))]
-        assert!(
-            !pub_pol.dht_enabled
-                && !pub_pol.pex_enabled
-                && !pub_pol.lsd_enabled
-                && !pub_pol.bep10_enabled
-                && !pub_pol.metadata_exchange_enabled
-                && !pub_pol.webseed_enabled
-        );
 
         // Runtime kill-switch or AlwaysStrict locks down even public torrents.
         let strict_pol = SwarmPolicy::derive_with_strict(&pub_meta, &cfg, true);

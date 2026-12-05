@@ -1,6 +1,5 @@
 use crate::bencode::decode_with_raw_info;
 use crate::dials::BtTuningDials;
-#[cfg(feature = "bt-public-discovery")]
 use crate::metadata_exchange::{
     build_torrent_bytes_from_raw_info, build_ut_metadata_response, encode_ut_metadata,
     parse_ut_metadata, MetadataAssembler, UtMetadataMessage, MAX_METADATA_SIZE,
@@ -9,13 +8,12 @@ use crate::metadata_exchange::{
 use crate::metainfo::{TorrentMetainfo, TorrentVersion};
 use crate::mse::{accept_inbound as mse_accept_inbound, compute_req2, connect_outbound as mse_connect_outbound};
 use crate::partfile::PartfileStore;
-#[cfg(feature = "bt-public-discovery")]
 use crate::pex::{
     encode_ext_handshake_with_caps, encode_ut_pex, parse_ext_handshake, parse_ut_pex,
     MAX_PEX_PEERS_PER_MSG, OUR_UT_PEX_ID,
 };
 use crate::piece_picker::{compute_piece_priorities, BlockOutcome, PiecePicker};
-use crate::policy::{check_public_discovery_quarantine, check_strict_whitelist_interlock, SwarmPolicy};
+use crate::policy::{check_strict_whitelist_interlock, SwarmPolicy};
 use crate::resume::{save_compact_state, save_torrent_bytes, CompactTorrentState};
 use crate::storage_io::{Bitfield, DiskIoEngine, PieceBufferPool, PieceMap};
 use crate::telemetry::BtTelemetryCounters;
@@ -292,7 +290,6 @@ pub(crate) struct PeerHotState {
     choked_since: Option<Instant>,
 }
 
-#[cfg(feature = "bt-public-discovery")]
 pub struct MetadataFetchState {
     pub assembler: MetadataAssembler,
     pub trackers: Vec<String>,
@@ -375,7 +372,6 @@ pub struct TorrentRuntimeEntry {
     pub lifecycle_epoch: AtomicU64,
     pub announce_lock: Arc<tokio::sync::Mutex<()>>,
     pub pending_stop_cancel: Mutex<Option<CancellationToken>>,
-    #[cfg(feature = "bt-public-discovery")]
     pub metadata_fetch: Mutex<Option<MetadataFetchState>>,
     pub content_layout: Mutex<TransferContentLayout>,
     pub auto_tmm: AtomicBool,
@@ -461,7 +457,6 @@ impl TorrentRuntimeEntry {
             lifecycle_epoch: AtomicU64::new(0),
             announce_lock: Arc::new(tokio::sync::Mutex::new(())),
             pending_stop_cancel: Mutex::new(None),
-            #[cfg(feature = "bt-public-discovery")]
             metadata_fetch: Mutex::new(None),
             content_layout: Mutex::new(TransferContentLayout::Original),
             auto_tmm: AtomicBool::new(false),
@@ -513,17 +508,10 @@ impl TorrentRuntimeEntry {
     }
 
     pub fn is_fetching_metadata(&self) -> bool {
-        #[cfg(feature = "bt-public-discovery")]
-        {
-            self.metadata_fetch
-                .lock()
-                .map(|g| g.is_some())
-                .unwrap_or(false)
-        }
-        #[cfg(not(feature = "bt-public-discovery"))]
-        {
-            false
-        }
+        self.metadata_fetch
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
     }
 
     pub fn content_layout_val(&self) -> TransferContentLayout {
@@ -688,7 +676,6 @@ impl TorrentRuntimeEntry {
         self.merge_candidates_inner(addrs, self_port, mode)
     }
 
-    #[cfg(feature = "bt-public-discovery")]
     pub fn merge_dht_candidates(
         &self,
         addrs: &[SocketAddr],
@@ -887,7 +874,6 @@ pub struct SwarmCoordinator {
     detached_stop_inflight: Arc<AtomicUsize>,
     detached_stop_notify: Arc<Notify>,
     pub partfile: Arc<PartfileStore>,
-    #[cfg(feature = "bt-public-discovery")]
     pub metadata_fetch_sem: Arc<tokio::sync::Semaphore>,
     pub mse_req2_index: Arc<std::sync::RwLock<HashMap<[u8; 20], [u8; 20]>>>,
     utp_mux: Arc<Mutex<Option<UtpMux>>>,
@@ -957,7 +943,6 @@ impl SwarmCoordinator {
             detached_stop_inflight: Arc::new(AtomicUsize::new(0)),
             detached_stop_notify: Arc::new(Notify::new()),
             partfile,
-            #[cfg(feature = "bt-public-discovery")]
             metadata_fetch_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             mse_req2_index: Arc::new(std::sync::RwLock::new(HashMap::new())),
             utp_mux: Arc::new(Mutex::new(None)),
