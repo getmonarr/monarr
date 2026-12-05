@@ -121,6 +121,9 @@ pub struct MediaManager {
     mutation_policy: Arc<std::sync::RwLock<MutationPolicy>>,
     import_mode: ImportMode,
     discovery_roots: Vec<PathBuf>,
+    /// `[storage].media_roots`: library roots the operator configured outside
+    /// `[media]`. They bound compat writes and deletes but are not boot-scanned.
+    storage_media_roots: Arc<std::sync::RwLock<Vec<PathBuf>>>,
     arr_sources: Arc<std::sync::RwLock<Vec<ArrSourceConfig>>>,
     boot_discovered: Arc<AtomicBool>,
     event_loop_started: Arc<AtomicBool>,
@@ -188,6 +191,7 @@ impl MediaManager {
             mutation_policy: Arc::new(std::sync::RwLock::new(MutationPolicy::default())),
             import_mode,
             discovery_roots,
+            storage_media_roots: Arc::new(std::sync::RwLock::new(Vec::new())),
             arr_sources: Arc::new(std::sync::RwLock::new(arr_sources)),
             boot_discovered: Arc::new(AtomicBool::new(false)),
             event_loop_started: Arc::new(AtomicBool::new(false)),
@@ -246,6 +250,20 @@ impl MediaManager {
             .unwrap_or_else(|e| e.into_inner()) = policy;
     }
 
+    pub fn set_storage_media_roots(&self, roots: Vec<PathBuf>) {
+        *self
+            .storage_media_roots
+            .write()
+            .expect("storage_media_roots write") = roots;
+    }
+
+    pub(crate) fn storage_media_roots(&self) -> Vec<PathBuf> {
+        self.storage_media_roots
+            .read()
+            .expect("storage_media_roots read")
+            .clone()
+    }
+
     pub fn set_arr_sources(&self, sources: Vec<ArrSourceConfig>) {
         *self.arr_sources.write().expect("arr_sources write") = sources;
     }
@@ -284,6 +302,7 @@ impl MediaManager {
         let mut configured_roots = vec![self.default_root_for(kind)];
         configured_roots.extend(self.discovery_roots.iter().cloned());
         configured_roots.extend(cfg.discovery_roots.iter().cloned());
+        configured_roots.extend(self.storage_media_roots());
 
         let root_cand = root_folder_path.to_path_buf();
         let item_cand = item_path.to_path_buf();

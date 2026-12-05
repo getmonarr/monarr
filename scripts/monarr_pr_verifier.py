@@ -38,6 +38,7 @@ NAS_DOCKER = "docker"
 NAS_MONARR_CONTAINER_DIR = "/var/lib/monarr/container"
 NAS_MONARR_DATA_DIR = "/var/lib/monarr/data"
 NAS_MONARR_CONFIG_DIR = "/var/lib/monarr/config"
+NAS_MONARR_VAULT_KEY = "/var/lib/monarr/secrets/monarr.vault.key"
 NAS_ASSISTANT_BUILD_DIR = "/var/lib/monarr-assistant/build"
 NAS_ASSISTANT_HOME_DIR = "/var/lib/monarr-assistant/home"
 
@@ -430,7 +431,10 @@ def deploy_monarr_to_nas(repo_dir, wt_dir, target_sha, nas_host, monarr_url, api
 
     log_json("info", "deploy_monarr_build_start", target_sha=target_sha[:12])
     rc_b, out_b, err_b = run_cmd(
-        ["cargo", "build", "--release", "--target", "x86_64-unknown-linux-musl", "--bin", "monarr"],
+        [
+            "cargo", "build", "--release", "--target", "x86_64-unknown-linux-musl",
+            "--no-default-features", "--features", "nas-mediacenter", "--bin", "monarr",
+        ],
         cwd=wt_dir,
         env=build_env,
         timeout=1200,
@@ -478,6 +482,8 @@ $DOCKER run -d --name monarr \
   --log-driver json-file --log-opt max-size=10m --log-opt max-file=10 \
   -e MIMALLOC_PURGE_DELAY=0 \
   -e MIMALLOC_PURGE_DECOMMITS=1 \
+  -e MONARR_VAULT_KEY_FILE=/run/secrets/monarr_vault_key \
+  -v {shlex.quote(NAS_MONARR_VAULT_KEY)}:/run/secrets/monarr_vault_key:ro \
   -v {shlex.quote(NAS_MONARR_DATA_DIR)}:/var/lib/monarr \
   -v {shlex.quote(NAS_MONARR_CONFIG_DIR)}:/config \
   -v /data:/data \
@@ -510,6 +516,8 @@ $DOCKER run -d --name monarr \
   --log-driver json-file --log-opt max-size=10m --log-opt max-file=10 \
   -e MIMALLOC_PURGE_DELAY=0 \
   -e MIMALLOC_PURGE_DECOMMITS=1 \
+  -e MONARR_VAULT_KEY_FILE=/run/secrets/monarr_vault_key \
+  -v {shlex.quote(NAS_MONARR_VAULT_KEY)}:/run/secrets/monarr_vault_key:ro \
   -v {shlex.quote(NAS_MONARR_DATA_DIR)}:/var/lib/monarr \
   -v {shlex.quote(NAS_MONARR_CONFIG_DIR)}:/config \
   -v /data:/data \

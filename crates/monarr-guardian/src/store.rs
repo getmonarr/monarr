@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackerRuleRecord {
+    #[serde(default)]
     pub id: String,
     pub tracker_domain: String,
     pub display_name: String,
@@ -27,11 +28,13 @@ pub struct TrackerRuleRecord {
     pub delete_policy: DeletePolicy,
     pub priority: i32,
     pub enabled: bool,
+    #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShareLimitRuleRecord {
+    #[serde(default)]
     pub id: String,
     pub name: String,
     pub priority: i32,
@@ -62,6 +65,7 @@ pub struct ShareLimitRuleRecord {
     pub delete_hardlinked: bool,
     pub resume_torrent_after_change: bool,
     pub add_group_to_tag: bool,
+    #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,
 }
 

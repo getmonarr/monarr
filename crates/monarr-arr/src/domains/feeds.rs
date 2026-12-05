@@ -765,6 +765,7 @@ fn attr_value(e: &quick_xml::events::BytesStart<'_>, attr_name: &str) -> Option<
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct AddRssFeedReq {
+    #[serde(alias = "url")]
     pub feed_url: String,
     pub title: Option<String>,
     pub feed_kind: Option<String>,

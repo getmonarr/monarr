@@ -1617,6 +1617,32 @@ async fn parity_10_argon2id_rbac_sessions_requests_issues_and_notifications() {
     )
     .await;
     assert_eq!(s, StatusCode::CREATED);
+    // Portal form body: title + message only.
+    let (s, iss) = send(
+        &app,
+        "POST",
+        "/api/v1/issues",
+        None,
+        Some(cookie),
+        Some(json!({"title": "Dune", "message": "no audio"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(iss["req"]["issue_type"], "other");
+    assert_eq!(iss["req"]["kind"], "movie");
+    // Issue category sent in `kind` is moved to issue_type.
+    let (s, iss) = send(
+        &app,
+        "POST",
+        "/api/v1/issues",
+        None,
+        Some(cookie),
+        Some(json!({"kind": "video", "title": "Dune"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(iss["req"]["issue_type"], "video");
+    assert_eq!(iss["req"]["kind"], "movie");
     let (s, _) = send(
         &app,
         "GET",
@@ -1644,6 +1670,18 @@ async fn parity_10_argon2id_rbac_sessions_requests_issues_and_notifications() {
             "expected 403 for requester on {admin_path}"
         );
     }
+    // Admin SPA URLs serve the static shell so the client can route a
+    // requester to /requests; the data behind them stays admin-only.
+    for shell_path in ["/overview", "/settings/indexers", "/ops/guardian"] {
+        let (s, _) = send(&app, "GET", shell_path, None, Some(cookie), None).await;
+        assert_ne!(
+            s,
+            StatusCode::FORBIDDEN,
+            "requester should get the SPA shell for {shell_path}"
+        );
+    }
+    let (s, _) = send(&app, "GET", "/api/v1/status", None, Some(cookie), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
     let (s, _) = send(
         &app,
         "POST",
@@ -2953,6 +2991,8 @@ async fn fix01_web_api_parity_fixes_verified() {
     let (s, me) = send(&app_no_token, "GET", "/api/v1/auth/me", None, None, None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(me["authenticated"], false);
+    // The SPA unlocks the admin shell when auth_required is false/absent.
+    assert_eq!(me["auth_required"], true);
     let (s, _) = send(
         &app_no_token,
         "GET",

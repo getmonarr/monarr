@@ -293,6 +293,11 @@ fn is_spa_shell_route(path: &str) -> bool {
 
 /// Public or portal routes accessible by authenticated non-admin (`requester` / `auto_approve`) users.
 pub(crate) fn is_portal_allowed_route(method: &Method, path: &str) -> bool {
+    // The SPA shell is static HTML with no data; serving it lets the client
+    // route a non-admin to /requests instead of rendering a raw JSON 403.
+    if *method == Method::GET && is_spa_shell_route(path) {
+        return true;
+    }
     if path == "/"
         || path == "/requests"
         || path.starts_with("/requests/")
@@ -638,6 +643,7 @@ async fn api_auth_me(
             };
             return Json(json!({
                 "authenticated": true,
+                "auth_required": true,
                 "kind": p.kind,
                 "user_id": p.user_id,
                 "username": p.username,
@@ -652,8 +658,11 @@ async fn api_auth_me(
         }
     }
     let auth_check = st.control.seerr_auth_check().await.ok();
+    // No principal means the middleware found a configured token or local
+    // users and no valid credential: the UI must show the sign-in gate.
     Json(json!({
         "authenticated": false,
+        "auth_required": true,
         "setup_required": auth_check
             .as_ref()
             .and_then(|v| v.get("setup_required"))
@@ -1267,7 +1276,7 @@ async fn enrich_discover_value(
     if let Some(key) = list_key {
         if let Some(mut arr) = val.get(key).and_then(Value::as_array).cloned() {
             if apply_filter_sort_page {
-                if let Some(ref genre) = q.genre.as_deref().filter(|s| !s.trim().is_empty()) {
+                if let Some(genre) = q.genre.as_deref().filter(|s| !s.trim().is_empty()) {
                     arr.retain(|it| item_matches_genre(it, genre));
                 }
                 if let Some(year) = q.year {
@@ -1397,7 +1406,7 @@ async fn api_requests_discover(
     if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
         return r;
     }
-    if let Some(ref query) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(query) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let kind = match q.kind.as_deref().and_then(MediaKind::parse) {
             Some(MediaKind::Tv) => "tv",
             _ => "movie",
@@ -1549,6 +1558,18 @@ pub(crate) async fn submit_request_normalized(
     mut body: Value,
 ) -> Response {
     if let Some(obj) = body.as_object_mut() {
+        // The rich (per-user) request payload only knows `kind`; accept the
+        // `media_kind` / `media_type` spellings the anonymous path and the
+        // discover feed already use so both routes take the same body.
+        if !obj.contains_key("kind") {
+            if let Some(kind) = obj
+                .get("media_kind")
+                .or_else(|| obj.get("media_type"))
+                .cloned()
+            {
+                obj.insert("kind".to_string(), kind);
+            }
+        }
         if !obj.contains_key("season_numbers") {
             if let Some(seasons) = obj.get("seasons").cloned() {
                 obj.insert("season_numbers".to_string(), seasons);
@@ -1805,6 +1826,26 @@ async fn api_issues_report(
         return r;
     }
     if let Some(obj) = body.as_object_mut() {
+        if !obj.contains_key("issue_type") {
+            // Overseerr-style clients send `issueType`/`type`; some send the
+            // issue category in `kind`. The portal form sends none of them.
+            let from_kind = obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .filter(|k| matches!(*k, "video" | "audio" | "subtitle" | "other"))
+                .map(str::to_string);
+            if from_kind.is_some() {
+                obj.remove("kind");
+            }
+            let issue_type = obj
+                .get("issueType")
+                .or_else(|| obj.get("type"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or(from_kind)
+                .unwrap_or_else(|| "other".to_string());
+            obj.insert("issue_type".to_string(), json!(issue_type));
+        }
         if !obj.contains_key("kind") {
             let kind = obj
                 .get("media_kind")

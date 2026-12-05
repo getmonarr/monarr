@@ -121,7 +121,12 @@ fn App() -> impl IntoView {
         on_key.forget();
     }
 
+    // Admin-shell hydration (status, modules, transfers, event stream) hits
+    // admin-only endpoints; the requester portal loads its own data.
     let start_runtime = move || {
+        if !app.auth.get_untracked().is_admin {
+            return;
+        }
         shell::hydrate_shell(app);
         start_events_ws(app.ws_state, move |ev_val| {
             app.events.update(|list| {
@@ -137,7 +142,12 @@ fn App() -> impl IntoView {
         spawn_local(async move {
             match api_get("/api/v1/auth/me").await {
                 Ok(v) => {
-                    let auth_req = b_field(&v, &["auth_required"]);
+                    // Fail closed: a response that omits `auth_required`
+                    // must never unlock the admin shell on its own.
+                    let auth_req = v
+                        .get("auth_required")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(true);
                     let authed = b_field(&v, &["authenticated"]) || !auth_req;
                     let is_admin = if !auth_req {
                         true

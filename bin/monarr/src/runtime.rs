@@ -627,6 +627,7 @@ impl MonarrRuntime {
             ));
             m.set_artwork_store(Arc::clone(&artwork_store));
             m.set_mutation_policy(cfg.general.mutation_policy());
+            m.set_storage_media_roots(cfg.storage.media_roots.clone());
             m
         };
 
@@ -10981,14 +10982,14 @@ impl ControlPlane for MonarrRuntime {
     // Parity 09: Bazarr Subtitles & PostProcess Worker Pool
     // -------------------------------------------------------------------------
 
-    #[cfg(feature = "mediaserver")]
+    #[cfg(any(feature = "mediaserver", feature = "media-subtitles"))]
     async fn subtitles_list_profiles(&self) -> Result<Value> {
         let profiles =
             monarr_mediaserver::providers::list_subtitle_language_profiles(&self.db).await?;
         Ok(json!({ "count": profiles.len(), "profiles": profiles }))
     }
 
-    #[cfg(feature = "mediaserver")]
+    #[cfg(any(feature = "mediaserver", feature = "media-subtitles"))]
     async fn subtitles_upsert_profile(&self, req: Value) -> Result<Value> {
         self.ensure_mutations_allowed("subtitles_upsert_profile")
             .await?;
@@ -11002,7 +11003,7 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(profile).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(feature = "mediaserver")]
+    #[cfg(any(feature = "mediaserver", feature = "media-subtitles"))]
     async fn subtitles_delete_profile(&self, id: &str) -> Result<Value> {
         self.ensure_mutations_allowed("subtitles_delete_profile")
             .await?;
@@ -11396,7 +11397,7 @@ impl ControlPlane for MonarrRuntime {
         serde_json::to_value(outcome).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
-    #[cfg(feature = "mediaserver")]
+    #[cfg(any(feature = "mediaserver", feature = "media-subtitles"))]
     async fn subtitles_blacklist(&self, item_id: Option<&str>) -> Result<Value> {
         let rows = if let Some(cid) = item_id {
             let files = self.db.list_media_files(Some(cid.to_string())).await?;
@@ -11449,7 +11450,7 @@ impl ControlPlane for MonarrRuntime {
         Ok(json!({ "count": rows.len(), "items": rows }))
     }
 
-    #[cfg(feature = "mediaserver")]
+    #[cfg(any(feature = "mediaserver", feature = "media-subtitles"))]
     async fn subtitles_history(&self, limit: usize) -> Result<Value> {
         let rows =
             monarr_mediaserver::providers::list_subtitle_history(&self.db, None, limit, 0).await?;

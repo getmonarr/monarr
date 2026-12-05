@@ -5623,7 +5623,7 @@ pub fn parse_import_list_payload(
         }
     };
 
-    if matches!(prov.as_str(), "rss" | "imdb") && bytes.iter().any(|&b| b == b'<') {
+    if matches!(prov.as_str(), "rss" | "imdb") && bytes.contains(&b'<') {
         let text = String::from_utf8_lossy(bytes);
         let mut rest: &str = text.as_ref();
         let mut rank = 1i32;
@@ -7074,6 +7074,7 @@ impl MediaManager {
         ];
         roots.extend(self.discovery_roots.iter().cloned());
         roots.extend(cfg.discovery_roots.iter().cloned());
+        roots.extend(self.storage_media_roots());
         roots
     }
 

@@ -1470,7 +1470,7 @@ pub trait ControlPlane: Send + Sync {
         Err(MonarrError::ModuleUnavailable("bt-native".into()))
     }
     async fn bt_list_categories(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleUnavailable("bt-native".into()))
     }
     async fn bt_upsert_category(
         &self,
@@ -1478,19 +1478,19 @@ pub trait ControlPlane: Send + Sync {
         _save_path: &str,
         _download_path: Option<&str>,
     ) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleUnavailable("bt-native".into()))
     }
     async fn bt_remove_categories(&self, _names: Vec<String>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleUnavailable("bt-native".into()))
     }
     async fn bt_list_tags(&self) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleUnavailable("bt-native".into()))
     }
     async fn bt_create_tags(&self, _tags: Vec<String>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleUnavailable("bt-native".into()))
     }
     async fn bt_delete_tags(&self, _tags: Vec<String>) -> Result<Value> {
-        Err(MonarrError::ModuleUnavailable("transfers".into()))
+        Err(MonarrError::ModuleUnavailable("bt-native".into()))
     }
     async fn bt_set_queue_priority(&self, _info_hash: &str, _op: &str) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("transfers".into()))
