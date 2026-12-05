@@ -995,8 +995,11 @@ fn read_linux_rss_bytes() -> Option<u64> {
     Some(rss_pages.saturating_mul(4096))
 }
 
+type LiveWebConfig = Option<Arc<tokio::sync::RwLock<WebConfig>>>;
+type TelemetryMiddlewareState = (Arc<WebTelemetryState>, WebConfig, LiveWebConfig);
+
 async fn web_telemetry_middleware(
-    State((tel, cfg)): State<(Arc<WebTelemetryState>, WebConfig)>,
+    State((tel, cfg, live_web_cfg)): State<TelemetryMiddlewareState>,
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
@@ -1005,7 +1008,13 @@ async fn web_telemetry_middleware(
     let norm_path = normalize_route_path(&path);
     let is_internal_ui =
         norm_path == "/" || norm_path == "/favicon.ico" || norm_path.starts_with("/assets/");
-    let is_authenticated = is_request_authenticated_for_telemetry(&cfg, &req);
+    let live_snapshot = if let Some(ref live) = live_web_cfg {
+        Some(live.read().await.clone())
+    } else {
+        None
+    };
+    let eff_cfg = live_snapshot.as_ref().unwrap_or(&cfg);
+    let is_authenticated = is_request_authenticated_for_telemetry(eff_cfg, &req);
     let started = Instant::now();
     let _in_flight = InFlightGuard::enter(Arc::clone(&tel));
     let resp = next.run(req).await;
@@ -1488,19 +1497,26 @@ pub fn validate_web_bind_security(cfg: &WebConfig) -> Result<()> {
 }
 
 async fn local_lan_auth_middleware(
-    State(st): State<WebAppState>,
+    State((st, live_web_cfg)): State<(WebAppState, LiveWebConfig)>,
     mut req: axum::extract::Request,
     next: Next,
 ) -> Response {
     // Always strip any client-supplied internal header to prevent spoofing.
     req.headers_mut().remove(INTERNAL_LAN_BYPASS_HEADER);
 
+    let live_snapshot = if let Some(ref live) = live_web_cfg {
+        Some(live.read().await.clone())
+    } else {
+        None
+    };
+    let eff_cfg = live_snapshot.as_ref().unwrap_or(&st.cfg);
+
     if let Some(host_val) = req
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
     {
-        if !is_allowed_host(&st.cfg, host_val) {
+        if !is_allowed_host(eff_cfg, host_val) {
             let mut resp = json_err(
                 StatusCode::FORBIDDEN,
                 "request Host header not permitted (DNS-rebinding guard)",
@@ -1530,7 +1546,7 @@ async fn local_lan_auth_middleware(
         }
     }
 
-    if st.cfg.auth_bypass_local_lan && !has_proxy_forwarding_header(req.headers()) {
+    if eff_cfg.auth_bypass_local_lan && !has_proxy_forwarding_header(req.headers()) {
         if let Some(ip) = peer_ip {
             if is_local_lan_ip(ip) {
                 if let Ok(val) = HeaderValue::from_str(&LAN_BYPASS_NONCE) {
@@ -1578,13 +1594,13 @@ async fn local_lan_auth_middleware(
     if req.uri().path() == "/media" || req.uri().path().starts_with("/media/") {
         let is_direct_loopback = peer_ip.is_some_and(|ip| ip.is_loopback())
             && !has_proxy_forwarding_header(req.headers());
-        if !is_direct_loopback && !check_auth(&st.cfg, req.headers()) {
+        if !is_direct_loopback && !check_auth(eff_cfg, req.headers()) {
             let query_tok = req.uri().query().and_then(|q| {
                 url::form_urlencoded::parse(q.as_bytes())
                     .find(|(k, _)| k == "token")
                     .map(|(_, v)| v.into_owned())
             });
-            if !check_ws_query_token(&st.cfg, query_tok.as_deref()) {
+            if !check_ws_query_token(eff_cfg, query_tok.as_deref()) {
                 if let (Some(ip), Some(ref l)) = (peer_ip, &limiter) {
                     l.record_failure(ip);
                 }
@@ -1737,6 +1753,155 @@ async fn security_headers_middleware(req: axum::extract::Request, next: Next) ->
     resp
 }
 
+#[derive(Clone)]
+struct CompatRouterGateState {
+    boot_cfg: WebConfig,
+    control: Arc<dyn ControlPlane>,
+    live_web_cfg: Option<Arc<tokio::sync::RwLock<WebConfig>>>,
+}
+
+impl CompatRouterGateState {
+    async fn resolve_web_config(&self) -> WebConfig {
+        if let Some(ref live) = self.live_web_cfg {
+            return live.read().await.clone();
+        }
+        let mut cfg = self.boot_cfg.clone();
+        if let Ok(status) = self.control.status_json().await {
+            if let Some(shims) = status.get("compat_shims").and_then(Value::as_object) {
+                if let Some(v) = shims.get("enable_qbit_compat").and_then(Value::as_bool) {
+                    cfg.enable_qbit_compat = v;
+                }
+                if let Some(v) = shims.get("enable_sonarr_compat").and_then(Value::as_bool) {
+                    cfg.enable_sonarr_compat = v;
+                }
+                if let Some(v) = shims.get("enable_radarr_compat").and_then(Value::as_bool) {
+                    cfg.enable_radarr_compat = v;
+                }
+                if let Some(v) = shims.get("enable_torznab_proxy").and_then(Value::as_bool) {
+                    cfg.enable_torznab_proxy = v;
+                }
+            }
+        }
+        cfg
+    }
+}
+
+fn non_empty_secret(sec: &Option<SecretString>) -> Option<&str> {
+    sec.as_ref()
+        .map(|s| s.expose_secret().trim())
+        .filter(|s| !s.is_empty())
+}
+
+fn check_torznab_cfg_key(cfg: &WebConfig, headers: &HeaderMap, query_apikey: Option<&str>) -> bool {
+    let expected =
+        non_empty_secret(&cfg.torznab_api_key).or_else(|| non_empty_secret(&cfg.auth_token));
+    let Some(expected) = expected else {
+        return true;
+    };
+    let expected_sec = SecretString::new(expected.to_string());
+    if let Some(hdr) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+        if SecretString::new(hdr.trim().to_string()) == expected_sec {
+            return true;
+        }
+    }
+    if let Some(qk) = query_apikey {
+        if SecretString::new(qk.trim().to_string()) == expected_sec {
+            return true;
+        }
+    }
+    false
+}
+
+async fn torznab_gate_middleware(
+    State(gate): State<CompatRouterGateState>,
+    mut req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let live_cfg = gate.resolve_web_config().await;
+    if !live_cfg.enable_torznab_proxy {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let q_apikey = req.uri().query().and_then(|q| {
+        url::form_urlencoded::parse(q.as_bytes())
+            .find(|(k, _)| k == "apikey")
+            .map(|(_, v)| v.into_owned())
+    });
+    if !check_torznab_cfg_key(&live_cfg, req.headers(), q_apikey.as_deref()) {
+        let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<error code=\"100\" description=\"Incorrect user credentials\"/>";
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+            body,
+        )
+            .into_response();
+    }
+    if !check_torznab_cfg_key(&gate.boot_cfg, req.headers(), q_apikey.as_deref()) {
+        if let Some(boot_key) = non_empty_secret(&gate.boot_cfg.torznab_api_key)
+            .or_else(|| non_empty_secret(&gate.boot_cfg.auth_token))
+        {
+            if let Ok(hv) = HeaderValue::from_str(boot_key) {
+                req.headers_mut().insert("x-api-key", hv);
+            }
+        }
+    }
+    next.run(req).await
+}
+
+async fn qbit_gate_middleware(
+    State(gate): State<CompatRouterGateState>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let live_cfg = gate.resolve_web_config().await;
+    if !live_cfg.enable_qbit_compat {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    next.run(req).await
+}
+
+async fn arr_compat_gate_middleware(
+    State((gate, domain)): State<(CompatRouterGateState, arr_compat::ArrCompatDomain)>,
+    mut req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let live_cfg = gate.resolve_web_config().await;
+    let enabled = match domain {
+        arr_compat::ArrCompatDomain::Sonarr => live_cfg.enable_sonarr_compat,
+        arr_compat::ArrCompatDomain::Radarr => live_cfg.enable_radarr_compat,
+    };
+    if !enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let q_apikey = req.uri().query().and_then(|q| {
+        url::form_urlencoded::parse(q.as_bytes())
+            .find(|(k, _)| k == "apikey")
+            .map(|(_, v)| v.into_owned())
+    });
+    if !arr_compat::check_arr_auth(&live_cfg, domain, req.headers(), q_apikey.as_deref()) {
+        return arr_compat::unauth_response();
+    }
+    if !arr_compat::check_arr_auth(&gate.boot_cfg, domain, req.headers(), q_apikey.as_deref()) {
+        let boot_compat = match domain {
+            arr_compat::ArrCompatDomain::Sonarr => {
+                non_empty_secret(&gate.boot_cfg.sonarr_compat_api_key)
+            }
+            arr_compat::ArrCompatDomain::Radarr => {
+                non_empty_secret(&gate.boot_cfg.radarr_compat_api_key)
+            }
+        };
+        if let Some(k) = boot_compat {
+            if let Ok(hv) = HeaderValue::from_str(k) {
+                req.headers_mut().insert("x-api-key", hv);
+            }
+        } else if let Some(tok) = non_empty_secret(&gate.boot_cfg.auth_token) {
+            if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}")) {
+                req.headers_mut().insert(header::AUTHORIZATION, hv);
+            }
+        }
+    }
+    next.run(req).await
+}
+
 pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> Router {
     let web_tel = Arc::new(WebTelemetryState::with_runtime(
         state.events.clone(),
@@ -1745,10 +1910,36 @@ pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> R
     build_router_with_telemetry(state, extra_media_router, web_tel)
 }
 
+pub fn build_router_with_live_config(
+    state: WebAppState,
+    extra_media_router: Option<Router>,
+    live_web_cfg: Arc<tokio::sync::RwLock<WebConfig>>,
+) -> Router {
+    let web_tel = Arc::new(WebTelemetryState::with_runtime(
+        state.events.clone(),
+        resolved_assistant_url(&state.cfg),
+    ));
+    build_router_with_telemetry_and_live_config(
+        state,
+        extra_media_router,
+        web_tel,
+        Some(live_web_cfg),
+    )
+}
+
 fn build_router_with_telemetry(
     state: WebAppState,
     extra_media_router: Option<Router>,
     web_tel: Arc<WebTelemetryState>,
+) -> Router {
+    build_router_with_telemetry_and_live_config(state, extra_media_router, web_tel, None)
+}
+
+fn build_router_with_telemetry_and_live_config(
+    state: WebAppState,
+    extra_media_router: Option<Router>,
+    web_tel: Arc<WebTelemetryState>,
+    live_web_cfg: Option<Arc<tokio::sync::RwLock<WebConfig>>>,
 ) -> Router {
     let mut app = Router::new()
         .route("/healthz", get(healthz))
@@ -2263,32 +2454,57 @@ fn build_router_with_telemetry(
         .route("/mcp", post(mcp_http_handler))
         .with_state(state.clone());
 
+    let compat_gate = CompatRouterGateState {
+        boot_cfg: state.cfg.clone(),
+        control: Arc::clone(&state.control),
+        live_web_cfg: live_web_cfg.clone(),
+    };
+    let qbit_bridge = Arc::new(qbit_bridge::ControlPlaneQbitBridge::new(Arc::clone(
+        &state.control,
+    )));
     app = app
         .merge(auth::router().with_state(state.clone()))
         .merge(qbit_bridge::router().with_state(state.clone()))
         .merge(prowlarr_routes::indexer_parity_router().with_state(state.clone()))
         .merge(prowlarr_routes::prowlarr_router().with_state(state.clone()))
-        .merge(parity_routes::router().with_state(state.clone()));
-    if state.cfg.enable_torznab_proxy {
-        app = app.merge(prowlarr_routes::torznab_router().with_state(state.clone()));
-    }
-
-    let layer_state = state.clone();
-    if state.cfg.enable_qbit_compat {
-        let bridge = Arc::new(qbit_bridge::ControlPlaneQbitBridge::new(Arc::clone(
-            &state.control,
-        )));
-        app = app.nest(
+        .merge(parity_routes::router().with_state(state.clone()))
+        .merge(
+            prowlarr_routes::torznab_router()
+                .with_state(state.clone())
+                .layer(middleware::from_fn_with_state(
+                    compat_gate.clone(),
+                    torznab_gate_middleware,
+                )),
+        )
+        .nest(
             "/qbit",
-            qbit_compat::router_with_bridge(Some(bridge)).with_state(state.clone()),
+            qbit_compat::router_with_bridge(Some(qbit_bridge))
+                .with_state(state.clone())
+                .layer(middleware::from_fn_with_state(
+                    compat_gate.clone(),
+                    qbit_gate_middleware,
+                )),
+        )
+        .nest(
+            "/sonarr",
+            sonarr_compat::router().with_state(state.clone()).layer(
+                middleware::from_fn_with_state(
+                    (compat_gate.clone(), arr_compat::ArrCompatDomain::Sonarr),
+                    arr_compat_gate_middleware,
+                ),
+            ),
+        )
+        .nest(
+            "/radarr",
+            radarr_compat::router().with_state(state.clone()).layer(
+                middleware::from_fn_with_state(
+                    (compat_gate, arr_compat::ArrCompatDomain::Radarr),
+                    arr_compat_gate_middleware,
+                ),
+            ),
         );
-    }
-    if state.cfg.enable_sonarr_compat {
-        app = app.nest("/sonarr", sonarr_compat::router().with_state(state.clone()));
-    }
-    if state.cfg.enable_radarr_compat {
-        app = app.nest("/radarr", radarr_compat::router().with_state(state));
-    }
+
+    let layer_state = state;
 
     if let Some(media_router) = extra_media_router {
         app = app.nest("/media", media_router);
@@ -2310,7 +2526,11 @@ fn build_router_with_telemetry(
         layer_state.cfg.auth_max_failures,
         layer_state.cfg.auth_ban_secs,
     ));
-    let tel_state = (Arc::clone(&web_tel), layer_state.cfg.clone());
+    let tel_state = (
+        Arc::clone(&web_tel),
+        layer_state.cfg.clone(),
+        live_web_cfg.clone(),
+    );
     app.layer(Extension(read_cache))
         .layer(Extension(Arc::clone(&web_tel)))
         .layer(middleware::from_fn_with_state(
@@ -2318,7 +2538,7 @@ fn build_router_with_telemetry(
             auth::session_rbac_middleware,
         ))
         .layer(middleware::from_fn_with_state(
-            layer_state,
+            (layer_state, live_web_cfg),
             local_lan_auth_middleware,
         ))
         .layer(Extension(auth_limiter))
@@ -7193,6 +7413,7 @@ async fn handle_ws(
 pub struct WebServerModule {
     state: WebAppState,
     media_router: Option<Router>,
+    live_web_cfg: Option<Arc<tokio::sync::RwLock<WebConfig>>>,
 }
 
 impl WebServerModule {
@@ -7200,6 +7421,19 @@ impl WebServerModule {
         Self {
             state,
             media_router,
+            live_web_cfg: None,
+        }
+    }
+
+    pub fn with_live_config(
+        state: WebAppState,
+        media_router: Option<Router>,
+        live_web_cfg: Arc<tokio::sync::RwLock<WebConfig>>,
+    ) -> Self {
+        Self {
+            state,
+            media_router,
+            live_web_cfg: Some(live_web_cfg),
         }
     }
 }
@@ -7276,8 +7510,12 @@ impl Module for WebServerModule {
                 }
             }
         });
-        let app =
-            build_router_with_telemetry(self.state.clone(), self.media_router.clone(), web_tel);
+        let app = build_router_with_telemetry_and_live_config(
+            self.state.clone(),
+            self.media_router.clone(),
+            web_tel,
+            self.live_web_cfg.clone(),
+        );
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         info!(bind = %addr, "monarr web server listening");
         if let Err(e) = axum::serve(
@@ -16615,6 +16853,258 @@ mod tests {
             .headers()
             .get("x-monarr-module-unavailable")
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn compat_shims_and_keys_toggle_dynamically_across_cutover_and_rollback() {
+        struct DynamicCompatControl {
+            live_cfg: Arc<tokio::sync::RwLock<WebConfig>>,
+        }
+
+        #[async_trait]
+        impl ControlPlane for DynamicCompatControl {
+            async fn status_json(&self) -> Result<Value> {
+                let w = self.live_cfg.read().await;
+                Ok(json!({
+                    "instance_name": "monarr-compat-test",
+                    "compat_shims": {
+                        "enable_qbit_compat": w.enable_qbit_compat,
+                        "enable_sonarr_compat": w.enable_sonarr_compat,
+                        "enable_radarr_compat": w.enable_radarr_compat,
+                        "enable_torznab_proxy": w.enable_torznab_proxy,
+                    }
+                }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: id.as_str().into(),
+                    description: String::new(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn torznab_proxy_request(
+                &self,
+                _indexer_id: Option<&str>,
+                _params: std::collections::BTreeMap<String, String>,
+            ) -> Result<Value> {
+                Ok(json!({
+                    "status_code": 200,
+                    "content_type": "application/xml; charset=utf-8",
+                    "body": "<caps/>"
+                }))
+            }
+        }
+
+        let boot_cfg = WebConfig {
+            auth_token: Some(SecretString::new("main-admin-token")),
+            enable_qbit_compat: false,
+            enable_sonarr_compat: false,
+            enable_radarr_compat: false,
+            enable_torznab_proxy: false,
+            ..Default::default()
+        };
+        let live_web_cfg = Arc::new(tokio::sync::RwLock::new(boot_cfg.clone()));
+        let ctrl = Arc::new(DynamicCompatControl {
+            live_cfg: Arc::clone(&live_web_cfg),
+        });
+        let app = build_router_with_live_config(
+            WebAppState {
+                cfg: boot_cfg,
+                control: ctrl,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+            Arc::clone(&live_web_cfg),
+        );
+
+        // 1. Pre-cutover (all compat shims disabled) -> all return 404
+        for uri in [
+            "/sonarr/api/v3/system/status",
+            "/radarr/api/v3/system/status",
+            "/qbit/api/v2/app/version",
+            "/torznab/all/api?t=caps",
+        ] {
+            let r = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::NOT_FOUND,
+                "{uri} must 404 before cutover"
+            );
+        }
+
+        // 2. Cutover enables all shims + dedicated compat API keys WITHOUT rebuilding router
+        {
+            let mut w = live_web_cfg.write().await;
+            w.enable_qbit_compat = true;
+            w.enable_sonarr_compat = true;
+            w.enable_radarr_compat = true;
+            w.enable_torznab_proxy = true;
+            w.sonarr_compat_api_key = Some(SecretString::new("live-sonarr-key"));
+            w.radarr_compat_api_key = Some(SecretString::new("live-radarr-key"));
+            w.torznab_api_key = Some(SecretString::new("live-torznab-key"));
+        }
+
+        // Main auth token must NOT satisfy dedicated live Sonarr/Radarr/Torznab keys
+        let bad_sonarr = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sonarr/api/v3/system/status")
+                    .header("X-Api-Key", "main-admin-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_sonarr.status(), StatusCode::UNAUTHORIZED);
+
+        let ok_sonarr = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/sonarr/api/v3/system/status")
+                    .header("X-Api-Key", "live-sonarr-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_sonarr.status(), StatusCode::OK);
+
+        let ok_radarr = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/radarr/api/v3/system/status")
+                    .header("X-Api-Key", "live-radarr-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_radarr.status(), StatusCode::OK);
+
+        let bad_tz = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/torznab/all/api?t=caps&apikey=wrong")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_tz.status(), StatusCode::UNAUTHORIZED);
+
+        let ok_tz = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/torznab/all/api?t=caps&apikey=live-torznab-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_tz.status(), StatusCode::OK);
+
+        let qbit_login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/qbit/api/v2/auth/login")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("username=admin&password=main-admin-token"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(qbit_login.status(), StatusCode::OK);
+        let sid_cookie = qbit_login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let ok_qbit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/qbit/api/v2/app/version")
+                    .header(header::COOKIE, &sid_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_qbit.status(), StatusCode::OK);
+
+        // 3. Rollback disables all shims immediately WITHOUT router rebuild -> all return 404
+        {
+            let mut w = live_web_cfg.write().await;
+            w.enable_qbit_compat = false;
+            w.enable_sonarr_compat = false;
+            w.enable_radarr_compat = false;
+            w.enable_torznab_proxy = false;
+        }
+        for (uri, hdr_name, hdr_val) in [
+            (
+                "/sonarr/api/v3/system/status",
+                "X-Api-Key",
+                "live-sonarr-key",
+            ),
+            (
+                "/radarr/api/v3/system/status",
+                "X-Api-Key",
+                "live-radarr-key",
+            ),
+            (
+                "/torznab/all/api?t=caps&apikey=live-torznab-key",
+                "X-Api-Key",
+                "live-torznab-key",
+            ),
+            ("/qbit/api/v2/app/version", "Cookie", sid_cookie.as_str()),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(hdr_name, hdr_val)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::NOT_FOUND,
+                "{uri} must 404 immediately after rollback"
+            );
+        }
     }
 }
 

@@ -235,6 +235,7 @@ enum TransitionCommands {
     },
     /// Sync discovered stack into Monarr shadow mode (dry_run/read_only/listen_only)
     Shadow {
+        /// Optional local output path for the generated secret-free monarr.toml when --apply is set (CLI-only; HTTP/MCP confine exports to {data_dir}/transition/exports)
         #[arg(long)]
         write_config: Option<PathBuf>,
         /// Persist and execute Shadow Sync (omit for dry-run preview)
@@ -275,6 +276,7 @@ enum TransitionCommands {
         roots: Vec<PathBuf>,
         #[arg(long = "compose")]
         compose: Vec<PathBuf>,
+        /// Optional local output path for the generated secret-free monarr.toml when --apply is set (CLI-only; HTTP/MCP confine exports to {data_dir}/transition/exports)
         #[arg(long)]
         write_config: Option<PathBuf>,
         #[arg(long)]
@@ -1362,11 +1364,25 @@ async fn async_main() -> Result<()> {
                     write_config,
                     apply,
                 } => {
-                    rt.transition_shadow_sync(serde_json::json!({
-                        "dry_run": !apply,
-                        "write_config_path": write_config,
-                    }))
-                    .await?
+                    let mut res = rt
+                        .transition_shadow_sync(serde_json::json!({
+                            "dry_run": !apply,
+                        }))
+                        .await?;
+                    if apply {
+                        if let Some(path) = write_config {
+                            let art = rt.transition_artifacts().await?;
+                            let toml_s =
+                                art.get("monarr_toml").and_then(|v| v.as_str()).ok_or_else(
+                                    || anyhow::anyhow!("transition artifacts missing monarr_toml"),
+                                )?;
+                            let written = write_cli_monarr_toml(&path, toml_s)?;
+                            if let Some(obj) = res.as_object_mut() {
+                                obj.insert("wrote_config_file".into(), serde_json::json!(written));
+                            }
+                        }
+                    }
+                    res
                 }
                 TransitionCommands::Parity => rt.transition_parity().await?,
                 TransitionCommands::Cutover {
@@ -1437,12 +1453,24 @@ async fn async_main() -> Result<()> {
                             "use_default_paths": true,
                         }))
                         .await?;
-                    let shadow = rt
+                    let mut shadow = rt
                         .transition_shadow_sync(serde_json::json!({
                             "dry_run": !apply,
-                            "write_config_path": write_config,
                         }))
                         .await?;
+                    if apply {
+                        if let Some(path) = write_config {
+                            let art = rt.transition_artifacts().await?;
+                            let toml_s =
+                                art.get("monarr_toml").and_then(|v| v.as_str()).ok_or_else(
+                                    || anyhow::anyhow!("transition artifacts missing monarr_toml"),
+                                )?;
+                            let written = write_cli_monarr_toml(&path, toml_s)?;
+                            if let Some(obj) = shadow.as_object_mut() {
+                                obj.insert("wrote_config_file".into(), serde_json::json!(written));
+                            }
+                        }
+                    }
                     let parity = rt.transition_parity().await?;
                     serde_json::json!({
                         "discovery": disc,
@@ -1781,6 +1809,40 @@ fn is_masked_secret_placeholder(val: &str) -> bool {
     }
     let upper = trimmed.to_ascii_uppercase();
     upper.starts_with("[REDACTED") || upper == "REDACTED"
+}
+
+fn write_cli_monarr_toml(path: &std::path::Path, content: &str) -> Result<String> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("--write-config path must not be empty");
+    }
+    let clean_path = std::path::Path::new(trimmed);
+    let is_toml = clean_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+    if !is_toml {
+        anyhow::bail!(
+            "--write-config path '{}' must end with .toml",
+            clean_path.display()
+        );
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(clean_path) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "refusing to write config through symlink '{}'",
+                clean_path.display()
+            );
+        }
+    }
+    if let Some(parent) = clean_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(clean_path, content)?;
+    Ok(clean_path.display().to_string())
 }
 
 async fn shutdown_signal() {

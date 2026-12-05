@@ -183,10 +183,14 @@ impl ArtworkEnrichmentCache {
 }
 
 pub struct MonarrRuntime {
+    pub base_config: MonarrConfig,
     pub config: Arc<RwLock<MonarrConfig>>,
+    pub live_web_cfg: Arc<RwLock<monarr_core::config::WebConfig>>,
     pub db: Database,
     pub telemetry_db: monarr_db::TelemetryDb,
     pub vault: SecretVault,
+    pub vault_persistent: bool,
+    pub vault_key_source: &'static str,
     pub storage: StorageEngine,
     pub artwork_store: Arc<monarr_storage::ArtworkStore>,
     pub events: EventBus,
@@ -286,18 +290,15 @@ impl MonarrRuntime {
         let db_path = cfg.resolved_db_path();
         let db = Database::open(&db_path)?;
         let telemetry_db = monarr_db::TelemetryDb::open_sibling(&db_path)?;
-        let vault = match SecretVault::load_or_init(&cfg.general.data_dir) {
-            Ok(v) => v,
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    data_dir = %cfg.general.data_dir.display(),
-                    "failed initializing persistent vault key; falling back to ephemeral process vault key"
-                );
-                SecretVault::ephemeral()
-            }
-        };
+        let key_file_env = std::env::var("MONARR_VAULT_KEY_FILE").ok();
+        let key_env = std::env::var("MONARR_VAULT_KEY").ok();
+        let (vault, vault_key_source) = init_persistent_vault(
+            &cfg.general.data_dir,
+            key_file_env.as_deref(),
+            key_env.as_deref(),
+        )?;
         resolve_config_vault_placeholders(&db, &vault, &mut cfg).await;
+        let mut base_config = cfg.clone();
         if let Ok(Some(val)) = db.get_kv("plex:runtime_config").await {
             if let Ok(saved) = serde_json::from_value::<serde_json::Value>(val) {
                 if cfg.plex.url.is_none() {
@@ -343,7 +344,8 @@ impl MonarrRuntime {
             }
         }
         if let Ok(Some(val)) = db.get_kv("runtime:config_overlay").await {
-            if let Err(e) = cfg.apply_json_patch(&val) {
+            let prepared = prepare_overlay_for_apply(&val, &cfg);
+            if let Err(e) = cfg.apply_json_patch(&prepared) {
                 warn!(error = %e, "ignoring invalid persisted runtime:config_overlay");
             }
         }
@@ -445,6 +447,9 @@ impl MonarrRuntime {
                 warn!(error = %err, "failed to load persisted irc_email_bridge from database");
             }
         }
+        base_config.globe = cfg.globe.clone();
+        base_config.email = cfg.email.clone();
+        base_config.racer.irc_bridge = cfg.racer.irc_bridge.clone();
         let storage = StorageEngine::new(db.clone());
         match monarr_scoring::repair_canonical_scoring_rows(&db).await {
             Ok(rep)
@@ -471,7 +476,9 @@ impl MonarrRuntime {
         let cancel = CancellationToken::new();
         let root_cancel = cancel.clone();
         let email_cancel = cancel.clone();
+        #[allow(unused_variables)]
         let bridge_cancel = cancel.clone();
+        #[allow(unused_variables)]
         let globe_cancel = cancel.clone();
         let triage_cancel = cancel.clone();
         #[cfg(all(
@@ -977,6 +984,7 @@ impl MonarrRuntime {
             .await;
 
         let shared_cfg = Arc::new(RwLock::new(cfg.clone()));
+        let live_web_cfg = Arc::new(RwLock::new(cfg.web.clone()));
 
         #[cfg(feature = "collections")]
         let kometa = {
@@ -1256,6 +1264,7 @@ impl MonarrRuntime {
             }
         }
 
+        #[allow(unused_variables)]
         let stream_defer_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         #[cfg(any(
             feature = "mediaserver",
@@ -1351,10 +1360,14 @@ impl MonarrRuntime {
         let http_client_no_proxy = http_pool.no_proxy().clone();
         let artwork_enrichment_cache = Arc::new(ArtworkEnrichmentCache::new());
         let runtime = Arc::new(Self {
+            base_config,
             config: shared_cfg,
+            live_web_cfg,
             db,
             telemetry_db,
             vault,
+            vault_persistent: true,
+            vault_key_source,
             storage,
             artwork_store,
             events: events.clone(),
@@ -1642,7 +1655,7 @@ impl MonarrRuntime {
                 runtime.db.clone(),
             ));
 
-            let web_mod = WebServerModule::new(
+            let web_mod = WebServerModule::with_live_config(
                 WebAppState {
                     cfg: cfg.web.clone(),
                     control: Arc::clone(&runtime) as Arc<dyn ControlPlane>,
@@ -1650,6 +1663,7 @@ impl MonarrRuntime {
                     events,
                 },
                 media_router,
+                Arc::clone(&runtime.live_web_cfg),
             );
             registry
                 .register(Arc::new(web_mod), cfg.modules.is_enabled(ModuleId::Web))
@@ -2417,7 +2431,7 @@ impl MonarrRuntime {
     pub async fn wire_ptp_secret(&self) -> Result<bool> {
         #[cfg(not(feature = "indexers"))]
         {
-            return Ok(false);
+            Ok(false)
         }
         #[cfg(feature = "indexers")]
         {
@@ -2472,7 +2486,7 @@ impl MonarrRuntime {
     pub async fn load_native_indexers_from_db(&self) -> Result<usize> {
         #[cfg(not(feature = "indexers"))]
         {
-            return Ok(0);
+            Ok(0)
         }
         #[cfg(feature = "indexers")]
         {
@@ -2940,11 +2954,18 @@ impl MonarrRuntime {
 #[async_trait]
 impl ControlPlane for MonarrRuntime {
     async fn status_json(&self) -> Result<Value> {
-        let (instance_name, lock_runtime_mutations) = {
+        let (instance_name, lock_runtime_mutations, compat_shims) = {
             let cfg = self.config.read().await;
             (
                 cfg.general.instance_name.clone(),
                 cfg.general.lock_runtime_mutations,
+                json!({
+                    "sonarr": cfg.web.enable_sonarr_compat,
+                    "radarr": cfg.web.enable_radarr_compat,
+                    "qbit": cfg.web.enable_qbit_compat,
+                    "torznab": cfg.web.enable_torznab_proxy,
+                    "prowlarr": true,
+                }),
             )
         };
         let mods = self.registry.list().await;
@@ -2984,6 +3005,7 @@ impl ControlPlane for MonarrRuntime {
             "inode_stats": inode_stats,
             "runtime_mutations_locked": lock_runtime_mutations,
             "postprocess_available": postprocess_available,
+            "compat_shims": compat_shims,
         });
 
         #[cfg(any(
@@ -3155,6 +3177,9 @@ impl ControlPlane for MonarrRuntime {
                 && cfg.guardian.disable_qbt_default_share_limits
                 && !cfg.guardian.dry_run
                 && !cfg.general.lock_runtime_mutations;
+            if patch.get("web").is_some() {
+                *self.live_web_cfg.write().await = cfg.web.clone();
+            }
             (
                 cfg.to_redacted_json()?,
                 plex_rt,
@@ -8483,6 +8508,18 @@ impl ControlPlane for MonarrRuntime {
                 Some(raw_value.to_string()),
             );
             true
+        } else if key == "web.sonarr_compat_api_key" {
+            let mut cfg = self.config.write().await;
+            cfg.web.sonarr_compat_api_key =
+                Some(monarr_core::SecretString::new(raw_value.to_string()));
+            *self.live_web_cfg.write().await = cfg.web.clone();
+            true
+        } else if key == "web.radarr_compat_api_key" {
+            let mut cfg = self.config.write().await;
+            cfg.web.radarr_compat_api_key =
+                Some(monarr_core::SecretString::new(raw_value.to_string()));
+            *self.live_web_cfg.write().await = cfg.web.clone();
+            true
         } else {
             false
         };
@@ -8548,6 +8585,14 @@ impl ControlPlane for MonarrRuntime {
             #[cfg(feature = "media-subtitles")]
             self.bazarr
                 .update_config(cfg.media.subtitle_languages.clone(), None);
+        } else if key == "web.sonarr_compat_api_key" {
+            let mut cfg = self.config.write().await;
+            cfg.web.sonarr_compat_api_key = None;
+            *self.live_web_cfg.write().await = cfg.web.clone();
+        } else if key == "web.radarr_compat_api_key" {
+            let mut cfg = self.config.write().await;
+            cfg.web.radarr_compat_api_key = None;
+            *self.live_web_cfg.write().await = cfg.web.clone();
         }
         Ok(json!({
             "status": if deleted { "deleted" } else { "not_found" },
@@ -8947,6 +8992,7 @@ impl ControlPlane for MonarrRuntime {
             feature = "guardian"
         )))]
         {
+            let _ = endpoint;
             Err(MonarrError::ModuleUnavailable("transfers".into()))
         }
     }
@@ -13486,6 +13532,62 @@ fn read_linux_rss_mib() -> Option<f64> {
     Some((bytes as f64) / (1024.0 * 1024.0))
 }
 
+fn decode_vault_key_env(raw: &str) -> Result<[u8; 32]> {
+    use base64::Engine as _;
+    if raw.len() == 64 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
+        let bytes = hex::decode(raw)
+            .map_err(|e| MonarrError::Config(format!("invalid hex MONARR_VAULT_KEY: {e}")))?;
+        if bytes.len() == 32 {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&bytes);
+            return Ok(out);
+        }
+    }
+    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(raw) {
+        if bytes.len() == 32 {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&bytes);
+            return Ok(out);
+        }
+    }
+    Err(MonarrError::Config(
+        "MONARR_VAULT_KEY must be 64 hex chars (32 bytes) or 32-byte base64".into(),
+    ))
+}
+
+/// Load or initialize the persistent vault master key.
+/// Fails loudly when an explicit `MONARR_VAULT_KEY_FILE` or `MONARR_VAULT_KEY` fails,
+/// never silently falling back to an ephemeral process key.
+pub(crate) fn init_persistent_vault(
+    data_dir: &std::path::Path,
+    vault_key_file_env: Option<&str>,
+    vault_key_env: Option<&str>,
+) -> Result<(SecretVault, &'static str)> {
+    if let Some(raw_path) = vault_key_file_env.map(str::trim).filter(|s| !s.is_empty()) {
+        let vault =
+            SecretVault::load_from_key_file(std::path::Path::new(raw_path)).map_err(|err| {
+                MonarrError::Config(format!(
+                    "explicit MONARR_VAULT_KEY_FILE '{raw_path}' failed to load: {err}"
+                ))
+            })?;
+        return Ok((vault, "env:MONARR_VAULT_KEY_FILE"));
+    }
+    if let Some(raw_key) = vault_key_env.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut decoded = decode_vault_key_env(raw_key)?;
+        let vault = SecretVault::from_raw_key(decoded);
+        decoded.fill(0);
+        return Ok((vault, "env:MONARR_VAULT_KEY"));
+    }
+    let hidden_path = SecretVault::key_path_for(data_dir);
+    let plain_path = data_dir.join("vault.key");
+    let vault = if !hidden_path.exists() && plain_path.exists() {
+        SecretVault::load_from_key_file(&plain_path)?
+    } else {
+        SecretVault::load_or_init_at_path(&hidden_path)?
+    };
+    Ok((vault, "data_dir"))
+}
+
 async fn resolve_config_vault_placeholders(
     db: &Database,
     vault: &SecretVault,
@@ -14221,7 +14323,7 @@ impl monarr_mediaserver::PostProcessJobHandler for KometaPostProcessHandler {
 
 #[cfg(feature = "racer")]
 impl MonarrRuntime {
-    async fn reconcile_racer_networks(&self) -> Result<usize> {
+    pub(crate) async fn reconcile_racer_networks(&self) -> Result<usize> {
         let nets = self.racer_store.list_networks().await?;
         let mut specs = Vec::new();
         for row in nets {
@@ -16485,6 +16587,67 @@ fn sanitize_config_patch_for_overlay_inner(val: &Value) -> Value {
         ),
         other => other.clone(),
     }
+}
+
+pub(crate) fn prepare_overlay_for_apply(overlay: &Value, base: &MonarrConfig) -> Value {
+    let mut prepared = overlay.clone();
+    let Some(root) = prepared.as_object_mut() else {
+        return prepared;
+    };
+    if let Some(arr_sync) = root.get_mut("arr_sync").and_then(Value::as_array_mut) {
+        for item in arr_sync {
+            if let Some(obj) = item.as_object_mut() {
+                if obj.contains_key("url")
+                    && (!obj.contains_key("api_key") || obj.get("api_key") == Some(&Value::Null))
+                {
+                    obj.insert("api_key".into(), json!("[REDACTED]"));
+                }
+            }
+        }
+    }
+    if let Some(clients) = root.get_mut("clients").and_then(Value::as_object_mut) {
+        let drop_qb = match clients.get_mut("qbittorrent") {
+            Some(Value::Object(qb)) => {
+                if qb.contains_key("url") {
+                    if !qb.contains_key("password") || qb.get("password") == Some(&Value::Null) {
+                        qb.insert("password".into(), json!("[REDACTED]"));
+                    }
+                    false
+                } else {
+                    base.clients.qbittorrent.is_none()
+                }
+            }
+            _ => false,
+        };
+        if drop_qb {
+            clients.remove("qbittorrent");
+        }
+        if let Some(instances) = clients
+            .get_mut("qbittorrent_instances")
+            .and_then(Value::as_array_mut)
+        {
+            for item in instances {
+                if let Some(qb) = item.as_object_mut() {
+                    if qb.contains_key("url")
+                        && (!qb.contains_key("password")
+                            || qb.get("password") == Some(&Value::Null))
+                    {
+                        qb.insert("password".into(), json!("[REDACTED]"));
+                    }
+                }
+            }
+        }
+        let drop_tr = match clients.get("transmission") {
+            Some(Value::Object(tr)) => {
+                !tr.contains_key("url") && base.clients.transmission.is_none()
+            }
+            _ => false,
+        };
+        if drop_tr {
+            clients.remove("transmission");
+        }
+    }
+    prepared
 }
 
 pub(crate) fn merge_json_overlay(target: &mut Value, patch: &Value) {
