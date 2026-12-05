@@ -47,6 +47,9 @@ pub fn toolset_for_tool(name: &str) -> &'static str {
     if name.starts_with("monarr_youtube_") {
         return "youtube";
     }
+    if name.starts_with("monarr_livetv_") {
+        return "livetv";
+    }
     if matches!(
         name,
         "monarr_status"
@@ -151,6 +154,11 @@ fn annotations_for_tool(name: &str) -> Value {
             | "monarr_telemetry_summary"
             | "monarr_invites_list"
             | "monarr_livetv_channels"
+            | "monarr_livetv_status"
+            | "monarr_livetv_sources"
+            | "monarr_livetv_sessions"
+            | "monarr_livetv_epg_now"
+            | "monarr_livetv_clients"
             | "monarr_tv_series_detail"
             | "monarr_movie_detail"
             | "monarr_interactive_search"
@@ -184,6 +192,8 @@ fn annotations_for_tool(name: &str) -> Value {
             | "monarr_delete_catalog_item"
             | "monarr_cleanuperr_execute"
             | "monarr_collections_overlay_reset"
+            | "monarr_livetv_session_control"
+            | "monarr_livetv_client_revoke"
     );
     let idempotent = read_only
         || matches!(
@@ -207,6 +217,8 @@ fn annotations_for_tool(name: &str) -> Value {
                 | "monarr_collections_sync"
                 | "monarr_collections_overlay_apply"
                 | "monarr_collections_overlay_reset"
+                | "monarr_livetv_channel_streams_set"
+                | "monarr_livetv_client_revoke"
         );
     let open_world = matches!(
         name,
@@ -234,6 +246,7 @@ fn annotations_for_tool(name: &str) -> Value {
             | "monarr_youtube_channel_add"
             | "monarr_youtube_poll"
             | "monarr_youtube_grab"
+            | "monarr_livetv_source_sync"
     );
     json!({
         "readOnlyHint": read_only,
@@ -972,8 +985,18 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_livetv_channels",
-            "description": "List configured IPTV / virtual linear TV channels (Dispatcharr/Tunarr).",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "List configured IPTV / virtual linear TV channels (Dispatcharr/Tunarr). Optionally filter by search, group_id, profile_id, limit, or offset.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "search": { "type": "string" },
+                    "group_id": { "type": "string" },
+                    "profile_id": { "type": "string" },
+                    "enabled_only": { "type": "boolean" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "offset": { "type": "integer", "minimum": 0 }
+                }
+            }
         },
         {
             "name": "monarr_transfer_blocklist",
@@ -1779,6 +1802,116 @@ pub fn all_tool_definitions() -> Value {
                 "properties": {
                     "snapshot_id": { "type": "string" },
                     "dry_run": { "type": "boolean", "default": true },
+                    "confirm_token": { "type": "string" }
+                }
+            }
+        }),
+        // Parity 13: Dispatcharr Live IPTV toolset (`livetv`)
+        json!({
+            "name": "monarr_livetv_status",
+            "description": "Inspect Live TV engine health, active channel/viewer counts, provider slot summary, and HDHomeRun/XC readiness.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "monarr_livetv_sources",
+            "description": "List configured Live TV M3U/Xtream/custom sources with sync status, expiry metadata, and redacted hints (never plaintext secrets).",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "monarr_livetv_sessions",
+            "description": "List currently active Live TV channel sessions, connected viewers, active stream bindings, and failover/stall counters.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "monarr_livetv_epg_now",
+            "description": "Fetch currently airing (Now/Next) EPG programmes for Live TV channels.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel_ids": { "type": "array", "items": { "type": "string" } },
+                    "group_id": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "offset": { "type": "integer", "minimum": 0 }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_livetv_clients",
+            "description": "List scoped Live TV client tokens / Xtream Codes accounts with prefix, profile, ACLs, and usage metadata (never secret values).",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "monarr_livetv_source_sync",
+            "description": "Trigger an immediate M3U or Xtream Codes source ingestion sync. Requires 2-phase confirm_token.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["source_id"],
+                "properties": {
+                    "source_id": { "type": "string" },
+                    "confirm_token": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_livetv_rules_apply",
+            "description": "Apply declarative Live TV channel curation rules (optionally pinned to a preview plan_hash). Requires 2-phase confirm_token.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "plan_hash": { "type": "string" },
+                    "rule_ids": { "type": "array", "items": { "type": "string" } },
+                    "confirm_token": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_livetv_epg_automatch",
+            "description": "Apply 4-tier EPG auto-match assignments to unpinned Live TV channels. Requires 2-phase confirm_token.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "min_confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "channel_ids": { "type": "array", "items": { "type": "string" } },
+                    "matches": { "type": "array", "items": { "type": "object" } },
+                    "confirm_token": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_livetv_channel_streams_set",
+            "description": "Set ordered failover stream bindings for a Live TV channel. Requires 2-phase confirm_token.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["channel_id", "streams"],
+                "properties": {
+                    "channel_id": { "type": "string" },
+                    "streams": { "type": "array", "items": { "type": "object" } },
+                    "confirm_token": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_livetv_session_control",
+            "description": "Control active Live TV playback: kick a client session, force failover to the next stream, or reconnect a channel. Requires 2-phase confirm_token.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["kick", "failover", "reconnect"] },
+                    "session_id": { "type": "string" },
+                    "channel_id": { "type": "string" },
+                    "confirm_token": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_livetv_client_revoke",
+            "description": "Revoke a scoped Live TV client token / Xtream Codes account immediately. Requires 2-phase confirm_token.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["client_id"],
+                "properties": {
+                    "client_id": { "type": "string" },
                     "confirm_token": { "type": "string" }
                 }
             }

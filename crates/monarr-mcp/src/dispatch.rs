@@ -1069,7 +1069,189 @@ impl McpServer {
                     .await;
                 Ok(res)
             }
-            "monarr_livetv_channels" => self.control.list_live_channels().await,
+            "monarr_livetv_channels" => {
+                let has_filters = args.as_object().is_some_and(|m| {
+                    m.contains_key("search")
+                        || m.contains_key("group_id")
+                        || m.contains_key("profile_id")
+                        || m.contains_key("enabled_only")
+                        || m.contains_key("limit")
+                        || m.contains_key("offset")
+                });
+                let res = if has_filters {
+                    self.control.livetv_list_channels_page(args).await?
+                } else {
+                    self.control.list_live_channels().await?
+                };
+                Ok(self.fence_payload(res))
+            }
+            "monarr_livetv_status" => {
+                let res = self.control.livetv_status().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_livetv_sources" => {
+                let res = self.control.livetv_list_sources().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_livetv_sessions" => {
+                let res = self.control.livetv_list_sessions().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_livetv_epg_now" => {
+                let res = self.control.livetv_epg_now(args).await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_livetv_clients" => {
+                let res = self.control.livetv_list_clients().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_livetv_source_sync" => {
+                let source_id = req_str(&args, "source_id")?.to_string();
+                let action_desc = format!("livetv_source_sync:{source_id}");
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to trigger Live TV source sync.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
+                let res = self.control.livetv_sync_source(&source_id).await;
+                self.audit_and_fence(name, &action_desc, false, true, &source_id, res)
+                    .await
+            }
+            "monarr_livetv_rules_apply" => {
+                let mut req = args.clone();
+                if let Some(obj) = req.as_object_mut() {
+                    obj.remove("confirm_token");
+                }
+                let action_desc = format!("livetv_rules_apply:{req}");
+                if let Some(mut preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to apply Live TV curation rules.",
+                    )
+                    .await?
+                {
+                    if let Ok(plan) = self.control.livetv_rules_preview(req).await {
+                        if let Some(obj) = preview.as_object_mut() {
+                            obj.insert("rules_preview".into(), self.fence_payload(plan));
+                        }
+                    }
+                    return Ok(preview);
+                }
+                let res = self.control.livetv_rules_apply(req).await;
+                self.audit_and_fence(name, &action_desc, false, true, "rules_apply", res)
+                    .await
+            }
+            "monarr_livetv_epg_automatch" => {
+                let mut req = args.clone();
+                if let Some(obj) = req.as_object_mut() {
+                    obj.remove("confirm_token");
+                }
+                let action_desc = format!("livetv_epg_automatch:{req}");
+                if let Some(mut preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to apply EPG auto-match assignments.",
+                    )
+                    .await?
+                {
+                    if let Ok(plan) = self.control.livetv_epg_automatch_preview(req).await {
+                        if let Some(obj) = preview.as_object_mut() {
+                            obj.insert("automatch_preview".into(), self.fence_payload(plan));
+                        }
+                    }
+                    return Ok(preview);
+                }
+                let res = self.control.livetv_epg_automatch_apply(req).await;
+                self.audit_and_fence(name, &action_desc, false, true, "epg_automatch", res)
+                    .await
+            }
+            "monarr_livetv_channel_streams_set" => {
+                let channel_id = req_str(&args, "channel_id")?.to_string();
+                let streams = args
+                    .get("streams")
+                    .filter(|v| v.is_array())
+                    .cloned()
+                    .ok_or_else(|| MonarrError::Parse("missing 'streams' array".into()))?;
+                let req = json!({ "streams": streams });
+                let action_desc = format!("livetv_channel_streams_set:{channel_id}:{req}");
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to update channel failover stream bindings.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
+                let res = self
+                    .control
+                    .livetv_set_channel_streams(&channel_id, req)
+                    .await;
+                self.audit_and_fence(name, &action_desc, false, true, &channel_id, res)
+                    .await
+            }
+            "monarr_livetv_session_control" => {
+                let action = req_str(&args, "action")?.to_ascii_lowercase();
+                let target = match action.as_str() {
+                    "kick" => req_str(&args, "session_id")?.to_string(),
+                    "failover" | "reconnect" => req_str(&args, "channel_id")?.to_string(),
+                    other => {
+                        return Err(MonarrError::Parse(format!(
+                            "unsupported session control action '{other}' (expected kick, failover, or reconnect)"
+                        )));
+                    }
+                };
+                let action_desc = format!("livetv_session_control:{action}:{target}");
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to execute Live TV session control action.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
+                let res = match action.as_str() {
+                    "kick" => self.control.livetv_session_kick(&target).await,
+                    "failover" => self.control.livetv_session_failover(&target).await,
+                    "reconnect" => self.control.livetv_session_reconnect(&target).await,
+                    _ => unreachable!(),
+                };
+                self.audit_and_fence(name, &action_desc, false, true, &target, res)
+                    .await
+            }
+            "monarr_livetv_client_revoke" => {
+                let client_id = req_str(&args, "client_id")?.to_string();
+                let action_desc = format!("livetv_client_revoke:{client_id}");
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to revoke this Live TV client token immediately.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
+                let res = self.control.livetv_revoke_client(&client_id).await;
+                self.audit_and_fence(name, &action_desc, false, true, &client_id, res)
+                    .await
+            }
             "monarr_transfer_blocklist" => {
                 self.check_read_only(name, "transfer_blocklist").await?;
                 let hash = args
@@ -2717,7 +2899,7 @@ mod parity_tests {
     fn parity_tool_schemas_annotations_and_toolsets_are_valid() {
         let defs = McpServer::tool_definitions();
         let arr = defs.as_array().expect("tool_definitions must be array");
-        assert_eq!(arr.len(), 137);
+        assert_eq!(arr.len(), 148);
 
         let mut seen = HashSet::new();
         for t in arr {
@@ -3277,6 +3459,345 @@ mod parity_tests {
                 resp["result"]["isError"], true,
                 "MCP transition_shadow must reject unsafe write_config_path: {bad}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn livetv_mcp_tools_enforce_toolset_fencing_and_confirm_tokens() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct LiveTvMcpMockControl {
+            mutations: AtomicUsize,
+        }
+        #[async_trait]
+        impl ControlPlane for LiveTvMcpMockControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(
+                &self,
+                id: monarr_core::ModuleId,
+                enabled: bool,
+            ) -> Result<monarr_core::ModuleDescriptor> {
+                Ok(monarr_core::ModuleDescriptor {
+                    id,
+                    display_name: "m".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: monarr_core::ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn list_live_channels(&self) -> Result<Value> {
+                Ok(json!({
+                    "channels": [{
+                        "id": "ch-1",
+                        "name": "ESPN",
+                        "url": "http://provider.example/live/alice/supersecret/101.ts"
+                    }]
+                }))
+            }
+            async fn livetv_status(&self) -> Result<Value> {
+                Ok(json!({
+                    "active_channels": 1,
+                    "hint": "http://iptv.example/livetv/stream/ltv_secretToken999/ch-1"
+                }))
+            }
+            async fn livetv_list_sources(&self) -> Result<Value> {
+                Ok(json!({
+                    "sources": [{
+                        "id": "src-1",
+                        "url_hint": "http://iptv.example/get.php?username=bob&password=topsecretpassword"
+                    }]
+                }))
+            }
+            async fn livetv_list_sessions(&self) -> Result<Value> {
+                Ok(json!({ "sessions": [{ "id": "sess-1", "channel_id": "ch-1" }] }))
+            }
+            async fn livetv_epg_now(&self, _query: Value) -> Result<Value> {
+                Ok(json!({ "programmes": [{ "title": "SportsCenter" }] }))
+            }
+            async fn livetv_list_clients(&self) -> Result<Value> {
+                Ok(json!({ "clients": [{ "id": "cli-1", "token_prefix": "ltv_ab12" }] }))
+            }
+            async fn livetv_sync_source(&self, id: &str) -> Result<Value> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({
+                    "synced": id,
+                    "source_url": "http://iptv.example/live/alice/topsecret/1.ts"
+                }))
+            }
+            async fn livetv_rules_preview(&self, _req: Value) -> Result<Value> {
+                Ok(json!({ "plan_hash": "hash-123", "would_create": 2 }))
+            }
+            async fn livetv_rules_apply(&self, req: Value) -> Result<Value> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "applied": true, "req": req }))
+            }
+            async fn livetv_epg_automatch_preview(&self, _req: Value) -> Result<Value> {
+                Ok(json!({ "matched": 3 }))
+            }
+            async fn livetv_epg_automatch_apply(&self, req: Value) -> Result<Value> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "applied": true, "req": req }))
+            }
+            async fn livetv_set_channel_streams(
+                &self,
+                channel_id: &str,
+                req: Value,
+            ) -> Result<Value> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "channel_id": channel_id, "updated": req }))
+            }
+            async fn livetv_session_kick(&self, session_id: &str) -> Result<Value> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "kicked": session_id }))
+            }
+            async fn livetv_session_failover(&self, channel_id: &str) -> Result<Value> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "failed_over": channel_id }))
+            }
+            async fn livetv_session_reconnect(&self, channel_id: &str) -> Result<Value> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "reconnected": channel_id }))
+            }
+            async fn livetv_revoke_client(&self, id: &str) -> Result<Value> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "revoked": id }))
+            }
+        }
+
+        let read_only_tools = [
+            "monarr_livetv_channels",
+            "monarr_livetv_status",
+            "monarr_livetv_sources",
+            "monarr_livetv_sessions",
+            "monarr_livetv_epg_now",
+            "monarr_livetv_clients",
+        ];
+        let mutating_tools = [
+            "monarr_livetv_source_sync",
+            "monarr_livetv_rules_apply",
+            "monarr_livetv_epg_automatch",
+            "monarr_livetv_channel_streams_set",
+            "monarr_livetv_session_control",
+            "monarr_livetv_client_revoke",
+        ];
+
+        // 1. Verify all 12 tools belong to the "livetv" toolset with expected annotations.
+        let defs = crate::tools::tool_definitions_for_sets(&["livetv".to_string()]);
+        let arr = defs.as_array().unwrap();
+        assert_eq!(arr.len(), 12, "expected exactly 12 livetv MCP tools");
+        for name in read_only_tools {
+            assert_eq!(toolset_for_tool(name), "livetv");
+            let def = arr.iter().find(|t| t["name"] == name).unwrap();
+            assert_eq!(def["annotations"]["readOnlyHint"], true);
+        }
+        for name in mutating_tools {
+            assert_eq!(toolset_for_tool(name), "livetv");
+            let def = arr.iter().find(|t| t["name"] == name).unwrap();
+            assert_eq!(def["annotations"]["readOnlyHint"], false);
+        }
+
+        let ctrl = Arc::new(LiveTvMcpMockControl {
+            mutations: AtomicUsize::new(0),
+        });
+        let mcp = McpServer::with_config(
+            Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+            monarr_core::config::McpConfig {
+                read_only: false,
+                require_explicit_confirm_for_destructive: true,
+                toolsets: vec!["livetv".into()],
+                ..Default::default()
+            },
+        );
+
+        // 2. Verify all 6 read-only tools execute and fence/redact secrets.
+        for (i, tool) in read_only_tools.iter().enumerate() {
+            let resp = mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0",
+                    "id": 9000 + i,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": {} }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(resp["result"]["isError"], false, "{tool}: {resp}");
+            let serialized = resp.to_string();
+            assert!(
+                serialized.contains("untrusted_external_data"),
+                "{tool} output must pass through fence_payload: {serialized}"
+            );
+            assert!(
+                !serialized.contains("supersecret")
+                    && !serialized.contains("topsecretpassword")
+                    && !serialized.contains("ltv_secretToken999"),
+                "{tool} leaked unredacted secret: {serialized}"
+            );
+        }
+        assert_eq!(ctrl.mutations.load(Ordering::SeqCst), 0);
+
+        // 3. Verify all 6 mutating tools enforce 2-phase confirm_token:
+        //    missing -> preview (no mutation), bogus -> error, mismatched args -> error,
+        //    matching token -> executes once & fences/redacts, replayed token -> error!
+        let cases: Vec<(&str, Value, Value)> = vec![
+            (
+                "monarr_livetv_source_sync",
+                json!({ "source_id": "src-1" }),
+                json!({ "source_id": "src-2" }),
+            ),
+            (
+                "monarr_livetv_rules_apply",
+                json!({ "plan_hash": "hash-123" }),
+                json!({ "plan_hash": "hash-999" }),
+            ),
+            (
+                "monarr_livetv_epg_automatch",
+                json!({ "min_confidence": 0.9 }),
+                json!({ "min_confidence": 0.5 }),
+            ),
+            (
+                "monarr_livetv_channel_streams_set",
+                json!({ "channel_id": "ch-1", "streams": [{ "stream_id": "st-1", "priority": 0 }] }),
+                json!({ "channel_id": "ch-2", "streams": [{ "stream_id": "st-1", "priority": 0 }] }),
+            ),
+            (
+                "monarr_livetv_session_control",
+                json!({ "action": "kick", "session_id": "sess-1" }),
+                json!({ "action": "failover", "channel_id": "ch-1" }),
+            ),
+            (
+                "monarr_livetv_client_revoke",
+                json!({ "client_id": "cli-1" }),
+                json!({ "client_id": "cli-2" }),
+            ),
+        ];
+
+        for (idx, (tool, base_args, mismatched_args)) in cases.into_iter().enumerate() {
+            let before = ctrl.mutations.load(Ordering::SeqCst);
+
+            // (a) Missing confirm_token -> dry-run preview with confirm_token, 0 mutations
+            let prev = mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0",
+                    "id": 9100 + idx * 10,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": base_args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(prev["result"]["isError"], false, "{tool} preview: {prev}");
+            let sc = &prev["result"]["structuredContent"];
+            let payload = sc.get("untrusted_data").unwrap_or(sc);
+            assert_eq!(payload["confirmation_required"], true, "{tool}: {prev}");
+            let tok = payload["confirm_token"]
+                .as_str()
+                .expect("confirm_token")
+                .to_string();
+            assert_eq!(ctrl.mutations.load(Ordering::SeqCst), before);
+
+            // (b) Invalid confirm_token -> rejected
+            let mut bad_args = base_args.clone();
+            bad_args["confirm_token"] = json!("bogus-token");
+            let bad = mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0",
+                    "id": 9101 + idx * 10,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": bad_args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                bad["result"]["isError"], true,
+                "{tool} bogus token must fail"
+            );
+            assert_eq!(ctrl.mutations.load(Ordering::SeqCst), before);
+
+            // (c) Mismatched arguments with a valid token -> rejected (and burns that token)
+            let prev_mis = mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0",
+                    "id": 9102 + idx * 10,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": base_args }
+                }))
+                .await
+                .unwrap();
+            let tok_mis = prev_mis["result"]["structuredContent"]["confirm_token"]
+                .as_str()
+                .expect("confirm_token")
+                .to_string();
+            let mut mis_args = mismatched_args;
+            mis_args["confirm_token"] = json!(tok_mis);
+            let mis = mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0",
+                    "id": 9103 + idx * 10,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": mis_args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                mis["result"]["isError"], true,
+                "{tool} mismatched args must fail"
+            );
+            assert_eq!(ctrl.mutations.load(Ordering::SeqCst), before);
+
+            // (d) Matching confirm_token -> succeeds once, fenced & redacted
+            let mut ok_args = base_args.clone();
+            ok_args["confirm_token"] = json!(tok);
+            let ok_resp = mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0",
+                    "id": 9104 + idx * 10,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": ok_args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                ok_resp["result"]["isError"], false,
+                "{tool} confirm: {ok_resp}"
+            );
+            let ok_str = ok_resp.to_string();
+            assert!(
+                ok_str.contains("untrusted_external_data"),
+                "{tool} must fence output"
+            );
+            assert!(
+                !ok_str.contains("topsecret"),
+                "{tool} leaked secret in output: {ok_str}"
+            );
+            assert_eq!(ctrl.mutations.load(Ordering::SeqCst), before + 1);
+
+            // (e) Replayed confirm_token -> rejected
+            let replay = mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0",
+                    "id": 9105 + idx * 10,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": ok_args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                replay["result"]["isError"], true,
+                "{tool} replayed token must fail"
+            );
+            assert_eq!(ctrl.mutations.load(Ordering::SeqCst), before + 1);
         }
     }
 }
