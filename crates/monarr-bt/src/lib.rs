@@ -2558,6 +2558,9 @@ impl Module for NativeBtEngine {
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
+        let run_cancel = cancel.child_token();
+        self.coordinator.reset_for_run(run_cancel.clone());
+
         let (sec_tx, mut sec_rx) = tokio::sync::mpsc::channel::<BtSecurityEvent>(2048);
         self.telemetry.set_security_log_sender(sec_tx);
         let sec_resume_dir = self.cfg.resume_dir.clone();
@@ -2568,10 +2571,9 @@ impl Module for NativeBtEngine {
                     .await;
             }
         });
-        let _ = &sec_writer_handle;
 
-        if !self.coordinator.listener_running.load(Ordering::Relaxed) {
-            if let Err(e) = self.coordinator.start_listener(cancel.clone()).await {
+        if !self.coordinator.listener_running.load(Ordering::SeqCst) {
+            if let Err(e) = self.coordinator.start_listener(run_cancel.clone()).await {
                 warn!(addr = %self.cfg.listen_addr, error = %e, "native_bt TCP listener bind failed (continuing outbound-only)");
             }
         }
@@ -2617,6 +2619,9 @@ impl Module for NativeBtEngine {
                     self.coordinator.begin_shutdown();
                     self.coordinator.stop_dht();
                     self.flush_stopped_announces().await;
+                    self.coordinator.shutdown_listener().await;
+                    self.telemetry.clear_security_log_sender();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), sec_writer_handle).await;
                     let final_snap = self.telemetry_snapshot().await;
                     let resume_dir = self.cfg.resume_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || {
@@ -4460,5 +4465,93 @@ mod tests {
                 .state,
             TransferState::Downloading
         );
+    }
+
+    #[tokio::test]
+    async fn bt_native_toggle_off_then_on_restarts_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let dl_dir = dir.path().join("downloads");
+        let resume_dir = dir.path().join("resume");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        std::fs::create_dir_all(&resume_dir).unwrap();
+
+        let cfg = BtNativeConfig {
+            listen_addr: "127.0.0.1:0".into(),
+            download_dir: dl_dir.clone(),
+            resume_dir,
+            enable_port_mapping: false,
+            enable_utp: false,
+            ..BtNativeConfig::default()
+        };
+        let engine = Arc::new(NativeBtEngine::new(cfg, db, storage, EventBus::default()).unwrap());
+
+        // Run #1: starts listener and clears shutdown state.
+        let cancel_1 = CancellationToken::new();
+        let task_1 = {
+            let eng = Arc::clone(&engine);
+            let c = cancel_1.clone();
+            tokio::spawn(async move { eng.run(c).await.unwrap() })
+        };
+        for _ in 0..40 {
+            if engine.coordinator.listener_running.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            engine.coordinator.listener_running.load(Ordering::SeqCst),
+            "listener should be running during run #1"
+        );
+        let port_1 = engine.coordinator.bound_port.load(Ordering::SeqCst);
+        assert!(port_1 > 0, "bound port should be non-zero during run #1");
+        assert!(!engine.coordinator.run_cancel_token().is_cancelled());
+
+        // Toggle OFF: cancels run #1, tears down listener cleanly, marks run_cancel cancelled.
+        cancel_1.cancel();
+        task_1.await.unwrap();
+        assert!(engine.coordinator.run_cancel_token().is_cancelled());
+        assert!(
+            !engine.coordinator.listener_running.load(Ordering::SeqCst),
+            "listener must stop cleanly on toggle-off"
+        );
+        assert_eq!(engine.coordinator.bound_port.load(Ordering::SeqCst), 0);
+
+        // Toggle ON: reset_for_run installs a fresh uncancelled token and restarts listener cleanly!
+        let cancel_2 = CancellationToken::new();
+        let task_2 = {
+            let eng = Arc::clone(&engine);
+            let c = cancel_2.clone();
+            tokio::spawn(async move { eng.run(c).await.unwrap() })
+        };
+        for _ in 0..40 {
+            if engine.coordinator.listener_running.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            !engine.coordinator.run_cancel_token().is_cancelled(),
+            "run_cancel must be freshly reset (not stale-cancelled) after restart"
+        );
+        assert!(
+            engine.coordinator.listener_running.load(Ordering::SeqCst),
+            "listener must restart cleanly on run #2"
+        );
+        let port_2 = engine.coordinator.bound_port.load(Ordering::SeqCst);
+        assert!(port_2 > 0, "bound port should be non-zero during run #2");
+
+        // Verify the restarted TCP listener actually accepts connections.
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{port_2}").parse().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr))
+            .await
+            .expect("connect timeout")
+            .expect("restarted bt-native listener should accept TCP connections");
+
+        // Clean shutdown of run #2.
+        cancel_2.cancel();
+        task_2.await.unwrap();
+        assert!(!engine.coordinator.listener_running.load(Ordering::SeqCst));
     }
 }

@@ -6164,6 +6164,19 @@ impl MediaManager {
         batch_limit: usize,
         admission: Option<&SharedAdmissionController>,
     ) -> Result<usize> {
+        self.backfill_unprobed_mediainfo_for_kinds(batch_limit, admission, None)
+            .await
+    }
+
+    pub async fn backfill_unprobed_mediainfo_for_kinds(
+        &self,
+        batch_limit: usize,
+        admission: Option<&SharedAdmissionController>,
+        allowed_kinds: Option<&std::collections::HashSet<MediaKind>>,
+    ) -> Result<usize> {
+        if allowed_kinds.is_some_and(std::collections::HashSet::is_empty) {
+            return Ok(0);
+        }
         if self.is_stream_deferred() {
             return Ok(0);
         }
@@ -6184,6 +6197,11 @@ impl MediaManager {
                 .flatten()
                 .map(|i| i.kind)
                 .unwrap_or(MediaKind::Tv);
+            if let Some(allowed) = allowed_kinds {
+                if !allowed.contains(&kind) {
+                    continue;
+                }
+            }
             if self
                 .probe_and_cache_mediainfo(&mf.id, &mf.catalog_item_id, kind, &mf.path, admission)
                 .await
@@ -6992,12 +7010,34 @@ impl MediaManager {
     }
 
     pub async fn sync_due_import_lists(&self) -> Result<Vec<ImportListSyncReport>> {
+        self.sync_due_import_lists_for_kinds(None).await
+    }
+
+    pub async fn sync_due_import_lists_for_kinds(
+        &self,
+        allowed_kinds: Option<&std::collections::HashSet<MediaKind>>,
+    ) -> Result<Vec<ImportListSyncReport>> {
+        if allowed_kinds.is_some_and(std::collections::HashSet::is_empty) {
+            return Ok(Vec::new());
+        }
         let lists = self.list_import_lists(None).await?;
         let now = Utc::now();
         let mut reports = Vec::new();
         for list in lists {
             if !list.enabled {
                 continue;
+            }
+            if let Some(allowed) = allowed_kinds {
+                let kind_allowed = match list.kind.trim().to_ascii_lowercase().as_str() {
+                    "tv" | "series" => allowed.contains(&MediaKind::Tv),
+                    "movie" | "movies" => allowed.contains(&MediaKind::Movie),
+                    "music" => allowed.contains(&MediaKind::Music),
+                    "book" | "books" => allowed.contains(&MediaKind::Book),
+                    _ => !allowed.is_empty(),
+                };
+                if !kind_allowed {
+                    continue;
+                }
             }
             let due = match list.last_synced_at {
                 Some(last) => (now - last).num_seconds() >= list.sync_interval_secs.max(300),

@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -43,6 +44,9 @@ pub struct RetentionEngine {
     db: Database,
     events: EventBus,
     safety_checker: Option<Arc<dyn RetentionSafetyChecker>>,
+    stream_deferral_check: Arc<RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>,
+    mutation_lock_check: Arc<RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>,
+    tick_interval: Arc<RwLock<Duration>>,
 }
 
 impl RetentionEngine {
@@ -52,12 +56,97 @@ impl RetentionEngine {
             db,
             events,
             safety_checker: None,
+            stream_deferral_check: Arc::new(RwLock::new(None)),
+            mutation_lock_check: Arc::new(RwLock::new(None)),
+            tick_interval: Arc::new(RwLock::new(Duration::from_secs(3600))),
         }
     }
 
     pub fn with_safety_checker(mut self, checker: Arc<dyn RetentionSafetyChecker>) -> Self {
         self.safety_checker = Some(checker);
         self
+    }
+
+    pub fn with_stream_deferral_check(self, check: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.set_stream_deferral_check(check);
+        self
+    }
+
+    pub fn set_stream_deferral_check(&self, check: Arc<dyn Fn() -> bool + Send + Sync>) {
+        *self
+            .stream_deferral_check
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(check);
+    }
+
+    pub fn with_mutation_lock_check(self, check: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.set_mutation_lock_check(check);
+        self
+    }
+
+    pub fn set_mutation_lock_check(&self, check: Arc<dyn Fn() -> bool + Send + Sync>) {
+        *self
+            .mutation_lock_check
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(check);
+    }
+
+    pub fn with_tick_interval(self, interval: Duration) -> Self {
+        *self
+            .tick_interval
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = interval;
+        self
+    }
+
+    fn is_stream_deferred(&self) -> bool {
+        self.stream_deferral_check
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|f| f())
+    }
+
+    fn is_mutation_locked(&self) -> bool {
+        self.mutation_lock_check
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|f| f())
+    }
+
+    fn current_tick_interval(&self) -> Duration {
+        *self
+            .tick_interval
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub async fn run_retention_tick(&self) {
+        if let Err(err) = self.evaluate_retention(None, None).await {
+            warn!(error = %err, "periodic retention tick failed");
+            return;
+        }
+        if let Ok(rules) = self.list_rules().await {
+            for rule in rules.into_iter().filter(|r| r.enabled) {
+                if let Err(err) = self.queue_candidates(&rule.id).await {
+                    warn!(
+                        rule_id = %rule.id,
+                        error = %err,
+                        "periodic retention queue_candidates failed"
+                    );
+                }
+            }
+        }
+        let cfg_snap = self.current_cfg();
+        if cfg_snap.auto_execute_due && !cfg_snap.dry_run && !self.is_mutation_locked() {
+            let deferred = cfg_snap.defer_during_active_streams && self.is_stream_deferred();
+            if !deferred {
+                if let Err(err) = self.execute_due_queue(Some(false)).await {
+                    warn!(error = %err, "periodic retention execute_due_queue failed");
+                }
+            }
+        }
     }
 
     pub fn update_config(&self, cfg: RetentionModuleConfig) {
@@ -645,7 +734,15 @@ impl Module for RetentionEngine {
             dry_run = self.current_cfg().dry_run,
             "maintainerr retention module active"
         );
-        cancel.cancelled().await;
+        loop {
+            let interval = self.current_tick_interval();
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(interval) => {
+                    self.run_retention_tick().await;
+                }
+            }
+        }
         Ok(())
     }
 }

@@ -24,6 +24,7 @@ use monarr_core::{
 };
 use monarr_db::{Database, MediaFileEntry};
 use monarr_indexers::IndexerHub;
+use monarr_kernel::SharedAdmissionController;
 use monarr_scoring::{
     calculate_matching_custom_formats, custom_format_names_for_renaming,
     evaluate_candidate_canonical, parse_movie_title, CustomFormatInput, IndexerFlags,
@@ -34,9 +35,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -113,6 +115,30 @@ pub struct DiscoverLibraryReport {
     pub duration_ms: u64,
 }
 
+#[derive(Default)]
+struct MediaSharedRuntime {
+    active_domains: HashSet<MediaKind>,
+    shared_cancel: Option<CancellationToken>,
+    handles: Vec<JoinHandle<()>>,
+}
+
+struct SharedLoopGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl SharedLoopGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self { counter }
+    }
+}
+
+impl Drop for SharedLoopGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Polymorphic `*arr` catalog manager unifying TV, Movies, Music, Books, and Subtitles
 /// over one shared DB, release scorer, indexer hub, transfer router, and atomic hardlink importer.
 #[derive(Clone)]
@@ -126,8 +152,10 @@ pub struct MediaManager {
     storage_media_roots: Arc<std::sync::RwLock<Vec<PathBuf>>>,
     arr_sources: Arc<std::sync::RwLock<Vec<ArrSourceConfig>>>,
     boot_discovered: Arc<AtomicBool>,
-    event_loop_started: Arc<AtomicBool>,
-    metadata_backfill_started: Arc<AtomicBool>,
+    shared_runtime: Arc<tokio::sync::Mutex<MediaSharedRuntime>>,
+    active_kinds: Arc<std::sync::RwLock<HashSet<MediaKind>>>,
+    active_shared_loops: Arc<AtomicUsize>,
+    admission: Arc<std::sync::RwLock<Option<SharedAdmissionController>>>,
     plex_handled_externally: Arc<AtomicBool>,
     pub(crate) tmdb_api_key: Arc<std::sync::RwLock<Option<monarr_core::SecretString>>>,
     pub(crate) tmdb_limiter: Arc<metadata::rate_limit::ProviderRateLimiter>,
@@ -194,8 +222,10 @@ impl MediaManager {
             storage_media_roots: Arc::new(std::sync::RwLock::new(Vec::new())),
             arr_sources: Arc::new(std::sync::RwLock::new(arr_sources)),
             boot_discovered: Arc::new(AtomicBool::new(false)),
-            event_loop_started: Arc::new(AtomicBool::new(false)),
-            metadata_backfill_started: Arc::new(AtomicBool::new(false)),
+            shared_runtime: Arc::new(tokio::sync::Mutex::new(MediaSharedRuntime::default())),
+            active_kinds: Arc::new(std::sync::RwLock::new(HashSet::new())),
+            active_shared_loops: Arc::new(AtomicUsize::new(0)),
+            admission: Arc::new(std::sync::RwLock::new(None)),
             plex_handled_externally: Arc::new(AtomicBool::new(false)),
             tmdb_api_key: Arc::new(std::sync::RwLock::new(tmdb_init)),
             tmdb_limiter: Arc::new(metadata::rate_limit::ProviderRateLimiter::new(
@@ -224,6 +254,28 @@ impl MediaManager {
             .announce_resolver
             .write()
             .unwrap_or_else(|e| e.into_inner()) = resolver;
+    }
+
+    pub fn set_admission(&self, admission: SharedAdmissionController) {
+        *self.admission.write().unwrap_or_else(|e| e.into_inner()) = Some(admission);
+    }
+
+    pub fn is_kind_active(&self, kind: MediaKind) -> bool {
+        self.active_kinds
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&kind)
+    }
+
+    pub fn active_kinds_snapshot(&self) -> HashSet<MediaKind> {
+        self.active_kinds
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn active_shared_loop_count(&self) -> usize {
+        self.active_shared_loops.load(Ordering::SeqCst)
     }
 
     pub fn media_cfg(&self) -> MediaConfig {
@@ -1733,9 +1785,25 @@ impl MediaManager {
         info_hash: &str,
         save_path: &Path,
     ) -> Result<Vec<MediaImportResult>> {
+        self.process_completed_transfer_filtered(info_hash, save_path, None)
+            .await
+    }
+
+    pub async fn process_completed_transfer_filtered(
+        &self,
+        info_hash: &str,
+        save_path: &Path,
+        allowed_kinds: Option<&HashSet<MediaKind>>,
+    ) -> Result<Vec<MediaImportResult>> {
+        if allowed_kinds.is_some_and(HashSet::is_empty) {
+            return Ok(Vec::new());
+        }
         let mut bindings = self.db.find_transfer_bindings_by_hash(info_hash).await?;
         if bindings.is_empty() {
-            if let Some(bound) = self.try_bind_unbound_completion(info_hash).await? {
+            if let Some(bound) = self
+                .try_bind_unbound_completion_for_kinds(info_hash, allowed_kinds)
+                .await?
+            {
                 bindings.push(bound);
             }
         }
@@ -1755,6 +1823,16 @@ impl MediaManager {
                 continue;
             }
             if let Some(item) = self.db.get_catalog_item(&binding.catalog_item_id).await? {
+                if let Some(allowed) = allowed_kinds {
+                    if !allowed.contains(&item.kind) {
+                        debug!(
+                            info_hash = %info_hash,
+                            kind = ?item.kind,
+                            "skipping completed transfer for inactive media domain"
+                        );
+                        continue;
+                    }
+                }
                 self.ensure_domain_mutation_allowed(item.kind, "process_completed_transfer")?;
             }
             if let Some(ref det) = live_detail {
@@ -1925,11 +2003,172 @@ impl MediaManager {
     }
 
     pub async fn handle_event_loop(&self, cancel: CancellationToken) {
-        if self.event_loop_started.swap(true, Ordering::SeqCst) {
-            cancel.cancelled().await;
+        let rx = self.events.subscribe();
+        let guard = SharedLoopGuard::new(Arc::clone(&self.active_shared_loops));
+        self.run_shared_event_loop(cancel, rx, guard, false).await;
+    }
+
+    async fn acquire_shared_runtime(&self, kind: MediaKind) {
+        let mut rt = self.shared_runtime.lock().await;
+        rt.active_domains.insert(kind);
+        self.active_kinds
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(kind);
+
+        if rt.shared_cancel.is_some() {
             return;
         }
-        let mut rx = self.events.subscribe();
+
+        let shared_cancel = CancellationToken::new();
+        let rx = self.events.subscribe();
+        let loop_guard = SharedLoopGuard::new(Arc::clone(&self.active_shared_loops));
+
+        let mgr_events = self.clone();
+        let ev_cancel = shared_cancel.child_token();
+        let ev_handle = tokio::spawn(async move {
+            mgr_events
+                .run_shared_event_loop(ev_cancel, rx, loop_guard, true)
+                .await;
+        });
+
+        let mgr_bf = self.clone();
+        let bf_cancel = shared_cancel.child_token();
+        let bf_handle = tokio::spawn(async move {
+            mgr_bf.run_shared_metadata_backfill(bf_cancel).await;
+        });
+
+        let mgr_probe = self.clone();
+        let probe_cancel = shared_cancel.child_token();
+        let probe_handle = tokio::spawn(async move {
+            mgr_probe.run_shared_mediainfo_backfill(probe_cancel).await;
+        });
+
+        let mgr_sync = self.clone();
+        let sync_cancel = shared_cancel.child_token();
+        let sync_handle = tokio::spawn(async move {
+            mgr_sync.run_shared_import_list_sync(sync_cancel).await;
+        });
+
+        rt.shared_cancel = Some(shared_cancel);
+        rt.handles = vec![ev_handle, bf_handle, probe_handle, sync_handle];
+    }
+
+    async fn release_shared_runtime(&self, kind: MediaKind) {
+        let mut rt = self.shared_runtime.lock().await;
+        rt.active_domains.remove(&kind);
+        self.active_kinds
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&kind);
+
+        if !rt.active_domains.is_empty() {
+            return;
+        }
+
+        if let Some(cancel) = rt.shared_cancel.take() {
+            cancel.cancel();
+        }
+        for mut handle in rt.handles.drain(..) {
+            if tokio::time::timeout(Duration::from_secs(3), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+    }
+
+    async fn run_shared_metadata_backfill(&self, cancel: CancellationToken) {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+        }
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let cfg = self.media_cfg();
+            if cfg.metadata_backfill_enabled {
+                let active = self.active_kinds_snapshot();
+                for kind in [
+                    MediaKind::Tv,
+                    MediaKind::Movie,
+                    MediaKind::Music,
+                    MediaKind::Book,
+                ] {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    if active.contains(&kind) {
+                        let _ = self
+                            .refresh_library_metadata(Some(kind), true, false, 25, true)
+                            .await;
+                    }
+                }
+            }
+            let bf_secs = cfg.metadata_refresh_interval_secs.clamp(900, 86_400);
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(bf_secs)) => {}
+            }
+        }
+    }
+
+    async fn run_shared_mediainfo_backfill(&self, cancel: CancellationToken) {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(300)) => {
+                    let active = self.active_kinds_snapshot();
+                    let admission = self
+                        .admission
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Err(err) = self
+                        .backfill_unprobed_mediainfo_for_kinds(20, admission.as_ref(), Some(&active))
+                        .await
+                    {
+                        warn!(error = %err, "idle mediainfo backfill tick failed");
+                    }
+                }
+            }
+        }
+    }
+
+    async fn run_shared_import_list_sync(&self, cancel: CancellationToken) {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(900)) => {
+                    let policy = self.mutation_policy();
+                    let allowed_active: HashSet<MediaKind> = self
+                        .active_kinds_snapshot()
+                        .into_iter()
+                        .filter(|k| policy.allows_kind(*k))
+                        .collect();
+                    if !allowed_active.is_empty() {
+                        if let Err(err) = self
+                            .sync_due_import_lists_for_kinds(Some(&allowed_active))
+                            .await
+                        {
+                            warn!(error = %err, "periodic import list sync failed");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn run_shared_event_loop(
+        &self,
+        cancel: CancellationToken,
+        mut rx: tokio::sync::broadcast::Receiver<MonarrEvent>,
+        _loop_guard: SharedLoopGuard,
+        enforce_active_kinds: bool,
+    ) {
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -1937,7 +2176,19 @@ impl MediaManager {
                     match recv {
                         Ok(MonarrEvent::TransferCompleted { info_hash, save_path, .. }) => {
                             if self.media_cfg().auto_import_on_complete {
-                                if let Err(e) = self.process_completed_transfer(&info_hash, &save_path).await {
+                                let allowed = if enforce_active_kinds {
+                                    Some(self.active_kinds_snapshot())
+                                } else {
+                                    None
+                                };
+                                if let Err(e) = self
+                                    .process_completed_transfer_filtered(
+                                        &info_hash,
+                                        &save_path,
+                                        allowed.as_ref(),
+                                    )
+                                    .await
+                                {
                                     warn!(info_hash = %info_hash, error = %e, "auto-import on completion failed");
                                 }
                             }
@@ -1971,8 +2222,10 @@ impl MediaManager {
                                 continue;
                             }
                             let cfg = self.media_cfg();
-                            let tv_enabled = cfg.tv_automation_enabled;
-                            let movie_enabled = cfg.movie_automation_enabled;
+                            let tv_enabled = cfg.tv_automation_enabled
+                                && (!enforce_active_kinds || self.is_kind_active(MediaKind::Tv));
+                            let movie_enabled = cfg.movie_automation_enabled
+                                && (!enforce_active_kinds || self.is_kind_active(MediaKind::Movie));
                             let mgr = self.clone();
                             let ev_owned = ev.clone();
                             let source_owned = source.clone();
@@ -2109,6 +2362,11 @@ impl MediaManager {
                                 };
                                 match resolved_kind {
                                     Some(MediaKind::Movie) => {
+                                        if enforce_active_kinds
+                                            && !mgr.is_kind_active(MediaKind::Movie)
+                                        {
+                                            return;
+                                        }
                                         #[cfg(feature = "movies")]
                                         if let Err(err) =
                                             mgr.handle_movie_transfer_failed(&ev_owned).await
@@ -2121,6 +2379,11 @@ impl MediaManager {
                                         }
                                     }
                                     Some(MediaKind::Tv) => {
+                                        if enforce_active_kinds
+                                            && !mgr.is_kind_active(MediaKind::Tv)
+                                        {
+                                            return;
+                                        }
                                         #[cfg(feature = "tv")]
                                         if let Err(err) = mgr
                                             .handle_tv_transfer_failed(
@@ -2143,6 +2406,11 @@ impl MediaManager {
                                         }
                                     }
                                     _ => {
+                                        if enforce_active_kinds
+                                            && mgr.active_kinds_snapshot().is_empty()
+                                        {
+                                            return;
+                                        }
                                         let _ = (&ev_owned, &nids, &rtitle, &rsn, auto_retry);
                                         if should_blocklist && !already_blocklisted {
                                             let _ = mgr.blocklist_transfer(&ih, &rsn).await;
@@ -2156,7 +2424,9 @@ impl MediaManager {
                             dest_path,
                             ..
                         }) if matches!(kind, MediaKind::Tv | MediaKind::Movie) => {
-                            if !self.plex_handled_externally.load(Ordering::SeqCst) {
+                            if (!enforce_active_kinds || self.is_kind_active(kind))
+                                && !self.plex_handled_externally.load(Ordering::SeqCst)
+                            {
                                 let mgr = self.clone();
                                 tokio::spawn(async move {
                                     mgr.notify_plex_refresh(kind, Some(&dest_path)).await;
@@ -3658,6 +3928,14 @@ macro_rules! define_media_module {
                     .map(|v| v.len())
                     .unwrap_or(0);
                 debug!(domain = ?$kind, items = count, "media domain module active");
+
+                // Refcounted shared runtime: 0 -> 1 starts shared event loop + backfill +
+                // mediainfo + import-list loops; stopping one domain never kills another.
+                self.manager.acquire_shared_runtime($kind).await;
+
+                let local_cancel = cancel.child_token();
+                let mut local_handles: Vec<JoinHandle<()>> = Vec::new();
+
                 if (!self.manager.discovery_roots.is_empty()
                     || !self
                         .manager
@@ -3668,8 +3946,8 @@ macro_rules! define_media_module {
                     && !self.manager.boot_discovered.swap(true, Ordering::SeqCst)
                 {
                     let mgr = Arc::clone(&self.manager);
-                    let cancel_bg = cancel.clone();
-                    tokio::spawn(async move {
+                    let cancel_bg = local_cancel.clone();
+                    local_handles.push(tokio::spawn(async move {
                         tokio::select! {
                             _ = cancel_bg.cancelled() => return,
                             _ = tokio::time::sleep(Duration::from_secs(5)) => {}
@@ -3695,13 +3973,13 @@ macro_rules! define_media_module {
                                 warn!(error = %err, "boot library discovery failed");
                             }
                         }
-                    });
+                    }));
                 }
                 let media_cfg_snap = self.manager.media_cfg();
                 if $kind == MediaKind::Tv && media_cfg_snap.tv_automation_enabled {
                     let mgr_rss = Arc::clone(&self.manager);
-                    let cancel_rss = cancel.clone();
-                    tokio::spawn(async move {
+                    let cancel_rss = local_cancel.clone();
+                    local_handles.push(tokio::spawn(async move {
                         let initial_secs = mgr_rss.media_cfg().rss_sync_interval_secs.max(60);
                         tokio::select! {
                             _ = cancel_rss.cancelled() => return,
@@ -3758,12 +4036,12 @@ macro_rules! define_media_module {
                                 _ = tokio::time::sleep(sleep_dur) => {}
                             }
                         }
-                    });
+                    }));
 
                     let mgr_meta = Arc::clone(&self.manager);
-                    let cancel_meta = cancel.clone();
+                    let cancel_meta = local_cancel.clone();
                     let meta_secs = mgr_meta.media_cfg().tv_metadata_refresh_interval_secs.max(3600);
-                    tokio::spawn(async move {
+                    local_handles.push(tokio::spawn(async move {
                         let mut ticker = tokio::time::interval(Duration::from_secs(meta_secs));
                         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         ticker.tick().await;
@@ -3777,94 +4055,100 @@ macro_rules! define_media_module {
                                 }
                             }
                         }
-                    });
+                    }));
                 }
-                if $kind == MediaKind::Movie && media_cfg_snap.movie_automation_enabled {
-                    let mgr_rss = Arc::clone(&self.manager);
-                    let cancel_rss = cancel.clone();
-                    tokio::spawn(async move {
-                        let initial_secs = mgr_rss.media_cfg().rss_sync_interval_secs.max(60);
-                        tokio::select! {
-                            _ = cancel_rss.cancelled() => return,
-                            _ = tokio::time::sleep(Duration::from_secs(initial_secs)) => {}
-                        }
-                        loop {
-                            if cancel_rss.is_cancelled() {
-                                break;
-                            }
-                            match mgr_rss.run_movie_rss_sync_cycle(None).await {
-                                Ok(rep) => {
-                                    info!(
-                                        dry_run = rep.dry_run,
-                                        rss_candidates = rep.rss_candidates,
-                                        would_grab = rep.would_grab.len(),
-                                        grabbed = rep.grabbed.len(),
-                                        "periodic Movie RSS sync completed"
-                                    );
-                                }
-                                Err(err) => {
-                                    warn!(error = %err, "periodic Movie RSS sync failed");
-                                }
-                            }
-                            let next_secs = mgr_rss.media_cfg().rss_sync_interval_secs.max(60);
+                if $kind == MediaKind::Movie {
+                    if media_cfg_snap.movie_automation_enabled {
+                        let mgr_rss = Arc::clone(&self.manager);
+                        let cancel_rss = local_cancel.clone();
+                        local_handles.push(tokio::spawn(async move {
+                            let initial_secs = mgr_rss.media_cfg().rss_sync_interval_secs.max(60);
                             tokio::select! {
-                                _ = cancel_rss.cancelled() => break,
-                                _ = tokio::time::sleep(Duration::from_secs(next_secs)) => {}
+                                _ = cancel_rss.cancelled() => return,
+                                _ = tokio::time::sleep(Duration::from_secs(initial_secs)) => {}
                             }
-                        }
-                    });
+                            loop {
+                                if cancel_rss.is_cancelled() {
+                                    break;
+                                }
+                                match mgr_rss.run_movie_rss_sync_cycle(None).await {
+                                    Ok(rep) => {
+                                        info!(
+                                            dry_run = rep.dry_run,
+                                            rss_candidates = rep.rss_candidates,
+                                            would_grab = rep.would_grab.len(),
+                                            grabbed = rep.grabbed.len(),
+                                            "periodic Movie RSS sync completed"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        warn!(error = %err, "periodic Movie RSS sync failed");
+                                    }
+                                }
+                                let next_secs = mgr_rss.media_cfg().rss_sync_interval_secs.max(60);
+                                tokio::select! {
+                                    _ = cancel_rss.cancelled() => break,
+                                    _ = tokio::time::sleep(Duration::from_secs(next_secs)) => {}
+                                }
+                            }
+                        }));
 
-                    let mgr_meta = Arc::clone(&self.manager);
-                    let cancel_meta = cancel.clone();
-                    let meta_secs = mgr_meta
-                        .media_cfg()
-                        .movie_metadata_refresh_interval_secs
-                        .max(3600);
-                    tokio::spawn(async move {
-                        let mut ticker = tokio::time::interval(Duration::from_secs(meta_secs));
-                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        ticker.tick().await;
-                        loop {
-                            tokio::select! {
-                                _ = cancel_meta.cancelled() => break,
-                                _ = ticker.tick() => {
-                                    if let Err(err) = mgr_meta.refresh_movie_metadata(None).await {
-                                        warn!(error = %err, "periodic Movie metadata refresh failed");
+                        let mgr_meta = Arc::clone(&self.manager);
+                        let cancel_meta = local_cancel.clone();
+                        let meta_secs = mgr_meta
+                            .media_cfg()
+                            .movie_metadata_refresh_interval_secs
+                            .max(3600);
+                        local_handles.push(tokio::spawn(async move {
+                            let mut ticker = tokio::time::interval(Duration::from_secs(meta_secs));
+                            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            ticker.tick().await;
+                            loop {
+                                tokio::select! {
+                                    _ = cancel_meta.cancelled() => break,
+                                    _ = ticker.tick() => {
+                                        if let Err(err) = mgr_meta.refresh_movie_metadata(None).await {
+                                            warn!(error = %err, "periodic Movie metadata refresh failed");
+                                        }
                                     }
                                 }
                             }
-                        }
-                    });
-                }
-                if media_cfg_snap.metadata_backfill_enabled
-                    && !self
-                        .manager
-                        .metadata_backfill_started
-                        .swap(true, Ordering::SeqCst)
-                {
-                    let mgr_bf = Arc::clone(&self.manager);
-                    let cancel_bf = cancel.clone();
-                    let bf_secs = mgr_bf
-                        .media_cfg()
-                        .metadata_refresh_interval_secs
-                        .clamp(900, 86_400);
-                    tokio::spawn(async move {
-                        tokio::select! {
-                            _ = cancel_bf.cancelled() => return,
-                            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
-                        }
-                        loop {
-                            let _ = mgr_bf
-                                .refresh_library_metadata(None, true, false, 25, true)
-                                .await;
-                            tokio::select! {
-                                _ = cancel_bf.cancelled() => break,
-                                _ = tokio::time::sleep(Duration::from_secs(bf_secs)) => {}
+                        }));
+                    }
+
+                    #[cfg(feature = "movies")]
+                    {
+                        let mgr_col = Arc::clone(&self.manager);
+                        let cancel_col = local_cancel.clone();
+                        local_handles.push(tokio::spawn(async move {
+                            loop {
+                                tokio::select! {
+                                    _ = cancel_col.cancelled() => break,
+                                    _ = tokio::time::sleep(Duration::from_secs(900)) => {
+                                        if mgr_col.mutation_policy().allows_kind(MediaKind::Movie) {
+                                            if let Err(err) = mgr_col.sync_movie_collections(None, false).await {
+                                                warn!(error = %err, "periodic movie collection sync failed");
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                        }
-                    });
+                        }));
+                    }
                 }
-                self.manager.handle_event_loop(cancel).await;
+
+                cancel.cancelled().await;
+                local_cancel.cancel();
+                for mut handle in local_handles {
+                    if tokio::time::timeout(Duration::from_secs(3), &mut handle)
+                        .await
+                        .is_err()
+                    {
+                        handle.abort();
+                        let _ = handle.await;
+                    }
+                }
+                self.manager.release_shared_runtime($kind).await;
                 Ok(())
             }
         }
@@ -5287,5 +5571,240 @@ mod tests {
         assert_eq!(added.len(), 1);
         assert!(matches!(added[0].source, TransferSource::TorrentBytes(_)));
         assert_eq!(added[0].tracker_hint.as_deref(), Some("ptp"));
+    }
+
+    #[cfg(all(feature = "tv", feature = "movies"))]
+    #[tokio::test]
+    async fn media_shared_event_loop_survives_tv_stop_stops_when_both_stop_and_revives_on_restart()
+    {
+        use monarr_core::TransferBackendKind;
+        let tmp = tempfile::tempdir().unwrap();
+        let tv_root = tmp.path().join("tv");
+        let movie_root = tmp.path().join("movies");
+        let dl_root = tmp.path().join("downloads");
+        std::fs::create_dir_all(&tv_root).unwrap();
+        std::fs::create_dir_all(&movie_root).unwrap();
+        std::fs::create_dir_all(&dl_root).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+
+        let mut cfg = MediaConfig::default();
+        cfg.auto_import_on_complete = true;
+        cfg.tv_root = tv_root.clone();
+        cfg.movie_root = movie_root.clone();
+        cfg.tv_automation_enabled = false;
+        cfg.movie_automation_enabled = false;
+        cfg.metadata_backfill_enabled = false;
+
+        let mgr = Arc::new(MediaManager::new(
+            cfg,
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events.clone(),
+        ));
+        mgr.set_plex_handled_externally(true);
+
+        let tv_item = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Tv,
+                title: "Signal Show".into(),
+                year: Some(2025),
+                external_id: Some("tvdb:1001".into()),
+                quality_profile: None,
+                monitored: true,
+                root_path: Some(tv_root.clone()),
+            })
+            .await
+            .unwrap();
+        let movie_item = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Signal Film".into(),
+                year: Some(2025),
+                external_id: Some("tmdb:2002".into()),
+                quality_profile: None,
+                monitored: true,
+                root_path: Some(movie_root.clone()),
+            })
+            .await
+            .unwrap();
+
+        let make_download = |name: &str, filename: &str| -> PathBuf {
+            let dir = dl_root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join(filename);
+            std::fs::write(&file, b"fake-mkv-payload").unwrap();
+            dir
+        };
+
+        let m1_dir = make_download("m1", "Signal.Film.2025.1080p.WEB-DL.mkv");
+        let t1_dir = make_download("t1", "Signal.Show.S01E01.1080p.WEB-DL.mkv");
+        let m2_dir = make_download("m2", "Signal.Film.2025.2160p.REMUX.mkv");
+        let t2_dir = make_download("t2", "Signal.Show.S01E02.1080p.WEB-DL.mkv");
+
+        for (hash, item_id, title) in [
+            ("aaaa1111", &movie_item.id, "Signal.Film.2025.1080p.WEB-DL"),
+            ("bbbb2222", &tv_item.id, "Signal.Show.S01E01.1080p.WEB-DL"),
+            ("cccc3333", &movie_item.id, "Signal.Film.2025.2160p.REMUX"),
+            ("dddd4444", &tv_item.id, "Signal.Show.S01E02.1080p.WEB-DL"),
+        ] {
+            let now = Utc::now();
+            db.upsert_transfer_binding(&TransferBinding {
+                id: Uuid::new_v4().to_string(),
+                info_hash: hash.into(),
+                catalog_item_id: item_id.clone(),
+                node_ids: Vec::new(),
+                indexer_id: Some("test".into()),
+                release_title: title.into(),
+                grab_score: Some(100),
+                grab_cf_score: 0,
+                grab_explanation: Value::Null,
+                state: TransferBindingState::Downloading,
+                hnr_protected: false,
+                blocklisted: false,
+                blocklist_reason: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        }
+
+        let wait_imported = |hash: &'static str, item_id: String, db_ref: Database| async move {
+            for _ in 0..40 {
+                let files = db_ref
+                    .list_media_files(Some(item_id.clone()))
+                    .await
+                    .unwrap_or_default();
+                if files
+                    .iter()
+                    .any(|f| f.source_info_hash.as_deref() == Some(hash))
+                {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            false
+        };
+
+        // 1. Start BOTH TvMediaModule and MovieMediaModule -> exactly 1 shared loop.
+        let tv_mod = Arc::new(TvMediaModule::new(Arc::clone(&mgr)));
+        let movie_mod = Arc::new(MovieMediaModule::new(Arc::clone(&mgr)));
+        let tv_cancel_1 = CancellationToken::new();
+        let movie_cancel_1 = CancellationToken::new();
+
+        let tv_task_1 = {
+            let m = Arc::clone(&tv_mod);
+            let c = tv_cancel_1.clone();
+            tokio::spawn(async move { m.run(c).await.unwrap() })
+        };
+        let movie_task_1 = {
+            let m = Arc::clone(&movie_mod);
+            let c = movie_cancel_1.clone();
+            tokio::spawn(async move { m.run(c).await.unwrap() })
+        };
+
+        for _ in 0..40 {
+            if mgr.is_kind_active(MediaKind::Tv) && mgr.is_kind_active(MediaKind::Movie) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(mgr.is_kind_active(MediaKind::Tv));
+        assert!(mgr.is_kind_active(MediaKind::Movie));
+        assert_eq!(mgr.active_shared_loop_count(), 1);
+
+        // Movie TransferCompleted -> handled.
+        events.publish(MonarrEvent::TransferCompleted {
+            backend: TransferBackendKind::NativeBt,
+            info_hash: "aaaa1111".into(),
+            name: "Signal.Film.2025.1080p.WEB-DL".into(),
+            save_path: m1_dir,
+            at: Utc::now(),
+        });
+        assert!(
+            wait_imported("aaaa1111", movie_item.id.clone(), db.clone()).await,
+            "movie1 should be imported while both domains active"
+        );
+
+        // 2. Cancel TvMediaModule -> TV inactive, Movie STILL active and shared loop STILL alive!
+        tv_cancel_1.cancel();
+        tv_task_1.await.unwrap();
+        assert!(!mgr.is_kind_active(MediaKind::Tv));
+        assert!(mgr.is_kind_active(MediaKind::Movie));
+        assert_eq!(mgr.active_shared_loop_count(), 1);
+
+        // Publish TV TransferCompleted (must be ignored) AND Movie TransferCompleted (must be handled).
+        events.publish(MonarrEvent::TransferCompleted {
+            backend: TransferBackendKind::NativeBt,
+            info_hash: "bbbb2222".into(),
+            name: "Signal.Show.S01E01.1080p.WEB-DL".into(),
+            save_path: t1_dir,
+            at: Utc::now(),
+        });
+        events.publish(MonarrEvent::TransferCompleted {
+            backend: TransferBackendKind::NativeBt,
+            info_hash: "cccc3333".into(),
+            name: "Signal.Film.2025.2160p.REMUX".into(),
+            save_path: m2_dir,
+            at: Utc::now(),
+        });
+        assert!(
+            wait_imported("cccc3333", movie_item.id.clone(), db.clone()).await,
+            "movie2 must still be imported after TvMediaModule stopped"
+        );
+        // Give event loop a brief tick to verify tv1 was indeed dropped.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let tv_files_after_stop = db.list_media_files(Some(tv_item.id.clone())).await.unwrap();
+        assert!(
+            tv_files_after_stop.is_empty(),
+            "tv1 must be ignored while TvMediaModule is inactive"
+        );
+
+        // 3. Cancel MovieMediaModule -> shared loop exits cleanly (active_shared_loop_count == 0).
+        movie_cancel_1.cancel();
+        movie_task_1.await.unwrap();
+        assert!(!mgr.is_kind_active(MediaKind::Movie));
+        assert_eq!(mgr.active_shared_loop_count(), 0);
+
+        // 4. Restart TvMediaModule -> active_shared_loop_count == 1 (never 2) and TV handled again!
+        let tv_cancel_2 = CancellationToken::new();
+        let tv_task_2 = {
+            let m = Arc::clone(&tv_mod);
+            let c = tv_cancel_2.clone();
+            tokio::spawn(async move { m.run(c).await.unwrap() })
+        };
+        for _ in 0..40 {
+            if mgr.is_kind_active(MediaKind::Tv) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(mgr.is_kind_active(MediaKind::Tv));
+        assert_eq!(mgr.active_shared_loop_count(), 1);
+
+        events.publish(MonarrEvent::TransferCompleted {
+            backend: TransferBackendKind::NativeBt,
+            info_hash: "dddd4444".into(),
+            name: "Signal.Show.S01E02.1080p.WEB-DL".into(),
+            save_path: t2_dir,
+            at: Utc::now(),
+        });
+        assert!(
+            wait_imported("dddd4444", tv_item.id.clone(), db.clone()).await,
+            "tv2 must be imported after TvMediaModule restarts"
+        );
+        assert_eq!(mgr.active_shared_loop_count(), 1);
+
+        tv_cancel_2.cancel();
+        tv_task_2.await.unwrap();
+        assert_eq!(mgr.active_shared_loop_count(), 0);
     }
 }

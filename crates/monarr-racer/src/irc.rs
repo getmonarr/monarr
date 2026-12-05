@@ -251,7 +251,7 @@ struct SupervisedTask {
 pub struct RacerNetworkSupervisor {
     tasks: RwLock<HashMap<String, SupervisedTask>>,
     host: Arc<dyn IrcHost>,
-    root_cancel: CancellationToken,
+    run_cancel: std::sync::RwLock<Option<CancellationToken>>,
 }
 
 impl RacerNetworkSupervisor {
@@ -259,11 +259,51 @@ impl RacerNetworkSupervisor {
         Self {
             tasks: RwLock::new(HashMap::new()),
             host,
-            root_cancel,
+            run_cancel: std::sync::RwLock::new(Some(root_cancel)),
         }
     }
 
+    pub fn new_inactive(host: Arc<dyn IrcHost>) -> Self {
+        Self {
+            tasks: RwLock::new(HashMap::new()),
+            host,
+            run_cancel: std::sync::RwLock::new(None),
+        }
+    }
+
+    pub fn activate(&self, cancel: CancellationToken) {
+        let mut guard = self.run_cancel.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(cancel);
+    }
+
+    pub async fn deactivate_and_stop_all(&self) {
+        {
+            let mut guard = self.run_cancel.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(tok) = guard.take() {
+                tok.cancel();
+            }
+        }
+        self.stop_all().await;
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active_run_cancel().is_some()
+    }
+
+    fn active_run_cancel(&self) -> Option<CancellationToken> {
+        let guard = self.run_cancel.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .filter(|tok| !tok.is_cancelled())
+            .cloned()
+    }
+
     pub async fn reconcile(&self, specs: Vec<SupervisedNetworkSpec>) {
+        let Some(active_cancel) = self.active_run_cancel() else {
+            self.stop_all().await;
+            return;
+        };
+
         let mut wanted: HashMap<String, SupervisedNetworkSpec> = HashMap::new();
         for s in specs {
             if s.enabled {
@@ -290,8 +330,11 @@ impl RacerNetworkSupervisor {
                 }
             }
             for (id, spec) in wanted {
+                if active_cancel.is_cancelled() {
+                    break;
+                }
                 if let std::collections::hash_map::Entry::Vacant(e) = guard.entry(id) {
-                    let cancel = self.root_cancel.child_token();
+                    let cancel = active_cancel.child_token();
                     let spec_hash = spec.spec_hash();
                     let host = Arc::clone(&self.host);
                     let run_spec = spec.clone();
@@ -319,6 +362,10 @@ impl RacerNetworkSupervisor {
         id_or_name: &str,
         ack_kill_switch: bool,
     ) -> std::result::Result<(), String> {
+        let Some(active_cancel) = self.active_run_cancel() else {
+            return Err("racer network supervisor is inactive".into());
+        };
+
         let mut guard = self.tasks.write().await;
         let found_key = guard
             .iter()
@@ -347,7 +394,11 @@ impl RacerNetworkSupervisor {
         drop(guard);
         let _ = tokio::time::timeout(Duration::from_secs(3), old.handle).await;
 
-        let cancel = self.root_cancel.child_token();
+        let Some(active_cancel) = self.active_run_cancel().or(Some(active_cancel).filter(|c| !c.is_cancelled())) else {
+            return Err("racer network supervisor deactivated during reconnect".into());
+        };
+
+        let cancel = active_cancel.child_token();
         let host = Arc::clone(&self.host);
         let run_spec = spec.clone();
         let run_cancel = cancel.clone();

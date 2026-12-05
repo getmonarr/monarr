@@ -120,6 +120,7 @@ pub struct GuardianEngine {
     refreshing: Arc<AtomicBool>,
     last_report: Arc<RwLock<Option<GuardianAuditReport>>>,
     btn_rpc: Arc<RwLock<Option<Arc<BtnJsonRpcClient>>>>,
+    cleanuperr: Arc<StdRwLock<Option<CleanuperrRunner>>>,
 }
 
 impl GuardianEngine {
@@ -143,7 +144,24 @@ impl GuardianEngine {
             refreshing: Arc::new(AtomicBool::new(false)),
             last_report: Arc::new(RwLock::new(None)),
             btn_rpc: Arc::new(RwLock::new(None)),
+            cleanuperr: Arc::new(StdRwLock::new(None)),
         }
+    }
+
+    pub fn with_cleanuperr(self, runner: CleanuperrRunner) -> Self {
+        self.attach_cleanuperr(runner);
+        self
+    }
+
+    pub fn attach_cleanuperr(&self, runner: CleanuperrRunner) {
+        *self.cleanuperr.write().unwrap_or_else(|e| e.into_inner()) = Some(runner);
+    }
+
+    pub fn cleanuperr(&self) -> Option<CleanuperrRunner> {
+        self.cleanuperr
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn config(&self) -> GuardianConfig {
@@ -1336,6 +1354,28 @@ impl Module for GuardianEngine {
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
+        let cfg_snap = self.config();
+        let mut_policy = self.mutation_policy();
+        if cfg_snap.disable_qbt_default_share_limits
+            && !cfg_snap.dry_run
+            && !cfg_snap.lock_dry_run
+            && !mut_policy.lock_runtime_mutations
+        {
+            if let Err(err) = self.transfers.disable_default_share_limits().await {
+                warn!(error = %err, "failed disabling default client share limits at guardian startup");
+            }
+        }
+
+        let cleanuperr_cancel = cancel.child_token();
+        let cleanuperr_handle = self.cleanuperr().map(|runner| {
+            let child = cleanuperr_cancel.clone();
+            tokio::spawn(async move {
+                if let Err(err) = runner.run(child).await {
+                    warn!(error = %err, "cleanuperr runner exited with error");
+                }
+            })
+        });
+
         let interval = Duration::from_secs(self.config().check_interval_secs.max(60));
         let mut ticker = tokio::time::interval_at(
             tokio::time::Instant::now() + Duration::from_secs(15),
@@ -1389,6 +1429,17 @@ impl Module for GuardianEngine {
                         }
                     }
                 }
+            }
+        }
+
+        cleanuperr_cancel.cancel();
+        if let Some(mut handle) = cleanuperr_handle {
+            if tokio::time::timeout(Duration::from_secs(3), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
             }
         }
         Ok(())

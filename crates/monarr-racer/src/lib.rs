@@ -79,6 +79,12 @@ pub struct ObservedAnnounce {
 
 type RecentAuthorizedSends = Arc<Mutex<VecDeque<(DateTime<Utc>, String, String, String)>>>;
 
+pub type RacerExtraTaskFn = Arc<
+    dyn Fn(CancellationToken) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 pub struct RacerEngine {
     cfg: RacerConfig,
@@ -89,6 +95,9 @@ pub struct RacerEngine {
     secret_cache: Arc<AnnounceSecretCache>,
     store: Arc<std::sync::RwLock<Option<Arc<RacerStore>>>>,
     action_pipeline: Arc<std::sync::RwLock<Option<ActionPipeline>>>,
+    action_deps: Arc<std::sync::RwLock<Option<ActionExecutionDeps>>>,
+    supervisor: Arc<std::sync::RwLock<Option<Arc<RacerNetworkSupervisor>>>>,
+    extra_tasks: Arc<std::sync::RwLock<Vec<RacerExtraTaskFn>>>,
     events: EventBus,
     rate_limiter: Arc<Mutex<FilterRateLimiter>>,
     dup_cache: Arc<Mutex<DuplicateAnnounceCache>>,
@@ -142,6 +151,9 @@ impl RacerEngine {
             secret_cache: Arc::new(AnnounceSecretCache::new()),
             store: Arc::new(std::sync::RwLock::new(None)),
             action_pipeline: Arc::new(std::sync::RwLock::new(None)),
+            action_deps: Arc::new(std::sync::RwLock::new(None)),
+            supervisor: Arc::new(std::sync::RwLock::new(None)),
+            extra_tasks: Arc::new(std::sync::RwLock::new(Vec::new())),
             events,
             rate_limiter: Arc::new(Mutex::new(FilterRateLimiter::new())),
             dup_cache: Arc::new(Mutex::new(DuplicateAnnounceCache::new())),
@@ -174,6 +186,30 @@ impl RacerEngine {
     pub fn attach_action_pipeline(&self, pipeline: ActionPipeline) {
         if let Ok(mut guard) = self.action_pipeline.write() {
             *guard = Some(pipeline);
+        }
+    }
+
+    pub fn detach_action_pipeline(&self) {
+        if let Ok(mut guard) = self.action_pipeline.write() {
+            *guard = None;
+        }
+    }
+
+    pub fn set_action_deps(&self, deps: ActionExecutionDeps) {
+        if let Ok(mut guard) = self.action_deps.write() {
+            *guard = Some(deps);
+        }
+    }
+
+    pub fn attach_supervisor(&self, supervisor: Arc<RacerNetworkSupervisor>) {
+        if let Ok(mut guard) = self.supervisor.write() {
+            *guard = Some(supervisor);
+        }
+    }
+
+    pub fn attach_extra_task(&self, task_fn: RacerExtraTaskFn) {
+        if let Ok(mut guard) = self.extra_tasks.write() {
+            guard.push(task_fn);
         }
     }
 
@@ -1234,6 +1270,49 @@ impl Module for RacerEngine {
             filters = self.current_filters().len(),
             "racer module active"
         );
+        let run_cancel = cancel.child_token();
+
+        // 1. Spawn supervised ActionPipeline if deps were configured.
+        let mut pipeline_handle = None;
+        let action_deps = self
+            .action_deps
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let spawned_pipeline = if let Some(deps) = action_deps {
+            let (pipe, handle) = ActionPipeline::spawn_supervised(deps, run_cancel.child_token());
+            self.attach_action_pipeline(pipe);
+            pipeline_handle = Some(handle);
+            true
+        } else {
+            false
+        };
+
+        // 2. Activate dynamic supervisor & reconcile DB networks if attached.
+        let supervisor = self
+            .supervisor
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(ref sup) = supervisor {
+            sup.activate(run_cancel.child_token());
+            let store = self
+                .store
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(store) = store {
+                match store.load_enabled_network_specs().await {
+                    Ok(specs) => sup.reconcile(specs).await,
+                    Err(err) => {
+                        warn!(error = %err, "failed to load racer networks from store on startup");
+                    }
+                }
+            }
+        }
+
+        // 3. Spawn static config IRC networks (backward compatibility).
+        let static_cancel = run_cancel.child_token();
         let host: Arc<dyn IrcHost> = Arc::new(self.clone());
         let mut handles = Vec::with_capacity(self.cfg.irc_networks.len());
         for net in &self.cfg.irc_networks {
@@ -1241,9 +1320,23 @@ impl Module for RacerEngine {
             handles.push(tokio::spawn(run_irc_network(
                 spec,
                 Arc::clone(&host),
-                cancel.clone(),
+                static_cancel.clone(),
             )));
         }
+
+        // 4. Spawn attached extra background tasks (e.g. IMAP bridge poller).
+        let extra_fns: Vec<RacerExtraTaskFn> = self
+            .extra_tasks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut extra_handles = Vec::with_capacity(extra_fns.len());
+        for task_fn in extra_fns {
+            let fut = task_fn(run_cancel.child_token());
+            extra_handles.push(tokio::spawn(fut));
+        }
+
+        // 5. Wait until cancelled or emergency kill-switch triggers clean teardown.
         loop {
             if self.is_kill_switched() {
                 break;
@@ -1257,8 +1350,42 @@ impl Module for RacerEngine {
                 }
             }
         }
-        for h in handles {
-            let _ = h.await;
+
+        // 6. Teardown all supervised resources cleanly before returning.
+        static_cancel.cancel();
+        run_cancel.cancel();
+        if let Some(ref sup) = supervisor {
+            sup.deactivate_and_stop_all().await;
+        }
+        if spawned_pipeline {
+            self.detach_action_pipeline();
+        }
+        if let Some(mut ph) = pipeline_handle {
+            if tokio::time::timeout(Duration::from_secs(3), &mut ph)
+                .await
+                .is_err()
+            {
+                ph.abort();
+                let _ = ph.await;
+            }
+        }
+        for mut eh in extra_handles {
+            if tokio::time::timeout(Duration::from_secs(3), &mut eh)
+                .await
+                .is_err()
+            {
+                eh.abort();
+                let _ = eh.await;
+            }
+        }
+        for mut h in handles {
+            if tokio::time::timeout(Duration::from_secs(3), &mut h)
+                .await
+                .is_err()
+            {
+                h.abort();
+                let _ = h.await;
+            }
         }
         Ok(())
     }

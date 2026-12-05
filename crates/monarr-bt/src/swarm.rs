@@ -951,7 +951,9 @@ pub struct SwarmCoordinator {
     pub metadata_fetch_sem: Arc<tokio::sync::Semaphore>,
     pub mse_req2_index: Arc<std::sync::RwLock<HashMap<[u8; 20], [u8; 20]>>>,
     utp_mux: Arc<Mutex<Option<UtpMux>>>,
-    shutdown_cancel: CancellationToken,
+    listener_handle: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    utp_handle: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    run_cancel: Arc<std::sync::RwLock<CancellationToken>>,
 }
 
 struct DetachedStopGuard {
@@ -1022,13 +1024,63 @@ impl SwarmCoordinator {
             metadata_fetch_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             mse_req2_index: Arc::new(std::sync::RwLock::new(HashMap::new())),
             utp_mux: Arc::new(Mutex::new(None)),
-            shutdown_cancel: CancellationToken::new(),
+            listener_handle: Arc::new(tokio::sync::Mutex::new(None)),
+            utp_handle: Arc::new(tokio::sync::Mutex::new(None)),
+            run_cancel: Arc::new(std::sync::RwLock::new(CancellationToken::new())),
         }
+    }
+
+    /// Return the active run's cancellation token.
+    pub fn run_cancel_token(&self) -> CancellationToken {
+        self.run_cancel
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Reset the coordinator's run cancellation token for a new `NativeBtEngine::run()` cycle.
+    pub fn reset_for_run(&self, next_cancel: CancellationToken) {
+        let mut guard = self.run_cancel.write().unwrap_or_else(|e| e.into_inner());
+        if !guard.is_cancelled() {
+            guard.cancel();
+        }
+        *guard = next_cancel;
     }
 
     /// Signal background recovery tasks and coordinator workers that engine shutdown has started.
     pub fn begin_shutdown(&self) {
-        self.shutdown_cancel.cancel();
+        self.run_cancel
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel();
+    }
+
+    /// Cancel and await any running TCP/uTP listener tasks so subsequent restarts bind cleanly.
+    pub async fn shutdown_listener(&self) {
+        self.begin_shutdown();
+        if let Some(mut handle) = self.listener_handle.lock().await.take() {
+            if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+        if let Some(mut handle) = self.utp_handle.lock().await.take() {
+            if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+        if let Ok(mut g) = self.utp_mux.lock() {
+            *g = None;
+        }
+        self.listener_running.store(false, Ordering::SeqCst);
+        self.bound_port.store(0, Ordering::SeqCst);
     }
 
     pub fn register_torrent_index(&self, meta: &TorrentMetainfo) {
@@ -1357,7 +1409,7 @@ impl SwarmCoordinator {
                 }
                 let coord_utp = self.clone();
                 let cancel_utp = cancel.clone();
-                tokio::spawn(async move {
+                let utp_join = tokio::spawn(async move {
                     loop {
                         let stream = tokio::select! {
                             _ = cancel_utp.cancelled() => break,
@@ -1373,11 +1425,12 @@ impl SwarmCoordinator {
                         });
                     }
                 });
+                *self.utp_handle.lock().await = Some(utp_join);
             }
         }
 
         let coord = self.clone();
-        tokio::spawn(async move {
+        let tcp_join = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
@@ -1398,8 +1451,9 @@ impl SwarmCoordinator {
                     }
                 }
             }
-            coord.listener_running.store(false, Ordering::Relaxed);
+            coord.listener_running.store(false, Ordering::SeqCst);
         });
+        *self.listener_handle.lock().await = Some(tcp_join);
         Ok(local)
     }
 
@@ -5091,7 +5145,8 @@ impl SwarmCoordinator {
     /// lifecycle (user pause/remove/resume) or shutdown begins, so it never fights an operator
     /// decision or wipes newer fault state.
     fn spawn_disk_fault_recovery(&self, entry: &Arc<TorrentRuntimeEntry>, fault_epoch: u64) {
-        if self.shutdown_cancel.is_cancelled() {
+        let run_cancel = self.run_cancel_token();
+        if run_cancel.is_cancelled() {
             return;
         }
         let coord = self.clone();
@@ -5104,11 +5159,11 @@ impl SwarmCoordinator {
             loop {
                 tokio::select! {
                     biased;
-                    _ = coord.shutdown_cancel.cancelled() => return,
+                    _ = run_cancel.cancelled() => return,
                     _ = tokio::time::sleep(delay) => {}
                 }
                 delay = (delay * 2).min(DISK_FAULT_PROBE_MAX);
-                let still_ours = !coord.shutdown_cancel.is_cancelled()
+                let still_ours = !run_cancel.is_cancelled()
                     && entry.lifecycle_epoch.load(Ordering::Acquire) == fault_epoch
                     && entry.current_state() == TransferState::Error
                     && entry.disk_fault.lock().is_ok_and(|df| {
@@ -5138,12 +5193,12 @@ impl SwarmCoordinator {
                 if !matches!(probe, Ok(Ok(()))) {
                     continue;
                 }
-                if coord.shutdown_cancel.is_cancelled() {
+                if run_cancel.is_cancelled() {
                     return;
                 }
                 // Re-check under the state lock: an operator may have acted during the probe.
                 let resumed_epoch = entry.state.lock().ok().and_then(|mut st| {
-                    if !coord.shutdown_cancel.is_cancelled()
+                    if !run_cancel.is_cancelled()
                         && !entry.files_deleted.read().is_ok_and(|g| *g)
                         && *st == TransferState::Error
                         && entry.lifecycle_epoch.load(Ordering::Acquire) == fault_epoch

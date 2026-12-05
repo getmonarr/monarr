@@ -1715,6 +1715,8 @@ pub struct TransferRouter {
     cfg: Arc<StdRwLock<ExternalClientsConfig>>,
     backends: Arc<RwLock<Vec<Arc<dyn TransferBackend>>>>,
     approved_native_trackers: Arc<StdRwLock<Vec<String>>>,
+    backend_enabled_predicate:
+        Arc<StdRwLock<Option<Arc<dyn Fn(TransferBackendKind) -> bool + Send + Sync>>>>,
     version_cache: RouterVersionCache,
 }
 
@@ -1724,8 +1726,47 @@ impl TransferRouter {
             cfg: Arc::new(StdRwLock::new(cfg)),
             backends: Arc::new(RwLock::new(Vec::new())),
             approved_native_trackers: Arc::new(StdRwLock::new(Vec::new())),
+            backend_enabled_predicate: Arc::new(StdRwLock::new(None)),
             version_cache: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub fn module_id_for_backend_kind(kind: TransferBackendKind) -> ModuleId {
+        match kind {
+            TransferBackendKind::NativeBt => ModuleId::BtNative,
+            TransferBackendKind::Usenet => ModuleId::Usenet,
+            TransferBackendKind::Qbittorrent | TransferBackendKind::Transmission => {
+                ModuleId::BtExternal
+            }
+        }
+    }
+
+    pub fn set_backend_enabled_predicate(
+        &self,
+        predicate: Arc<dyn Fn(TransferBackendKind) -> bool + Send + Sync>,
+    ) {
+        let mut guard = self
+            .backend_enabled_predicate
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(predicate);
+    }
+
+    pub fn is_backend_enabled(&self, kind: TransferBackendKind) -> bool {
+        let guard = self
+            .backend_enabled_predicate
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().is_none_or(|pred| pred(kind))
+    }
+
+    async fn active_backends(&self) -> Vec<Arc<dyn TransferBackend>> {
+        let guard = self.backends.read().await;
+        guard
+            .iter()
+            .filter(|b| self.is_backend_enabled(b.kind()))
+            .cloned()
+            .collect()
     }
 
     pub fn set_approved_native_trackers(&self, domains: Vec<String>) {
@@ -1802,6 +1843,9 @@ impl TransferRouter {
         &self,
         kind: TransferBackendKind,
     ) -> Option<Arc<dyn TransferBackend>> {
+        if !self.is_backend_enabled(kind) {
+            return None;
+        }
         let guard = self.backends.read().await;
         guard.iter().find(|b| b.kind() == kind).cloned()
     }
@@ -1810,6 +1854,9 @@ impl TransferRouter {
         &self,
         kind: TransferBackendKind,
     ) -> Vec<Arc<dyn TransferBackend>> {
+        if !self.is_backend_enabled(kind) {
+            return Vec::new();
+        }
         let guard = self.backends.read().await;
         guard.iter().filter(|b| b.kind() == kind).cloned().collect()
     }
@@ -1818,7 +1865,7 @@ impl TransferRouter {
         &self,
         info_hash: &str,
     ) -> Result<Arc<dyn TransferBackend>> {
-        let backends: Vec<Arc<dyn TransferBackend>> = self.backends.read().await.clone();
+        let backends = self.active_backends().await;
         for b in backends {
             if let Ok(Some(_)) = b.get_transfer(info_hash).await {
                 return Ok(b);
@@ -1851,12 +1898,27 @@ impl TransferRouter {
         *self.version_cache.write().await = None;
     }
 
+    pub async fn unregister_backend_kind(&self, kind: TransferBackendKind) -> usize {
+        let removed = {
+            let mut guard = self.backends.write().await;
+            let before = guard.len();
+            guard.retain(|b| b.kind() != kind);
+            before.saturating_sub(guard.len())
+        };
+        *self.version_cache.write().await = None;
+        removed
+    }
+
+    pub async fn invalidate_version_cache(&self) {
+        *self.version_cache.write().await = None;
+    }
+
     pub async fn registered_kinds(&self) -> Vec<TransferBackendKind> {
         let guard = self.backends.read().await;
         let mut kinds = Vec::new();
         for b in guard.iter() {
             let k = b.kind();
-            if !kinds.contains(&k) {
+            if self.is_backend_enabled(k) && !kinds.contains(&k) {
                 kinds.push(k);
             }
         }
@@ -1864,10 +1926,18 @@ impl TransferRouter {
     }
 
     pub async fn client_versions(&self) -> Vec<ClientVersionInfo> {
+        let backends = self.active_backends().await;
         let prev_cached = {
             let guard = self.version_cache.read().await;
             if let Some((cached_at, versions)) = guard.as_ref() {
-                if cached_at.elapsed() < ROUTER_VERSION_CACHE_TTL {
+                let cache_matches_active = versions.len() == backends.len()
+                    && versions
+                        .iter()
+                        .all(|v| self.is_backend_enabled(v.backend))
+                    && backends
+                        .iter()
+                        .all(|b| versions.iter().any(|v| v.backend == b.kind()));
+                if cached_at.elapsed() < ROUTER_VERSION_CACHE_TTL && cache_matches_active {
                     return versions.clone();
                 }
                 versions.clone()
@@ -1876,7 +1946,6 @@ impl TransferRouter {
             }
         };
 
-        let backends: Vec<Arc<dyn TransferBackend>> = self.backends.read().await.clone();
         let futs = backends.into_iter().map(|b| {
             let prev = prev_cached.clone();
             async move {
@@ -1914,7 +1983,7 @@ impl TransferRouter {
     }
 
     pub async fn hydrate_transfers(&self, transfers: &mut [TransferInfo]) -> Result<()> {
-        let backends: Vec<Arc<dyn TransferBackend>> = self.backends.read().await.clone();
+        let backends = self.active_backends().await;
         for b in backends {
             if let Err(e) = b.hydrate_transfer_details(transfers).await {
                 warn!(backend = %b.name(), error = %e, "backend hydrate_transfer_details failed (isolated)");
@@ -2024,7 +2093,7 @@ impl TransferBackend for TransferRouter {
     }
 
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
-        let backends: Vec<Arc<dyn TransferBackend>> = self.backends.read().await.clone();
+        let backends = self.active_backends().await;
         let futs = backends.into_iter().map(|b| async move {
             let res = b.list_transfers().await;
             (b, res)
@@ -2043,7 +2112,7 @@ impl TransferBackend for TransferRouter {
     }
 
     async fn list_all_peers(&self) -> Result<Vec<TorrentPeerBatch>> {
-        let backends: Vec<Arc<dyn TransferBackend>> = self.backends.read().await.clone();
+        let backends = self.active_backends().await;
         let futs = backends.into_iter().map(|b| async move {
             let res = b.list_all_peers().await;
             (b, res)
@@ -2062,7 +2131,7 @@ impl TransferBackend for TransferRouter {
     }
 
     async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
-        let backends: Vec<Arc<dyn TransferBackend>> = self.backends.read().await.clone();
+        let backends = self.active_backends().await;
         for b in backends {
             if let Ok(Some(found)) = b.get_transfer(info_hash).await {
                 return Ok(Some(found));
@@ -2096,6 +2165,12 @@ impl TransferBackend for TransferRouter {
                 })?;
             let chosen_kind = candidate.kind();
 
+            if !self.is_backend_enabled(chosen_kind) {
+                return Err(MonarrError::ModuleDisabled(
+                    Self::module_id_for_backend_kind(chosen_kind),
+                ));
+            }
+
             if let Some(domain) = strict_domain {
                 if chosen_kind == TransferBackendKind::NativeBt
                     && !self.is_native_bt_tracker_approved(&domain)
@@ -2122,7 +2197,7 @@ impl TransferBackend for TransferRouter {
 
         // Enforce P0 same-IP cross-client infohash deduplication across ALL active backends.
         if let Some(hash) = info_hash.as_deref() {
-            for existing_backend in guard.iter() {
+            for existing_backend in guard.iter().filter(|b| self.is_backend_enabled(b.kind())) {
                 if let Ok(Some(existing)) = existing_backend.get_transfer(hash).await {
                     return Err(MonarrError::Policy(format!(
                         "refusing duplicate transfer '{hash}' already loaded on '{}' (strict trackers prohibit running the same infohash on multiple clients from one IP)",
@@ -2132,26 +2207,33 @@ impl TransferBackend for TransferRouter {
             }
         }
 
-        // Strict-whitelist interlock: BTN/PTP must never land on native_bt unless explicitly
+        // Strict-whitelist interlock: BTN/PTP must NEVER land on native_bt unless explicitly
         // authorized in `bt_native.approved_private_trackers` — fail closed on explicit NativeBt
-        // routes, otherwise reroute to the first registered external BT client.
-        if let Some(domain) = strict_domain {
-            if target_kind == TransferBackendKind::NativeBt
-                && !self.is_native_bt_tracker_approved(&domain)
-            {
+        // routes OR when external BT clients are disabled/unregistered.
+        let forbid_native_bt = strict_domain
+            .as_deref()
+            .is_some_and(|d| !self.is_native_bt_tracker_approved(d));
+
+        if let Some(ref domain) = strict_domain {
+            if forbid_native_bt && target_kind == TransferBackendKind::NativeBt {
                 if explicit_route {
                     return Err(MonarrError::Policy(format!(
                         "strict-whitelist tracker '{domain}' refuses native_bt backend; route to a whitelisted external client (qBittorrent/Transmission) or authorize in bt_native.approved_private_trackers"
                     )));
                 }
                 if let Some(ext) = guard.iter().find(|b| {
-                    matches!(
-                        b.kind(),
-                        TransferBackendKind::Qbittorrent | TransferBackendKind::Transmission
-                    )
+                    self.is_backend_enabled(b.kind())
+                        && matches!(
+                            b.kind(),
+                            TransferBackendKind::Qbittorrent | TransferBackendKind::Transmission
+                        )
                 }) {
                     target_kind = ext.kind();
                     explicit_route = true;
+                } else if !self.is_backend_enabled(TransferBackendKind::Qbittorrent)
+                    && !self.is_backend_enabled(TransferBackendKind::Transmission)
+                {
+                    return Err(MonarrError::ModuleDisabled(ModuleId::BtExternal));
                 } else {
                     return Err(MonarrError::Policy(format!(
                         "strict-whitelist tracker '{domain}' cannot use native_bt and no whitelisted external BT client is registered"
@@ -2160,17 +2242,46 @@ impl TransferBackend for TransferRouter {
             }
         }
 
+        // Explicit route (NZB / preferred_backend / tracker_routes) to a disabled backend MUST fail closed.
+        if explicit_route && !self.is_backend_enabled(target_kind) {
+            return Err(MonarrError::ModuleDisabled(
+                Self::module_id_for_backend_kind(target_kind),
+            ));
+        }
+
+        // Strict-whitelist request targeting a disabled external client MUST fail closed (never fall back to NativeBt).
+        if forbid_native_bt && !self.is_backend_enabled(target_kind) {
+            return Err(MonarrError::ModuleDisabled(
+                Self::module_id_for_backend_kind(target_kind),
+            ));
+        }
+
         let backend = if explicit_route {
-            guard.iter().find(|b| b.kind() == target_kind).cloned()
+            guard
+                .iter()
+                .find(|b| b.kind() == target_kind && self.is_backend_enabled(b.kind()))
+                .cloned()
         } else {
             guard
                 .iter()
-                .find(|b| b.kind() == target_kind)
-                .or_else(|| guard.first())
+                .find(|b| b.kind() == target_kind && self.is_backend_enabled(b.kind()))
+                .or_else(|| {
+                    guard.iter().find(|b| {
+                        self.is_backend_enabled(b.kind())
+                            && (!forbid_native_bt || b.kind() != TransferBackendKind::NativeBt)
+                    })
+                })
                 .cloned()
         }
         .ok_or_else(|| {
-            if explicit_route {
+            if !self.is_backend_enabled(target_kind) {
+                MonarrError::ModuleDisabled(Self::module_id_for_backend_kind(target_kind))
+            } else if forbid_native_bt {
+                let domain = strict_domain.as_deref().unwrap_or("strict-tracker");
+                MonarrError::Policy(format!(
+                    "strict-whitelist tracker '{domain}' cannot use native_bt and no whitelisted external BT client is registered"
+                ))
+            } else if explicit_route {
                 MonarrError::Policy(format!(
                     "explicit transfer route requires '{target_kind}', which is not registered; refusing unsafe fallback"
                 ))
@@ -2198,7 +2309,7 @@ impl TransferBackend for TransferRouter {
     }
 
     async fn health_check(&self) -> Result<()> {
-        let backends: Vec<Arc<dyn TransferBackend>> = self.backends.read().await.clone();
+        let backends = self.active_backends().await;
         if backends.is_empty() {
             return Err(MonarrError::Transfer {
                 backend: "router".into(),
@@ -2252,7 +2363,7 @@ impl TransferBackend for TransferRouter {
     }
 
     async fn ban_peers(&self, peers: &[String]) -> Result<()> {
-        let backends: Vec<Arc<dyn TransferBackend>> = self.backends.read().await.clone();
+        let backends = self.active_backends().await;
         let mut any_ok = false;
         let mut last_err = None;
         for b in backends {
@@ -2273,7 +2384,7 @@ impl TransferBackend for TransferRouter {
 
     async fn get_global_limits(&self) -> Result<GlobalSpeedLimits> {
         let default_kind = self.kind();
-        let backends: Vec<Arc<dyn TransferBackend>> = self.backends.read().await.clone();
+        let backends = self.active_backends().await;
         if let Some(b) = backends.iter().find(|b| b.kind() == default_kind) {
             if let Ok(limits) = b.get_global_limits().await {
                 return Ok(limits);
@@ -2297,7 +2408,7 @@ impl TransferBackend for TransferRouter {
         toggle_alt: Option<bool>,
     ) -> Result<GlobalSpeedLimits> {
         let default_kind = self.kind();
-        let backends: Vec<Arc<dyn TransferBackend>> = self.backends.read().await.clone();
+        let backends = self.active_backends().await;
         if let Some(b) = backends.iter().find(|b| b.kind() == default_kind) {
             match b.set_global_limits(dl_bps, ul_bps, toggle_alt).await {
                 Ok(limits) => return Ok(limits),
@@ -2319,7 +2430,7 @@ impl TransferBackend for TransferRouter {
     }
 
     async fn poll_delta_completions(&self) -> Result<Vec<TransferDeltaCompletion>> {
-        let backends: Vec<Arc<dyn TransferBackend>> = self.backends.read().await.clone();
+        let backends = self.active_backends().await;
         let mut out = Vec::new();
         for b in backends {
             match b.poll_delta_completions().await {
@@ -2333,7 +2444,7 @@ impl TransferBackend for TransferRouter {
     }
 
     async fn disable_default_share_limits(&self) -> Result<()> {
-        let backends: Vec<Arc<dyn TransferBackend>> = self.backends.read().await.clone();
+        let backends = self.active_backends().await;
         for b in backends {
             b.disable_default_share_limits().await?;
         }
@@ -5001,5 +5112,318 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(missing_err, MonarrError::Policy(_)));
+    }
+
+    #[tokio::test]
+    async fn transfer_router_disabled_backend_rejects_explicit_and_never_falls_back_btn_to_native()
+    {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct CountingBackend {
+            kind: TransferBackendKind,
+            name: &'static str,
+            add_calls: Arc<AtomicUsize>,
+            list_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl TransferBackend for CountingBackend {
+            fn kind(&self) -> TransferBackendKind {
+                self.kind
+            }
+            fn name(&self) -> &str {
+                self.name
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                self.list_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![TransferInfo {
+                    id: format!("id-{}", self.name),
+                    info_hash: format!("hash-{}", self.name),
+                    name: format!("item-{}", self.name),
+                    backend: self.kind,
+                    state: TransferState::Seeding,
+                    save_path: PathBuf::from("/tmp"),
+                    category: None,
+                    tags: vec![],
+                    tracker_domain: None,
+                    tracker_status: None,
+                    is_private: true,
+                    total_bytes: 100,
+                    downloaded_bytes: 100,
+                    uploaded_bytes: 0,
+                    download_rate_bps: 0,
+                    upload_rate_bps: 0,
+                    progress: 1.0,
+                    ratio: 0.0,
+                    seed_time_secs: 0,
+                    added_at: Utc::now(),
+                    completed_at: None,
+                    files: vec![],
+                    last_activity_at: None,
+                    ratio_limit: None,
+                    seeding_time_limit_mins: None,
+                    inactive_seeding_time_limit_mins: None,
+                    client_state: None,
+                }])
+            }
+            async fn get_transfer(&self, _info_hash: &str) -> Result<Option<TransferInfo>> {
+                Ok(None)
+            }
+            async fn add_transfer(&self, _req: AddTransferRequest) -> Result<TransferInfo> {
+                self.add_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(TransferInfo {
+                    id: format!("added-id-{}", self.name),
+                    info_hash: format!("added-{}", self.name),
+                    name: format!("added-{}", self.name),
+                    backend: self.kind,
+                    state: TransferState::Downloading,
+                    save_path: PathBuf::from("/tmp"),
+                    category: None,
+                    tags: vec![],
+                    tracker_domain: None,
+                    tracker_status: None,
+                    is_private: true,
+                    total_bytes: 100,
+                    downloaded_bytes: 0,
+                    uploaded_bytes: 0,
+                    download_rate_bps: 0,
+                    upload_rate_bps: 0,
+                    progress: 0.0,
+                    ratio: 0.0,
+                    seed_time_secs: 0,
+                    added_at: Utc::now(),
+                    completed_at: None,
+                    files: vec![],
+                    last_activity_at: None,
+                    ratio_limit: None,
+                    seeding_time_limit_mins: None,
+                    inactive_seeding_time_limit_mins: None,
+                    client_state: None,
+                })
+            }
+            async fn control_transfer(
+                &self,
+                _info_hash: &str,
+                _action: TransferAction,
+                _delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let ext_enabled = Arc::new(AtomicBool::new(false));
+        let native_enabled = Arc::new(AtomicBool::new(true));
+        let usenet_enabled = Arc::new(AtomicBool::new(false));
+
+        let qbit_adds = Arc::new(AtomicUsize::new(0));
+        let qbit_lists = Arc::new(AtomicUsize::new(0));
+        let native_adds = Arc::new(AtomicUsize::new(0));
+        let native_lists = Arc::new(AtomicUsize::new(0));
+        let usenet_adds = Arc::new(AtomicUsize::new(0));
+        let usenet_lists = Arc::new(AtomicUsize::new(0));
+
+        let qbit_backend = Arc::new(CountingBackend {
+            kind: TransferBackendKind::Qbittorrent,
+            name: "qbit-main",
+            add_calls: Arc::clone(&qbit_adds),
+            list_calls: Arc::clone(&qbit_lists),
+        });
+        let native_backend = Arc::new(CountingBackend {
+            kind: TransferBackendKind::NativeBt,
+            name: "native-bt",
+            add_calls: Arc::clone(&native_adds),
+            list_calls: Arc::clone(&native_lists),
+        });
+        let usenet_backend = Arc::new(CountingBackend {
+            kind: TransferBackendKind::Usenet,
+            name: "usenet-main",
+            add_calls: Arc::clone(&usenet_adds),
+            list_calls: Arc::clone(&usenet_lists),
+        });
+
+        let router = TransferRouter::new(ExternalClientsConfig {
+            default_backend: TransferBackendKind::NativeBt,
+            ..Default::default()
+        });
+        router.register_backend(qbit_backend.clone()).await;
+        router.register_backend(native_backend.clone()).await;
+        router.register_backend(usenet_backend.clone()).await;
+
+        {
+            let ext = Arc::clone(&ext_enabled);
+            let nat = Arc::clone(&native_enabled);
+            let usn = Arc::clone(&usenet_enabled);
+            router.set_backend_enabled_predicate(Arc::new(move |kind| match kind {
+                TransferBackendKind::NativeBt => nat.load(Ordering::SeqCst),
+                TransferBackendKind::Usenet => usn.load(Ordering::SeqCst),
+                TransferBackendKind::Qbittorrent | TransferBackendKind::Transmission => {
+                    ext.load(Ordering::SeqCst)
+                }
+            }));
+        }
+
+        // 1. Disabled backends are skipped by list_transfers and registered_kinds.
+        let listed = router.list_transfers().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].backend, TransferBackendKind::NativeBt);
+        assert_eq!(qbit_lists.load(Ordering::SeqCst), 0);
+        assert_eq!(usenet_lists.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            router.registered_kinds().await,
+            vec![TransferBackendKind::NativeBt]
+        );
+
+        let make_req = |tracker: Option<&str>,
+                        pref: Option<TransferBackendKind>,
+                        pref_name: Option<&str>,
+                        source: TransferSource| AddTransferRequest {
+            source,
+            save_path: None,
+            category: None,
+            tags: vec![],
+            paused: false,
+            skip_hash_check: false,
+            preferred_backend: pref,
+            tracker_hint: tracker.map(str::to_string),
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: pref_name.map(str::to_string),
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+        };
+
+        // 2. BTN with default_backend=NativeBt and BtExternal DISABLED -> MUST fail closed (ModuleDisabled(BtExternal)), NEVER fall back to NativeBt!
+        let btn_err = router
+            .add_transfer(make_req(
+                Some("broadcasthe.net"),
+                None,
+                None,
+                TransferSource::Magnet("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into()),
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(btn_err, MonarrError::ModuleDisabled(ModuleId::BtExternal)),
+            "expected ModuleDisabled(BtExternal), got {btn_err:?}"
+        );
+        assert_eq!(native_adds.load(Ordering::SeqCst), 0);
+
+        // 3. PTP with default_backend=Qbittorrent and BtExternal DISABLED -> MUST fail closed, NEVER fall back to NativeBt!
+        router.set_default_backend(TransferBackendKind::Qbittorrent);
+        let ptp_err = router
+            .add_transfer(make_req(
+                Some("passthepopcorn.me"),
+                None,
+                None,
+                TransferSource::Magnet("magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01".into()),
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(ptp_err, MonarrError::ModuleDisabled(ModuleId::BtExternal)),
+            "expected ModuleDisabled(BtExternal), got {ptp_err:?}"
+        );
+        assert_eq!(native_adds.load(Ordering::SeqCst), 0);
+
+        // 4. Explicit preferred_backend and preferred_backend_name targeting disabled BtExternal -> reject ModuleDisabled(BtExternal).
+        let explicit_qbit_err = router
+            .add_transfer(make_req(
+                None,
+                Some(TransferBackendKind::Qbittorrent),
+                None,
+                TransferSource::Magnet("magnet:?xt=urn:btih:1111111111111111111111111111111111111111".into()),
+            ))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            explicit_qbit_err,
+            MonarrError::ModuleDisabled(ModuleId::BtExternal)
+        ));
+
+        let named_qbit_err = router
+            .add_transfer(make_req(
+                None,
+                None,
+                Some("qbit-main"),
+                TransferSource::Magnet("magnet:?xt=urn:btih:2222222222222222222222222222222222222222".into()),
+            ))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            named_qbit_err,
+            MonarrError::ModuleDisabled(ModuleId::BtExternal)
+        ));
+
+        // 5. NZB while Usenet is disabled -> reject ModuleDisabled(Usenet).
+        let nzb_err = router
+            .add_transfer(make_req(
+                None,
+                None,
+                None,
+                TransferSource::NzbBytes(b"<nzb/>".to_vec()),
+            ))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            nzb_err,
+            MonarrError::ModuleDisabled(ModuleId::Usenet)
+        ));
+        assert_eq!(usenet_adds.load(Ordering::SeqCst), 0);
+
+        // 6. Unregister Qbittorrent even while BtExternal predicate is true -> BTN still fails closed, NEVER falls back to NativeBt!
+        ext_enabled.store(true, Ordering::SeqCst);
+        let removed = router
+            .unregister_backend_kind(TransferBackendKind::Qbittorrent)
+            .await;
+        assert_eq!(removed, 1);
+        let btn_unreg_err = router
+            .add_transfer(make_req(
+                Some("landof.tv"),
+                None,
+                None,
+                TransferSource::Magnet("magnet:?xt=urn:btih:3333333333333333333333333333333333333333".into()),
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(btn_unreg_err, MonarrError::Policy(_)),
+            "expected Policy fail-closed when no external client is registered, got {btn_unreg_err:?}"
+        );
+        assert_eq!(native_adds.load(Ordering::SeqCst), 0);
+
+        // 7. Re-register Qbittorrent & disable BtNative -> explicit NativeBt rejects with ModuleDisabled(BtNative), while BTN dispatches to Qbittorrent!
+        router.register_backend(qbit_backend.clone()).await;
+        native_enabled.store(false, Ordering::SeqCst);
+        let native_disabled_err = router
+            .add_transfer(make_req(
+                None,
+                Some(TransferBackendKind::NativeBt),
+                None,
+                TransferSource::Magnet("magnet:?xt=urn:btih:4444444444444444444444444444444444444444".into()),
+            ))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            native_disabled_err,
+            MonarrError::ModuleDisabled(ModuleId::BtNative)
+        ));
+        assert_eq!(native_adds.load(Ordering::SeqCst), 0);
+
+        let btn_ok = router
+            .add_transfer(make_req(
+                Some("broadcasthe.net"),
+                None,
+                None,
+                TransferSource::Magnet("magnet:?xt=urn:btih:5555555555555555555555555555555555555555".into()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(btn_ok.backend, TransferBackendKind::Qbittorrent);
+        assert_eq!(qbit_adds.load(Ordering::SeqCst), 1);
+        assert_eq!(native_adds.load(Ordering::SeqCst), 0);
     }
 }

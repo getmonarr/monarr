@@ -1,12 +1,14 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use monarr_core::config::PostProcessWorkerConfig;
-use monarr_core::{EventBus, ModuleId, MonarrError, MonarrEvent, PostProcessJobKind, Result};
+use monarr_core::{
+    EventBus, ModuleId, ModuleState, MonarrError, MonarrEvent, PostProcessJobKind, Result,
+};
 use monarr_db::rusqlite::{params, OptionalExtension, Row};
 use monarr_db::Database;
 use monarr_kernel::{
     AdmissionKind, AdmissionPermit, ContainerMemoryBudget, MemoryPressureLevel,
-    MemoryPressureMonitor, SharedAdmissionController,
+    MemoryPressureMonitor, ModuleRegistry, SharedAdmissionController,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -986,6 +988,7 @@ pub struct PostProcessWorker {
     config: PostProcessWorkerConfig,
     handlers: Arc<RwLock<HashMap<String, Arc<dyn PostProcessJobHandler>>>>,
     module_semaphores: Arc<RwLock<HashMap<String, Arc<Semaphore>>>>,
+    module_cancels: Arc<RwLock<HashMap<ModuleId, CancellationToken>>>,
     global_sem: Arc<Semaphore>,
     heavy_subprocess_sem: Arc<Semaphore>,
     admission: SharedAdmissionController,
@@ -993,6 +996,7 @@ pub struct PostProcessWorker {
     notify: Arc<Notify>,
     plex_deferral_fn: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     events: Option<EventBus>,
+    registry: Option<ModuleRegistry>,
     test_rss_override_bytes: Arc<AtomicI64>,
 }
 
@@ -1016,6 +1020,7 @@ impl PostProcessWorker {
             config,
             handlers: Arc::new(RwLock::new(HashMap::new())),
             module_semaphores: Arc::new(RwLock::new(HashMap::new())),
+            module_cancels: Arc::new(RwLock::new(HashMap::new())),
             global_sem: Arc::new(Semaphore::new(global_cap)),
             heavy_subprocess_sem: Arc::new(Semaphore::new(heavy_cap)),
             admission,
@@ -1023,6 +1028,7 @@ impl PostProcessWorker {
             notify: Arc::new(Notify::new()),
             plex_deferral_fn: None,
             events: None,
+            registry: None,
             test_rss_override_bytes: Arc::new(AtomicI64::new(-1)),
         }
     }
@@ -1034,6 +1040,11 @@ impl PostProcessWorker {
 
     pub fn with_events(mut self, events: EventBus) -> Self {
         self.events = Some(events);
+        self
+    }
+
+    pub fn with_registry(mut self, registry: ModuleRegistry) -> Self {
+        self.registry = Some(registry);
         self
     }
 
@@ -1112,6 +1123,75 @@ impl PostProcessWorker {
         self.plex_deferral_fn.as_ref().is_some_and(|f| f())
     }
 
+    fn is_module_enabled(&self, mod_id: &str) -> bool {
+        if let Some(ref reg) = self.registry {
+            if let Some(id) = ModuleId::parse(mod_id) {
+                return reg.is_enabled_sync(id);
+            }
+        }
+        true
+    }
+
+    fn has_any_enabled_handlers(&self) -> bool {
+        let handlers_guard = match self.handlers.read() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        handlers_guard
+            .keys()
+            .any(|mod_id| self.is_module_enabled(mod_id))
+    }
+
+    fn token_for_module(
+        &self,
+        root_cancel: &CancellationToken,
+        mod_id: &str,
+    ) -> CancellationToken {
+        let Some(id) = ModuleId::parse(mod_id) else {
+            return root_cancel.child_token();
+        };
+        let mut guard = self
+            .module_cancels
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .entry(id)
+            .or_insert_with(|| root_cancel.child_token());
+        if entry.is_cancelled() && !root_cancel.is_cancelled() && self.is_module_enabled(mod_id) {
+            *entry = root_cancel.child_token();
+        }
+        entry.child_token()
+    }
+
+    fn handle_bus_event(
+        &self,
+        ev: std::result::Result<MonarrEvent, tokio::sync::broadcast::error::RecvError>,
+    ) {
+        if let Ok(MonarrEvent::ModuleStateChanged { module, state, .. }) = ev {
+            match state {
+                ModuleState::Disabled | ModuleState::Stopping => {
+                    let mut guard = self
+                        .module_cancels
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(tok) = guard.remove(&module) {
+                        tok.cancel();
+                    }
+                }
+                ModuleState::Running => {
+                    let mut guard = self
+                        .module_cancels
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard.remove(&module);
+                    drop(guard);
+                    self.notify.notify_one();
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn collect_eligible_modules(&self, allow_plex_deferred: bool) -> Vec<String> {
         let handlers_guard = match self.handlers.read() {
             Ok(g) => g,
@@ -1124,6 +1204,9 @@ impl PostProcessWorker {
         let plex_busy = self.is_plex_deferred();
         let mut eligible = Vec::new();
         for (mod_id, handler) in handlers_guard.iter() {
+            if !self.is_module_enabled(mod_id) {
+                continue;
+            }
             let has_permits = sems_guard
                 .get(mod_id)
                 .is_some_and(|s| s.available_permits() > 0);
@@ -1295,13 +1378,40 @@ impl PostProcessWorker {
         Ok(Some((job, handler, global_permit, mod_permit)))
     }
 
+    async fn requeue_without_burning_attempt(&self, job_id: &str) {
+        let id = job_id.to_string();
+        let boot = self.boot_id.clone();
+        let now_s = fmt_utc(Utc::now());
+        if let Err(e) = self
+            .db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE postprocess_jobs
+                     SET status = 'queued',
+                         attempts = MAX(0, attempts - 1),
+                         next_run_at = ?3,
+                         lease_owner = NULL,
+                         lease_expires_at = NULL,
+                         updated_at = ?3
+                     WHERE id = ?1 AND lease_owner = ?2 AND status = 'running'",
+                    params![id, boot, now_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
+        {
+            warn!(job_id = %job_id, error = %e, "failed to requeue postprocess job after module disable");
+        }
+    }
+
     async fn execute_claimed_job(
         &self,
         job: PostProcessJobRecord,
         handler: Arc<dyn PostProcessJobHandler>,
         root_cancel: CancellationToken,
     ) {
-        let job_cancel = root_cancel.child_token();
+        let job_cancel = self.token_for_module(&root_cancel, &job.module_id);
         let ctx = JobContext {
             db: self.db.clone(),
             boot_id: self.boot_id.clone(),
@@ -1336,20 +1446,52 @@ impl PostProcessWorker {
         });
 
         let timeout_dur = handler.timeout_for(&job);
-        let outcome = match tokio::time::timeout(timeout_dur, handler.execute(&ctx, &job)).await {
-            Ok(out) => out,
-            Err(_) => {
-                job_cancel.cancel();
-                JobOutcome::Retry {
-                    reason: format!("job timed out after {}s", timeout_dur.as_secs()),
-                    retry_after: None,
+        let aborted_by_disable = if !self.is_module_enabled(&job.module_id) {
+            true
+        } else {
+            let exec_res = tokio::select! {
+                biased;
+                _ = job_cancel.cancelled(), if !root_cancel.is_cancelled() && !self.is_module_enabled(&job.module_id) => None,
+                res = tokio::time::timeout(timeout_dur, handler.execute(&ctx, &job)) => Some(res),
+            };
+            match exec_res {
+                None => true,
+                Some(Ok(_)) if job_cancel.is_cancelled() && !root_cancel.is_cancelled() && !self.is_module_enabled(&job.module_id) => true,
+                Some(Ok(outcome)) => {
+                    job_cancel.cancel();
+                    let _ = hb_handle.await;
+                    self.finalize_job_outcome(job, outcome).await;
+                    return;
+                }
+                Some(Err(_)) => {
+                    job_cancel.cancel();
+                    let _ = hb_handle.await;
+                    self.finalize_job_outcome(
+                        job,
+                        JobOutcome::Retry {
+                            reason: format!("job timed out after {}s", timeout_dur.as_secs()),
+                            retry_after: None,
+                        },
+                    )
+                    .await;
+                    return;
                 }
             }
         };
 
         job_cancel.cancel();
         let _ = hb_handle.await;
+        if aborted_by_disable {
+            debug!(
+                job_id = %job.id,
+                module_id = %job.module_id,
+                "module disabled while postprocess job was running; returning job to queued without burning attempts"
+            );
+            self.requeue_without_burning_attempt(&job.id).await;
+        }
+    }
 
+    async fn finalize_job_outcome(&self, job: PostProcessJobRecord, outcome: JobOutcome) {
         let (completion, summary_msg) = match outcome {
             JobOutcome::Succeeded { result_json } => {
                 let s = format!("postprocess '{}' succeeded", job.job_kind);
@@ -1435,6 +1577,7 @@ impl PostProcessWorker {
         let poll_dur = Duration::from_secs(self.config.poll_interval_secs.clamp(1, 60));
         let mut poll_tick = tokio::time::interval(poll_dur);
         let mut reaper_tick = tokio::time::interval(Duration::from_secs(REAPER_INTERVAL_SECS));
+        let mut ev_rx = self.events.as_ref().map(EventBus::subscribe);
         let mut tasks = JoinSet::new();
 
         loop {
@@ -1443,6 +1586,23 @@ impl PostProcessWorker {
                 if let Err(e) = res {
                     warn!(error = %e, "postprocess worker task panicked");
                 }
+            }
+
+            // Park with zero SQLite polls when no registered handler's module is enabled.
+            if !self.has_any_enabled_handlers() {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = self.notify.notified() => {},
+                    ev = async {
+                        match ev_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        self.handle_bus_event(ev);
+                    }
+                }
+                continue;
             }
 
             // Fill available concurrency slots while work exists.
@@ -1468,6 +1628,14 @@ impl PostProcessWorker {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = self.notify.notified() => {},
+                ev = async {
+                    match ev_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.handle_bus_event(ev);
+                }
                 _ = poll_tick.tick() => {},
                 _ = reaper_tick.tick() => {
                     if let Err(e) = self.reap_expired_leases().await {
@@ -1714,5 +1882,191 @@ mod tests {
         let after_2 = get_postprocess_job(&db, "job-fail").await.unwrap().unwrap();
         assert_eq!(after_2.status, PostProcessJobStatus::DeadLetter);
         assert_eq!(after_2.attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn postprocess_worker_skips_disabled_module_and_resumes_on_toggle() {
+        struct NoopSubtitlesModule;
+        #[async_trait]
+        impl monarr_core::Module for NoopSubtitlesModule {
+            fn id(&self) -> ModuleId {
+                ModuleId::MediaSubtitles
+            }
+            fn display_name(&self) -> &'static str {
+                "Subtitles"
+            }
+            fn description(&self) -> &'static str {
+                "test stub"
+            }
+            async fn run(&self, cancel: CancellationToken) -> Result<()> {
+                cancel.cancelled().await;
+                Ok(())
+            }
+        }
+
+        struct CancellableSubtitlesHandler {
+            calls: Arc<AtomicUsize>,
+            started: Arc<Notify>,
+            block_first_for_disable: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        #[async_trait]
+        impl PostProcessJobHandler for CancellableSubtitlesHandler {
+            fn module_id(&self) -> &'static str {
+                "subtitles"
+            }
+            fn job_kinds(&self) -> &'static [&'static str] {
+                &["subtitle_fetch"]
+            }
+            async fn execute(&self, ctx: &JobContext, job: &PostProcessJobRecord) -> JobOutcome {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.started.notify_waiters();
+                if self
+                    .block_first_for_disable
+                    .swap(false, Ordering::SeqCst)
+                {
+                    ctx.cancel.cancelled().await;
+                    return JobOutcome::Retry {
+                        reason: "cancelled".into(),
+                        retry_after: Some(Duration::from_secs(60)),
+                    };
+                }
+                JobOutcome::Succeeded {
+                    result_json: json!({ "ok": true, "id": job.id }),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("toggle.db")).unwrap();
+        let events = EventBus::default();
+        let root_cancel = CancellationToken::new();
+        let registry = ModuleRegistry::new(events.clone(), root_cancel.clone());
+        registry
+            .register(Arc::new(NoopSubtitlesModule), false)
+            .await;
+
+        let worker = PostProcessWorker::new(
+            db.clone(),
+            PostProcessWorkerConfig::default(),
+            SharedAdmissionController::detect(),
+            ContainerMemoryBudget::from_cgroup_limit(None),
+        )
+        .with_events(events.clone())
+        .with_registry(registry.clone());
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let block_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        worker.register_handler(Arc::new(CancellableSubtitlesHandler {
+            calls: Arc::clone(&calls),
+            started: Arc::clone(&started),
+            block_first_for_disable: Arc::clone(&block_flag),
+        }));
+
+        // 1. Enqueue subtitle job while MediaSubtitles is disabled -> 0 claims.
+        let spec1 = EnqueuePostprocessJob::new(
+            "job-sub-disabled",
+            "subtitles",
+            PostProcessJobKind::SubtitleFetch,
+            false,
+        );
+        worker.enqueue(&spec1).await.unwrap();
+
+        let worker_cancel = root_cancel.child_token();
+        let worker_task = {
+            let w = worker.clone();
+            let c = worker_cancel.clone();
+            tokio::spawn(async move { w.run(c).await.unwrap() })
+        };
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let j1 = get_postprocess_job(&db, "job-sub-disabled")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(j1.status, PostProcessJobStatus::Queued);
+        assert_eq!(j1.attempts, 0);
+
+        // 2. Toggle MediaSubtitles ON -> job is claimed & succeeds.
+        registry
+            .set_enabled(ModuleId::MediaSubtitles, true)
+            .await
+            .unwrap();
+
+        let mut completed = false;
+        for _ in 0..40 {
+            let row = get_postprocess_job(&db, "job-sub-disabled")
+                .await
+                .unwrap()
+                .unwrap();
+            if row.status == PostProcessJobStatus::Succeeded {
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(completed, "job should complete after MediaSubtitles toggled ON");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 3. Mid-flight disable cancels per-module child token and returns job to Queued with 0 attempts burned.
+        block_flag.store(true, Ordering::SeqCst);
+        let spec2 = EnqueuePostprocessJob::new(
+            "job-sub-inflight",
+            "subtitles",
+            PostProcessJobKind::SubtitleFetch,
+            false,
+        );
+        let started_fut = started.notified();
+        worker.enqueue(&spec2).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), started_fut)
+            .await
+            .expect("inflight job should start");
+
+        registry
+            .set_enabled(ModuleId::MediaSubtitles, false)
+            .await
+            .unwrap();
+
+        let mut requeued = false;
+        for _ in 0..40 {
+            let row = get_postprocess_job(&db, "job-sub-inflight")
+                .await
+                .unwrap()
+                .unwrap();
+            if row.status == PostProcessJobStatus::Queued && row.attempts == 0 {
+                requeued = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            requeued,
+            "mid-flight disabled job must return to Queued without burning attempts"
+        );
+
+        // 4. Re-enable MediaSubtitles -> requeued job now completes.
+        registry
+            .set_enabled(ModuleId::MediaSubtitles, true)
+            .await
+            .unwrap();
+        let mut completed2 = false;
+        for _ in 0..40 {
+            let row = get_postprocess_job(&db, "job-sub-inflight")
+                .await
+                .unwrap()
+                .unwrap();
+            if row.status == PostProcessJobStatus::Succeeded {
+                completed2 = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(completed2, "requeued job should succeed on re-enable");
+
+        worker_cancel.cancel();
+        worker_task.await.unwrap();
+        registry.shutdown_all(Duration::from_secs(2)).await;
     }
 }

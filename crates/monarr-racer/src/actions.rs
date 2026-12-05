@@ -856,12 +856,19 @@ pub struct ActionPipeline {
 
 impl ActionPipeline {
     pub fn spawn(deps: ActionExecutionDeps, cancel: CancellationToken) -> Self {
+        Self::spawn_supervised(deps, cancel).0
+    }
+
+    pub fn spawn_supervised(
+        deps: ActionExecutionDeps,
+        cancel: CancellationToken,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
         let (tx, mut rx) = mpsc::channel::<ActionJob>(ACTION_QUEUE_CAP);
         let executor = ActionExecutor::new(deps);
         let worker_exec = executor.clone();
         let sem = Arc::new(Semaphore::new(ACTION_CONCURRENCY_MAX));
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
@@ -881,7 +888,7 @@ impl ActionPipeline {
             }
         });
 
-        Self { tx, executor }
+        (Self { tx, executor }, handle)
     }
 
     pub fn try_enqueue(&self, job: ActionJob) -> Result<()> {

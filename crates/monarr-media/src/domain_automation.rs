@@ -775,15 +775,21 @@ impl MediaManager {
     // Shared Unbound Completion & Movie Domain Automation
     // -------------------------------------------------------------------------
 
-    /// Try binding a completed external transfer to TV first, then Movies.
-    pub(crate) async fn try_bind_unbound_completion(
+    /// Try binding a completed external transfer to TV first, then Movies (filtered by active kinds when provided).
+    pub(crate) async fn try_bind_unbound_completion_for_kinds(
         &self,
         info_hash: &str,
+        allowed_kinds: Option<&std::collections::HashSet<MediaKind>>,
     ) -> Result<Option<TransferBinding>> {
-        if let Some(tv_binding) = self.try_bind_unbound_tv_completion(info_hash).await? {
-            return Ok(Some(tv_binding));
+        if allowed_kinds.is_none_or(|k| k.contains(&MediaKind::Tv)) {
+            if let Some(tv_binding) = self.try_bind_unbound_tv_completion(info_hash).await? {
+                return Ok(Some(tv_binding));
+            }
         }
-        self.try_bind_unbound_movie_completion(info_hash).await
+        if allowed_kinds.is_none_or(|k| k.contains(&MediaKind::Movie)) {
+            return self.try_bind_unbound_movie_completion(info_hash).await;
+        }
+        Ok(None)
     }
 
     #[cfg(feature = "movies")]

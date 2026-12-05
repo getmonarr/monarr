@@ -420,6 +420,39 @@ impl RacerStore {
             .await
     }
 
+    pub async fn open_vault_secret_opt(&self, key: &str) -> Result<Option<SecretString>> {
+        let Some(ref vault) = self.vault else {
+            return Ok(None);
+        };
+        let Some(blob) = self.db.get_vault_secret_blob(key).await? else {
+            return Ok(None);
+        };
+        let secret = vault.open(key, &blob.ciphertext, &blob.nonce)?;
+        if secret.expose_secret().trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(secret))
+    }
+
+    pub async fn load_enabled_network_specs(&self) -> Result<Vec<crate::irc::SupervisedNetworkSpec>> {
+        let nets = self.list_networks().await?;
+        let mut specs = Vec::new();
+        for row in nets {
+            if !row.enabled {
+                continue;
+            }
+            let sec = if let Some(ref key) = row.vault_secret_key {
+                self.open_vault_secret_opt(key).await.ok().flatten()
+            } else {
+                None
+            };
+            let inv_key = format!("irc.{}.invite_command", row.id);
+            let inv = self.open_vault_secret_opt(&inv_key).await.ok().flatten();
+            specs.push(crate::irc::SupervisedNetworkSpec::from_row(&row, sec, inv));
+        }
+        Ok(specs)
+    }
+
     pub async fn get_listen_only(&self, default_val: bool) -> Result<bool> {
         Ok(self
             .db

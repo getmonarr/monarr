@@ -124,6 +124,12 @@ impl BtTelemetryCounters {
         }
     }
 
+    pub fn clear_security_log_sender(&self) {
+        if let Ok(mut g) = self.security_log_tx.lock() {
+            *g = None;
+        }
+    }
+
     pub fn record_security_event(
         &self,
         event: &str,
