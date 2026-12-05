@@ -1837,6 +1837,30 @@ impl Database {
         .await
     }
 
+    /// Return fast SQL `(tv_series_count, movie_count)` counts from `catalog_items` without loading rows.
+    pub async fn count_catalog_items(&self) -> Result<(i64, i64)> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT
+                    (SELECT COUNT(*) FROM catalog_items WHERE kind = 'tv'),
+                    (SELECT COUNT(*) FROM catalog_items WHERE kind = 'movie')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    /// Return fast SQL total count across all kinds in `catalog_items`.
+    pub async fn count_all_catalog_items(&self) -> Result<i64> {
+        self.with_conn(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM catalog_items", [], |row| row.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
     pub async fn get_catalog_item(&self, item_id: &str) -> Result<Option<CatalogItem>> {
         let id = item_id.to_string();
         self.with_conn(move |conn| {
@@ -10194,5 +10218,41 @@ mod tests {
         .unwrap();
 
         db.run_migrations().unwrap();
+    }
+
+    #[tokio::test]
+    async fn count_catalog_items_returns_series_and_movie_counts() {
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(db.count_catalog_items().await.unwrap(), (0, 0));
+        assert_eq!(db.count_all_catalog_items().await.unwrap(), 0);
+
+        let now = Utc::now();
+        let entries = [
+            ("tv-1", MediaKind::Tv, "Severance"),
+            ("tv-2", MediaKind::Tv, "Andor"),
+            ("mv-1", MediaKind::Movie, "Dune"),
+            ("mu-1", MediaKind::Music, "Random Access Memories"),
+        ];
+        for (id, kind, title) in entries {
+            db.upsert_catalog_item(&CatalogItem {
+                id: id.to_string(),
+                kind,
+                title: title.to_string(),
+                year: Some(2022),
+                external_id: None,
+                monitored: true,
+                quality_profile: "default".into(),
+                root_path: PathBuf::from("/media"),
+                status: "wanted".into(),
+                metadata_json: serde_json::json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        }
+
+        assert_eq!(db.count_catalog_items().await.unwrap(), (2, 1));
+        assert_eq!(db.count_all_catalog_items().await.unwrap(), 4);
     }
 }

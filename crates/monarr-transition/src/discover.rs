@@ -7,14 +7,147 @@ use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::task::JoinSet;
 use walkdir::WalkDir;
 
 const MAX_DOCKER_HTTP_BYTES: usize = 8 * 1024 * 1024;
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Detect whether Monarr is executing inside a Linux container (Docker/Podman/containerd/LXC).
+pub fn is_running_in_container() -> bool {
+    if Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists() {
+        return true;
+    }
+    if let Ok(cgroup) = std::fs::read_to_string("/proc/1/cgroup") {
+        let low = cgroup.to_ascii_lowercase();
+        if low.contains("docker")
+            || low.contains("containerd")
+            || low.contains("kubepods")
+            || low.contains("lxc")
+            || low.contains("podman")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_container_default_gateway() -> Option<String> {
+    let raw = std::fs::read_to_string("/proc/net/route").ok()?;
+    parse_proc_net_route_gateway(&raw)
+}
+
+fn parse_proc_net_route_gateway(raw: &str) -> Option<String> {
+    for line in raw.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() >= 3 && fields[1] == "00000000" {
+            if let Ok(gw_le) = u32::from_str_radix(fields[2], 16) {
+                if gw_le != 0 {
+                    let ip = std::net::Ipv4Addr::from(u32::from_be(gw_le));
+                    return Some(ip.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_disallowed_ssrf_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return mapped.is_link_local()
+                    || mapped.is_unspecified()
+                    || mapped.is_multicast()
+                    || mapped.is_broadcast();
+            }
+            let is_link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            v6.is_unspecified() || v6.is_multicast() || is_link_local
+        }
+    }
+}
+
+fn validate_probe_url(raw: &str) -> std::result::Result<url::Url, String> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|e| format!("invalid URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "unsupported URL scheme '{}'; only http/https allowed",
+            parsed.scheme()
+        ));
+    }
+    let Some(host) = parsed.host() else {
+        return Err("URL missing host".to_string());
+    };
+    match host {
+        url::Host::Ipv4(v4) => {
+            if is_disallowed_ssrf_ip(IpAddr::V4(v4)) {
+                return Err(format!("target IP '{v4}' is disallowed (SSRF guard)"));
+            }
+        }
+        url::Host::Ipv6(v6) => {
+            if is_disallowed_ssrf_ip(IpAddr::V6(v6)) {
+                return Err(format!("target IP '{v6}' is disallowed (SSRF guard)"));
+            }
+        }
+        url::Host::Domain(dom) => {
+            let low = dom.trim_end_matches('.').to_ascii_lowercase();
+            if low.is_empty()
+                || low == "metadata.google.internal"
+                || low == "metadata.goog"
+                || low == "metadata"
+            {
+                return Err(format!("target host '{dom}' is disallowed (SSRF guard)"));
+            }
+            if let Ok(ip) = low.parse::<IpAddr>() {
+                if is_disallowed_ssrf_ip(ip) {
+                    return Err(format!("target IP '{ip}' is disallowed (SSRF guard)"));
+                }
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+async fn validate_probe_target_dns(parsed: &url::Url) -> std::result::Result<(), String> {
+    let Some(host) = parsed.host_str() else {
+        return Err("URL missing host".to_string());
+    };
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    if let Ok(Ok(addrs)) = tokio::time::timeout(
+        Duration::from_millis(800),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    {
+        for addr in addrs {
+            if is_disallowed_ssrf_ip(addr.ip()) {
+                return Err(format!(
+                    "host '{host}' resolved to disallowed IP '{}' (SSRF guard)",
+                    addr.ip()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_unique_url(list: &mut Vec<String>, candidate: String) {
+    let clean = crate::harvesters::scrub_url_secrets(&candidate);
+    if !clean.is_empty() && !list.contains(&clean) {
+        list.push(clean);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RawDiscoveredStack {
@@ -79,24 +212,46 @@ pub async fn discover_raw_stack(req: &DiscoverRequest) -> RawDiscoveredStack {
     let (docker_available, docker_error, docker_apps) = discover_docker(req).await;
     raw_apps.extend(docker_apps);
 
-    // 2. Docker Compose + Unraid Templates + Local Filesystem config scan
-    let search_roots = collect_search_roots(req);
-    let compose_apps = discover_compose_and_unraid(req, &search_roots, &mut warnings);
-    raw_apps.extend(compose_apps);
+    // 2. Docker Compose + Unraid Templates + Local Filesystem config scan (blocking WalkDir/IO off Tokio workers)
+    let req_for_fs = req.clone();
+    let in_container = is_running_in_container();
+    let default_gw = if in_container {
+        detect_container_default_gateway()
+    } else {
+        None
+    };
+    match tokio::task::spawn_blocking(move || {
+        let mut fs_warnings = Vec::new();
+        let search_roots = collect_search_roots(&req_for_fs);
+        let mut apps = discover_compose_and_unraid_with_env(
+            &req_for_fs,
+            &search_roots,
+            &mut fs_warnings,
+            in_container,
+            default_gw.as_deref(),
+        );
+        apps.extend(discover_local_filesystem(&search_roots));
+        (apps, fs_warnings)
+    })
+    .await
+    {
+        Ok((fs_apps, fs_warnings)) => {
+            raw_apps.extend(fs_apps);
+            warnings.extend(fs_warnings);
+        }
+        Err(e) => warnings.push(format!("filesystem discovery task failed: {e}")),
+    }
 
-    let fs_apps = discover_local_filesystem(&search_roots);
-    raw_apps.extend(fs_apps);
-
-    // 3. Manual remote apps
+    // 3. Manual remote apps (validated + scrubbed)
     for remote in &req.remote_apps {
         raw_apps.push(build_remote_app(remote));
     }
 
-    // 4. Localhost port probes (only for kinds not yet found or to verify live reachability)
+    // 4. Merge multi-source instances cleanly & probe reachability
     let mut merged = merge_discovered_apps(raw_apps);
     if req.probe_localhost {
         probe_apps_and_localhost(&mut merged).await;
-    } else if !req.remote_apps.is_empty() {
+    } else if !req.remote_apps.is_empty() || in_container {
         probe_existing_apps(&mut merged).await;
     }
 
@@ -129,6 +284,7 @@ fn new_app_skeleton(
         family: kind.family(),
         sources: vec![source],
         url: None,
+        candidate_urls: Vec::new(),
         url_base: None,
         port: None,
         reachable: false,
@@ -162,15 +318,24 @@ fn build_remote_app(remote: &ManualRemoteApp) -> DiscoveredApp {
         .unwrap_or_else(|| remote.kind.display_name().to_string());
     let id = slug_for(remote.kind, &name);
     let mut app = new_app_skeleton(id, remote.kind, name, DiscoverySource::ManualRemote);
-    let trimmed = remote.url.trim().trim_end_matches('/').to_string();
-    if let Ok(parsed) = url::Url::parse(&trimmed) {
-        app.port = parsed.port_or_known_default();
-        let path = parsed.path().trim_end_matches('/');
-        if !path.is_empty() && path != "/" {
-            app.url_base = Some(path.to_string());
+    let scrubbed = crate::harvesters::scrub_url_secrets(&remote.url)
+        .trim_end_matches('/')
+        .to_string();
+    match validate_probe_url(&scrubbed) {
+        Ok(parsed) => {
+            app.port = parsed.port_or_known_default();
+            let path = parsed.path().trim_end_matches('/');
+            if !path.is_empty() && path != "/" {
+                app.url_base = Some(path.to_string());
+            }
+            app.url = Some(scrubbed.clone());
+            append_unique_url(&mut app.candidate_urls, scrubbed);
+        }
+        Err(reason) => {
+            app.notes
+                .push(format!("Rejected unsafe remote URL: {reason}"));
         }
     }
-    app.url = Some(trimmed);
     app.config_dir = remote.config_dir.clone();
     app
 }
@@ -188,13 +353,24 @@ fn slug_for(kind: UpstreamAppKind, name: &str) -> String {
         }
     }
     let clean = s.trim_matches('-');
-    if clean.is_empty() || clean == kind.as_str() {
+    let raw_id = if clean.is_empty() || clean == kind.as_str() {
         kind.as_str().to_string()
     } else if clean.starts_with(kind.as_str()) {
         clean.to_string()
     } else {
         format!("{}-{clean}", kind.as_str())
+    };
+    if raw_id.len() <= 60 {
+        return raw_id;
     }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in raw_id.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let suffix = format!("{:08x}", (hash ^ (hash >> 32)) as u32);
+    let prefix = raw_id.get(..51).unwrap_or(&raw_id).trim_end_matches('-');
+    format!("{prefix}-{suffix}")
 }
 
 fn collect_search_roots(req: &DiscoverRequest) -> Vec<PathBuf> {
@@ -273,14 +449,28 @@ async fn discover_docker(req: &DiscoverRequest) -> (bool, Option<String>, Vec<Di
 }
 
 async fn discover_docker_http(base_url: &str) -> (bool, Option<String>, Vec<DiscoveredApp>) {
-    let Ok(client) = Client::builder().timeout(DOCKER_TIMEOUT).build() else {
+    let parsed = match validate_probe_url(base_url) {
+        Ok(u) => u,
+        Err(reason) => return (false, Some(reason), Vec::new()),
+    };
+    if let Err(reason) = validate_probe_target_dns(&parsed).await {
+        return (false, Some(reason), Vec::new());
+    }
+    let Ok(client) = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(DOCKER_TIMEOUT)
+        .build()
+    else {
         return (
             false,
             Some("failed building HTTP client".into()),
             Vec::new(),
         );
     };
-    let base = base_url.trim_end_matches('/');
+    let base = crate::harvesters::scrub_url_secrets(base_url)
+        .trim_end_matches('/')
+        .to_string();
     let Ok(resp) = client
         .get(format!("{base}/containers/json?all=1"))
         .send()
@@ -470,6 +660,21 @@ fn decode_http_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn parse_docker_container(summary: &Value, inspect: Option<&Value>) -> Option<DiscoveredApp> {
+    let in_container = is_running_in_container();
+    let default_gw = if in_container {
+        detect_container_default_gateway()
+    } else {
+        None
+    };
+    parse_docker_container_with_env(summary, inspect, in_container, default_gw.as_deref())
+}
+
+fn parse_docker_container_with_env(
+    summary: &Value,
+    inspect: Option<&Value>,
+    in_container: bool,
+    default_gw: Option<&str>,
+) -> Option<DiscoveredApp> {
     let image = summary
         .get("Image")
         .and_then(Value::as_str)
@@ -520,90 +725,7 @@ fn parse_docker_container(summary: &Value, inspect: Option<&Value>) -> Option<Di
                 .and_then(Value::as_bool)
         });
 
-    // Extract published ports
-    let mut candidate_port = None;
-    if let Some(ports) = summary.get("Ports").and_then(Value::as_array) {
-        for p in ports {
-            let pub_port = p
-                .get("PublicPort")
-                .and_then(Value::as_u64)
-                .and_then(|n| u16::try_from(n).ok());
-            let priv_port = p
-                .get("PrivatePort")
-                .and_then(Value::as_u64)
-                .and_then(|n| u16::try_from(n).ok());
-            if let Some(hp) = pub_port {
-                if priv_port == Some(kind.default_port()) || candidate_port.is_none() {
-                    candidate_port = Some(hp);
-                }
-            }
-        }
-    }
-    if candidate_port.is_none() {
-        if let Some(pb) = inspect
-            .and_then(|i| i.pointer("/NetworkSettings/Ports"))
-            .and_then(Value::as_object)
-        {
-            for bindings in pb.values() {
-                if let Some(arr) = bindings.as_array() {
-                    for b in arr {
-                        if let Some(hp) = b
-                            .get("HostPort")
-                            .and_then(Value::as_str)
-                            .and_then(|s| s.parse::<u16>().ok())
-                        {
-                            candidate_port = Some(hp);
-                            break;
-                        }
-                    }
-                }
-                if candidate_port.is_some() {
-                    break;
-                }
-            }
-        }
-    }
-    if let Some(port) = candidate_port {
-        app.port = Some(port);
-        app.url = Some(format!("http://127.0.0.1:{port}"));
-    }
-
-    // Extract mounts from inspect or summary
-    let mounts_val = inspect
-        .and_then(|i| i.get("Mounts"))
-        .or_else(|| summary.get("Mounts"))
-        .and_then(Value::as_array);
-    if let Some(mounts) = mounts_val {
-        for m in mounts {
-            let Some(src) = m.get("Source").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(dst) = m.get("Destination").and_then(Value::as_str) else {
-                continue;
-            };
-            let rw = m.get("RW").and_then(Value::as_bool).unwrap_or(true);
-            let host_path = PathBuf::from(src);
-            let container_path = PathBuf::from(dst);
-            let dst_low = dst.to_ascii_lowercase();
-            if app.config_dir.is_none()
-                && (dst_low == "/config"
-                    || dst_low == "/data"
-                    || dst_low == "/app/config"
-                    || dst_low == "/etc/jellyfin"
-                    || dst_low == "/var/lib/plexmediaserver"
-                    || dst_low == "/root/.config/autobrr")
-            {
-                app.config_dir = Some(host_path.clone());
-            }
-            app.mounts.push(MountMapping {
-                host_path,
-                container_path,
-                read_only: !rw,
-            });
-        }
-    }
-
-    // Extract compose labels & non-secret env metadata
+    // Extract compose labels & non-secret env metadata first (so compose_service is available for URLs)
     if let Some(labels) = inspect
         .and_then(|i| i.pointer("/Config/Labels"))
         .or_else(|| summary.get("Labels"))
@@ -643,22 +765,285 @@ fn parse_docker_container(summary: &Value, inspect: Option<&Value>) -> Option<Di
         }
     }
 
+    // Extract published AND private container ports
+    let mut public_port: Option<u16> = None;
+    let mut private_port: Option<u16> = None;
+    if let Some(ports) = summary.get("Ports").and_then(Value::as_array) {
+        for p in ports {
+            let pub_p = p
+                .get("PublicPort")
+                .and_then(Value::as_u64)
+                .and_then(|n| u16::try_from(n).ok());
+            let priv_p = p
+                .get("PrivatePort")
+                .and_then(Value::as_u64)
+                .and_then(|n| u16::try_from(n).ok());
+            if let Some(pp) = priv_p {
+                if pp == kind.default_port() || private_port.is_none() {
+                    private_port = Some(pp);
+                }
+            }
+            if let Some(hp) = pub_p {
+                if priv_p == Some(kind.default_port()) || public_port.is_none() {
+                    public_port = Some(hp);
+                }
+            }
+        }
+    }
+    if let Some(pb) = inspect
+        .and_then(|i| i.pointer("/NetworkSettings/Ports"))
+        .and_then(Value::as_object)
+    {
+        for (port_spec, bindings) in pb {
+            let priv_p = port_spec
+                .split('/')
+                .next()
+                .and_then(|s| s.parse::<u16>().ok());
+            if let Some(pp) = priv_p {
+                if pp == kind.default_port() || private_port.is_none() {
+                    private_port = Some(pp);
+                }
+            }
+            if let Some(arr) = bindings.as_array() {
+                for b in arr {
+                    if let Some(hp) = b
+                        .get("HostPort")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse::<u16>().ok())
+                    {
+                        if priv_p == Some(kind.default_port()) || public_port.is_none() {
+                            public_port = Some(hp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if private_port.is_none() {
+        if let Some(exposed) = inspect
+            .and_then(|i| i.pointer("/Config/ExposedPorts"))
+            .and_then(Value::as_object)
+        {
+            for spec in exposed.keys() {
+                if let Some(pp) = spec.split('/').next().and_then(|s| s.parse::<u16>().ok()) {
+                    if pp == kind.default_port() || private_port.is_none() {
+                        private_port = Some(pp);
+                    }
+                }
+            }
+        }
+    }
+
+    // Extract /HostConfig/NetworkMode and /NetworkSettings/Networks
+    let network_mode = inspect
+        .and_then(|i| i.pointer("/HostConfig/NetworkMode"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref nm) = network_mode {
+        app.metadata
+            .insert("docker_network_mode".into(), Value::String(nm.clone()));
+    }
+
+    let mut net_names: Vec<String> = Vec::new();
+    let mut net_ips: Vec<String> = Vec::new();
+    let mut net_gateways: Vec<String> = Vec::new();
+    let mut net_aliases: Vec<String> = Vec::new();
+
+    if let Some(nets) = inspect
+        .and_then(|i| i.pointer("/NetworkSettings/Networks"))
+        .or_else(|| summary.pointer("/NetworkSettings/Networks"))
+        .and_then(Value::as_object)
+    {
+        for (net_name, net_val) in nets {
+            if !net_names.contains(net_name) {
+                net_names.push(net_name.clone());
+            }
+            if let Some(ip) = net_val
+                .get("IPAddress")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !net_ips.contains(&ip.to_string()) {
+                    net_ips.push(ip.to_string());
+                }
+            }
+            if let Some(gw) = net_val
+                .get("Gateway")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !net_gateways.contains(&gw.to_string()) {
+                    net_gateways.push(gw.to_string());
+                }
+            }
+            if let Some(aliases) = net_val.get("Aliases").and_then(Value::as_array) {
+                for alias in aliases.iter().filter_map(Value::as_str) {
+                    let a = alias.trim();
+                    if !a.is_empty() && !net_aliases.contains(&a.to_string()) {
+                        net_aliases.push(a.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ip) = inspect
+        .and_then(|i| i.pointer("/NetworkSettings/IPAddress"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !net_ips.contains(&ip.to_string()) {
+            net_ips.push(ip.to_string());
+        }
+    }
+    if let Some(gw) = inspect
+        .and_then(|i| i.pointer("/NetworkSettings/Gateway"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !net_gateways.contains(&gw.to_string()) {
+            net_gateways.push(gw.to_string());
+        }
+    }
+    if !net_names.is_empty() {
+        app.metadata
+            .insert("docker_networks".into(), serde_json::json!(net_names));
+    }
+    if !net_ips.is_empty() {
+        app.metadata
+            .insert("docker_ips".into(), serde_json::json!(net_ips));
+    }
+    if !net_gateways.is_empty() {
+        app.metadata
+            .insert("docker_gateways".into(), serde_json::json!(net_gateways));
+    }
+    if let Some(pp) = private_port {
+        app.metadata.insert("private_port".into(), Value::from(pp));
+    }
+    if let Some(hp) = public_port {
+        app.metadata.insert("public_port".into(), Value::from(hp));
+    }
+
+    let is_host_net = network_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("host"));
+    let container_port = private_port.or_else(|| {
+        let dp = kind.default_port();
+        (dp > 0).then_some(dp)
+    });
+    let host_port = public_port.or(if is_host_net { container_port } else { None });
+    app.port = host_port.or(private_port);
+
+    let mut candidate_urls: Vec<String> = Vec::new();
+    if in_container {
+        if !is_host_net {
+            if let Some(pp) = container_port {
+                if let Some(ref svc) = app.compose_service {
+                    append_unique_url(&mut candidate_urls, format!("http://{svc}:{pp}"));
+                }
+                if let Some(ref cname) = app.container_name {
+                    append_unique_url(&mut candidate_urls, format!("http://{cname}:{pp}"));
+                }
+                for alias in &net_aliases {
+                    append_unique_url(&mut candidate_urls, format!("http://{alias}:{pp}"));
+                }
+                for ip in &net_ips {
+                    append_unique_url(&mut candidate_urls, format!("http://{ip}:{pp}"));
+                }
+            }
+        }
+        if let Some(hp) = host_port {
+            append_unique_url(
+                &mut candidate_urls,
+                format!("http://host.docker.internal:{hp}"),
+            );
+            for gw in &net_gateways {
+                append_unique_url(&mut candidate_urls, format!("http://{gw}:{hp}"));
+            }
+            if let Some(gw) = default_gw {
+                append_unique_url(&mut candidate_urls, format!("http://{gw}:{hp}"));
+            }
+            append_unique_url(&mut candidate_urls, format!("http://127.0.0.1:{hp}"));
+        } else if let Some(pp) = private_port {
+            append_unique_url(&mut candidate_urls, format!("http://127.0.0.1:{pp}"));
+        }
+    } else {
+        if let Some(hp) = host_port {
+            append_unique_url(&mut candidate_urls, format!("http://127.0.0.1:{hp}"));
+        }
+        if let Some(pp) = container_port {
+            for ip in &net_ips {
+                append_unique_url(&mut candidate_urls, format!("http://{ip}:{pp}"));
+            }
+            if let Some(ref svc) = app.compose_service {
+                append_unique_url(&mut candidate_urls, format!("http://{svc}:{pp}"));
+            }
+            if let Some(ref cname) = app.container_name {
+                append_unique_url(&mut candidate_urls, format!("http://{cname}:{pp}"));
+            }
+        }
+    }
+    app.url = candidate_urls.first().cloned();
+    app.candidate_urls = candidate_urls;
+
+    // Extract mounts from inspect or summary
+    let mounts_val = inspect
+        .and_then(|i| i.get("Mounts"))
+        .or_else(|| summary.get("Mounts"))
+        .and_then(Value::as_array);
+    if let Some(mounts) = mounts_val {
+        for m in mounts {
+            let Some(src) = m.get("Source").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(dst) = m.get("Destination").and_then(Value::as_str) else {
+                continue;
+            };
+            let rw = m.get("RW").and_then(Value::as_bool).unwrap_or(true);
+            let host_path = PathBuf::from(src);
+            let container_path = PathBuf::from(dst);
+            let dst_low = dst.to_ascii_lowercase();
+            if app.config_dir.is_none()
+                && (dst_low == "/config"
+                    || dst_low == "/data"
+                    || dst_low == "/app/config"
+                    || dst_low == "/etc/jellyfin"
+                    || dst_low == "/var/lib/plexmediaserver"
+                    || dst_low == "/root/.config/autobrr")
+            {
+                app.config_dir = Some(host_path.clone());
+            }
+            app.mounts.push(MountMapping {
+                host_path,
+                container_path,
+                read_only: !rw,
+            });
+        }
+    }
+
     Some(app)
 }
 
 // ---- Docker Compose & Unraid Template Discovery ----
 
-fn discover_compose_and_unraid(
+fn discover_compose_and_unraid_with_env(
     req: &DiscoverRequest,
     roots: &[PathBuf],
     warnings: &mut Vec<String>,
+    in_container: bool,
+    default_gw: Option<&str>,
 ) -> Vec<DiscoveredApp> {
     let mut apps = Vec::new();
     let mut seen_compose = BTreeSet::new();
 
     for cf in &req.compose_files {
         if cf.exists() && seen_compose.insert(cf.clone()) {
-            match parse_compose_file(cf) {
+            match parse_compose_file_with_env(cf, in_container, default_gw) {
                 Ok(parsed) => apps.extend(parsed),
                 Err(e) => warnings.push(format!("failed parsing compose '{}': {e}", cf.display())),
             }
@@ -683,7 +1068,7 @@ fn discover_compose_and_unraid(
             ) {
                 let pb = path.to_path_buf();
                 if seen_compose.insert(pb.clone()) {
-                    match parse_compose_file(&pb) {
+                    match parse_compose_file_with_env(&pb, in_container, default_gw) {
                         Ok(parsed) => apps.extend(parsed),
                         Err(e) => {
                             warnings.push(format!("failed parsing compose '{}': {e}", pb.display()))
@@ -745,6 +1130,20 @@ fn substitute_env(input: &str, env_map: &HashMap<String, String>) -> String {
 /// Lightweight structured line-indent parser for Docker Compose `services:` blocks.
 /// Avoids pulling a YAML parser crate while cleanly extracting image, container_name, ports, volumes, env.
 pub fn parse_compose_file(path: &Path) -> Result<Vec<DiscoveredApp>> {
+    let in_container = is_running_in_container();
+    let default_gw = if in_container {
+        detect_container_default_gateway()
+    } else {
+        None
+    };
+    parse_compose_file_with_env(path, in_container, default_gw.as_deref())
+}
+
+fn parse_compose_file_with_env(
+    path: &Path,
+    in_container: bool,
+    default_gw: Option<&str>,
+) -> Result<Vec<DiscoveredApp>> {
     let raw = std::fs::read_to_string(path)?;
     let env_map = load_sibling_dotenv(path);
     let compose_dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -754,7 +1153,8 @@ pub fn parse_compose_file(path: &Path) -> Result<Vec<DiscoveredApp>> {
         name: String,
         image: Option<String>,
         container_name: Option<String>,
-        ports: Vec<u16>,
+        network_mode: Option<String>,
+        ports: Vec<(Option<u16>, Option<u16>)>,
         volumes: Vec<MountMapping>,
         url_base: Option<String>,
     }
@@ -876,6 +1276,7 @@ pub fn parse_compose_file(path: &Path) -> Result<Vec<DiscoveredApp>> {
             match key {
                 "image" => svc.image = Some(val),
                 "container_name" => svc.container_name = Some(val),
+                "network_mode" => svc.network_mode = Some(val),
                 _ => {}
             }
         }
@@ -902,14 +1303,61 @@ pub fn parse_compose_file(path: &Path) -> Result<Vec<DiscoveredApp>> {
         let id = slug_for(kind, &display);
         let mut app = new_app_skeleton(id, kind, display, DiscoverySource::DockerCompose);
         app.compose_file = Some(path.to_path_buf());
-        app.compose_service = Some(svc.name);
+        app.compose_service = Some(svc.name.clone());
         app.container_image = svc.image;
-        app.container_name = svc.container_name;
+        app.container_name = svc.container_name.clone();
         app.url_base = svc.url_base;
-        if let Some(&port) = svc.ports.first() {
-            app.port = Some(port);
-            app.url = Some(format!("http://127.0.0.1:{port}"));
+
+        let is_host_net = svc
+            .network_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("host"));
+        if let Some(ref nm) = svc.network_mode {
+            app.metadata
+                .insert("docker_network_mode".into(), Value::String(nm.clone()));
         }
+        let (host_port, container_port) = svc.ports.first().copied().unwrap_or((None, None));
+        let priv_port = container_port.or_else(|| {
+            let dp = kind.default_port();
+            (dp > 0).then_some(dp)
+        });
+        let eff_host_port = host_port.or(if is_host_net { priv_port } else { None });
+        app.port = eff_host_port.or(container_port);
+
+        let mut candidate_urls = Vec::new();
+        if in_container {
+            if !is_host_net {
+                if let Some(pp) = priv_port {
+                    append_unique_url(&mut candidate_urls, format!("http://{}:{pp}", svc.name));
+                    if let Some(ref cname) = app.container_name {
+                        append_unique_url(&mut candidate_urls, format!("http://{cname}:{pp}"));
+                    }
+                }
+            }
+            if let Some(hp) = eff_host_port {
+                append_unique_url(
+                    &mut candidate_urls,
+                    format!("http://host.docker.internal:{hp}"),
+                );
+                if let Some(gw) = default_gw {
+                    append_unique_url(&mut candidate_urls, format!("http://{gw}:{hp}"));
+                }
+                append_unique_url(&mut candidate_urls, format!("http://127.0.0.1:{hp}"));
+            }
+        } else {
+            if let Some(hp) = eff_host_port {
+                append_unique_url(&mut candidate_urls, format!("http://127.0.0.1:{hp}"));
+            }
+            if let Some(pp) = priv_port {
+                append_unique_url(&mut candidate_urls, format!("http://{}:{pp}", svc.name));
+                if let Some(ref cname) = app.container_name {
+                    append_unique_url(&mut candidate_urls, format!("http://{cname}:{pp}"));
+                }
+            }
+        }
+        app.url = candidate_urls.first().cloned();
+        app.candidate_urls = candidate_urls;
+
         for m in &svc.volumes {
             let dst_low = m.container_path.to_string_lossy().to_ascii_lowercase();
             if app.config_dir.is_none()
@@ -938,13 +1386,24 @@ fn strip_yaml_comment(line: &str) -> &str {
     line
 }
 
-fn parse_compose_port(spec: &str) -> Option<u16> {
+fn parse_compose_port(spec: &str) -> Option<(Option<u16>, Option<u16>)> {
     let clean = spec.split('/').next().unwrap_or(spec).trim();
     let parts: Vec<&str> = clean.split(':').collect();
     match parts.len() {
-        1 => parts[0].parse::<u16>().ok(),
-        2 => parts[0].parse::<u16>().ok(),
-        3 => parts[1].parse::<u16>().ok(),
+        1 => {
+            let p = parts[0].parse::<u16>().ok()?;
+            Some((Some(p), Some(p)))
+        }
+        2 => {
+            let hp = parts[0].parse::<u16>().ok();
+            let cp = parts[1].parse::<u16>().ok();
+            (hp.is_some() || cp.is_some()).then_some((hp, cp))
+        }
+        3 => {
+            let hp = parts[1].parse::<u16>().ok();
+            let cp = parts[2].parse::<u16>().ok();
+            (hp.is_some() || cp.is_some()).then_some((hp, cp))
+        }
         _ => None,
     }
 }
@@ -1105,6 +1564,58 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
 
 // ---- Native Filesystem Config Discovery ----
 
+fn derive_fs_instance_hint(
+    cfg_dir: &Path,
+    config_file: &Path,
+    kind: UpstreamAppKind,
+) -> (String, String, Option<u16>) {
+    let mut xml_name: Option<String> = None;
+    let mut xml_port: Option<u16> = None;
+    if config_file.file_name().is_some_and(|n| n == "config.xml") {
+        if let Ok(raw) = std::fs::read_to_string(config_file) {
+            xml_name = extract_xml_tag(&raw, "InstanceName")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            xml_port = extract_xml_tag(&raw, "Port").and_then(|s| s.trim().parse::<u16>().ok());
+        }
+    }
+
+    let dir_name = cfg_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "config" | "data" | "db" | "app" | "appdata"
+                )
+        })
+        .or_else(|| {
+            cfg_dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(ToOwned::to_owned);
+
+    let slug_hint = dir_name
+        .clone()
+        .or_else(|| xml_name.clone())
+        .unwrap_or_else(|| kind.as_str().to_string());
+    let id = slug_for(kind, &slug_hint);
+    let display_name = xml_name.unwrap_or_else(|| {
+        if id == kind.as_str() {
+            kind.display_name().to_string()
+        } else {
+            dir_name.unwrap_or_else(|| kind.display_name().to_string())
+        }
+    });
+    (id, display_name, xml_port)
+}
+
 fn discover_local_filesystem(roots: &[PathBuf]) -> Vec<DiscoveredApp> {
     let mut found = Vec::new();
     let mut seen_dirs = BTreeSet::new();
@@ -1133,7 +1644,12 @@ fn discover_local_filesystem(roots: &[PathBuf]) -> Vec<DiscoveredApp> {
                     if dir.join("db").join("bazarr.db").exists()
                         || dir_hint.to_ascii_lowercase().contains("bazarr") =>
                 {
-                    Some((UpstreamAppKind::Bazarr, dir.to_path_buf()))
+                    let cfg_dir = if dir.file_name().is_some_and(|n| n == "config") {
+                        dir.parent().unwrap_or(dir).to_path_buf()
+                    } else {
+                        dir.to_path_buf()
+                    };
+                    Some((UpstreamAppKind::Bazarr, cfg_dir))
                 }
                 "qBittorrent.conf" => {
                     let cfg_dir = if dir.file_name().is_some_and(|n| n == "qBittorrent") {
@@ -1179,13 +1695,16 @@ fn discover_local_filesystem(roots: &[PathBuf]) -> Vec<DiscoveredApp> {
 
             if let Some((kind, cfg_dir)) = matched {
                 if seen_dirs.insert((kind, cfg_dir.clone())) {
-                    let id = slug_for(kind, kind.as_str());
-                    let mut app = new_app_skeleton(
-                        id,
-                        kind,
-                        kind.display_name().to_string(),
-                        DiscoverySource::LocalFilesystem,
-                    );
+                    let (id, display_name, xml_port) =
+                        derive_fs_instance_hint(&cfg_dir, path, kind);
+                    let mut app =
+                        new_app_skeleton(id, kind, display_name, DiscoverySource::LocalFilesystem);
+                    app.port = xml_port;
+                    if let Some(p) = xml_port {
+                        let u = format!("http://127.0.0.1:{p}");
+                        app.url = Some(u.clone());
+                        append_unique_url(&mut app.candidate_urls, u);
+                    }
                     app.config_dir = Some(cfg_dir);
                     app.config_file = Some(path.to_path_buf());
                     found.push(app);
@@ -1263,38 +1782,111 @@ fn detect_settings_json_app(path: &Path, dir: &Path) -> Option<(UpstreamAppKind,
 
 // ---- Merge & Live HTTP Probe ----
 
-fn merge_discovered_apps(raw: Vec<DiscoveredApp>) -> Vec<DiscoveredApp> {
-    let mut by_key: BTreeMap<(UpstreamAppKind, String), DiscoveredApp> = BTreeMap::new();
-    for app in raw {
-        // Group by (kind, config_dir) or (kind, canonical id) so Docker + Compose + FS coalesce cleanly.
-        let group_key =
-            if let Some(existing_key) = by_key.keys().find(|(k, _)| *k == app.kind).cloned() {
-                let existing = &by_key[&existing_key];
-                let same_dir = match (&existing.config_dir, &app.config_dir) {
-                    (Some(a), Some(b)) => a == b,
-                    (None, _) | (_, None) => true,
-                };
-                let same_port = match (existing.port, app.port) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
-                };
-                if same_dir && same_port {
-                    existing_key
-                } else {
-                    (app.kind, app.id.clone())
-                }
-            } else {
-                (app.kind, app.id.clone())
-            };
+fn normalize_dir_for_eq(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        if !matches!(comp, std::path::Component::CurDir) {
+            out.push(comp);
+        }
+    }
+    out
+}
 
-        if let Some(dst) = by_key.get_mut(&group_key) {
+fn find_merge_target(merged: &[DiscoveredApp], app: &DiscoveredApp) -> Option<usize> {
+    let app_dir = app.config_dir.as_deref().map(normalize_dir_for_eq);
+    // 1. Match by container_id
+    if let Some(ref cid) = app.container_id {
+        if let Some(idx) = merged
+            .iter()
+            .position(|e| e.kind == app.kind && e.container_id.as_deref() == Some(cid.as_str()))
+        {
+            return Some(idx);
+        }
+    }
+    // 2. Match by config_dir across ALL existing instances of app.kind
+    if let Some(ref dir) = app_dir {
+        if let Some(idx) = merged.iter().position(|e| {
+            e.kind == app.kind
+                && e.config_dir.as_deref().map(normalize_dir_for_eq).as_ref() == Some(dir)
+                && match (e.port, app.port) {
+                    (Some(p1), Some(p2)) => p1 == p2,
+                    _ => true,
+                }
+        }) {
+            return Some(idx);
+        }
+    }
+    // 3. Match by port across ALL existing instances of app.kind (when config_dir does not conflict)
+    if let Some(port) = app.port {
+        if let Some(idx) = merged.iter().position(|e| {
+            if e.kind != app.kind || e.port != Some(port) {
+                return false;
+            }
+            match (e.config_dir.as_deref().map(normalize_dir_for_eq), &app_dir) {
+                (Some(a), Some(b)) => a == *b,
+                _ => true,
+            }
+        }) {
+            return Some(idx);
+        }
+    }
+    // 4. Match by exact id when neither config_dir nor port conflicts
+    merged.iter().position(|e| {
+        if e.kind != app.kind || e.id != app.id {
+            return false;
+        }
+        let dir_ok = match (e.config_dir.as_deref().map(normalize_dir_for_eq), &app_dir) {
+            (Some(a), Some(b)) => a == *b,
+            _ => true,
+        };
+        let port_ok = match (e.port, app.port) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        dir_ok && port_ok
+    })
+}
+
+fn ensure_unique_app_id(merged: &[DiscoveredApp], candidate: &str, port: Option<u16>) -> String {
+    if !merged.iter().any(|e| e.id == candidate) {
+        return candidate.to_string();
+    }
+    if let Some(p) = port {
+        let with_port = format!("{candidate}-{p}");
+        if !merged.iter().any(|e| e.id == with_port) {
+            return with_port;
+        }
+    }
+    for n in 2usize..1000 {
+        let numbered = format!("{candidate}-{n}");
+        if !merged.iter().any(|e| e.id == numbered) {
+            return numbered;
+        }
+    }
+    format!("{candidate}-extra")
+}
+
+fn merge_discovered_apps(raw: Vec<DiscoveredApp>) -> Vec<DiscoveredApp> {
+    let mut merged: Vec<DiscoveredApp> = Vec::new();
+    for mut app in raw {
+        if let Some(idx) = find_merge_target(&merged, &app) {
+            let dst = &mut merged[idx];
             for src in app.sources {
                 if !dst.sources.contains(&src) {
                     dst.sources.push(src);
                 }
             }
+            if dst.name == dst.kind.display_name() && app.name != app.kind.display_name() {
+                dst.name = app.name;
+            }
             if dst.url.is_none() {
-                dst.url = app.url;
+                dst.url = app.url.clone();
+            }
+            if let Some(u) = app.url {
+                append_unique_url(&mut dst.candidate_urls, u);
+            }
+            for cu in app.candidate_urls {
+                append_unique_url(&mut dst.candidate_urls, cu);
             }
             if dst.url_base.is_none() {
                 dst.url_base = app.url_base;
@@ -1348,43 +1940,95 @@ fn merge_discovered_apps(raw: Vec<DiscoveredApp>) -> Vec<DiscoveredApp> {
                     dst.download_dirs.push(dd);
                 }
             }
+            for note in app.notes {
+                if !dst.notes.contains(&note) {
+                    dst.notes.push(note);
+                }
+            }
             for (k, v) in app.metadata {
                 dst.metadata.entry(k).or_insert(v);
             }
         } else {
-            by_key.insert(group_key, app);
+            if let Some(ref u) = app.url {
+                append_unique_url(&mut app.candidate_urls, u.clone());
+            }
+            app.id = ensure_unique_app_id(&merged, &app.id, app.port);
+            merged.push(app);
         }
     }
-    by_key.into_values().collect()
+    merged
 }
 
 async fn probe_existing_apps(apps: &mut [DiscoveredApp]) {
     let Ok(client) = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(1200))
         .build()
     else {
         return;
     };
+    let in_container = is_running_in_container();
+    let default_gw = if in_container {
+        detect_container_default_gateway()
+    } else {
+        None
+    };
+
     for app in apps.iter_mut() {
-        if let Some(ref base) = app.url {
-            let url = format!(
+        let mut bases: Vec<String> = Vec::new();
+        if let Some(ref u) = app.url {
+            append_unique_url(&mut bases, u.clone());
+        }
+        for cu in &app.candidate_urls {
+            append_unique_url(&mut bases, cu.clone());
+        }
+        if in_container {
+            if let Some(port) = app.port {
+                if let Some(ref svc) = app.compose_service {
+                    append_unique_url(&mut bases, format!("http://{svc}:{port}"));
+                }
+                if let Some(ref cname) = app.container_name {
+                    append_unique_url(&mut bases, format!("http://{cname}:{port}"));
+                }
+                append_unique_url(&mut bases, format!("http://host.docker.internal:{port}"));
+                if let Some(ref gw) = default_gw {
+                    append_unique_url(&mut bases, format!("http://{gw}:{port}"));
+                }
+                append_unique_url(&mut bases, format!("http://127.0.0.1:{port}"));
+            }
+        }
+
+        for base in &bases {
+            let probe_url = format!(
                 "{}{}{}",
                 base.trim_end_matches('/'),
                 app.url_base.as_deref().unwrap_or(""),
                 app.kind.ping_path()
             );
-            if let Ok(resp) = client.get(&url).send().await {
+            let Ok(parsed) = validate_probe_url(&probe_url) else {
+                continue;
+            };
+            if validate_probe_target_dns(&parsed).await.is_err() {
+                continue;
+            }
+            if let Ok(resp) = client.get(&probe_url).send().await {
                 let code = resp.status().as_u16();
                 if code < 500 {
                     app.reachable = true;
+                    app.url = Some(base.clone());
+                    break;
                 }
             }
         }
+        app.candidate_urls = bases;
     }
 }
 
 async fn probe_apps_and_localhost(apps: &mut Vec<DiscoveredApp>) {
     let Ok(client) = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(900))
         .build()
     else {
@@ -1393,28 +2037,123 @@ async fn probe_apps_and_localhost(apps: &mut Vec<DiscoveredApp>) {
     probe_existing_apps(apps).await;
 
     let mut probed_ports: BTreeSet<u16> = apps.iter().filter_map(|a| a.port).collect();
+    let mut probe_hosts: Vec<String> = vec!["127.0.0.1".to_string()];
+    if is_running_in_container() {
+        probe_hosts.push("host.docker.internal".to_string());
+        if let Some(gw) = detect_container_default_gateway() {
+            if !probe_hosts.contains(&gw) {
+                probe_hosts.push(gw);
+            }
+        }
+    }
+
+    let mut targets: Vec<(UpstreamAppKind, u16)> = Vec::new();
     for kind in UpstreamAppKind::ALL {
         let port = kind.default_port();
         if port == 0 || probed_ports.contains(&port) {
             continue;
         }
         // Only probe distinct default ports once; Overseerr/Jellyseerr/Seerr share 5055.
-        let url = format!("http://127.0.0.1:{port}{}", kind.ping_path());
-        if let Ok(resp) = client.get(&url).send().await {
-            let code = resp.status().as_u16();
-            if code < 500 {
-                probed_ports.insert(port);
-                let mut app = new_app_skeleton(
-                    kind.as_str().to_string(),
-                    *kind,
-                    kind.display_name().to_string(),
-                    DiscoverySource::LocalPortProbe,
-                );
-                app.port = Some(port);
-                app.url = Some(format!("http://127.0.0.1:{port}"));
-                app.reachable = true;
-                apps.push(app);
+        probed_ports.insert(port);
+        targets.push((*kind, port));
+    }
+
+    let mut set = JoinSet::new();
+    for (kind, port) in targets {
+        let client = client.clone();
+        let hosts = probe_hosts.clone();
+        set.spawn(async move {
+            for host in hosts {
+                let base = format!("http://{host}:{port}");
+                let url = format!("{base}{}", kind.ping_path());
+                let Ok(parsed) = validate_probe_url(&url) else {
+                    continue;
+                };
+                if validate_probe_target_dns(&parsed).await.is_err() {
+                    continue;
+                }
+                if let Ok(resp) = client.get(&url).send().await {
+                    if resp.status().as_u16() < 500 {
+                        return Some((kind, port, base));
+                    }
+                }
             }
+            None
+        });
+    }
+
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some((kind, port, base))) = res {
+            let mut app = new_app_skeleton(
+                kind.as_str().to_string(),
+                kind,
+                kind.display_name().to_string(),
+                DiscoverySource::LocalPortProbe,
+            );
+            app.port = Some(port);
+            app.url = Some(base.clone());
+            append_unique_url(&mut app.candidate_urls, base);
+            app.reachable = true;
+            apps.push(app);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn container_docker_bridge_and_proc_route_parsing() {
+        assert_eq!(
+            parse_proc_net_route_gateway(
+                "Iface\tDestination\tGateway\tFlags\neth0\t00000000\t010011AC\t0003\n"
+            )
+            .as_deref(),
+            Some("172.17.0.1")
+        );
+
+        let summary = json!({
+            "Id": "deadbeef123456",
+            "Names": ["/sonarr-bridge"],
+            "Image": "lscr.io/linuxserver/sonarr:latest",
+            "State": "running",
+            "Ports": [{"PrivatePort": 8989}]
+        });
+        let inspect = json!({
+            "Id": "deadbeef123456",
+            "Name": "/sonarr-bridge",
+            "Config": {
+                "Image": "lscr.io/linuxserver/sonarr:latest",
+                "Labels": { "com.docker.compose.service": "sonarr-4k" }
+            },
+            "HostConfig": { "NetworkMode": "media_net" },
+            "NetworkSettings": {
+                "Networks": {
+                    "media_net": {
+                        "IPAddress": "172.22.0.5",
+                        "Gateway": "172.22.0.1",
+                        "Aliases": ["sonarr-4k"]
+                    }
+                }
+            },
+            "State": { "Running": true },
+            "Mounts": []
+        });
+
+        let app_in_container =
+            parse_docker_container_with_env(&summary, Some(&inspect), true, Some("172.17.0.1"))
+                .expect("bridge-only container without PublicPort discovered");
+        assert_eq!(
+            app_in_container.url.as_deref(),
+            Some("http://sonarr-4k:8989")
+        );
+        assert!(app_in_container
+            .candidate_urls
+            .contains(&"http://172.22.0.5:8989".to_string()));
+        assert!(app_in_container
+            .candidate_urls
+            .contains(&"http://sonarr-bridge:8989".to_string()));
     }
 }

@@ -1,8 +1,10 @@
 use crate::types::{
     AuthHarvestStatus, CutoverReadiness, DiscoveryReport, HardlinkStatus, MonarrLiveSnapshot,
     ParityBadge, ParityDimension, ParityScorecard, TopologyReport, UnresolvedSecretPrompt,
+    UpstreamAppKind,
 };
 use chrono::Utc;
+use monarr_core::TransferBackendKind;
 
 pub fn collect_unresolved_secrets(
     discovery: &DiscoveryReport,
@@ -14,16 +16,28 @@ pub fn collect_unresolved_secrets(
             for field in missing_fields {
                 let vault_key = format!("arr_sync.{}.{}", app.id, field);
                 let alt_key = match (app.kind, field.as_str()) {
-                    (crate::types::UpstreamAppKind::Qbittorrent, "password") => {
-                        "clients.qbittorrent.password".to_string()
+                    (UpstreamAppKind::Qbittorrent, "password") => {
+                        if app.id == "qbittorrent" {
+                            "clients.qbittorrent.password".to_string()
+                        } else {
+                            format!("clients.qbittorrent.{}.password", app.id)
+                        }
                     }
-                    (crate::types::UpstreamAppKind::Transmission, "password") => {
+                    (UpstreamAppKind::Transmission, "password") => {
                         "clients.transmission.password".to_string()
                     }
-                    (crate::types::UpstreamAppKind::Plex, "token") => "plex.token".to_string(),
+                    (UpstreamAppKind::Plex, "token") => "plex.token".to_string(),
                     _ => vault_key.clone(),
                 };
-                if sealed_vault_keys.contains(&alt_key) || sealed_vault_keys.contains(&vault_key) {
+                let has_default_qbit = app.kind == UpstreamAppKind::Qbittorrent
+                    && field == "password"
+                    && sealed_vault_keys
+                        .iter()
+                        .any(|k| k == "clients.qbittorrent.password");
+                if sealed_vault_keys.contains(&alt_key)
+                    || sealed_vault_keys.contains(&vault_key)
+                    || has_default_qbit
+                {
                     continue;
                 }
                 prompts.push(UnresolvedSecretPrompt {
@@ -52,34 +66,62 @@ pub fn compute_parity_scorecard(
     let mut blockers = Vec::new();
     let mut warnings = Vec::new();
 
-    // 1. Catalog parity
+    // 1. Catalog parity (including live TV / Movie breakdown)
     let est_cat = discovery.ecosystem.estimated_catalog_items;
+    let breakdown = format!("{} TV, {} movies", live.tv_items, live.movie_items);
+    let up_tv: usize = discovery
+        .apps
+        .iter()
+        .filter(|a| a.kind == UpstreamAppKind::Sonarr)
+        .filter_map(|a| a.metadata.get("db_series_count").and_then(|v| v.as_u64()))
+        .map(|n| usize::try_from(n).unwrap_or(0))
+        .sum();
+    let up_movies: usize = discovery
+        .apps
+        .iter()
+        .filter(|a| a.kind == UpstreamAppKind::Radarr)
+        .filter_map(|a| a.metadata.get("db_movies_count").and_then(|v| v.as_u64()))
+        .map(|n| usize::try_from(n).unwrap_or(0))
+        .sum();
+    if up_tv > 0 && live.tv_items == 0 && live.catalog_items > 0 {
+        warnings.push(format!(
+            "Upstream Sonarr has ~{up_tv} series, but 0 TV items are synced in Monarr yet"
+        ));
+    }
+    if up_movies > 0 && live.movie_items == 0 && live.catalog_items > 0 {
+        warnings.push(format!(
+            "Upstream Radarr has ~{up_movies} movie(s), but 0 movies are synced in Monarr yet"
+        ));
+    }
     let (cat_badge, cat_score, cat_detail) = if est_cat == 0 {
         (
             ParityBadge::Pass,
             100,
-            format!("{} catalog item(s) ready in Monarr", live.catalog_items),
+            format!(
+                "{} catalog item(s) ready in Monarr ({breakdown})",
+                live.catalog_items
+            ),
         )
     } else if live.catalog_items >= est_cat {
         (
             ParityBadge::Pass,
             100,
             format!(
-                "Synced {}/{} upstream catalog items",
+                "Synced {}/{} upstream catalog items ({breakdown})",
                 live.catalog_items, est_cat
             ),
         )
     } else if live.catalog_items > 0 {
         let pct = ((live.catalog_items * 100) / est_cat).min(99) as u8;
         warnings.push(format!(
-            "Catalog partially synced ({} of ~{} items); run Shadow Sync again after resolving API keys",
+            "Catalog partially synced ({} of ~{} items; {breakdown}); run Shadow Sync again after resolving API keys",
             live.catalog_items, est_cat
         ));
         (
             ParityBadge::Warn,
             pct,
             format!(
-                "Synced {} of ~{} estimated items",
+                "Synced {} of ~{} estimated items ({breakdown})",
                 live.catalog_items, est_cat
             ),
         )
@@ -88,7 +130,7 @@ pub fn compute_parity_scorecard(
         (
             ParityBadge::Warn,
             25,
-            format!("0 of ~{est_cat} items synced yet"),
+            format!("0 of ~{est_cat} items synced yet ({breakdown})"),
         )
     };
     dimensions.push(ParityDimension {
@@ -236,7 +278,16 @@ pub fn compute_parity_scorecard(
         detail: hl_detail,
     });
 
-    // 5. Transfers & Strict-Whitelist Safety
+    // 5. Transfers, Client Reachability & Strict-Whitelist Safety
+    let has_qbit = discovery
+        .apps
+        .iter()
+        .any(|a| a.kind == UpstreamAppKind::Qbittorrent)
+        || discovery
+            .ecosystem
+            .download_clients
+            .iter()
+            .any(|d| d.kind == UpstreamAppKind::Qbittorrent);
     let strict_needed = topology
         .whitelist_checks
         .iter()
@@ -246,33 +297,83 @@ pub fn compute_parity_scorecard(
         .whitelist_checks
         .iter()
         .filter(|w| {
+            let dom_low = w.domain.trim().to_ascii_lowercase();
             w.strict_whitelist
-                && live.tracker_routes.get(&w.domain).copied()
-                    == Some(monarr_core::TransferBackendKind::Qbittorrent)
+                && live.tracker_routes.iter().any(|(pat, backend)| {
+                    let pat_low = pat.trim().to_ascii_lowercase();
+                    !pat_low.is_empty()
+                        && (dom_low == pat_low
+                            || dom_low.ends_with(&format!(".{pat_low}"))
+                            || dom_low.contains(&pat_low))
+                        && matches!(
+                            backend,
+                            TransferBackendKind::Qbittorrent | TransferBackendKind::Transmission
+                        )
+                })
         })
         .count();
-    let (wl_badge, wl_score, wl_detail) = if strict_needed == 0 {
-        (
-            ParityBadge::Pass,
-            100,
-            "No strict-whitelist tracker constraints pending".into(),
-        )
-    } else if strict_pinned == strict_needed {
-        (
-            ParityBadge::Pass,
-            100,
-            format!(
-                "{strict_pinned}/{strict_needed} strict-whitelist trackers pinned to qBittorrent"
-            ),
-        )
-    } else {
+    let (wl_badge, wl_score, wl_detail) = if strict_needed > 0 && strict_pinned < strict_needed {
         blockers.push(format!(
-            "Strict-whitelist trackers ({strict_pinned}/{strict_needed}) must be pinned to external qBittorrent before cutover"
+            "Strict-whitelist trackers ({strict_pinned}/{strict_needed}) must be pinned to an external whitelisted client before cutover"
         ));
         (
             ParityBadge::Fail,
             0,
             format!("{strict_pinned}/{strict_needed} strict-whitelist trackers pinned"),
+        )
+    } else if has_qbit && !live.qbit_reachable {
+        warnings.push(
+            "qBittorrent was discovered/configured but is currently unreachable from Monarr; verify URL and vault credentials before cutover"
+                .into(),
+        );
+        (
+            ParityBadge::Warn,
+            50,
+            if strict_needed > 0 {
+                format!(
+                    "{strict_pinned}/{strict_needed} strict-whitelist trackers pinned; qBittorrent unreachable ({} live transfer(s))",
+                    live.transfers_total
+                )
+            } else {
+                format!(
+                    "qBittorrent unreachable ({} live transfer(s))",
+                    live.transfers_total
+                )
+            },
+        )
+    } else if strict_needed > 0 {
+        let client_note = if has_qbit {
+            format!(
+                "; qBittorrent reachable ({} active transfer(s))",
+                live.transfers_total
+            )
+        } else {
+            String::new()
+        };
+        (
+            ParityBadge::Pass,
+            100,
+            format!(
+                "{strict_pinned}/{strict_needed} strict-whitelist trackers pinned{client_note}"
+            ),
+        )
+    } else if has_qbit {
+        (
+            ParityBadge::Pass,
+            100,
+            format!(
+                "qBittorrent reachable ({} active transfer(s))",
+                live.transfers_total
+            ),
+        )
+    } else {
+        (
+            ParityBadge::Pass,
+            100,
+            format!(
+                "No strict-whitelist tracker constraints pending ({} active transfer(s))",
+                live.transfers_total
+            ),
         )
     };
     dimensions.push(ParityDimension {
@@ -280,8 +381,12 @@ pub fn compute_parity_scorecard(
         label: "Transfers & Whitelist Safety".into(),
         badge: wl_badge,
         score: wl_score,
-        upstream_count: strict_needed,
-        monarr_count: strict_pinned,
+        upstream_count: strict_needed.max(usize::from(has_qbit)),
+        monarr_count: if strict_needed > 0 {
+            strict_pinned
+        } else {
+            usize::from(has_qbit && live.qbit_reachable)
+        },
         detail: wl_detail,
     });
 
@@ -321,6 +426,40 @@ pub fn compute_parity_scorecard(
         monarr_count: resolved_apps,
         detail: sec_detail,
     });
+
+    // 7. Plex Media Server live connectivity (when Plex is discovered)
+    if discovery
+        .apps
+        .iter()
+        .any(|a| a.kind == UpstreamAppKind::Plex)
+    {
+        let (plex_badge, plex_score, plex_detail) = if live.plex_connected {
+            (
+                ParityBadge::Pass,
+                100,
+                "Plex Media Server connected and verified".to_string(),
+            )
+        } else {
+            warnings.push(
+                "Plex Media Server was discovered but is not connected; verify Plex URL and plex.token in Vault"
+                    .into(),
+            );
+            (
+                ParityBadge::Warn,
+                40,
+                "Plex Media Server unreachable or token missing".to_string(),
+            )
+        };
+        dimensions.push(ParityDimension {
+            key: "plex_health".into(),
+            label: "Plex Media Server Connectivity".into(),
+            badge: plex_badge,
+            score: plex_score,
+            upstream_count: 1,
+            monarr_count: usize::from(live.plex_connected),
+            detail: plex_detail,
+        });
+    }
 
     let sum: usize = dimensions.iter().map(|d| usize::from(d.score)).sum();
     let overall_score = (sum / dimensions.len().max(1)) as u8;

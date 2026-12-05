@@ -45,6 +45,7 @@ pub enum UpstreamAppKind {
     Jellyseerr,
     Seerr,
     Autobrr,
+    #[serde(alias = "crossseed", alias = "cross-seed")]
     CrossSeed,
     Recyclarr,
     // 4. Extended *arr
@@ -381,6 +382,8 @@ pub struct DiscoveredApp {
     pub family: AppFamily,
     pub sources: Vec<DiscoverySource>,
     pub url: Option<String>,
+    #[serde(default)]
+    pub candidate_urls: Vec<String>,
     pub url_base: Option<String>,
     pub port: Option<u16>,
     pub reachable: bool,
@@ -475,6 +478,8 @@ pub struct HarvestedIrcNetwork {
     pub port: u16,
     pub tls: bool,
     pub nick: String,
+    #[serde(default)]
+    pub sasl_username: Option<String>,
     pub channels: Vec<String>,
     pub enabled: bool,
     pub nickserv_password_slot: Option<String>,
@@ -687,6 +692,10 @@ pub struct AppCommandRunbook {
 pub struct TransitionPlan {
     #[serde(default, deserialize_with = "deserialize_module_id_vec_lossy")]
     pub recommended_modules: Vec<ModuleId>,
+    #[serde(default, deserialize_with = "deserialize_module_id_vec_lossy")]
+    pub skipped_modules: Vec<ModuleId>,
+    #[serde(default)]
+    pub default_backend: Option<TransferBackendKind>,
     pub shadow_config_patch: Value,
     pub native_indexers: Vec<NativeIndexerPlan>,
     pub artifacts: TransitionArtifacts,
@@ -741,6 +750,7 @@ pub enum CutoverDomain {
     Subtitles,
     Indexers,
     Racer,
+    #[serde(rename = "crossseed", alias = "cross_seed", alias = "cross-seed")]
     CrossSeed,
     Requests,
     Retention,
@@ -830,6 +840,10 @@ pub struct CutoverPatchPlan {
     pub config_patch: Value,
     #[serde(default, deserialize_with = "deserialize_module_id_vec_lossy")]
     pub enable_modules: Vec<ModuleId>,
+    #[serde(default, deserialize_with = "deserialize_module_id_vec_lossy")]
+    pub skipped_modules: Vec<ModuleId>,
+    #[serde(default)]
+    pub default_backend: Option<TransferBackendKind>,
     pub stop_commands: Vec<AppCommandRunbook>,
     pub proxy_snippets: ProxySnippets,
     pub warnings: Vec<String>,
@@ -880,6 +894,44 @@ pub struct MonarrLiveSnapshot {
     pub plex_connected: bool,
     pub sealed_vault_keys: Vec<String>,
     pub tracker_routes: BTreeMap<String, TransferBackendKind>,
+}
+
+/// Optional build/runtime parameters for `build_transition_plan_with_options`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TransitionPlanOptions {
+    pub bt_native_compiled: bool,
+    pub compiled_modules: Option<Vec<ModuleId>>,
+    pub bind_addr: Option<String>,
+    pub container_mode: Option<bool>,
+}
+
+impl Default for TransitionPlanOptions {
+    fn default() -> Self {
+        Self {
+            bt_native_compiled: true,
+            compiled_modules: None,
+            bind_addr: None,
+            container_mode: None,
+        }
+    }
+}
+
+/// Optional build/runtime parameters for `build_cutover_patch_with_options`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CutoverOptions {
+    pub bt_native_compiled: bool,
+    pub compiled_modules: Option<Vec<ModuleId>>,
+}
+
+impl Default for CutoverOptions {
+    fn default() -> Self {
+        Self {
+            bt_native_compiled: true,
+            compiled_modules: None,
+        }
+    }
 }
 
 #[cfg(test)]
