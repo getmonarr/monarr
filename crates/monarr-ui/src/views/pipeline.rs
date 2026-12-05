@@ -528,7 +528,9 @@ fn CrossSeedWorkspace() -> impl IntoView {
                 let cursor = st.get("search_cursor");
                 let pending = cursor.map(|c| i_field(c, &["pending_targets"])).unwrap_or(0);
                 let total_targets = cursor.map(|c| i_field(c, &["total_targets"])).unwrap_or(0);
-                let enabled = app.is_module_running("crossseed") || b_field(&st, &["enabled"]);
+                let enabled = app.is_module_running("cross-seed")
+                    || app.is_module_running("crossseed")
+                    || b_field(&st, &["enabled"]);
                 let saved_det = if saved_bytes > 0 {
                     format!("{} hardlink-saved", fmt_bytes(saved_bytes))
                 } else {
