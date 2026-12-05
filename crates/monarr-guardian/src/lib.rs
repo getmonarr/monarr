@@ -551,19 +551,18 @@ impl GuardianEngine {
         let store = self.store();
 
         let mut transfers = self.transfers.list_transfers().await?;
-        if cfg.exhaustive_client_audit {
-            if tokio::time::timeout(
+        if cfg.exhaustive_client_audit
+            && tokio::time::timeout(
                 Duration::from_secs(30),
                 self.transfers.hydrate_transfers(&mut transfers),
             )
             .await
             .is_err()
-            {
-                warn!(
-                    count = transfers.len(),
-                    "guardian hydrate_transfers exceeded 30s bound; continuing with partial metadata"
-                );
-            }
+        {
+            warn!(
+                count = transfers.len(),
+                "guardian hydrate_transfers exceeded 30s bound; continuing with partial metadata"
+            );
         }
 
         // Load persisted unregistered first-seen ledger and update atomically for active hashes.
@@ -581,8 +580,10 @@ impl GuardianEngine {
                     .is_some_and(|s| share_limits::matches_unregistered_status(s, &cfg));
             if is_unreg {
                 current_unreg_hashes.insert(hash_low.clone());
-                if !first_seen_map.contains_key(&hash_low) {
-                    first_seen_map.insert(hash_low, now);
+                if let std::collections::btree_map::Entry::Vacant(e) =
+                    first_seen_map.entry(hash_low)
+                {
+                    e.insert(now);
                     first_seen_dirty = true;
                 }
             }

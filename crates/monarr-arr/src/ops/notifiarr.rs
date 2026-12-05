@@ -2084,8 +2084,7 @@ async fn build_provider_request(
                 serde_json::to_vec(&payload).map_err(|e| format!("serialize error: {e}"))?;
             if bytes.len() > MAX_PAYLOAD_OVERRIDE_BYTES {
                 return Err(format!(
-                    "webhook payload exceeds maximum {} bytes",
-                    MAX_PAYLOAD_OVERRIDE_BYTES
+                    "webhook payload exceeds maximum {MAX_PAYLOAD_OVERRIDE_BYTES} bytes"
                 ));
             }
             headers.push(("X-Monarr-Event".to_string(), notif.event_kind.clone()));

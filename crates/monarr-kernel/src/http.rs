@@ -245,9 +245,8 @@ mod tests {
 
     #[test]
     fn redact_error_masks_embedded_credentials() {
-        let msg = format!(
-            "request failed for https://tracker.example/dl?passkey=supersecret123: timeout"
-        );
+        let msg = "request failed for https://tracker.example/dl?passkey=supersecret123: timeout"
+            .to_string();
         let redacted = redact_error(&msg);
         assert!(!redacted.contains("supersecret123"));
         assert!(redacted.contains("passkey=REDACTED"));

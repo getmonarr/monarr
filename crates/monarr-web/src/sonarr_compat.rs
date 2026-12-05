@@ -1431,7 +1431,7 @@ async fn quality_profile_delete(
         .map(|s| {
             s.parse::<u64>()
                 .ok()
-                .and_then(&resolve_qp)
+                .and_then(resolve_qp)
                 .unwrap_or_else(|| s.to_string())
         });
     match st

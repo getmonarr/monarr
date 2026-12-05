@@ -657,7 +657,7 @@ impl MediaInfoTokens {
         }
     }
 
-    pub fn insert_into<'a>(&self, tokens: &mut HashMap<&'a str, String>) {
+    pub fn insert_into(&self, tokens: &mut HashMap<&str, String>) {
         tokens.insert("MediaInfo VideoCodec", self.video_codec.clone());
         tokens.insert("MediaInfo VideoBitDepth", self.video_bit_depth.clone());
         tokens.insert(

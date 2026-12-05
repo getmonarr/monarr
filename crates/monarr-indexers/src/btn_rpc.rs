@@ -852,7 +852,7 @@ impl BtnRpcCallError {
         matches!(
             self,
             Self::Rpc {
-                code: -32004 | -32003 | -32002 | -32001,
+                code: -32004..=-32001,
                 ..
             }
         )
@@ -861,23 +861,20 @@ impl BtnRpcCallError {
     fn into_monarr_error(self, indexer_id: &str) -> MonarrError {
         match self {
             Self::Rpc { code: -32004, message } => MonarrError::Policy(format!(
-                "BTN API IP approval required (-32004): {} — authorize this server's static egress IP in BTN User Settings before retrying (non-retryable)",
-                message
+                "BTN API IP approval required (-32004): {message} — authorize this server's static egress IP in BTN User Settings before retrying (non-retryable)"
             )),
             Self::Rpc { code: -32002, message } => MonarrError::Indexer {
                 indexer: indexer_id.to_string(),
                 message: format!(
-                    "BTN API rate/call limit exceeded (-32002): {} — backoff until hourly quota resets",
-                    message
+                    "BTN API rate/call limit exceeded (-32002): {message} — backoff until hourly quota resets"
                 ),
             },
             Self::Rpc { code: 1002, message } => MonarrError::NotFound(format!(
-                "BTN resource not found (1002): {}",
-                message
+                "BTN resource not found (1002): {message}"
             )),
             Self::Rpc { code, message } => MonarrError::Indexer {
                 indexer: indexer_id.to_string(),
-                message: format!("BTN JSON-RPC error ({code}): {}", message),
+                message: format!("BTN JSON-RPC error ({code}): {message}"),
             },
             Self::Other(err) => err,
         }

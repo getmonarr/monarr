@@ -54,7 +54,7 @@ pub fn parse_book_release_meta(raw: &str) -> BookReleaseMeta {
         .split(&upper)
         .filter(|t| !t.is_empty())
         .collect();
-    let has_tok = |needle: &str| tokens.iter().any(|t| *t == needle);
+    let has_tok = |needle: &str| tokens.contains(&needle);
 
     let format = if has_tok("M4B") {
         BookFormat::M4b
@@ -193,7 +193,7 @@ fn strip_trailing_release_tags(raw: &str) -> String {
     static STRIP_TAGS_RE: OnceLock<Regex> = OnceLock::new();
     let no_ext = raw
         .trim()
-        .trim_end_matches(|c: char| c == ' ')
+        .trim_end_matches(' ')
         .rsplit_once('.')
         .and_then(|(stem, ext)| {
             if matches!(

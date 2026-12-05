@@ -775,7 +775,7 @@ impl IndexerClient for TorznabAdapter {
         if !status.is_success() {
             return Err(MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
-                message: format!("HTTP {}", status),
+                message: format!("HTTP {status}"),
             });
         }
         let body = resp.text().await.map_err(|e| MonarrError::Indexer {
@@ -2589,6 +2589,7 @@ impl IndexerHub {
     }
 
     pub async fn sync_from_arr(&self) -> Result<IndexerSyncReport> {
+        #[allow(clippy::type_complexity)]
         let prev_state: HashMap<
             String,
             (

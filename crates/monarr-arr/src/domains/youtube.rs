@@ -6337,12 +6337,12 @@ pub mod presets {
             }
             if trimmed.starts_with('-') {
                 let flag_name = trimmed.split('=').next().unwrap_or(trimmed);
-                if FORBIDDEN_PREFIXES.iter().any(|f| flag_name == *f) {
+                if FORBIDDEN_PREFIXES.contains(&flag_name) {
                     return Err(MonarrError::Policy(format!(
                         "forbidden yt-dlp flag '{flag_name}'"
                     )));
                 }
-                if !ALLOWED_FLAGS.iter().any(|f| flag_name == *f) {
+                if !ALLOWED_FLAGS.contains(&flag_name) {
                     return Err(MonarrError::Policy(format!(
                         "extra yt-dlp flag '{flag_name}' is not in allowlist"
                     )));
@@ -7009,7 +7009,7 @@ pub mod ytdl_sub_import {
                 if let Some(url_v) = m
                     .get(serde_yaml_ng::Value::String("url".into()))
                     .or_else(|| m.get(serde_yaml_ng::Value::String("subscription_value".into())))
-                    .and_then(|x| first_url(x))
+                    .and_then(first_url)
                 {
                     let (preset_name, resolved_preset_id) =
                         resolve_preset_from_labels(ancestors, preset_name_to_id, global_preset_id);

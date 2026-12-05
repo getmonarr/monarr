@@ -425,16 +425,18 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::net::TcpListener;
 
+    type RecordedRequest = (String, String, Option<String>);
+    type UploadedPoster = (String, Vec<u8>);
+
     #[tokio::test]
     async fn collection_sync_creates_chunks_50_removes_stale_updates_meta_and_uploads_poster() {
-        let requests: Arc<Mutex<Vec<(String, String, Option<String>)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let requests: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let reqs_srv = requests.clone();
 
         let collections_state: Arc<Mutex<Vec<String>>> =
             Arc::new(Mutex::new(vec!["10".into(), "stale-99".into()]));
         let cols_srv = collections_state.clone();
-        let uploaded_poster: Arc<Mutex<Option<(String, Vec<u8>)>>> = Arc::new(Mutex::new(None));
+        let uploaded_poster: Arc<Mutex<Option<UploadedPoster>>> = Arc::new(Mutex::new(None));
         let up_srv = uploaded_poster.clone();
 
         let app = Router::new()
@@ -672,19 +674,20 @@ mod tests {
         assert!(outcome.metadata_updated);
         assert!(outcome.labels_synced);
 
-        let reqs = requests.lock().unwrap();
-        let put_item_calls: Vec<_> = reqs
-            .iter()
-            .filter(|(m, p, _)| m == "PUT" && p == "/library/collections/col-500/items")
-            .collect();
-        assert_eq!(put_item_calls.len(), 3);
-        assert!(reqs
-            .iter()
-            .any(|(m, p, _)| m == "DELETE" && p == "/library/collections/col-500/items/stale-99"));
+        let before_count = {
+            let reqs = requests.lock().unwrap();
+            let put_item_calls: Vec<_> = reqs
+                .iter()
+                .filter(|(m, p, _)| m == "PUT" && p == "/library/collections/col-500/items")
+                .collect();
+            assert_eq!(put_item_calls.len(), 3);
+            assert!(reqs.iter().any(
+                |(m, p, _)| m == "DELETE" && p == "/library/collections/col-500/items/stale-99"
+            ));
 
-        // 2. Dry-run create collection makes zero mutating calls.
-        let before_count = reqs.len();
-        drop(reqs);
+            // 2. Dry-run create collection makes zero mutating calls.
+            reqs.len()
+        };
         let dry_out = syncer
             .sync_collection(
                 &PlexCollectionSyncRequest {

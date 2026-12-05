@@ -779,8 +779,7 @@ impl IndexerHub {
                 {
                     if cl > cap {
                         break 'attempt Err(MonarrError::Policy(format!(
-                            "download Content-Length ({cl} bytes) exceeds {} byte cap",
-                            cap
+                            "download Content-Length ({cl} bytes) exceeds {cap} byte cap"
                         )));
                     }
                 }

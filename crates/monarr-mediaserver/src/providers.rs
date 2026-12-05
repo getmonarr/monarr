@@ -1956,7 +1956,7 @@ pub fn extract_subtitle_payload(
         let mut archive = ZipArchive::new(Cursor::new(raw_bytes))
             .map_err(|e| ProviderError::InvalidPayload(format!("invalid zip archive: {e}")))?;
         let ep_tag = match (target_season, target_episode) {
-            (Some(s), Some(e)) => Some(format!("s{:02}e{:02}", s, e)),
+            (Some(s), Some(e)) => Some(format!("s{s:02}e{e:02}")),
             _ => None,
         };
 
@@ -2924,7 +2924,7 @@ fn xml_unescape(raw: &str) -> String {
         .replace("&apos;", "'")
 }
 
-fn extract_xml_tag<'a>(block: &'a str, tag: &str) -> Option<String> {
+fn extract_xml_tag(block: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let start = block.find(&open)? + open.len();

@@ -43,7 +43,7 @@ pub fn parse_adult_scene_meta(raw: &str) -> AdultSceneMeta {
         .split(&upper)
         .filter(|t| !t.is_empty())
         .collect();
-    let has_tok = |needle: &str| tokens.iter().any(|t| *t == needle);
+    let has_tok = |needle: &str| tokens.contains(&needle);
 
     let resolution = RES_RE
         .get_or_init(|| Regex::new(r"(?i)\b(2160p|1080p|720p|480p|4k)\b").expect("adult res regex"))

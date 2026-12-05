@@ -191,9 +191,9 @@ pub fn align_srt_to_reference(
             if bs >= num_buckets {
                 continue;
             }
-            for b in bs..=be {
+            for &bit in &ref_bits[bs..=be] {
                 tgt_buckets_count += 1;
-                if ref_bits[b] {
+                if bit {
                     matches += 1;
                 }
             }
@@ -264,14 +264,12 @@ pub fn align_srt_to_reference(
 
     if best_score < 0.65 {
         return Err(MonarrError::Parse(format!(
-            "reference alignment confidence {:.2} below 0.65 threshold",
-            best_score
+            "reference alignment confidence {best_score:.2} below 0.65 threshold"
         )));
     }
     if fine_best_offset.abs() > max_offset_ms {
         return Err(MonarrError::Policy(format!(
-            "aligned offset {}ms exceeds max_offset_ms {}ms",
-            fine_best_offset, max_offset_ms
+            "aligned offset {fine_best_offset}ms exceeds max_offset_ms {max_offset_ms}ms"
         )));
     }
 
@@ -386,8 +384,7 @@ impl SubtitleSyncEngine {
         let median = deltas[deltas.len() / 2];
         if median.abs() > max_offset_ms {
             return Err(MonarrError::Policy(format!(
-                "synced median offset {}ms exceeds {}ms sanity bound",
-                median, max_offset_ms
+                "synced median offset {median}ms exceeds {max_offset_ms}ms sanity bound"
             )));
         }
         Ok(median)
@@ -678,7 +675,7 @@ fn decode_base64_standard(raw: &str) -> Result<Vec<u8>> {
         }
     };
     let bytes = clean.as_bytes();
-    if !bytes.len().is_multiple_of(4) {
+    if bytes.len() % 4 != 0 {
         return Err(MonarrError::Parse("invalid base64 length".into()));
     }
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
@@ -758,6 +755,7 @@ impl SubtitlePostProcessHandler {
         let id = media_file_id.to_string();
         self.db
             .with_conn(move |conn| {
+                #[allow(clippy::type_complexity)]
                 let row: Option<(
                     String,
                     String,

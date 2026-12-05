@@ -983,7 +983,7 @@ impl AuthService {
                         u_clone.updated_at.to_rfc3339(),
                     ],
                 )
-                .map_err(|e| map_user_write_error(e))?;
+                .map_err(map_user_write_error)?;
                 if let Some(ref pw_hash) = new_pw_hash {
                     conn.execute(
                         "UPDATE users SET password_hash = ?2,

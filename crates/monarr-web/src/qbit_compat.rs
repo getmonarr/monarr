@@ -1160,7 +1160,7 @@ fn parse_multipart_add(
             let pre_len =
                 if marker_abs >= data_start + 2 && &body[marker_abs - 2..marker_abs] == b"\r\n" {
                     Some(2usize)
-                } else if marker_abs >= data_start + 1 && body[marker_abs - 1] == b'\n' {
+                } else if marker_abs > data_start && body[marker_abs - 1] == b'\n' {
                     Some(1usize)
                 } else {
                     None

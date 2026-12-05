@@ -351,7 +351,7 @@ impl WebTelemetryState {
         }
 
         let norm_path = normalize_route_path(raw_path);
-        let route_key = format!("{} {}", method, norm_path);
+        let route_key = format!("{method} {norm_path}");
         let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let key =
             if guard.routes.contains_key(&route_key) || guard.routes.len() < MAX_TELEMETRY_ROUTES {
@@ -3308,7 +3308,7 @@ async fn api_library_list(
     let now = chrono::Utc::now();
     let matched: Vec<&CatalogItem> = items
         .iter()
-        .filter(|item| kind.map_or(true, |k| item.kind == k))
+        .filter(|item| kind.is_none_or(|k| item.kind == k))
         .filter(|item| {
             let Some(ref q) = q_needle else {
                 return true;
@@ -3676,20 +3676,16 @@ async fn api_scoring_explain(
         }
     }
 
-    let kind = p
-        .kind
-        .as_deref()
-        .and_then(MediaKind::parse)
-        .unwrap_or_else(|| {
-            if !ep_parsed.season_numbers.is_empty()
-                || !ep_parsed.episode_numbers.is_empty()
-                || !ep_parsed.absolute_episode_numbers.is_empty()
-            {
-                MediaKind::Tv
-            } else {
-                MediaKind::Movie
-            }
-        });
+    let kind = p.kind.as_deref().and_then(MediaKind::parse).unwrap_or({
+        if !ep_parsed.season_numbers.is_empty()
+            || !ep_parsed.episode_numbers.is_empty()
+            || !ep_parsed.absolute_episode_numbers.is_empty()
+        {
+            MediaKind::Tv
+        } else {
+            MediaKind::Movie
+        }
+    });
     let profile_ident = p.profile.as_deref().unwrap_or("default");
     let (qps_res, cfs_res, qds_res, rps_res, dps_res) = tokio::join!(
         st.control.quality_profiles_list(Some(kind)),

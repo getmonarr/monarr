@@ -1368,11 +1368,9 @@ pub async fn evaluate_candidate_canonical(
                 .query_map(params![kind.as_str()], |r| r.get::<_, String>(0))
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let mut rps = Vec::new();
-            for r in rp_rows {
-                if let Ok(s) = r {
-                    if let Ok(rp) = serde_json::from_str::<ReleaseProfile>(&s) {
-                        rps.push(rp);
-                    }
+            for s in rp_rows.flatten() {
+                if let Ok(rp) = serde_json::from_str::<ReleaseProfile>(&s) {
+                    rps.push(rp);
                 }
             }
 

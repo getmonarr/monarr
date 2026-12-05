@@ -601,7 +601,7 @@ impl TransferAutomation {
                             "ShareLimitCleanup".to_string(),
                             "automation_cleanup".to_string(),
                             false,
-                            sl_eval.cleanup_reason.clone().unwrap_or_else(|| act_label),
+                            sl_eval.cleanup_reason.clone().unwrap_or(act_label),
                         ));
                     }
                     Err(e) => {

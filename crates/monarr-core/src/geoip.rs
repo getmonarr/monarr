@@ -674,8 +674,8 @@ impl GeoLru {
     }
 
     fn insert(&mut self, ip: IpAddr, val: GeoLocation) {
-        if self.entries.contains_key(&ip) {
-            self.entries.insert(ip, val);
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.entries.entry(ip) {
+            e.insert(val);
             return;
         }
         while self.entries.len() >= MAX_CACHE_ENTRIES {
@@ -830,7 +830,7 @@ impl GeoResolver {
             .as_ref()
             .and_then(|db| db.lookup_raw(ip).ok().flatten())
             .and_then(|val| extract_city_location(&val))
-            .unwrap_or_else(|| GeoLocation::unknown_node());
+            .unwrap_or_else(GeoLocation::unknown_node);
 
         if loc.precision == GeoPrecision::Unknown {
             if let Some(code) = loc.country_code.as_deref().or(hint_country) {
@@ -954,7 +954,7 @@ fn extract_city_location(root: &MmdbValue) -> Option<GeoLocation> {
             (Some(c), None, _) => format!("{cc}:{c}"),
             (None, _, Some(sub)) => format!("{cc}:SUB:{sub}"),
             (None, Some(sc), None) => format!("{cc}:SUB:{sc}"),
-            (None, None, None) => format!("{cc}:{:.2}:{:.2}", q_lat, q_lon),
+            (None, None, None) => format!("{cc}:{q_lat:.2}:{q_lon:.2}"),
         };
         let precision = if city.is_some() || subdivision.is_some() {
             GeoPrecision::City

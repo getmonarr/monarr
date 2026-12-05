@@ -67,7 +67,7 @@ pub fn parse_audio_release_meta(raw: &str) -> AudioReleaseMeta {
         .filter(|t| !t.is_empty())
         .collect();
 
-    let has_token = |needle: &str| tokens.iter().any(|t| *t == needle);
+    let has_token = |needle: &str| tokens.contains(&needle);
 
     let codec = if has_token("FLAC") {
         AudioCodec::Flac

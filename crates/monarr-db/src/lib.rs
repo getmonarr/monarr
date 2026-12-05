@@ -8034,6 +8034,48 @@ fn map_transition_snapshot_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Tran
     })
 }
 
+fn query_transfer_file_bindings<P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+) -> Result<Vec<TransferFileBinding>> {
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    let rows = stmt
+        .query_map(params, |r| {
+            let src: String = r.get(9)?;
+            let imp_str: Option<String> = r.get(11)?;
+            let upd_str: String = r.get(12)?;
+            Ok(TransferFileBinding {
+                info_hash: r.get(0)?,
+                file_index: r.get::<_, i64>(1)?.max(0) as usize,
+                relative_path: r.get(2)?,
+                size_bytes: r.get::<_, i64>(3)?.max(0) as u64,
+                catalog_item_id: r.get(4)?,
+                catalog_node_id: r.get(5)?,
+                media_file_id: r.get(6)?,
+                dev: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+                ino: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
+                match_source: BindingMatchSource::from_str_lossy(&src),
+                confidence: r.get::<_, f64>(10)? as f32,
+                imported_at: imp_str
+                    .as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.with_timezone(&Utc)),
+                updated_at: DateTime::parse_from_rfc3339(&upd_str)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10145,46 +10187,4 @@ mod tests {
 
         db.run_migrations().unwrap();
     }
-}
-
-fn query_transfer_file_bindings<P: rusqlite::Params>(
-    conn: &Connection,
-    sql: &str,
-    params: P,
-) -> Result<Vec<TransferFileBinding>> {
-    let mut stmt = conn
-        .prepare(sql)
-        .map_err(|e| MonarrError::Database(e.to_string()))?;
-    let rows = stmt
-        .query_map(params, |r| {
-            let src: String = r.get(9)?;
-            let imp_str: Option<String> = r.get(11)?;
-            let upd_str: String = r.get(12)?;
-            Ok(TransferFileBinding {
-                info_hash: r.get(0)?,
-                file_index: r.get::<_, i64>(1)?.max(0) as usize,
-                relative_path: r.get(2)?,
-                size_bytes: r.get::<_, i64>(3)?.max(0) as u64,
-                catalog_item_id: r.get(4)?,
-                catalog_node_id: r.get(5)?,
-                media_file_id: r.get(6)?,
-                dev: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
-                ino: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
-                match_source: BindingMatchSource::from_str_lossy(&src),
-                confidence: r.get::<_, f64>(10)? as f32,
-                imported_at: imp_str
-                    .as_deref()
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|d| d.with_timezone(&Utc)),
-                updated_at: DateTime::parse_from_rfc3339(&upd_str)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
-            })
-        })
-        .map_err(|e| MonarrError::Database(e.to_string()))?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-    }
-    Ok(out)
 }

@@ -1697,7 +1697,7 @@ async fn api_rss_items_list(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    if let Some(ref fid) = q
+    if let Some(fid) = q
         .feed_id
         .as_deref()
         .map(str::trim)
@@ -1945,13 +1945,12 @@ async fn api_crossseed_upload(
                     "true" | "1" | "yes" => Some(true),
                     _ => None,
                 };
-            } else if matches!(pname, "torrent" | "file" | "upload")
+            } else if (matches!(pname, "torrent" | "file" | "upload")
                 || part.filename.is_some()
-                || file_bytes.is_none()
+                || file_bytes.is_none())
+                && !part.data.is_empty()
             {
-                if !part.data.is_empty() {
-                    file_bytes = Some(part.data);
-                }
+                file_bytes = Some(part.data);
             }
         }
         let Some(bytes) = file_bytes.filter(|b| !b.is_empty()) else {
@@ -2292,9 +2291,7 @@ async fn api_guardian_orphans_list(
     }
     match st.control.guardian_scan_orphans().await {
         Ok(mut v) => {
-            if let Some(ref want_state) =
-                q.state.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            {
+            if let Some(want_state) = q.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 if let Some(arr) = v
                     .get("items")
                     .or_else(|| v.get("orphans"))

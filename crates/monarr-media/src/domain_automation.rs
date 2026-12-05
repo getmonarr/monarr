@@ -3783,8 +3783,7 @@ impl MediaManager {
                 item.quality_profile = row.name.clone();
             } else if !qp_name.trim().is_empty() {
                 return Err(MonarrError::NotFound(format!(
-                    "movie quality profile '{}' not found",
-                    qp_name
+                    "movie quality profile '{qp_name}' not found"
                 )));
             }
         } else if let Some(ref qp_val) = patch.quality_profile_id {
@@ -6049,7 +6048,7 @@ impl MediaManager {
         let slug = title_slug(&req.title);
         let folder_name = req
             .year
-            .map(|y| format!("{} ({y})", slug))
+            .map(|y| format!("{slug} ({y})"))
             .unwrap_or_else(|| format!("{}-{}", slug, req.tmdb_id));
         let full_path = root_folder.join(folder_name);
         let add_body = json!({

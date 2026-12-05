@@ -298,8 +298,7 @@ impl CleanuperrEngine {
                     strikes: 1,
                     matched_pattern: Some(pattern.clone()),
                     reason: format!(
-                        "suspicious payload '{}' matched blacklist '{}'",
-                        bad_path, pattern
+                        "suspicious payload '{bad_path}' matched blacklist '{pattern}'"
                     ),
                 });
                 continue;

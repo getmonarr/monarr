@@ -637,17 +637,11 @@ mod tests {
         let mut store = ArtworkStore::new(dir.path().to_path_buf(), 4, b"secret-key").unwrap();
         store.set_max_bytes_for_test(200);
 
-        store
-            .write_cached("k1", &vec![1u8; 100], "image/jpeg")
-            .unwrap();
+        store.write_cached("k1", &[1u8; 100], "image/jpeg").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        store
-            .write_cached("k2", &vec![2u8; 100], "image/jpeg")
-            .unwrap();
+        store.write_cached("k2", &[2u8; 100], "image/jpeg").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        store
-            .write_cached("k3", &vec![3u8; 100], "image/jpeg")
-            .unwrap();
+        store.write_cached("k3", &[3u8; 100], "image/jpeg").unwrap();
 
         assert!(store.read_cached("k1").is_none());
         assert!(store.read_cached("k2").is_some());
@@ -782,21 +776,17 @@ mod tests {
         // Byte threshold is 1600 / 16 = 100 bytes.
         // Pre-seed k0 directly on disk so only throttled pruning can evict it.
         store
-            .write_cached("k0", &vec![1u8; 1550], "image/jpeg")
+            .write_cached("k0", &[1u8; 1550], "image/jpeg")
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
 
         // 40-byte write stays below both 32 writes and 100-byte threshold: prune should NOT run yet.
-        store
-            .write_cached("k1", &vec![2u8; 40], "image/jpeg")
-            .unwrap();
+        store.write_cached("k1", &[2u8; 40], "image/jpeg").unwrap();
         assert!(store.read_cached("k0").is_some());
 
         // Another 70-byte write crosses 110 >= 100 bytes: prune triggers and evicts k0.
         std::thread::sleep(std::time::Duration::from_millis(20));
-        store
-            .write_cached("k2", &vec![3u8; 70], "image/jpeg")
-            .unwrap();
+        store.write_cached("k2", &[3u8; 70], "image/jpeg").unwrap();
         assert!(store.read_cached("k0").is_none());
         assert!(store.read_cached("k1").is_some());
         assert!(store.read_cached("k2").is_some());
@@ -861,12 +851,8 @@ mod tests {
         let mut store = ArtworkStore::new(dir.path().to_path_buf(), 4, b"secret-key").unwrap();
         store.set_max_bytes_for_test(200);
 
-        store
-            .write_cached("k1", &vec![1u8; 100], "image/jpeg")
-            .unwrap();
-        store
-            .write_cached("k2", &vec![2u8; 100], "image/jpeg")
-            .unwrap();
+        store.write_cached("k1", &[1u8; 100], "image/jpeg").unwrap();
+        store.write_cached("k2", &[2u8; 100], "image/jpeg").unwrap();
 
         // Age k1 > 1h and k2 by 30m so k1 starts older than k2.
         let now = SystemTime::now();
@@ -904,9 +890,7 @@ mod tests {
         );
 
         // Inserting k3 triggers prune (300 > 200): k2 (now oldest) is evicted, k1 survives.
-        store
-            .write_cached("k3", &vec![3u8; 100], "image/jpeg")
-            .unwrap();
+        store.write_cached("k3", &[3u8; 100], "image/jpeg").unwrap();
         store.prune_if_over_quota().unwrap();
         assert!(
             store.read_cached("k1").is_some(),

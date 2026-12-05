@@ -495,8 +495,7 @@ impl RequestsEngine {
                     .collect();
                 if remaining.is_empty() {
                     return Err(MonarrError::Policy(format!(
-                        "all requested seasons for '{}' are already requested or available",
-                        title
+                        "all requested seasons for '{title}' are already requested or available"
                     )));
                 }
                 requested_seasons = Some(remaining);
@@ -505,8 +504,7 @@ impl RequestsEngine {
                 .all(|r| matches!(r.status.as_str(), "declined" | "failed"))
             {
                 return Err(MonarrError::Policy(format!(
-                    "duplicate active or available request for '{}'",
-                    title
+                    "duplicate active or available request for '{title}'"
                 )));
             }
         } else {

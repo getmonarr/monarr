@@ -605,14 +605,15 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+
+    type RecordedRequest = (String, String, Option<String>);
     use tempfile::tempdir;
     use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn coalesces_burst_imports_keeps_token_out_of_urls_and_syncs_paginated_library() {
         let dir = tempdir().unwrap();
-        let refresh_hits: Arc<Mutex<Vec<(String, String, Option<String>)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let refresh_hits: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let refresh_hits_srv = refresh_hits.clone();
 
         // Build 500 synthetic items to exercise 200-item pagination across 3 pages.

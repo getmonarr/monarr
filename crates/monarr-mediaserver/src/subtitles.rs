@@ -423,8 +423,7 @@ pub fn decode_subtitle_bytes_to_utf8(
 ) -> Result<DecodedSubtitle> {
     if bytes.len() > MAX_SUBTITLE_BYTES {
         return Err(MonarrError::Policy(format!(
-            "subtitle payload exceeds {} byte limit",
-            MAX_SUBTITLE_BYTES
+            "subtitle payload exceeds {MAX_SUBTITLE_BYTES} byte limit"
         )));
     }
     if bytes.is_empty() {
@@ -929,31 +928,29 @@ fn clean_ocr_text_line(line: &str) -> String {
         let next_lower = next
             .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
             .to_ascii_lowercase();
-        let replaced = if *tok == "|" {
-            "I"
-        } else if *tok == "l"
-            && matches!(
-                next_lower.as_str(),
-                "am" | "was"
-                    | "were"
-                    | "have"
-                    | "had"
-                    | "will"
-                    | "would"
-                    | "can"
-                    | "can't"
-                    | "could"
-                    | "don't"
-                    | "didn't"
-                    | "know"
-                    | "think"
-                    | "want"
-                    | "need"
-                    | "see"
-                    | "guess"
-                    | "hope"
-            )
-        {
+        let replaced = if *tok == "|"
+            || (*tok == "l"
+                && matches!(
+                    next_lower.as_str(),
+                    "am" | "was"
+                        | "were"
+                        | "have"
+                        | "had"
+                        | "will"
+                        | "would"
+                        | "can"
+                        | "can't"
+                        | "could"
+                        | "don't"
+                        | "didn't"
+                        | "know"
+                        | "think"
+                        | "want"
+                        | "need"
+                        | "see"
+                        | "guess"
+                        | "hope"
+                )) {
             "I"
         } else {
             *tok
@@ -1626,8 +1623,7 @@ pub fn write_sidecar_atomic(
 ) -> Result<PathBuf> {
     if utf8_content.len() > MAX_SUBTITLE_BYTES {
         return Err(MonarrError::Policy(format!(
-            "subtitle content exceeds {} byte limit",
-            MAX_SUBTITLE_BYTES
+            "subtitle content exceeds {MAX_SUBTITLE_BYTES} byte limit"
         )));
     }
     let safe_target = validate_sidecar_target_path(video_path, sidecar_path)?;
