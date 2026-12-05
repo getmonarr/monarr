@@ -78,7 +78,7 @@ pub fn CmdPalette() -> impl IntoView {
                 ),
                 (
                     "Library · All Media",
-                    "All 11 MediaKinds",
+                    "TV, Movies, YouTube & Feeds",
                     Route::Library(LibraryTab::All),
                 ),
                 (

@@ -178,8 +178,13 @@ fn TransfersWorkspace() -> impl IntoView {
                     <select class="input-sm" on:change=move |ev| backend_filter.set(event_target_value(&ev))>
                         <option value="all">"All Backends"</option>
                         <option value="qbittorrent">"qBittorrent"</option>
-                        <option value="native">"Monarr BT"</option>
-                        <option value="usenet">"Usenet"</option>
+                        {move || {
+                            [("bt-native", "native", "Monarr BT"), ("usenet", "usenet", "Usenet")]
+                                .into_iter()
+                                .filter(|(m, _, _)| app.is_module_compiled(m))
+                                .map(|(_, val, lbl)| view! { <option value=val>{lbl}</option> })
+                                .collect_view()
+                        }}
                     </select>
                 </div>
             </div>

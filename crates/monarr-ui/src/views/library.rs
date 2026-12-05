@@ -74,6 +74,11 @@ fn CatalogWorkspace(kind: &'static str) -> impl IntoView {
     let lookup_results = RwSignal::new(Vec::<Value>::new());
     let manual_title = RwSignal::new(String::new());
     let manual_root = RwSignal::new(String::new());
+    let manual_kind = RwSignal::new(if kind == "all" {
+        "movie".to_string()
+    } else {
+        kind.to_string()
+    });
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
@@ -135,7 +140,7 @@ fn CatalogWorkspace(kind: &'static str) -> impl IntoView {
                 {
                     return false;
                 }
-                if kind == "all" && kf != "all" && it_kind != kf {
+                if kind == "all" && kf != "all" && !it_kind.eq_ignore_ascii_case(&kf) {
                     return false;
                 }
                 if !q.is_empty() && !title.to_lowercase().contains(&q) {
@@ -161,6 +166,36 @@ fn CatalogWorkspace(kind: &'static str) -> impl IntoView {
                 true
             })
             .collect()
+    };
+
+    let available_kinds = move || -> Vec<String> {
+        let mut kinds = vec!["all".to_string()];
+        if app.is_module_compiled("media-tv") {
+            kinds.push("tv".to_string());
+        }
+        if app.is_module_compiled("media-movies") {
+            kinds.push("movie".to_string());
+        }
+        if app.is_module_compiled("media-feeds") {
+            kinds.push("youtube".to_string());
+            kinds.push("podcast".to_string());
+        }
+        if kinds.len() == 1 {
+            for k in ["tv", "movie", "youtube", "podcast"] {
+                kinds.push(k.to_string());
+            }
+        }
+        let mut extra = BTreeSet::new();
+        for it in items.get() {
+            let k = s_field(&it, &["kind", "media_kind"])
+                .trim()
+                .to_ascii_lowercase();
+            if !k.is_empty() && !kinds.iter().any(|existing| existing == &k) {
+                extra.insert(k);
+            }
+        }
+        kinds.extend(extra);
+        kinds
     };
 
     let available_letters = move || -> BTreeSet<char> {
@@ -274,9 +309,9 @@ fn CatalogWorkspace(kind: &'static str) -> impl IntoView {
 
             {(kind == "all").then(|| view! {
                 <div class="chip-bar">
-                    {["all", "tv", "movie", "music", "book", "audiobook", "comic", "manga", "youtube", "podcast", "adult"].into_iter().map(|k| {
-                        let ks = k.to_string();
-                        let kcmp = ks.clone();
+                    {move || available_kinds().into_iter().map(|k| {
+                        let ks = k.clone();
+                        let kcmp = k.clone();
                         view! {
                             <button
                                 class=move || if kind_filter.get() == kcmp { "chip active" } else { "chip" }
@@ -521,6 +556,17 @@ fn CatalogWorkspace(kind: &'static str) -> impl IntoView {
                             <div class="subbox stack">
                                 <div class="field-label">"Or Add Manually"</div>
                                 <input type="text" placeholder="Title" prop:value=move || manual_title.get() on:input=move |ev| manual_title.set(event_target_value(&ev)) />
+                                {(kind == "all").then(|| view! {
+                                    <select
+                                        class="input-sm"
+                                        prop:value=move || manual_kind.get()
+                                        on:change=move |ev| manual_kind.set(event_target_value(&ev))
+                                    >
+                                        <option value="movie">"Movie"</option>
+                                        <option value="tv">"TV Series"</option>
+                                        <option value="youtube">"YouTube"</option>
+                                    </select>
+                                })}
                                 <input type="text" placeholder="Root path (optional)" prop:value=move || manual_root.get() on:input=move |ev| manual_root.set(event_target_value(&ev)) />
                                 <button
                                     class="btn primary"
@@ -528,9 +574,10 @@ fn CatalogWorkspace(kind: &'static str) -> impl IntoView {
                                     on:click=move |_| {
                                         let t = manual_title.get_untracked();
                                         let p = manual_root.get_untracked();
+                                        let k = if kind == "all" { manual_kind.get_untracked() } else { kind.to_string() };
                                         if t.trim().is_empty() { return; }
                                         spawn_local(async move {
-                                            match api_post("/api/v1/library", json!({ "title": t, "kind": if kind == "all" { "book" } else { kind }, "root_path": p, "monitored": true })).await {
+                                            match api_post("/api/v1/library", json!({ "title": t, "kind": k, "root_path": p, "monitored": true })).await {
                                                 Ok(_) => { add_open.set(false); app.toast("ok", "Added"); app.trigger_refresh(); }
                                                 Err(e) => app.toast("danger", e.to_string()),
                                             }
@@ -854,121 +901,119 @@ fn YoutubeWorkspace() -> impl IntoView {
                 </div>
             </div>
 
-            <Show when=move || subtab.get() == "channels">
-                <div class="auto-grid">
-                    {move || channels.get().into_iter().map(|ch| {
-                        let id = s_field(&ch, &["id", "channel_id"]).to_string();
-                        let title = s_field(&ch, &["title", "name"]).to_string();
-                        let handle = s_field(&ch, &["handle", "url"]).to_string();
-                        let enabled = b_field(&ch, &["enabled", "auto_download"]);
-                        let id_p = id.clone();
-                        let id_t = id.clone();
-                        view! {
-                            <div class="card">
-                                <div class="row">
-                                    <div style="min-width:0;">
-                                        <div class="trunc" style="font-weight:600;">{title}</div>
-                                        <div class="field-hint trunc">{handle}</div>
+            {move || match subtab.get().as_str() {
+                "videos" => view! {
+                    <div class="table-wrap">
+                        <table>
+                            <thead><tr><th>"Title"</th><th>"Channel"</th><th>"Status"</th><th>"Action"</th></tr></thead>
+                            <tbody>
+                                {videos.get().into_iter().map(|v| {
+                                    let id = s_field(&v, &["id", "video_id"]).to_string();
+                                    let title = s_field(&v, &["title"]).to_string();
+                                    let ch = s_field(&v, &["channel_title", "channel_id"]).to_string();
+                                    let st = s_field(&v, &["status"]).to_string();
+                                    let id_dl = id.clone();
+                                    view! {
+                                        <tr>
+                                            <td>{title}</td>
+                                            <td>{ch}</td>
+                                            <td><span class="badge info">{st}</span></td>
+                                            <td>
+                                                <button
+                                                    class="btn xs primary"
+                                                    type="button"
+                                                    on:click=move |_| {
+                                                        let i = id_dl.clone();
+                                                        spawn_local(async move {
+                                                            let _ = api_post(&format!("/api/v1/youtube/videos/{}/action", url_encode(&i)), json!({ "action": "download" })).await;
+                                                            app.trigger_refresh();
+                                                        });
+                                                    }
+                                                >"Download"</button>
+                                            </td>
+                                        </tr>
+                                    }
+                                }).collect_view()}
+                            </tbody>
+                        </table>
+                    </div>
+                }.into_any(),
+                "playlists" => view! {
+                    <div class="auto-grid">
+                        {playlists.get().into_iter().map(|p| {
+                            view! { <div class="card"><strong>{s_field(&p, &["title", "name"]).to_string()}</strong><div class="field-hint">{s_field(&p, &["url", "id"]).to_string()}</div></div> }
+                        }).collect_view()}
+                    </div>
+                }.into_any(),
+                "presets" => view! {
+                    <div class="auto-grid">
+                        {presets.get().into_iter().map(|p| {
+                            let title = s_field(&p, &["name", "id"]).to_string();
+                            view! {
+                                <div class="card">
+                                    <strong>{title}</strong>
+                                    <StructuredData value=p show_raw=false />
+                                </div>
+                            }
+                        }).collect_view()}
+                    </div>
+                }.into_any(),
+                "rss" => view! {
+                    <div class="auto-grid">
+                        {rss_feeds.get().into_iter().map(|f| {
+                            view! { <div class="card"><strong>{s_field(&f, &["title", "name"]).to_string()}</strong><div class="field-hint">{s_field(&f, &["url"]).to_string()}</div></div> }
+                        }).collect_view()}
+                    </div>
+                }.into_any(),
+                _ => view! {
+                    <div class="auto-grid">
+                        {channels.get().into_iter().map(|ch| {
+                            let id = s_field(&ch, &["id", "channel_id"]).to_string();
+                            let title = s_field(&ch, &["title", "name"]).to_string();
+                            let handle = s_field(&ch, &["handle", "url"]).to_string();
+                            let enabled = b_field(&ch, &["enabled", "auto_download"]);
+                            let id_p = id.clone();
+                            let id_t = id.clone();
+                            view! {
+                                <div class="card">
+                                    <div class="row">
+                                        <div style="min-width:0;">
+                                            <div class="trunc" style="font-weight:600;">{title}</div>
+                                            <div class="field-hint trunc">{handle}</div>
+                                        </div>
+                                        <StatusBadge tone=if enabled { "ok" } else { "info" } label=if enabled { "Active".to_string() } else { "Paused".to_string() } />
                                     </div>
-                                    <StatusBadge tone=if enabled { "ok" } else { "info" } label=if enabled { "Active".to_string() } else { "Paused".to_string() } />
+                                    <div class="flex">
+                                        <button
+                                            class="btn xs"
+                                            type="button"
+                                            on:click=move |_| {
+                                                let i = id_t.clone();
+                                                spawn_local(async move {
+                                                    let _ = api_post("/api/v1/youtube/channels/bulk-select", json!({ "ids": [i], "enabled": !enabled })).await;
+                                                    app.trigger_refresh();
+                                                });
+                                            }
+                                        >{if enabled { "Disable" } else { "Enable" }}</button>
+                                        <button
+                                            class="btn xs primary"
+                                            type="button"
+                                            on:click=move |_| {
+                                                let i = id_p.clone();
+                                                spawn_local(async move {
+                                                    let _ = api_post(&format!("/api/v1/youtube/channels/{}/poll", url_encode(&i)), json!({})).await;
+                                                    app.toast("ok", "Channel polled");
+                                                    app.trigger_refresh();
+                                                });
+                                            }
+                                        >"Poll Now"</button>
+                                    </div>
                                 </div>
-                                <div class="flex">
-                                    <button
-                                        class="btn xs"
-                                        type="button"
-                                        on:click=move |_| {
-                                            let i = id_t.clone();
-                                            spawn_local(async move {
-                                                let _ = api_post("/api/v1/youtube/channels/bulk-select", json!({ "ids": [i], "enabled": !enabled })).await;
-                                                app.trigger_refresh();
-                                            });
-                                        }
-                                    >{if enabled { "Disable" } else { "Enable" }}</button>
-                                    <button
-                                        class="btn xs primary"
-                                        type="button"
-                                        on:click=move |_| {
-                                            let i = id_p.clone();
-                                            spawn_local(async move {
-                                                let _ = api_post(&format!("/api/v1/youtube/channels/{}/poll", url_encode(&i)), json!({})).await;
-                                                app.toast("ok", "Channel polled");
-                                                app.trigger_refresh();
-                                            });
-                                        }
-                                    >"Poll Now"</button>
-                                </div>
-                            </div>
-                        }
-                    }).collect_view()}
-                </div>
-            </Show>
-
-            <Show when=move || subtab.get() == "videos">
-                <div class="table-wrap">
-                    <table>
-                        <thead><tr><th>"Title"</th><th>"Channel"</th><th>"Status"</th><th>"Action"</th></tr></thead>
-                        <tbody>
-                            {move || videos.get().into_iter().map(|v| {
-                                let id = s_field(&v, &["id", "video_id"]).to_string();
-                                let title = s_field(&v, &["title"]).to_string();
-                                let ch = s_field(&v, &["channel_title", "channel_id"]).to_string();
-                                let st = s_field(&v, &["status"]).to_string();
-                                let id_dl = id.clone();
-                                view! {
-                                    <tr>
-                                        <td>{title}</td>
-                                        <td>{ch}</td>
-                                        <td><span class="badge info">{st}</span></td>
-                                        <td>
-                                            <button
-                                                class="btn xs primary"
-                                                type="button"
-                                                on:click=move |_| {
-                                                    let i = id_dl.clone();
-                                                    spawn_local(async move {
-                                                        let _ = api_post(&format!("/api/v1/youtube/videos/{}/action", url_encode(&i)), json!({ "action": "download" })).await;
-                                                        app.trigger_refresh();
-                                                    });
-                                                }
-                                            >"Download"</button>
-                                        </td>
-                                    </tr>
-                                }
-                            }).collect_view()}
-                        </tbody>
-                    </table>
-                </div>
-            </Show>
-
-            <Show when=move || subtab.get() == "playlists">
-                <div class="auto-grid">
-                    {move || playlists.get().into_iter().map(|p| {
-                        view! { <div class="card"><strong>{s_field(&p, &["title", "name"]).to_string()}</strong><div class="field-hint">{s_field(&p, &["url", "id"]).to_string()}</div></div> }
-                    }).collect_view()}
-                </div>
-            </Show>
-
-            <Show when=move || subtab.get() == "presets">
-                <div class="auto-grid">
-                    {move || presets.get().into_iter().map(|p| {
-                        let title = s_field(&p, &["name", "id"]).to_string();
-                        view! {
-                            <div class="card">
-                                <strong>{title}</strong>
-                                <StructuredData value=p show_raw=false />
-                            </div>
-                        }
-                    }).collect_view()}
-                </div>
-            </Show>
-
-            <Show when=move || subtab.get() == "rss">
-                <div class="auto-grid">
-                    {move || rss_feeds.get().into_iter().map(|f| {
-                        view! { <div class="card"><strong>{s_field(&f, &["title", "name"]).to_string()}</strong><div class="field-hint">{s_field(&f, &["url"]).to_string()}</div></div> }
-                    }).collect_view()}
-                </div>
-            </Show>
+                            }
+                        }).collect_view()}
+                    </div>
+                }.into_any(),
+            }}
 
             <Show when=move || ytdl_yaml_open.get()>
                 <div class="backdrop" on:click=move |_| ytdl_yaml_open.set(false)>

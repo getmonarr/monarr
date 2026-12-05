@@ -122,8 +122,77 @@ fn GuardianWorkspace() -> impl IntoView {
                 <input type="search" class="input-sm" style="width:200px;" placeholder="Filter torrent or tracker..." prop:value=move || search.get() on:input=move |ev| search.set(event_target_value(&ev)) />
             </div>
 
-            <Show when=move || sub.get() == "audit">
-                {move || {
+            {move || match sub.get().as_str() {
+                "rules" => view! {
+                    <div class="card">
+                        <div class="card-title">"Guardian Tracker Share Limits & Rules"</div>
+                        {move || view! { <StructuredData value=rules_val.get() empty_hint="No tracker share limit rules configured.".to_string() /> }}
+                    </div>
+                }.into_any(),
+                "orphans" => view! {
+                    <div class="card">
+                        <div class="card-title">"Orphans & .RecycleBin Staging"</div>
+                        {move || view! { <StructuredData value=orphans_val.get() empty_hint="No orphaned files detected.".to_string() /> }}
+                    </div>
+                }.into_any(),
+                "btn" => view! {
+                    <div class="stack">
+                        <div class="card">
+                            <div class="card-head">
+                                <div>
+                                    <div class="card-title">"BTN Account & H&R Live Sync"</div>
+                                    <div class="card-sub">"Quota-guarded JSON-RPC sync (150/hr budget, zero HTML crawling)"</div>
+                                </div>
+                                <div class="flex">
+                                    <button class="btn sm primary" type="button" on:click=move |_| {
+                                        spawn_local(async move {
+                                            match api_post("/api/v1/guardian/btn-sync", json!({})).await {
+                                                Ok(v) => { btn_sync_out.set(v); app.toast("ok", "BTN account & H&R synced"); }
+                                                Err(e) => app.toast("danger", e.to_string()),
+                                            }
+                                        });
+                                    }>"Sync Account Now"</button>
+                                    <button class="btn sm" type="button" on:click=move |_| {
+                                        spawn_local(async move {
+                                            match api_get("/api/v1/guardian/btn-intel").await {
+                                                Ok(v) => { btn_intel_out.set(v); app.toast("ok", "BTN intel loaded"); }
+                                                Err(e) => app.toast("danger", e.to_string()),
+                                            }
+                                        });
+                                    }>"Load BTN Intel"</button>
+                                </div>
+                            </div>
+                            {move || view! { <StructuredData value=btn_sync_out.get() empty_hint="Click Sync Account Now to fetch quota-guarded BTN RPC status.".to_string() /> }}
+                            {move || {
+                                let v = btn_intel_out.get();
+                                (!v.is_null()).then(|| view! { <StructuredData value=v /> })
+                            }}
+                        </div>
+                        <div class="card">
+                            <div class="card-title">"Pre-2023 BTN Infohash Cross-Seed Scanner"</div>
+                            <div class="flex">
+                                <input type="text" style="flex:1;" placeholder="Optional 40-char SHA-1 hashes (comma-separated)..." prop:value=move || btn_xseed_hashes.get() on:input=move |ev| btn_xseed_hashes.set(event_target_value(&ev)) />
+                                <button class="btn sm primary" type="button" on:click=move |_| {
+                                    let h = btn_xseed_hashes.get_untracked();
+                                    spawn_local(async move {
+                                        let hashes: Vec<String> = h
+                                            .split(|c: char| c == ',' || c.is_whitespace())
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(ToString::to_string)
+                                            .collect();
+                                        match api_post("/api/v1/crossseed/btn-hashes", json!({ "hashes": hashes })).await {
+                                            Ok(v) => btn_xseed_out.set(v),
+                                            Err(e) => app.toast("danger", e.to_string()),
+                                        }
+                                    });
+                                }>"Scan Transfers"</button>
+                            </div>
+                            {move || view! { <StructuredData value=btn_xseed_out.get() empty_hint="Enter infohashes or run a full scan across seeding transfers.".to_string() /> }}
+                        </div>
+                    </div>
+                }.into_any(),
+                _ => {
                     let a = audit.get();
                     let entries = arr_field(&a, &["entries", "items", "transfers"]).to_vec();
                     let proposals = arr_field(&a, &["proposals", "pending_prunes"]).to_vec();
@@ -270,79 +339,8 @@ fn GuardianWorkspace() -> impl IntoView {
                             </div>
                         </div>
                     }.into_any()
-                }}
-            </Show>
-
-            <Show when=move || sub.get() == "rules">
-                <div class="card">
-                    <div class="card-title">"Guardian Tracker Share Limits & Rules"</div>
-                    {move || view! { <StructuredData value=rules_val.get() empty_hint="No tracker share limit rules configured.".to_string() /> }}
-                </div>
-            </Show>
-
-            <Show when=move || sub.get() == "orphans">
-                <div class="card">
-                    <div class="card-title">"Orphans & .RecycleBin Staging"</div>
-                    {move || view! { <StructuredData value=orphans_val.get() empty_hint="No orphaned files detected.".to_string() /> }}
-                </div>
-            </Show>
-
-            <Show when=move || sub.get() == "btn">
-                <div class="stack">
-                    <div class="card">
-                        <div class="card-head">
-                            <div>
-                                <div class="card-title">"BTN Account & H&R Live Sync"</div>
-                                <div class="card-sub">"Quota-guarded JSON-RPC sync (150/hr budget, zero HTML crawling)"</div>
-                            </div>
-                            <div class="flex">
-                                <button class="btn sm primary" type="button" on:click=move |_| {
-                                    spawn_local(async move {
-                                        match api_post("/api/v1/guardian/btn-sync", json!({})).await {
-                                            Ok(v) => { btn_sync_out.set(v); app.toast("ok", "BTN account & H&R synced"); }
-                                            Err(e) => app.toast("danger", e.to_string()),
-                                        }
-                                    });
-                                }>"Sync Account Now"</button>
-                                <button class="btn sm" type="button" on:click=move |_| {
-                                    spawn_local(async move {
-                                        match api_get("/api/v1/guardian/btn-intel").await {
-                                            Ok(v) => { btn_intel_out.set(v); app.toast("ok", "BTN intel loaded"); }
-                                            Err(e) => app.toast("danger", e.to_string()),
-                                        }
-                                    });
-                                }>"Load BTN Intel"</button>
-                            </div>
-                        </div>
-                        {move || view! { <StructuredData value=btn_sync_out.get() empty_hint="Click Sync Account Now to fetch quota-guarded BTN RPC status.".to_string() /> }}
-                        <Show when=move || !btn_intel_out.get().is_null()>
-                            {move || view! { <StructuredData value=btn_intel_out.get() /> }}
-                        </Show>
-                    </div>
-                    <div class="card">
-                        <div class="card-title">"Pre-2023 BTN Infohash Cross-Seed Scanner"</div>
-                        <div class="flex">
-                            <input type="text" style="flex:1;" placeholder="Optional 40-char SHA-1 hashes (comma-separated)..." prop:value=move || btn_xseed_hashes.get() on:input=move |ev| btn_xseed_hashes.set(event_target_value(&ev)) />
-                            <button class="btn sm primary" type="button" on:click=move |_| {
-                                let h = btn_xseed_hashes.get_untracked();
-                                spawn_local(async move {
-                                    let hashes: Vec<String> = h
-                                        .split(|c: char| c == ',' || c.is_whitespace())
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .map(ToString::to_string)
-                                        .collect();
-                                    match api_post("/api/v1/crossseed/btn-hashes", json!({ "hashes": hashes })).await {
-                                        Ok(v) => btn_xseed_out.set(v),
-                                        Err(e) => app.toast("danger", e.to_string()),
-                                    }
-                                });
-                            }>"Scan Transfers"</button>
-                        </div>
-                        {move || view! { <StructuredData value=btn_xseed_out.get() empty_hint="Enter infohashes or run a full scan across seeding transfers.".to_string() /> }}
-                    </div>
-                </div>
-            </Show>
+                }
+            }}
         </div>
     }
 }
@@ -410,29 +408,46 @@ fn AutomationWorkspace() -> impl IntoView {
         <div class="page-wrap">
             <div class="toolbar">
                 <div class="toolbar-group">
-                    <button
-                        class="btn sm"
-                        type="button"
-                        disabled=move || !app.is_module_running("hunter")
-                        title=move || if app.is_module_running("hunter") { "Run backlog hunt" } else { "Disabled: hunter module not active in this build" }
-                        on:click=move |_| run_dry("/api/v1/hunt/run", json!({ "dry_run": true }), "Backlog Hunt")
-                    >"Backlog Hunt"</button>
                     <button class="btn sm" type="button" on:click=move |_| run_dry("/api/v1/hygiene/evaluate", json!({ "dry_run": true }), "Queue Hygiene")>"Queue Hygiene"</button>
                     <button class="btn sm" type="button" on:click=move |_| run_dry("/api/v1/subtitles/scan", json!({ "dry_run": true }), "Subtitle Scan")>"Subtitle Scan"</button>
-                    <button
-                        class="btn sm"
-                        type="button"
-                        disabled=move || !app.is_module_running("transcode")
-                        title=move || if app.is_module_running("transcode") { "Plan transcodes" } else { "Disabled: transcode module not active in this build" }
-                        on:click=move |_| run_dry("/api/v1/transcode/plan", json!({ "dry_run": true }), "Transcode Plan")
-                    >"Transcode Plan"</button>
-                    <button
-                        class="btn sm"
-                        type="button"
-                        disabled=move || !app.is_module_running("integrity")
-                        title=move || if app.is_module_running("integrity") { "Run integrity scan" } else { "Disabled: integrity module not active in this build" }
-                        on:click=move |_| run_dry("/api/v1/integrity/scan", json!({}), "Integrity Scan")
-                    >"Integrity Scan"</button>
+                    {move || {
+                        [
+                            (
+                                "transcode",
+                                "Transcode Plan",
+                                "Plan transcodes",
+                                "Disabled: transcode module is disabled",
+                                "/api/v1/transcode/plan",
+                                true,
+                            ),
+                            (
+                                "integrity",
+                                "Integrity Scan",
+                                "Run integrity scan",
+                                "Disabled: integrity module is disabled",
+                                "/api/v1/integrity/scan",
+                                false,
+                            ),
+                        ]
+                        .into_iter()
+                        .filter(|(mod_id, ..)| app.is_module_compiled(mod_id))
+                        .map(|(mod_id, label, ok_title, off_title, ep, dry)| {
+                            let running = app.is_module_running(mod_id);
+                            view! {
+                                <button
+                                    class="btn sm"
+                                    type="button"
+                                    disabled=!running
+                                    title=if running { ok_title } else { off_title }
+                                    on:click=move |_| {
+                                        let body = if dry { json!({ "dry_run": true }) } else { json!({}) };
+                                        run_dry(ep, body, label);
+                                    }
+                                >{label}</button>
+                            }
+                        })
+                        .collect_view()
+                    }}
                     <button class="btn sm danger" type="button" on:click=move |_| {
                         app.danger_confirm.set(Some(DangerConfirmReq {
                             title: "Execute Retention Queue (Live)".to_string(),
