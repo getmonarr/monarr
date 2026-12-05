@@ -482,6 +482,7 @@ $DOCKER run -d --name monarr \
   --log-driver json-file --log-opt max-size=10m --log-opt max-file=10 \
   -e MIMALLOC_PURGE_DELAY=0 \
   -e MIMALLOC_PURGE_DECOMMITS=1 \
+  -e MIMALLOC_ARENA_EAGER_COMMIT=0 \
   -e MONARR_VAULT_KEY_FILE=/run/secrets/monarr_vault_key \
   -v {shlex.quote(NAS_MONARR_VAULT_KEY)}:/run/secrets/monarr_vault_key:ro \
   -v {shlex.quote(NAS_MONARR_DATA_DIR)}:/var/lib/monarr \
@@ -516,6 +517,7 @@ $DOCKER run -d --name monarr \
   --log-driver json-file --log-opt max-size=10m --log-opt max-file=10 \
   -e MIMALLOC_PURGE_DELAY=0 \
   -e MIMALLOC_PURGE_DECOMMITS=1 \
+  -e MIMALLOC_ARENA_EAGER_COMMIT=0 \
   -e MONARR_VAULT_KEY_FILE=/run/secrets/monarr_vault_key \
   -v {shlex.quote(NAS_MONARR_VAULT_KEY)}:/run/secrets/monarr_vault_key:ro \
   -v {shlex.quote(NAS_MONARR_DATA_DIR)}:/var/lib/monarr \

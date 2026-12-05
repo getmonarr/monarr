@@ -2244,14 +2244,15 @@ tbody tr:last-child td { border-bottom: none; }
     display: none !important;
   }
   .cmd-trigger {
-    min-width: 40px;
+    min-width: 44px;
     padding: 0 10px;
   }
   .cmd-trigger-text, .cmd-trigger kbd {
     display: none;
   }
-  .rail-item, .btn, .subnav-tab, .seg-btn, .globe-seg-btn, .chip {
+  .rail-item, .btn, .subnav-tab, .seg-btn, .globe-seg-btn, .globe-exit-btn, .globe-act-btn, .cmd-trigger, .chip {
     min-height: 44px;
+    height: auto;
   }
   .btn.sm, .btn.xs {
     min-height: 38px;
