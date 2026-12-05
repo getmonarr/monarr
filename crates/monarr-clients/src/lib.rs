@@ -161,6 +161,7 @@ pub fn validate_btn_external_client(client_name: &str, version: &str) -> Result<
 type QbitFileCache = Arc<RwLock<HashMap<(String, PathBuf), Vec<TransferFile>>>>;
 type QbitVersionCache = Arc<RwLock<Option<(Instant, ClientVersionInfo)>>>;
 type QbitPeersCache = Arc<tokio::sync::Mutex<Option<(Instant, Vec<TorrentPeerBatch>)>>>;
+type RouterVersionCache = Arc<RwLock<Option<(Instant, Vec<ClientVersionInfo>)>>>;
 type QbitTransferSnapshotCache = Arc<RwLock<Option<(Instant, Vec<TransferInfo>)>>>;
 
 struct ResetBoolOnDrop(Arc<AtomicBool>);
@@ -1714,7 +1715,7 @@ pub struct TransferRouter {
     cfg: Arc<StdRwLock<ExternalClientsConfig>>,
     backends: Arc<RwLock<Vec<Arc<dyn TransferBackend>>>>,
     approved_native_trackers: Arc<StdRwLock<Vec<String>>>,
-    version_cache: Arc<RwLock<Option<(Instant, Vec<ClientVersionInfo>)>>>,
+    version_cache: RouterVersionCache,
 }
 
 impl TransferRouter {

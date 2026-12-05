@@ -537,20 +537,32 @@ pub fn select_best_streams(
     )))
 }
 
+/// Per-download HTTP context shared by every stream fetched for one job.
+#[derive(Clone, Copy)]
+pub struct StreamDownloadCtx<'a> {
+    pub http: &'a reqwest::Client,
+    pub user_agent: &'a str,
+    pub timeout_secs: u64,
+    pub cancel: &'a CancellationToken,
+}
+
 /// Download a DASH/progressive media URL in bounded 8 MiB HTTP Range chunks with retries.
 pub async fn download_stream_chunked<F>(
-    http: &reqwest::Client,
+    ctx: StreamDownloadCtx<'_>,
     url: &str,
-    user_agent: &str,
     content_length: Option<u64>,
     dest: &Path,
-    timeout_secs: u64,
-    cancel: &CancellationToken,
     mut on_progress: F,
 ) -> Result<u64>
 where
     F: FnMut(u64, Option<u64>),
 {
+    let StreamDownloadCtx {
+        http,
+        user_agent,
+        timeout_secs,
+        cancel,
+    } = ctx;
     let mut file = tokio::fs::File::create(dest).await.map_err(|e| {
         MonarrError::Storage(format!(
             "failed creating stream temp file '{}': {e}",

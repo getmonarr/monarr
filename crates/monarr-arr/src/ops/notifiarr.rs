@@ -2524,13 +2524,11 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::sync::Mutex as AsyncMutex;
 
-    async fn spawn_mock_receiver() -> (
-        std::net::SocketAddr,
-        Arc<AsyncMutex<Vec<(String, HashMap<String, String>, Vec<u8>)>>>,
-        Arc<AtomicUsize>,
-    ) {
-        let captured: Arc<AsyncMutex<Vec<(String, HashMap<String, String>, Vec<u8>)>>> =
-            Arc::new(AsyncMutex::new(Vec::new()));
+    /// `(request_path, headers, body)` captured by the mock receiver.
+    type CapturedRequests = Arc<AsyncMutex<Vec<(String, HashMap<String, String>, Vec<u8>)>>>;
+
+    async fn spawn_mock_receiver() -> (std::net::SocketAddr, CapturedRequests, Arc<AtomicUsize>) {
+        let captured: CapturedRequests = Arc::new(AsyncMutex::new(Vec::new()));
         let cap_clone = Arc::clone(&captured);
         let flaky_attempts = Arc::new(AtomicUsize::new(0));
         let flaky_clone = Arc::clone(&flaky_attempts);

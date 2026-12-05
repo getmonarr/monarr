@@ -42,8 +42,8 @@ struct TokenRegistry {
 
 impl TokenRegistry {
     fn insert(&mut self, token: String, endpoint: String) {
-        if self.map.contains_key(&token) {
-            self.map.insert(token, endpoint);
+        if let Some(existing) = self.map.get_mut(&token) {
+            *existing = endpoint;
             return;
         }
         while self.map.len() >= MAX_TOKEN_CACHE {
@@ -678,20 +678,6 @@ impl GlobeService {
         agg.into_values().collect()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub async fn flush_history_tick(
-        &self,
-        batches: &[TorrentPeerBatch],
-        db: &Database,
-    ) -> Result<usize> {
-        let rows = self.collect_history_tick_rows(batches);
-        let count = rows.len();
-        if !rows.is_empty() {
-            db.record_globe_flow_deltas(rows).await?;
-        }
-        Ok(count)
-    }
-
     pub fn flush_history_tick_to_telemetry(
         &self,
         batches: &[TorrentPeerBatch],
@@ -1194,7 +1180,7 @@ mod tests {
         let out_over = base.join("over.mmdb.tmp");
         {
             let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-            enc.write_all(&vec![0x42u8; 64]).unwrap();
+            enc.write_all(&[0x42u8; 64]).unwrap();
             std::fs::write(&gz_over, enc.finish().unwrap()).unwrap();
         }
         let err = decompress_gz_file_bounded(&gz_over, &out_over, 32).unwrap_err();

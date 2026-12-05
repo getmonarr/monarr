@@ -698,9 +698,11 @@ mod tests {
     }
 
     fn test_state(token: &str) -> WebAppState {
-        let mut cfg = WebConfig::default();
-        cfg.auth_token = Some(SecretString::new(token));
-        cfg.auth_bypass_local_lan = false;
+        let cfg = WebConfig {
+            auth_token: Some(SecretString::new(token)),
+            auth_bypass_local_lan: false,
+            ..Default::default()
+        };
         let _ = MonarrConfig::default();
         WebAppState {
             cfg,

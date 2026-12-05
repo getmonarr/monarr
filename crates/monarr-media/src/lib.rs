@@ -3916,6 +3916,58 @@ define_media_module!(
     "Automated subtitle matching and language tracking for imported video files"
 );
 
+fn is_importable_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !matches!(
+        ext.as_str(),
+        "mkv"
+            | "mp4"
+            | "avi"
+            | "mov"
+            | "m4v"
+            | "ts"
+            | "flac"
+            | "mp3"
+            | "epub"
+            | "cbz"
+            | "cbr"
+            | "srt"
+    ) {
+        return false;
+    }
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    !lower.contains("sample") && !lower.contains("trailer")
+}
+
+fn match_tv_node_for_file(
+    path: &Path,
+    nodes: &[CatalogNode],
+    preferred_node_ids: &[String],
+) -> Option<String> {
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let parsed = monarr_scoring::parse_episode_title(fname);
+    if let (Some(season), Some(ep)) = (
+        parsed.season_numbers.first().copied(),
+        parsed.episode_numbers.first().copied(),
+    ) {
+        if let Some(hit) = nodes.iter().find(|n| {
+            n.node_kind == CatalogNodeKind::Episode
+                && n.secondary_index == Some(season)
+                && n.index_number == Some(ep)
+        }) {
+            return Some(hit.id.clone());
+        }
+    }
+    if preferred_node_ids.len() == 1 {
+        return preferred_node_ids.first().cloned();
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5263,56 +5315,4 @@ mod tests {
         assert!(matches!(added[0].source, TransferSource::TorrentBytes(_)));
         assert_eq!(added[0].tracker_hint.as_deref(), Some("ptp"));
     }
-}
-
-fn is_importable_file(path: &Path) -> bool {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    if !matches!(
-        ext.as_str(),
-        "mkv"
-            | "mp4"
-            | "avi"
-            | "mov"
-            | "m4v"
-            | "ts"
-            | "flac"
-            | "mp3"
-            | "epub"
-            | "cbz"
-            | "cbr"
-            | "srt"
-    ) {
-        return false;
-    }
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    !lower.contains("sample") && !lower.contains("trailer")
-}
-
-fn match_tv_node_for_file(
-    path: &Path,
-    nodes: &[CatalogNode],
-    preferred_node_ids: &[String],
-) -> Option<String> {
-    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let parsed = monarr_scoring::parse_episode_title(fname);
-    if let (Some(season), Some(ep)) = (
-        parsed.season_numbers.first().copied(),
-        parsed.episode_numbers.first().copied(),
-    ) {
-        if let Some(hit) = nodes.iter().find(|n| {
-            n.node_kind == CatalogNodeKind::Episode
-                && n.secondary_index == Some(season)
-                && n.index_number == Some(ep)
-        }) {
-            return Some(hit.id.clone());
-        }
-    }
-    if preferred_node_ids.len() == 1 {
-        return preferred_node_ids.first().cloned();
-    }
-    None
 }

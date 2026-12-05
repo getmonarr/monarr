@@ -2536,7 +2536,9 @@ impl MediaManager {
 
     #[cfg(feature = "tv")]
     async fn tvdb_v4_token(&self, api_key: &str) -> Result<String> {
-        static TVDB_JWT_CACHE: OnceLock<Mutex<Option<(String, DateTime<Utc>)>>> = OnceLock::new();
+        /// Cached `(jwt, expires_at)` for the TVDB v4 API.
+        type TvdbJwtCache = Mutex<Option<(String, DateTime<Utc>)>>;
+        static TVDB_JWT_CACHE: OnceLock<TvdbJwtCache> = OnceLock::new();
         let cache = TVDB_JWT_CACHE.get_or_init(|| Mutex::new(None));
         if let Ok(guard) = cache.lock() {
             if let Some((tok, exp)) = guard.as_ref() {
@@ -4485,8 +4487,9 @@ fn episode_file_to_sonarr_json(
 // =============================================================================
 
 static DEFAULT_ADMISSION: OnceLock<SharedAdmissionController> = OnceLock::new();
-static TV_FAILED_RETRY_TRACKER: OnceLock<Mutex<HashMap<(String, String), Vec<DateTime<Utc>>>>> =
-    OnceLock::new();
+/// Failed-retry timestamps keyed by `(catalog_item_id, node_id)`.
+type FailedRetryTracker = Mutex<HashMap<(String, String), Vec<DateTime<Utc>>>>;
+static TV_FAILED_RETRY_TRACKER: OnceLock<FailedRetryTracker> = OnceLock::new();
 
 const MAX_FFPROBE_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_IMPORT_LIST_BODY_BYTES: usize = 2 * 1024 * 1024;

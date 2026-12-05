@@ -18,7 +18,7 @@ use monarr_storage::StorageEngine;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -824,7 +824,7 @@ async fn quarantine_or_clean_malware(
     transfers: &TransferRouter,
     db: &Database,
     t: &TransferInfo,
-    quarantine_root: &PathBuf,
+    quarantine_root: &Path,
 ) -> Result<()> {
     // Check if any file is hardlinked; if so, remove torrent only and leave shared library inode intact.
     let mut unshared_files = Vec::new();

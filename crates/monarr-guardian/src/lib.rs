@@ -2797,13 +2797,15 @@ mod tests {
         let s2 = runner.run_once(Some(false)).await.unwrap();
         assert_eq!(s2.hnr_locked_count, 1);
         assert_eq!(s2.removed_count, 0);
-        let remaining = backend.transfers.read().unwrap();
-        let hnr_tr = remaining
-            .iter()
-            .find(|t| t.info_hash == "h-hnr-stalled")
-            .expect("HnR-locked torrent must NOT be deleted");
-        assert!(hnr_tr.tags.iter().any(|t| t == "issue"));
-        assert!(hnr_tr.tags.iter().any(|t| t == "hnr-locked"));
+        {
+            let remaining = backend.transfers.read().unwrap();
+            let hnr_tr = remaining
+                .iter()
+                .find(|t| t.info_hash == "h-hnr-stalled")
+                .expect("HnR-locked torrent must NOT be deleted");
+            assert!(hnr_tr.tags.iter().any(|t| t == "issue"));
+            assert!(hnr_tr.tags.iter().any(|t| t == "hnr-locked"));
+        }
 
         let audit_rows = GuardianStore::new(db)
             .list_cleanuperr_audit_log(20, 0)

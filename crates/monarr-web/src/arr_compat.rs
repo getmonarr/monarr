@@ -946,9 +946,7 @@ pub async fn config_host_get(
         })
         .unwrap_or(("*", 8787));
     let auth_method = derive_authentication_mode(&st.cfg, domain);
-    let auth_required = if auth_method == "none" {
-        "disabledForLocalAddresses"
-    } else if st.cfg.auth_bypass_local_lan {
+    let auth_required = if auth_method == "none" || st.cfg.auth_bypass_local_lan {
         "disabledForLocalAddresses"
     } else {
         "enabled"

@@ -652,7 +652,7 @@ async fn async_main() -> Result<()> {
             #[cfg(feature = "collections")]
             {
                 monarr_arr::postops::kometa::overlays::run_overlay_worker_stdio()?;
-                return Ok(());
+                Ok(())
             }
             #[cfg(not(feature = "collections"))]
             {
@@ -668,13 +668,13 @@ async fn async_main() -> Result<()> {
             }
             std::fs::write(&output, EXAMPLE_CONFIG)?;
             println!("Wrote example config to {}", output.display());
-            return Ok(());
+            Ok(())
         }
         Commands::ExplainRelease { title, profile } => {
             let prof = QualityProfile::preset(&profile);
             let exp = evaluate_release(&title, &prof);
             println!("{}", serde_json::to_string_pretty(&exp)?);
-            return Ok(());
+            Ok(())
         }
         Commands::MakeTorrent {
             input,
@@ -732,7 +732,7 @@ async fn async_main() -> Result<()> {
                         "total_size": built.metainfo.total_size,
                     }))?
                 );
-                return Ok(());
+                Ok(())
             }
             #[cfg(not(feature = "maker"))]
             {
@@ -779,7 +779,7 @@ async fn async_main() -> Result<()> {
                 obj.insert("quick_check".into(), serde_json::json!(quick_check));
             }
             println!("{}", serde_json::to_string_pretty(&status)?);
-            return Ok(());
+            Ok(())
         }
         Commands::Status => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
@@ -793,7 +793,7 @@ async fn async_main() -> Result<()> {
                     "modules": modules,
                 }))?
             );
-            return Ok(());
+            Ok(())
         }
         Commands::Transfers { q, limit } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
@@ -818,14 +818,14 @@ async fn async_main() -> Result<()> {
                     "transfers": transfers,
                 }))?
             );
-            return Ok(());
+            Ok(())
         }
         Commands::GuardianAudit => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
             let rt = MonarrRuntime::build(cfg).await?;
             let audit = rt.guardian_audit().await?;
             println!("{}", serde_json::to_string_pretty(&audit)?);
-            return Ok(());
+            Ok(())
         }
         Commands::Modules => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
@@ -835,7 +835,7 @@ async fn async_main() -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({ "modules": modules }))?
             );
-            return Ok(());
+            Ok(())
         }
         Commands::ImportArr {
             kind,
@@ -863,7 +863,7 @@ async fn async_main() -> Result<()> {
                     monarr_media::import_arr::import_from_arr(src, &url, &api_key, &db, !apply)
                         .await?;
                 println!("{}", serde_json::to_string_pretty(&summary)?);
-                return Ok(());
+                Ok(())
             }
             #[cfg(not(any(
                 feature = "media-tv",
@@ -906,7 +906,7 @@ async fn async_main() -> Result<()> {
                 rt.transfer_routing_status().await?
             };
             println!("{}", serde_json::to_string_pretty(&res)?);
-            return Ok(());
+            Ok(())
         }
         Commands::BtMigrate {
             from,
@@ -932,7 +932,7 @@ async fn async_main() -> Result<()> {
             });
             let res = rt.migrate_transfers(req).await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
-            return Ok(());
+            Ok(())
         }
         Commands::Mcp => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
@@ -944,7 +944,7 @@ async fn async_main() -> Result<()> {
                 let db = rt.db.clone();
                 let server = monarr_mcp::McpServer::with_config_and_db(rt, mcp_cfg, db);
                 server.serve_stdio().await?;
-                return Ok(());
+                Ok(())
             }
             #[cfg(not(feature = "mcp"))]
             {
@@ -1006,7 +1006,7 @@ async fn async_main() -> Result<()> {
                 }
             }
             info!("monarr exited cleanly");
-            return Ok(());
+            Ok(())
         }
         Commands::Horizon { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
@@ -1101,7 +1101,7 @@ async fn async_main() -> Result<()> {
                 }
             };
             println!("{}", serde_json::to_string_pretty(&out)?);
-            return Ok(());
+            Ok(())
         }
         Commands::Plex { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
@@ -1129,7 +1129,7 @@ async fn async_main() -> Result<()> {
                 }
             };
             println!("{}", serde_json::to_string_pretty(&out)?);
-            return Ok(());
+            Ok(())
         }
         Commands::Metadata { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
@@ -1157,7 +1157,7 @@ async fn async_main() -> Result<()> {
                 }
             };
             println!("{}", serde_json::to_string_pretty(&out)?);
-            return Ok(());
+            Ok(())
         }
         Commands::Secrets { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
@@ -1251,7 +1251,7 @@ async fn async_main() -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
             }
-            return Ok(());
+            Ok(())
         }
         Commands::CrossSeedBtnHashes {
             hashes,
@@ -1270,7 +1270,7 @@ async fn async_main() -> Result<()> {
                         .await?
                 };
                 println!("{}", serde_json::to_string_pretty(&report)?);
-                return Ok(());
+                Ok(())
             }
             #[cfg(not(feature = "crossseed"))]
             {
@@ -1327,7 +1327,7 @@ async fn async_main() -> Result<()> {
                     );
                 }
             }
-            return Ok(());
+            Ok(())
         }
         Commands::Transition { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
@@ -1453,7 +1453,7 @@ async fn async_main() -> Result<()> {
                 }
             };
             println!("{}", serde_json::to_string_pretty(&out)?);
-            return Ok(());
+            Ok(())
         }
         Commands::Feeds { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
@@ -1512,7 +1512,7 @@ async fn async_main() -> Result<()> {
                 },
             };
             println!("{}", serde_json::to_string_pretty(&out)?);
-            return Ok(());
+            Ok(())
         }
         Commands::Collections { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
@@ -1550,7 +1550,7 @@ async fn async_main() -> Result<()> {
                 }
             };
             println!("{}", serde_json::to_string_pretty(&out)?);
-            return Ok(());
+            Ok(())
         }
         Commands::Policy { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
@@ -1562,7 +1562,7 @@ async fn async_main() -> Result<()> {
                 }
             };
             println!("{}", serde_json::to_string_pretty(&out)?);
-            return Ok(());
+            Ok(())
         }
         Commands::CrossSeed { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
@@ -1582,7 +1582,7 @@ async fn async_main() -> Result<()> {
                 }
             };
             println!("{}", serde_json::to_string_pretty(&out)?);
-            return Ok(());
+            Ok(())
         }
         Commands::Guardian { action } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
@@ -1591,7 +1591,7 @@ async fn async_main() -> Result<()> {
                 GuardianCommands::Audit => rt.guardian_audit().await?,
             };
             println!("{}", serde_json::to_string_pretty(&out)?);
-            return Ok(());
+            Ok(())
         }
     }
 }

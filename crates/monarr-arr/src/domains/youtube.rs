@@ -2921,13 +2921,15 @@ impl YouTubeEngine {
                 let mut last_emit = Instant::now();
 
                 let v_bytes = youtube_native_extractor::download_stream_chunked(
-                    &self.http,
+                    youtube_native_extractor::StreamDownloadCtx {
+                        http: &self.http,
+                        user_agent: &user_agent,
+                        timeout_secs,
+                        cancel: &cancel,
+                    },
                     &vfmt.url,
-                    &user_agent,
                     v_total,
                     &v_tmp,
-                    timeout_secs,
-                    &cancel,
                     |dl, _| {
                         if last_emit.elapsed() >= Duration::from_secs(1) {
                             last_emit = Instant::now();
@@ -2951,13 +2953,15 @@ impl YouTubeEngine {
                 .await?;
 
                 youtube_native_extractor::download_stream_chunked(
-                    &self.http,
+                    youtube_native_extractor::StreamDownloadCtx {
+                        http: &self.http,
+                        user_agent: &user_agent,
+                        timeout_secs,
+                        cancel: &cancel,
+                    },
                     &afmt.url,
-                    &user_agent,
                     a_total,
                     &a_tmp,
-                    timeout_secs,
-                    &cancel,
                     |dl, _| {
                         if last_emit.elapsed() >= Duration::from_secs(1) {
                             last_emit = Instant::now();
@@ -3026,13 +3030,15 @@ impl YouTubeEngine {
                 let final_out = staging_dir.join(format!("{safe_id}.mp4"));
                 let mut last_emit = Instant::now();
                 youtube_native_extractor::download_stream_chunked(
-                    &self.http,
+                    youtube_native_extractor::StreamDownloadCtx {
+                        http: &self.http,
+                        user_agent: &user_agent,
+                        timeout_secs,
+                        cancel: &cancel,
+                    },
                     &stream.url,
-                    &user_agent,
                     stream.content_length,
                     &final_out,
-                    timeout_secs,
-                    &cancel,
                     |dl, tot| {
                         if last_emit.elapsed() >= Duration::from_secs(1) {
                             last_emit = Instant::now();
@@ -3075,13 +3081,15 @@ impl YouTubeEngine {
                 let final_out = staging_dir.join(format!("{safe_id}.m4a"));
                 let mut last_emit = Instant::now();
                 youtube_native_extractor::download_stream_chunked(
-                    &self.http,
+                    youtube_native_extractor::StreamDownloadCtx {
+                        http: &self.http,
+                        user_agent: &user_agent,
+                        timeout_secs,
+                        cancel: &cancel,
+                    },
                     &audio.url,
-                    &user_agent,
                     audio.content_length,
                     &raw_tmp,
-                    timeout_secs,
-                    &cancel,
                     |dl, tot| {
                         if last_emit.elapsed() >= Duration::from_secs(1) {
                             last_emit = Instant::now();
@@ -6652,15 +6660,16 @@ pub mod ytdl_sub_import {
             .replace("{episode_title_sanitized}", "{sanitized_title}")
     }
 
-    fn parse_ytdl_format_string(
-        fmt: &str,
-    ) -> (
+    /// `(quality, vcodec, audio, container, custom_format)` parsed from a yt-dlp format string.
+    type YtdlFormatParts = (
         Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
-    ) {
+    );
+
+    fn parse_ytdl_format_string(fmt: &str) -> YtdlFormatParts {
         let lower = fmt.to_ascii_lowercase();
         let quality = if lower.contains("bestaudio") && !lower.contains("bestvideo") {
             Some("audio".into())
@@ -7695,8 +7704,10 @@ mod tests {
 
     #[test]
     fn preset_inheritance_template_variables_and_codec_builder_match_nas_contract() {
-        let mut cfg = FeedsDomainConfig::default();
-        cfg.allowed_output_roots = vec![PathBuf::from("/data/Library/kids/tv")];
+        let cfg = FeedsDomainConfig {
+            allowed_output_roots: vec![PathBuf::from("/data/Library/kids/tv")],
+            ..Default::default()
+        };
 
         let chain = presets::builtin_preset_chain("preset-kids-tv-720p-h264");
         assert_eq!(chain.len(), 2);
@@ -7926,9 +7937,11 @@ presets:
 
         // Retention max_videos_keep = 1 prunes older unlinked episode while keeping newest
         let db = Database::open_in_memory().unwrap();
-        let mut cfg = FeedsDomainConfig::default();
-        cfg.root_path = root.to_path_buf();
-        cfg.retention_days = 0;
+        let cfg = FeedsDomainConfig {
+            root_path: root.to_path_buf(),
+            retention_days: 0,
+            ..Default::default()
+        };
         let engine = YouTubeEngine::new(cfg, db.clone(), EventBus::default());
 
         db.upsert_manual_youtube_channel(
@@ -8031,9 +8044,11 @@ presets:
 "#;
 
         let db = Database::open_in_memory().unwrap();
-        let mut cfg = FeedsDomainConfig::default();
-        cfg.root_path = tmp.path().to_path_buf();
-        cfg.allowed_output_roots = vec![kids_root.clone()];
+        let cfg = FeedsDomainConfig {
+            root_path: tmp.path().to_path_buf(),
+            allowed_output_roots: vec![kids_root.clone()],
+            ..Default::default()
+        };
         let engine = YouTubeEngine::new(cfg, db.clone(), EventBus::default());
 
         let dry = engine
@@ -8153,10 +8168,12 @@ echo 'MONARR_META|{"title":"Mock Episode","id":"dQw4w9WgXcQ","duration":125.0,"v
         let events = EventBus::default();
         let mut rx = events.subscribe();
 
-        let mut cfg = FeedsDomainConfig::default();
-        cfg.root_path = root.clone();
-        cfg.yt_dlp_bin = mock_bin.to_string_lossy().to_string();
-        cfg.sleep_between_downloads_secs = 0;
+        let cfg = FeedsDomainConfig {
+            root_path: root.clone(),
+            yt_dlp_bin: mock_bin.to_string_lossy().to_string(),
+            sleep_between_downloads_secs: 0,
+            ..Default::default()
+        };
 
         let engine = YouTubeEngine::new(cfg, db.clone(), events);
         db.upsert_manual_youtube_channel(

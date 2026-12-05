@@ -312,8 +312,8 @@ fn build_function_grid(spec: &VersionSpec) -> (Vec<Vec<bool>>, Vec<Vec<bool>>) {
     for i in (n - 8)..n {
         is_fn[8][i] = true;
     }
-    for i in (n - 7)..n {
-        is_fn[i][8] = true;
+    for row in &mut is_fn[(n - 7)..n] {
+        row[8] = true;
     }
 
     (modules, is_fn)
@@ -422,17 +422,17 @@ fn compute_penalty(grid: &[Vec<bool>]) -> u32 {
     let mut penalty = 0u32;
 
     // Rule 1: 5+ consecutive same-colored modules in rows and columns
-    for y in 0..n {
-        let mut run_color = grid[y][0];
+    for row in &grid[..n] {
+        let mut run_color = row[0];
         let mut run_len = 1u32;
-        for x in 1..n {
-            if grid[y][x] == run_color {
+        for &cell in &row[1..n] {
+            if cell == run_color {
                 run_len += 1;
             } else {
                 if run_len >= 5 {
                     penalty += 3 + (run_len - 5);
                 }
-                run_color = grid[y][x];
+                run_color = cell;
                 run_len = 1;
             }
         }

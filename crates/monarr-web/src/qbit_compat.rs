@@ -3237,8 +3237,12 @@ async fn qbit_sync_maindata(
     State(st): State<WebAppState>,
     Extension(sessions): Extension<Arc<QbitSessionStore>>,
     Extension(cache): Extension<Arc<WebReadCache>>,
-    Extension(maindata): Extension<Arc<MaindataDiffStore>>,
-    Extension(overlay): Extension<Arc<QbitCompatOverlayStore>>,
+    // Grouped into one tuple extractor (axum extracts tuples element by element)
+    // so the handler stays under clippy's argument limit.
+    (Extension(maindata), Extension(overlay)): (
+        Extension<Arc<MaindataDiffStore>>,
+        Extension<Arc<QbitCompatOverlayStore>>,
+    ),
     Extension(bridge): Extension<Arc<QbitBridgeHolder>>,
     headers: HeaderMap,
     Query(q): Query<QbitMaindataQuery>,
@@ -3960,9 +3964,12 @@ mod tests {
         }
     }
 
+    /// `(hash, old_path, new_path, is_folder)` rename calls recorded by the mock.
+    type RenameLog = Arc<Mutex<Vec<(String, String, String, bool)>>>;
+
     struct MockQbitBridge {
         reannounced: Arc<Mutex<Vec<String>>>,
-        renamed: Arc<Mutex<Vec<(String, String, String, bool)>>>,
+        renamed: RenameLog,
         cats: Mutex<Vec<QbitCategoryDto>>,
         tags: Mutex<Vec<String>>,
     }

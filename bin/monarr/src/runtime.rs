@@ -6301,12 +6301,12 @@ impl ControlPlane for MonarrRuntime {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            if !obj
+            let has_id = obj
                 .get("id")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty())
-                && !obj.get("id").is_some_and(Value::is_u64)
-            {
+                || obj.get("id").is_some_and(Value::is_u64);
+            if !has_id {
                 if let Some(ref nm) = raw_name {
                     obj.insert(
                         "id".to_string(),
@@ -12423,15 +12423,14 @@ impl ControlPlane for MonarrRuntime {
         if let Some(id_or_rk) = item_id {
             let plex_items = self.db.list_plex_items(None).await?;
             for p in plex_items {
-                if p.rating_key == id_or_rk || p.catalog_item_id.as_deref() == Some(id_or_rk) {
-                    if self
+                if (p.rating_key == id_or_rk || p.catalog_item_id.as_deref() == Some(id_or_rk))
+                    && self
                         .kometa
                         .compositor()
                         .revert_overlay_for_item(&self.db, &tx, &p.rating_key, false)
                         .await?
-                    {
-                        reverted += 1;
-                    }
+                {
+                    reverted += 1;
                 }
             }
         } else {
@@ -14468,14 +14467,14 @@ impl MonarrRuntime {
                         .dispatch_structured(notif, Some(true))
                         .await
                         .unwrap_or_default();
-                    return Ok(json!({
+                    Ok(json!({
                         "ok": !matched.is_empty(),
                         "action_id": row.id,
                         "action_type": row.action_type,
                         "matched_channels": matched,
                         "dry_run_deliveries": deliveries.len(),
                         "latency_ms": started.elapsed().as_millis() as u64,
-                    }));
+                    }))
                 }
                 #[cfg(not(feature = "notifications"))]
                 Ok(json!({
@@ -16539,6 +16538,9 @@ fn wanted_source_priority(catalog_item_id: &str) -> u8 {
     }
 }
 
+/// `(kind, normalized_title, season, episode)` grouping key for wanted-item dedupe.
+type DedupeKey = (String, String, Option<i64>, Option<i64>);
+
 fn deduplicate_wanted_payload(val: &mut Value) {
     let Some(obj) = val.as_object_mut() else {
         return;
@@ -16552,10 +16554,8 @@ fn deduplicate_wanted_payload(val: &mut Value) {
 
     let original = std::mem::take(items_val);
     let mut deduped: Vec<Value> = Vec::with_capacity(original.len());
-    let mut index_by_key: std::collections::HashMap<
-        (String, String, Option<i64>, Option<i64>),
-        Vec<usize>,
-    > = std::collections::HashMap::new();
+    let mut index_by_key: std::collections::HashMap<DedupeKey, Vec<usize>> =
+        std::collections::HashMap::new();
     let mut dropped_by_stage: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
 

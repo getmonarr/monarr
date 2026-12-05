@@ -107,7 +107,7 @@ pub fn scrub_log_secrets(input: &str) -> String {
         let after_key = &rest[prefix_end..];
         let val_end = if is_cookie {
             after_key
-                .find(|c: char| matches!(c, '\r' | '\n' | '"' | '\''))
+                .find(['\r', '\n', '"', '\''])
                 .unwrap_or(after_key.len())
         } else {
             after_key

@@ -151,6 +151,41 @@ pub struct BazarrScoredCandidate {
     pub source_matched: bool,
 }
 
+/// Arguments for [`BazarrEngine::blacklist_subtitle`].
+#[derive(Debug, Clone, Copy)]
+pub struct SubtitleBlacklistEntry<'a> {
+    pub media_file_id: &'a str,
+    pub catalog_item_id: &'a str,
+    pub provider: &'a str,
+    pub provider_sub_id: &'a str,
+    pub language: &'a str,
+    pub release_name: Option<&'a str>,
+    pub reason: &'a str,
+}
+
+/// Search terms for [`BazarrEngine::search_podnapisi_xml`].
+#[derive(Debug, Clone, Copy)]
+pub struct PodnapisiQuery<'a> {
+    pub title: &'a str,
+    pub year: Option<u16>,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub language: &'a str,
+    pub moviehash: Option<&'a str>,
+}
+
+/// `(catalog_item_id, release_group, scene_name, edition, year)` for one media file.
+type MediaFileMetaRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<u16>,
+);
+
+/// Embedded-subtitle probe results keyed by media_file_id: `(size_bytes, tracks)`.
+type EmbeddedProbeCache = Arc<Mutex<HashMap<String, (u64, Vec<SubtitleTrackState>)>>>;
+
 #[derive(Debug, Clone)]
 struct CachedJwt {
     token: String,
@@ -187,7 +222,7 @@ pub struct BazarrEngine {
     api_base_url: Option<String>,
     allow_private_endpoints: bool,
     scan_cache: Arc<Mutex<Option<(Instant, SubtitleScanReport)>>>,
-    embedded_probe_cache: Arc<Mutex<HashMap<String, (u64, Vec<SubtitleTrackState>)>>>,
+    embedded_probe_cache: EmbeddedProbeCache,
     jwt_cache: Arc<RwLock<Option<CachedJwt>>>,
     gestdown_show_cache: Arc<Mutex<LruCache<u64, String>>>,
     admission: Option<SharedAdmissionController>,
@@ -1155,16 +1190,16 @@ impl BazarrEngine {
     }
 
     /// Add a subtitle candidate/track to `subtitle_blacklist` and optionally delete its sidecar file.
-    pub async fn blacklist_subtitle(
-        &self,
-        media_file_id: &str,
-        catalog_item_id: &str,
-        provider: &str,
-        provider_sub_id: &str,
-        language: &str,
-        release_name: Option<&str>,
-        reason: &str,
-    ) -> Result<()> {
+    pub async fn blacklist_subtitle(&self, entry: SubtitleBlacklistEntry<'_>) -> Result<()> {
+        let SubtitleBlacklistEntry {
+            media_file_id,
+            catalog_item_id,
+            provider,
+            provider_sub_id,
+            language,
+            release_name,
+            reason,
+        } = entry;
         let mf = media_file_id.to_string();
         let cid = catalog_item_id.to_string();
         let prov = provider.to_string();
@@ -1267,7 +1302,7 @@ impl BazarrEngine {
                 .and_then(Result::ok);
 
         let mf_lookup = media_file_id.to_string();
-        let meta_row: Option<(String, Option<String>, Option<String>, Option<String>, Option<u16>)> =
+        let meta_row: Option<MediaFileMetaRow> =
             self.db
                 .with_conn(move |conn| {
                     conn.query_row(
@@ -1614,14 +1649,17 @@ impl BazarrEngine {
     /// Search Podnapisi XML API via `quick_xml`.
     pub async fn search_podnapisi_xml(
         &self,
-        title: &str,
-        year: Option<u16>,
-        season: Option<i32>,
-        episode: Option<i32>,
-        language: &str,
-        moviehash: Option<&str>,
+        query: PodnapisiQuery<'_>,
         base_override: Option<&str>,
     ) -> Result<Vec<BazarrCandidate>> {
+        let PodnapisiQuery {
+            title,
+            year,
+            season,
+            episode,
+            language,
+            moviehash,
+        } = query;
         let base = base_override
             .unwrap_or(PODNAPISI_BASE)
             .trim_end_matches('/');

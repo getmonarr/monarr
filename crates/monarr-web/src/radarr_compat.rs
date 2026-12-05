@@ -1478,7 +1478,7 @@ fn radarr_stable_id(raw: &str, fallback: u64) -> u64 {
             let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ fallback;
             for b in raw.as_bytes() {
                 h ^= u64::from(*b);
-                h = h.wrapping_mul(0x1000_0000_1b3);
+                h = h.wrapping_mul(0x0100_0000_01b3);
             }
             (h & 0x7fff_ffff).max(1)
         })

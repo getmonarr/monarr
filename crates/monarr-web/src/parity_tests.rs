@@ -863,15 +863,17 @@ impl ControlPlane for ParityMockControl {
 }
 
 fn parity_state(token: Option<&str>) -> (WebAppState, EventBus) {
-    let mut cfg = WebConfig::default();
-    cfg.auth_token = token.map(|s| SecretString::new(s.to_string()));
-    cfg.auth_bypass_local_lan = false;
-    cfg.enable_qbit_compat = true;
-    cfg.enable_sonarr_compat = true;
-    cfg.enable_radarr_compat = true;
-    cfg.enable_torznab_proxy = true;
-    cfg.enable_requests_portal = true;
-    cfg.torznab_api_key = Some(SecretString::new("tz-secret-key".to_string()));
+    let cfg = WebConfig {
+        auth_token: token.map(|s| SecretString::new(s.to_string())),
+        auth_bypass_local_lan: false,
+        enable_qbit_compat: true,
+        enable_sonarr_compat: true,
+        enable_radarr_compat: true,
+        enable_torznab_proxy: true,
+        enable_requests_portal: true,
+        torznab_api_key: Some(SecretString::new("tz-secret-key".to_string())),
+        ..Default::default()
+    };
     let events = EventBus::default();
     let state = WebAppState {
         cfg,
@@ -2385,14 +2387,16 @@ fn fix01_state(
     sonarr_key: Option<&str>,
     radarr_key: Option<&str>,
 ) -> WebAppState {
-    let mut cfg = WebConfig::default();
-    cfg.auth_token = token.map(|s| SecretString::new(s.to_string()));
-    cfg.auth_bypass_local_lan = false;
-    cfg.enable_sonarr_compat = true;
-    cfg.enable_radarr_compat = true;
-    cfg.sonarr_compat_api_key = sonarr_key.map(|s| SecretString::new(s.to_string()));
-    cfg.radarr_compat_api_key = radarr_key.map(|s| SecretString::new(s.to_string()));
-    cfg.enable_requests_portal = true;
+    let cfg = WebConfig {
+        auth_token: token.map(|s| SecretString::new(s.to_string())),
+        auth_bypass_local_lan: false,
+        enable_sonarr_compat: true,
+        enable_radarr_compat: true,
+        sonarr_compat_api_key: sonarr_key.map(|s| SecretString::new(s.to_string())),
+        radarr_compat_api_key: radarr_key.map(|s| SecretString::new(s.to_string())),
+        enable_requests_portal: true,
+        ..Default::default()
+    };
     WebAppState {
         cfg,
         control: Arc::new(Fix01MockControl),

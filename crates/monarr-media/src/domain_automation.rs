@@ -6111,7 +6111,20 @@ impl MediaManager {
     pub async fn sync_movie_import_lists(&self, list_id: Option<&str>) -> Result<Value> {
         self.ensure_domain_mutation_allowed(MediaKind::Movie, "sync_movie_import_lists")?;
         let target_list = list_id.map(ToOwned::to_owned);
-        let lists: Vec<(String, String, String, bool, bool, bool, String, String, Value)> = self
+        /// `(id, name, provider, enabled, enable_auto_add, search_on_add,
+        ///   quality_profile, root_path, config_json)` from `import_lists`.
+        type ImportListRow = (
+            String,
+            String,
+            String,
+            bool,
+            bool,
+            bool,
+            String,
+            String,
+            Value,
+        );
+        let lists: Vec<ImportListRow> = self
             .db
             .with_conn(move |conn| {
                 let mut stmt = conn
@@ -6742,7 +6755,7 @@ impl MediaManager {
     pub async fn radarr_compat_blocklist(&self, page: usize, page_size: usize) -> Result<Value> {
         let rows = self.db.list_all_blocklist_entries().await?;
         let eff_page = page.max(1);
-        let eff_size = page_size.max(1).min(200);
+        let eff_size = page_size.clamp(1, 200);
         let offset = (eff_page - 1).saturating_mul(eff_size);
         let total = rows.len();
         let records: Vec<Value> = rows

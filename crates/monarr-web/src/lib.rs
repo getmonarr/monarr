@@ -12383,8 +12383,10 @@ mod tests {
             }
         }
 
-        let mut cfg = WebConfig::default();
-        cfg.auth_token = Some(SecretString::new("plex-web-tok"));
+        let cfg = WebConfig {
+            auth_token: Some(SecretString::new("plex-web-tok")),
+            ..Default::default()
+        };
         let app = build_router(
             WebAppState {
                 cfg,
@@ -13765,9 +13767,10 @@ mod tests {
 
     #[tokio::test]
     async fn f022_f026_f027_movie_patch_compat_deletes_tags_and_read_caching() {
+        type MovieUpdateCall = (String, Option<bool>, Option<i64>);
         #[derive(Default)]
         struct Batch2WebMock {
-            movie_update_calls: Mutex<Vec<(String, Option<bool>, Option<i64>)>>,
+            movie_update_calls: Mutex<Vec<MovieUpdateCall>>,
             series_list_calls: AtomicU64,
             movie_list_calls: AtomicU64,
             library_calls: AtomicU64,

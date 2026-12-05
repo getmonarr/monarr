@@ -2038,9 +2038,11 @@ mod tests {
         let events = EventBus::default();
         let mut rx = events.subscribe();
 
-        let mut cfg = FeedsDomainConfig::default();
-        cfg.root_path = tmp.path().to_path_buf();
-        cfg.retention_days = 0;
+        let cfg = FeedsDomainConfig {
+            root_path: tmp.path().to_path_buf(),
+            retention_days: 0,
+            ..Default::default()
+        };
 
         // Production SSRF client rejects 127.0.0.1 immediately
         let strict_engine = RssFeedEngine::new(cfg.clone(), db.clone(), events.clone());
