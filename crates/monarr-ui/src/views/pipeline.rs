@@ -1,6 +1,6 @@
 use crate::api::{
     api_get, api_post, arr_field, b_field, f_field, fmt_bytes, fmt_duration, fmt_speed, i_field,
-    s_field, url_encode,
+    s_field, schedule_date_str, schedule_detail_str, short_iso_time, url_encode,
 };
 use crate::components::icons::{Icon, IconKind};
 use crate::components::primitives::{
@@ -67,7 +67,22 @@ fn TransfersWorkspace() -> impl IntoView {
         let _tick = app.refresh_tick.get();
         spawn_local(async move {
             if let Ok(v) = api_get("/api/v1/transfers").await {
-                transfers.set(arr_field(&v, &["transfers", "items"]).to_vec());
+                let items = arr_field(&v, &["transfers", "items"]).to_vec();
+                let mut dl = 0u64;
+                let mut ul = 0u64;
+                for t in &items {
+                    dl = dl.saturating_add(
+                        i_field(t, &["download_rate_bps", "dl_speed_bps", "download_rate"]).max(0)
+                            as u64,
+                    );
+                    ul = ul.saturating_add(
+                        i_field(t, &["upload_rate_bps", "ul_speed_bps", "upload_rate"]).max(0)
+                            as u64,
+                    );
+                }
+                app.dl_rate_bps.set(dl);
+                app.ul_rate_bps.set(ul);
+                transfers.set(items);
             }
         });
     });
@@ -114,7 +129,7 @@ fn TransfersWorkspace() -> impl IntoView {
                         "{} {} {} {}",
                         s_field(t, &["name"]),
                         s_field(t, &["info_hash"]),
-                        s_field(t, &["tracker_host"]),
+                        s_field(t, &["tracker_domain", "tracker_host"]),
                         s_field(t, &["category"])
                     )
                     .to_lowercase();
@@ -215,12 +230,12 @@ fn TransfersWorkspace() -> impl IntoView {
                                 {list.into_iter().map(|t| {
                                     let hash = s_field(&t, &["info_hash", "hash"]).to_string();
                                     let name = s_field(&t, &["name"]).to_string();
-                                    let tracker = s_field(&t, &["tracker_host", "category"]).to_string();
+                                    let tracker = s_field(&t, &["tracker_domain", "tracker_host", "category"]).to_string();
                                     let state = s_field(&t, &["state"]).to_string();
                                     let pct = (f_field(&t, &["progress"]) * if f_field(&t, &["progress"]) <= 1.0 { 100.0 } else { 1.0 }).clamp(0.0, 100.0);
-                                    let dl = i_field(&t, &["dl_speed_bps", "download_rate"]).max(0) as u64;
-                                    let ul = i_field(&t, &["ul_speed_bps", "upload_rate"]).max(0) as u64;
-                                    let sz = fmt_bytes(i_field(&t, &["size_bytes", "total_size"]).max(0) as u64);
+                                    let dl = i_field(&t, &["download_rate_bps", "dl_speed_bps", "download_rate"]).max(0) as u64;
+                                    let ul = i_field(&t, &["upload_rate_bps", "ul_speed_bps", "upload_rate"]).max(0) as u64;
+                                    let sz = fmt_bytes(i_field(&t, &["total_bytes", "size_bytes", "total_size"]).max(0) as u64);
                                     let ratio = f_field(&t, &["ratio"]);
                                     let seed_secs = i_field(&t, &["seeding_time_secs", "seed_time_secs"]);
                                     let seed_txt = if seed_secs > 0 { format!("{ratio:.2} · {}", fmt_duration(seed_secs)) } else { format!("{ratio:.2}") };
@@ -397,11 +412,29 @@ fn WantedWorkspace() -> impl IntoView {
                             <thead><tr><th>"Title"</th><th>"Detail"</th><th>"Action"</th></tr></thead>
                             <tbody>
                                 {list.into_iter().map(|r| {
-                                    let id = s_field(&r, &["catalog_id", "item_id", "id"]).to_string();
+                                    let id = s_field(&r, &["catalog_item_id", "catalog_id", "item_id", "id"]).to_string();
+                                    let node_id = s_field(&r, &["node_id"]).to_string();
                                     let title = s_field(&r, &["series_title", "title"]).to_string();
-                                    let detail = s_field(&r, &["episode_title", "status", "reason", "language"]).to_string();
+                                    let det_base = schedule_detail_str(&r);
+                                    let air_d = schedule_date_str(&r);
+                                    let qual = s_field(&r, &["current_quality", "quality_profile", "availability_label", "availability_state"]);
+                                    let extra = s_field(&r, &["reason", "status", "language"]);
+                                    let mut det_parts: Vec<String> = Vec::new();
+                                    if !det_base.is_empty() {
+                                        det_parts.push(det_base);
+                                    }
+                                    if !air_d.is_empty() {
+                                        det_parts.push(air_d);
+                                    }
+                                    if !qual.is_empty() {
+                                        det_parts.push(qual.to_string());
+                                    } else if !extra.is_empty() {
+                                        det_parts.push(extra.to_string());
+                                    }
+                                    let detail = det_parts.join(" · ");
                                     let id_s = id.clone();
                                     let t_s = title.clone();
+                                    let nid = if node_id.is_empty() { None } else { Some(node_id) };
                                     view! {
                                         <tr>
                                             <td><SensitiveText text=title /></td>
@@ -413,7 +446,7 @@ fn WantedWorkspace() -> impl IntoView {
                                                             item_id: id_s.clone(),
                                                             title: t_s.clone(),
                                                             query: t_s.clone(),
-                                                            node_id: None,
+                                                            node_id: nid.clone(),
                                                         }));
                                                     }>"Search"</button>
                                                 })}
@@ -480,11 +513,56 @@ fn CrossSeedWorkspace() -> impl IntoView {
 
             {move || {
                 let st = status.get();
+                let d = diag.get();
+                let counts = st.get("counts");
+                let saved_bytes = counts
+                    .map(|c| i_field(c, &["saved_bytes"]))
+                    .unwrap_or(0)
+                    .max(0) as u64;
+                let total_matched = counts
+                    .map(|c| i_field(c, &["total_matched"]))
+                    .unwrap_or(0)
+                    .max(matches.get().len() as i64);
+                let safe = b_field(&d, &["all_hardlink_safe", "ok", "safe"]);
+                let link_type = s_field(&d, &["link_type"]);
+                let cursor = st.get("search_cursor");
+                let pending = cursor.map(|c| i_field(c, &["pending_targets"])).unwrap_or(0);
+                let total_targets = cursor.map(|c| i_field(c, &["total_targets"])).unwrap_or(0);
+                let enabled = app.is_module_running("cross-seed")
+                    || app.is_module_running("crossseed")
+                    || b_field(&st, &["enabled"]);
+                let saved_det = if saved_bytes > 0 {
+                    format!("{} hardlink-saved", fmt_bytes(saved_bytes))
+                } else {
+                    "Zero extra disk usage".to_string()
+                };
+                let safe_det = if link_type.is_empty() {
+                    "Device boundary check".to_string()
+                } else {
+                    link_type.to_string()
+                };
+                let status_det = if total_targets > 0 {
+                    format!("{pending}/{total_targets} targets pending")
+                } else {
+                    "Scheduler ready".to_string()
+                };
                 view! {
                     <div class="kpi-grid">
-                        <KpiCard label="Cross-Seed Matches".to_string() value=matches.get().len().to_string() />
-                        <KpiCard label="Hardlink Safety".to_string() value=if b_field(&diag.get(), &["ok", "safe"]) { "Verified".to_string() } else { "Check".to_string() } />
-                        <KpiCard label="Enabled".to_string() value=if b_field(&st, &["enabled"]) { "Yes".to_string() } else { "No".to_string() } />
+                        <KpiCard
+                            label="Cross-Seed Matches".to_string()
+                            value=total_matched.to_string()
+                            detail=saved_det
+                        />
+                        <KpiCard
+                            label="Hardlink Safety".to_string()
+                            value={if safe { "Verified".to_string() } else { "Check".to_string() }}
+                            detail=safe_det
+                        />
+                        <KpiCard
+                            label="Status".to_string()
+                            value={if enabled { "Active".to_string() } else { "Disabled".to_string() }}
+                            detail=status_det
+                        />
                     </div>
                 }
             }}
@@ -558,12 +636,21 @@ fn HistoryWorkspace() -> impl IntoView {
                                 <thead><tr><th>"Release"</th><th>"Indexer"</th><th>"Event / Reason"</th><th>"Time"</th></tr></thead>
                                 <tbody>
                                     {list.into_iter().map(|it| {
+                                        let outcome = s_field(&it, &["outcome", "event_type", "status"]);
+                                        let reason = s_field(&it, &["reason"]);
+                                        let ev_txt = if !outcome.is_empty() && !reason.is_empty() {
+                                            format!("{outcome} · {reason}")
+                                        } else if !outcome.is_empty() {
+                                            outcome.to_string()
+                                        } else {
+                                            reason.to_string()
+                                        };
                                         view! {
                                             <tr>
                                                 <td><SensitiveText text=s_field(&it, &["release_title", "title"]).to_string() /></td>
-                                                <td class="sensitive-text">{s_field(&it, &["indexer", "indexer_name"]).to_string()}</td>
-                                                <td>{s_field(&it, &["event_type", "reason", "status"]).to_string()}</td>
-                                                <td class="mono">{s_field(&it, &["created_at", "grabbed_at", "date"]).to_string()}</td>
+                                                <td class="sensitive-text">{s_field(&it, &["indexer_id", "indexer", "indexer_name"]).to_string()}</td>
+                                                <td>{ev_txt}</td>
+                                                <td class="mono">{short_iso_time(s_field(&it, &["created_at", "grabbed_at", "date"]))}</td>
                                             </tr>
                                         }
                                     }).collect_view()}

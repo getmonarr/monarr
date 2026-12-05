@@ -1,4 +1,6 @@
-use crate::api::{api_get, api_post, arr_field, b_field, f_field, i_field, s_field, url_encode};
+use crate::api::{
+    api_get, api_post, arr_field, b_field, f_field, i_field, s_field, short_iso_time, url_encode,
+};
 use crate::components::primitives::{
     EmptyState, KpiCard, SensitiveText, StatusBadge, StructuredData,
 };
@@ -47,8 +49,8 @@ fn GuardianWorkspace() -> impl IntoView {
     let app = expect_context::<AppState>();
     let audit = RwSignal::new(Value::Null);
     let history = RwSignal::new(Vec::<Value>::new());
-    let rules = RwSignal::new(Vec::<Value>::new());
-    let orphans = RwSignal::new(Vec::<Value>::new());
+    let rules_val = RwSignal::new(Value::Null);
+    let orphans_val = RwSignal::new(Value::Null);
     let sub = RwSignal::new("audit".to_string()); // audit | rules | orphans | btn
     let search = RwSignal::new(String::new());
     let delete_policy = RwSignal::new("safe_hardlink".to_string());
@@ -65,13 +67,13 @@ fn GuardianWorkspace() -> impl IntoView {
                 audit.set(v);
             }
             if let Ok(v) = api_get("/api/v1/guardian/history").await {
-                history.set(arr_field(&v, &["history", "items"]).to_vec());
+                history.set(arr_field(&v, &["entries", "history", "items"]).to_vec());
             }
             if let Ok(v) = api_get("/api/v1/guardian/rules").await {
-                rules.set(arr_field(&v, &["rules", "items"]).to_vec());
+                rules_val.set(v);
             }
             if let Ok(v) = api_get("/api/v1/guardian/orphans").await {
-                orphans.set(arr_field(&v, &["orphans", "items"]).to_vec());
+                orphans_val.set(v);
             }
         });
     });
@@ -126,13 +128,27 @@ fn GuardianWorkspace() -> impl IntoView {
                     let proposals = arr_field(&a, &["proposals", "pending_prunes"]).to_vec();
                     let q = search.get().trim().to_lowercase();
                     let filtered_entries: Vec<Value> = entries.into_iter().filter(|e| {
-                        q.is_empty() || format!("{} {}", s_field(e, &["name", "release"]), s_field(e, &["tracker"])).to_lowercase().contains(&q)
+                        q.is_empty()
+                            || format!(
+                                "{} {} {}",
+                                s_field(e, &["name", "release"]),
+                                s_field(e, &["tracker_domain", "tracker"]),
+                                s_field(e, &["classification", "reason"])
+                            )
+                            .to_lowercase()
+                            .contains(&q)
                     }).collect();
+                    let hnr_cnt = i_field(&a, &["protected_hnr_count"]);
+                    let bonus_cnt = i_field(&a, &["protected_bonus_count"]);
+                    let tag_cnt = i_field(&a, &["protected_tag_count"]);
+                    let hl_cnt = i_field(&a, &["protected_hardlink_count"]);
+                    let prot_total = hnr_cnt + bonus_cnt + tag_cnt + hl_cnt;
 
                     view! {
                         <div class="stack">
                             <div class="kpi-grid">
                                 <KpiCard label="Audited Transfers".to_string() value=filtered_entries.len().to_string() />
+                                <KpiCard label="Protected".to_string() value=prot_total.to_string() detail=format!("{hnr_cnt} HnR · {bonus_cnt} bonus · {tag_cnt} tag") />
                                 <KpiCard label="Pending Prune Proposals".to_string() value=proposals.len().to_string() detail="Manual approval required".to_string() />
                             </div>
 
@@ -142,8 +158,8 @@ fn GuardianWorkspace() -> impl IntoView {
                                         <div class="card-title">"Pending Prune Proposals"</div>
                                         <div class="card-sub">"Monarr never auto-deletes without explicit approval"</div>
                                     </div>
-                                    <div class="flex">
-                                        <select class="input-sm" on:change=move |ev| delete_policy.set(event_target_value(&ev))>
+                                    <div class="flex wrap" style="min-width:0;max-width:100%;">
+                                        <select class="input-sm" style="max-width:100%;min-width:0;" on:change=move |ev| delete_policy.set(event_target_value(&ev))>
                                             <option value="safe_hardlink">"safe_hardlink (preserve shared library inodes)"</option>
                                             <option value="torrent_only">"torrent_only (keep disk files)"</option>
                                         </select>
@@ -187,9 +203,9 @@ fn GuardianWorkspace() -> impl IntoView {
                                                                     selected_prunes.update(|s| { if s.contains(&h_chk) { s.remove(&h_chk); } else { s.insert(h_chk.clone()); } });
                                                                 } /></td>
                                                                 <td><SensitiveText text=s_field(&p, &["name", "release"]).to_string() /></td>
-                                                                <td class="sensitive-text">{s_field(&p, &["tracker"]).to_string()}</td>
+                                                                <td class="sensitive-text">{s_field(&p, &["tracker_domain", "tracker"]).to_string()}</td>
                                                                 <td>{s_field(&p, &["reason", "explanation"]).to_string()}</td>
-                                                                <td class="mono">{i_field(&p, &["nlink", "links"]).to_string()}</td>
+                                                                <td class="mono">{i_field(&p, &["shared_hardlinks", "nlink", "links"]).to_string()}</td>
                                                             </tr>
                                                         }
                                                     }).collect_view()}
@@ -212,10 +228,10 @@ fn GuardianWorkspace() -> impl IntoView {
                                                 view! {
                                                     <tr>
                                                         <td><SensitiveText text=s_field(&e, &["name", "release"]).to_string() /></td>
-                                                        <td class="sensitive-text">{s_field(&e, &["tracker"]).to_string()}</td>
+                                                        <td class="sensitive-text">{s_field(&e, &["tracker_domain", "tracker"]).to_string()}</td>
                                                         <td><StatusBadge tone=tone label=cls /></td>
                                                         <td class="mono sensitive-text">{format!("{:.2}", f_field(&e, &["ratio"]))}</td>
-                                                        <td class="mono">{i_field(&e, &["nlink", "links"]).to_string()}</td>
+                                                        <td class="mono">{i_field(&e, &["shared_hardlinks", "nlink", "links"]).to_string()}</td>
                                                         <td class="field-hint">{s_field(&e, &["reason", "action"]).to_string()}</td>
                                                     </tr>
                                                 }
@@ -232,11 +248,17 @@ fn GuardianWorkspace() -> impl IntoView {
                                         <thead><tr><th>"Time"</th><th>"Action"</th><th>"Release"</th><th>"Reason"</th></tr></thead>
                                         <tbody>
                                             {history.get().into_iter().take(50).map(|h| {
+                                                let rel = s_field(&h, &["release", "name", "title"]);
+                                                let rel_disp = if !rel.is_empty() {
+                                                    rel.to_string()
+                                                } else {
+                                                    s_field(&h, &["info_hash"]).chars().take(12).collect::<String>()
+                                                };
                                                 view! {
                                                     <tr>
-                                                        <td class="mono">{s_field(&h, &["timestamp", "created_at"]).to_string()}</td>
+                                                        <td class="mono">{short_iso_time(s_field(&h, &["timestamp", "created_at"]))}</td>
                                                         <td><span class="badge">{s_field(&h, &["action"]).to_string()}</span></td>
-                                                        <td><SensitiveText text=s_field(&h, &["release", "info_hash"]).to_string() /></td>
+                                                        <td class="mono"><SensitiveText text=rel_disp /></td>
                                                         <td class="field-hint">{s_field(&h, &["reason", "explanation"]).to_string()}</td>
                                                     </tr>
                                                 }
@@ -253,14 +275,14 @@ fn GuardianWorkspace() -> impl IntoView {
             <Show when=move || sub.get() == "rules">
                 <div class="card">
                     <div class="card-title">"Guardian Tracker Share Limits & Rules"</div>
-                    {move || view! { <StructuredData value=Value::Array(rules.get()) empty_hint="No tracker share limit rules configured.".to_string() /> }}
+                    {move || view! { <StructuredData value=rules_val.get() empty_hint="No tracker share limit rules configured.".to_string() /> }}
                 </div>
             </Show>
 
             <Show when=move || sub.get() == "orphans">
                 <div class="card">
                     <div class="card-title">"Orphans & .RecycleBin Staging"</div>
-                    {move || view! { <StructuredData value=Value::Array(orphans.get()) empty_hint="No orphaned files detected.".to_string() /> }}
+                    {move || view! { <StructuredData value=orphans_val.get() empty_hint="No orphaned files detected.".to_string() /> }}
                 </div>
             </Show>
 
@@ -303,7 +325,13 @@ fn GuardianWorkspace() -> impl IntoView {
                             <button class="btn sm primary" type="button" on:click=move |_| {
                                 let h = btn_xseed_hashes.get_untracked();
                                 spawn_local(async move {
-                                    match api_post("/api/v1/guardian/btn-crossseed-scan", json!({ "hashes": h })).await {
+                                    let hashes: Vec<String> = h
+                                        .split(|c: char| c == ',' || c.is_whitespace())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(ToString::to_string)
+                                        .collect();
+                                    match api_post("/api/v1/crossseed/btn-hashes", json!({ "hashes": hashes })).await {
                                         Ok(v) => btn_xseed_out.set(v),
                                         Err(e) => app.toast("danger", e.to_string()),
                                     }
@@ -508,11 +536,49 @@ fn PlexWorkspace() -> impl IntoView {
                         });
                     }>"Sign in with Plex PIN"</button>
                 </div>
-                <StatusBadge
-                    tone=if b_field(&status.get(), &["connected", "ok"]) { "ok" } else { "warn" }
-                    label=if b_field(&status.get(), &["connected", "ok"]) { "Connected".to_string() } else { "Check Config".to_string() }
-                />
+                {move || {
+                    let st = status.get();
+                    let h = st.get("health");
+                    let connected = h
+                        .and_then(|x| x.get("state"))
+                        .and_then(|x| x.as_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case("connected"))
+                        || b_field(&st, &["connected", "ok"]);
+                    let lat = h.map(|x| i_field(x, &["latency_ms"])).unwrap_or(0);
+                    let lbl = if connected && lat > 0 {
+                        format!("Connected ({lat} ms)")
+                    } else if connected {
+                        "Connected".to_string()
+                    } else {
+                        "Check Config".to_string()
+                    };
+                    view! {
+                        <StatusBadge
+                            tone=if connected { "ok" } else { "warn" }
+                            label=lbl
+                        />
+                    }
+                }}
             </div>
+
+            {move || {
+                let st = status.get();
+                let sync = st.get("last_sync");
+                sync.filter(|s| !s.is_null()).map(|s| {
+                    let synced = i_field(s, &["items_synced"]);
+                    let secs = i_field(s, &["sections_synced"]);
+                    let exact = i_field(s, &["matched_exact_guid"]);
+                    let unmatched = i_field(s, &["unmatched_in_plex"]);
+                    let ver = st.get("health").map(|h| s_field(h, &["version"])).unwrap_or("");
+                    view! {
+                        <div class="kpi-grid">
+                            <KpiCard label="Plex Items Synced".to_string() value=synced.to_string() detail=format!("{secs} library sections") />
+                            <KpiCard label="Exact GUID Matches".to_string() value=exact.to_string() detail=format!("{unmatched} unmatched in Plex") />
+                            <KpiCard label="Server Version".to_string() value={if ver.is_empty() { "—".to_string() } else { ver.to_string() }} detail=s_field(&st, &["artwork_mode"]).to_string() />
+                        </div>
+                    }
+                })
+            }}
 
             <Show when=move || !pin_info.get().is_null()>
                 <div class="banner info">

@@ -1,8 +1,12 @@
-use crate::api::{api_get, api_post, arr_field, b_field, download_text_file, i_field, s_field};
+use crate::api::{
+    api_get, api_post, arr_field, b_field, download_text_file, i_field, s_field, schedule_date_str,
+    schedule_detail_str,
+};
 use crate::components::primitives::{EmptyState, SensitiveText, StatusBadge, StructuredData};
 use crate::state::AppState;
 use leptos::prelude::*;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use wasm_bindgen_futures::spawn_local;
 
 #[component]
@@ -10,6 +14,7 @@ pub fn ScheduleView() -> impl IntoView {
     let app = expect_context::<AppState>();
     let events = RwSignal::new(Vec::<Value>::new());
     let horizon_premieres = RwSignal::new(Vec::<Value>::new());
+    let horizon_next = RwSignal::new(Vec::<Value>::new());
     let horizon_conflicts = RwSignal::new(Vec::<Value>::new());
     let horizon_recent = RwSignal::new(Vec::<Value>::new());
     let view_mode = RwSignal::new("month".to_string()); // month | week | agenda | forecast
@@ -24,15 +29,40 @@ pub fn ScheduleView() -> impl IntoView {
         let _tick = app.refresh_tick.get();
         spawn_local(async move {
             if let Ok(v) = api_get("/api/v1/calendar").await {
-                let list = if let Some(a) = v.as_array() {
-                    a.clone()
-                } else {
-                    arr_field(&v, &["events", "items"]).to_vec()
-                };
-                events.set(list);
+                events.set(arr_field(&v, &["events", "items"]).to_vec());
             }
             if let Ok(v) = api_get("/api/v1/horizon/premieres").await {
-                horizon_premieres.set(arr_field(&v, &["items", "premieres"]).to_vec());
+                let mut list = Vec::new();
+                for (key, fallback_kind) in [
+                    ("new_tv", "tv"),
+                    ("returning_tv", "tv"),
+                    ("movies", "movie"),
+                    ("items", ""),
+                    ("premieres", ""),
+                ] {
+                    for p in arr_field(&v, &[key]) {
+                        let mut item = p.clone();
+                        item["_radar"] = json!(true);
+                        if s_field(&item, &["kind", "media_kind"]).is_empty()
+                            && !fallback_kind.is_empty()
+                        {
+                            item["kind"] = json!(fallback_kind);
+                        }
+                        list.push(item);
+                    }
+                }
+                horizon_premieres.set(list);
+            }
+            if let Ok(v) = api_get("/api/v1/horizon/next").await {
+                let list: Vec<Value> = arr_field(&v, &["items", "events"])
+                    .iter()
+                    .map(|p| {
+                        let mut item = p.clone();
+                        item["_radar"] = json!(true);
+                        item
+                    })
+                    .collect();
+                horizon_next.set(list);
             }
             if let Ok(v) = api_get("/api/v1/horizon/conflicts").await {
                 horizon_conflicts.set(arr_field(&v, &["conflicts", "items"]).to_vec());
@@ -46,12 +76,29 @@ pub fn ScheduleView() -> impl IntoView {
     let merged_items = move || -> Vec<Value> {
         let q = search.get().trim().to_lowercase();
         let kf = kind_filter.get();
+        let hm = horizon_mode.get();
         let mut out: Vec<Value> = events.get();
-        if horizon_mode.get() != "off" {
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        for it in &out {
+            let eid = s_field(it, &["event_id", "node_id", "id"]);
+            if !eid.is_empty() {
+                seen_ids.insert(eid.to_string());
+            }
+        }
+        if hm != "off" {
             for p in horizon_premieres.get() {
-                let mut item = p.clone();
-                item["_radar"] = json!(true);
-                out.push(item);
+                let eid = s_field(&p, &["event_id", "id"]);
+                if eid.is_empty() || seen_ids.insert(eid.to_string()) {
+                    out.push(p);
+                }
+            }
+            if hm == "all" {
+                for p in horizon_next.get() {
+                    let eid = s_field(&p, &["event_id", "id"]);
+                    if eid.is_empty() || seen_ids.insert(eid.to_string()) {
+                        out.push(p);
+                    }
+                }
             }
         }
         out.into_iter()
@@ -62,9 +109,10 @@ pub fn ScheduleView() -> impl IntoView {
                 }
                 if !q.is_empty() {
                     let hay = format!(
-                        "{} {}",
+                        "{} {} {}",
                         s_field(it, &["series_title", "title"]),
-                        s_field(it, &["episode_title", "network"])
+                        schedule_detail_str(it),
+                        schedule_date_str(it),
                     )
                     .to_lowercase();
                     if !hay.contains(&q) {
@@ -81,7 +129,7 @@ pub fn ScheduleView() -> impl IntoView {
             String::from("BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//Monarr//Schedule//EN\n");
         for it in merged_items() {
             let title = s_field(&it, &["series_title", "title"]);
-            let date = s_field(&it, &["air_date", "date", "premiere_date"]).replace('-', "");
+            let date = schedule_date_str(&it).replace('-', "");
             if date.len() >= 8 {
                 let d8 = &date[..8];
                 ics.push_str(&format!(
@@ -159,26 +207,31 @@ pub fn ScheduleView() -> impl IntoView {
                 </div>
 
                 {move || {
-                    let list = merged_items();
+                    let mut list = merged_items();
                     if list.is_empty() {
                         return view! { <EmptyState title="No scheduled releases in view".to_string() detail="Adjust filters or sync Horizon sources.".to_string() /> }.into_any();
                     }
-                    if view_mode.get() == "agenda" || view_mode.get() == "forecast" {
+                    let vm = view_mode.get();
+                    if vm == "agenda" || vm == "forecast" {
+                        if vm == "forecast" {
+                            list.retain(|it| b_field(it, &["_radar"]));
+                        }
+                        list.sort_by_key(schedule_date_str);
                         view! {
                             <div class="table-wrap">
                                 <table>
                                     <thead><tr><th>"Date"</th><th>"Title"</th><th>"Detail"</th><th>"Status / Heat"</th></tr></thead>
                                     <tbody>
-                                        {list.into_iter().map(|it| {
-                                            let date = s_field(&it, &["air_date", "date", "premiere_date"]).to_string();
+                                        {list.into_iter().take(250).map(|it| {
+                                            let date = schedule_date_str(&it);
                                             let title = s_field(&it, &["series_title", "title"]).to_string();
-                                            let sub = s_field(&it, &["episode_title", "network", "release_type"]).to_string();
+                                            let sub = schedule_detail_str(&it);
                                             let radar = b_field(&it, &["_radar"]);
                                             let heat = i_field(&it, &["heat_score", "heat"]);
                                             let dl = b_field(&it, &["has_file", "downloaded"]);
                                             view! {
                                                 <tr>
-                                                    <td class="mono">{date}</td>
+                                                    <td class="mono">{if date.is_empty() { "TBD".to_string() } else { date }}</td>
                                                     <td><SensitiveText text=title /></td>
                                                     <td class="field-hint">{sub}</td>
                                                     <td>
@@ -201,22 +254,52 @@ pub fn ScheduleView() -> impl IntoView {
                         // Day-grouped schedule layout + inspector
                         let mut by_day = std::collections::BTreeMap::<String, Vec<Value>>::new();
                         for it in list {
-                            let d = s_field(&it, &["air_date", "date", "premiere_date"]).chars().take(10).collect::<String>();
+                            let d = schedule_date_str(&it);
                             let key = if d.is_empty() { "TBD".to_string() } else { d };
                             by_day.entry(key).or_default().push(it);
                         }
+                        let today = js_sys::Date::new_0()
+                            .to_iso_string()
+                            .as_string()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(10)
+                            .collect::<String>();
+                        if vm == "week" && !today.is_empty() {
+                            let keys: Vec<String> = by_day
+                                .keys()
+                                .filter(|k| k.as_str() != "TBD" && k.as_str() >= today.as_str())
+                                .take(7)
+                                .cloned()
+                                .collect();
+                            if !keys.is_empty() {
+                                let keep: HashSet<String> = keys.into_iter().collect();
+                                by_day.retain(|k, _| keep.contains(k));
+                            }
+                        }
                         let sel_day = selected_day.get();
-                        let day_items = if sel_day.is_empty() {
-                            by_day.values().next().cloned().unwrap_or_default()
+                        let active_day = if !sel_day.is_empty() && by_day.contains_key(&sel_day) {
+                            sel_day
+                        } else if !today.is_empty() {
+                            by_day
+                                .keys()
+                                .find(|k| k.as_str() != "TBD" && k.as_str() >= today.as_str())
+                                .or_else(|| by_day.keys().find(|k| k.as_str() != "TBD"))
+                                .or_else(|| by_day.keys().next())
+                                .cloned()
+                                .unwrap_or_default()
                         } else {
-                            by_day.get(&sel_day).cloned().unwrap_or_default()
+                            by_day.keys().next().cloned().unwrap_or_default()
                         };
+                        let day_items = by_day.get(&active_day).cloned().unwrap_or_default();
+                        let day_count = day_items.len();
+                        let active_day_cmp = active_day.clone();
                         view! {
                             <div class="cal-layout">
                                 <div class="auto-grid">
                                     {by_day.into_iter().map(|(day, arr)| {
                                         let d_click = day.clone();
-                                        let active = selected_day.get() == day;
+                                        let active = active_day_cmp == day;
                                         view! {
                                             <div
                                                 class=if active { "cal-cell selected" } else { "cal-cell" }
@@ -234,13 +317,26 @@ pub fn ScheduleView() -> impl IntoView {
                                     }).collect_view()}
                                 </div>
                                 <div class="card">
-                                    <div class="card-title">"Day Inspector"</div>
+                                    <div class="card-title">{format!("Day Inspector — {active_day} ({day_count})")}</div>
                                     <div class="stack">
                                         {day_items.into_iter().map(|it| {
+                                            let radar = b_field(&it, &["_radar"]);
+                                            let dl = b_field(&it, &["has_file", "downloaded"]);
+                                            let badge_tone = if radar { "violet" } else if dl { "ok" } else { "info" };
+                                            let badge_lbl = if radar {
+                                                format!("Radar · Heat {}", i_field(&it, &["heat_score", "heat"]))
+                                            } else if dl {
+                                                "Downloaded".to_string()
+                                            } else {
+                                                "Scheduled".to_string()
+                                            };
                                             view! {
-                                                <div class="subbox">
-                                                    <div style="font-weight:600;"><SensitiveText text=s_field(&it, &["series_title", "title"]).to_string() /></div>
-                                                    <div class="field-hint">{s_field(&it, &["episode_title", "network", "release_type"]).to_string()}</div>
+                                                <div class="subbox row">
+                                                    <div style="min-width:0;">
+                                                        <div class="trunc sensitive-text" style="font-weight:600;"><SensitiveText text=s_field(&it, &["series_title", "title"]).to_string() /></div>
+                                                        <div class="field-hint trunc">{schedule_detail_str(&it)}</div>
+                                                    </div>
+                                                    <StatusBadge tone=badge_tone label=badge_lbl />
                                                 </div>
                                             }
                                         }).collect_view()}

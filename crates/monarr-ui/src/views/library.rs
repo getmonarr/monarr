@@ -1,5 +1,6 @@
 use crate::api::{
-    api_get, api_post, api_put, arr_field, b_field, f_field, i_field, s_field, url_encode,
+    api_get, api_post, api_put, arr_field, b_field, i_field, item_completion_pct, item_poster_url,
+    s_field, url_encode,
 };
 use crate::components::icons::{Icon, IconKind};
 use crate::components::primitives::{
@@ -331,7 +332,7 @@ fn CatalogWorkspace(kind: &'static str) -> impl IntoView {
                                                 let yr = i_field(&it, &["year"]);
                                                 let mon = b_field(&it, &["monitored"]);
                                                 let qp = s_field(&it, &["quality_profile"]).to_string();
-                                                let pct = f_field(&it, &["completion_pct", "percent_complete"]);
+                                                let pct = item_completion_pct(&it);
                                                 let id_c = id.clone();
                                                 view! {
                                                     <tr class="clickable" on:click=move |_| app.detail_target.set(Some(DetailTarget { item_id: id_c.clone(), initial_tab: "overview".to_string() }))>
@@ -355,9 +356,9 @@ fn CatalogWorkspace(kind: &'static str) -> impl IntoView {
                                         let id = s_field(&it, &["id"]).to_string();
                                         let title = s_field(&it, &["title"]).to_string();
                                         let yr = i_field(&it, &["year"]);
-                                        let poster = s_field(&it, &["signed_artwork_url", "poster_url", "artwork_url"]).to_string();
+                                        let poster = item_poster_url(&it);
                                         let mon = b_field(&it, &["monitored"]);
-                                        let pct = f_field(&it, &["completion_pct", "percent_complete"]).clamp(0.0, 100.0);
+                                        let pct = item_completion_pct(&it);
                                         let is_sel = selected.get().contains(&id);
                                         let id_open = id.clone();
                                         let id_chk = id.clone();
@@ -652,14 +653,24 @@ fn YoutubeWorkspace() -> impl IntoView {
                 let st = yt_status.get();
                 let summary = st.get("engine").and_then(|e| e.get("summary")).and_then(|x| x.as_str()).unwrap_or("Built-in stream downloader & MP4/M4A remuxer ready.").to_string();
                 let ch_len = channels.get().len();
-                let vid_len = videos.get().len();
-                let queued = videos.get().iter().filter(|v| s_field(v, &["status"]) == "queued").count();
-                let failed = videos.get().iter().filter(|v| s_field(v, &["status"]) == "failed").count();
+                let stats_obj = st.get("stats");
+                let vid_total = stats_obj
+                    .map(|s| i_field(s, &["videos_total"]))
+                    .unwrap_or(0)
+                    .max(videos.get().len() as i64);
+                let queued = stats_obj
+                    .map(|s| i_field(s, &["videos_queued"]) + i_field(s, &["videos_downloading"]))
+                    .unwrap_or(0)
+                    .max(videos.get().iter().filter(|v| s_field(v, &["status"]) == "queued").count() as i64);
+                let failed = stats_obj
+                    .map(|s| i_field(s, &["videos_failed"]))
+                    .unwrap_or(0)
+                    .max(videos.get().iter().filter(|v| s_field(v, &["status"]) == "failed").count() as i64);
                 view! {
                     <div class="kpi-grid">
                         <KpiCard label="Download & Remux Engine".to_string() value="Built-in".to_string() detail=summary />
                         <KpiCard label="Subscribed Channels".to_string() value=ch_len.to_string() detail="Auto-mirror selected sources".to_string() />
-                        <KpiCard label="Queued & Active Downloads".to_string() value=queued.to_string() detail=format!("{vid_len} total tracked videos") />
+                        <KpiCard label="Queued & Active Downloads".to_string() value=queued.to_string() detail=format!("{vid_total} total tracked videos") />
                         <KpiCard label="Failed Downloads".to_string() value=failed.to_string() detail="Retry or inspect cookies".to_string() />
                     </div>
                 }

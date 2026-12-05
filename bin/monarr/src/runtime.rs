@@ -14335,6 +14335,8 @@ impl MonarrRuntime {
                 allow_private_url,
                 ..
             } => {
+                #[cfg(not(feature = "notifications"))]
+                let _ = &channel_ids;
                 if let Some(ref raw_url) = webhook_url {
                     let parsed = monarr_kernel::http::validate_http_url(raw_url, allow_private_url)?;
                     let client = if allow_private_url {

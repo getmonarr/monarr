@@ -1,5 +1,6 @@
 use crate::api::{
-    api_get, api_post, arr_field, b_field, fmt_bytes, fmt_speed, i_field, s_field, url_encode,
+    api_get, api_post, arr_field, b_field, f_field, fmt_speed, format_event_summary, i_field,
+    s_field, schedule_date_str, schedule_detail_str, url_encode,
 };
 use crate::components::icons::{Icon, IconKind};
 use crate::components::primitives::{EmptyState, KpiCard, ScoreBreakdown, StatusBadge};
@@ -15,6 +16,10 @@ pub fn OverviewView() -> impl IntoView {
     let plex_sessions = RwSignal::new(Vec::<Value>::new());
     let upcoming = RwSignal::new(Vec::<Value>::new());
     let incidents = RwSignal::new(Vec::<Value>::new());
+    let lib_counts = RwSignal::new((0usize, 0usize, 0usize)); // (total, tv, movies)
+    let xfer_stats = RwSignal::new((0usize, 0usize, 0u64, 0u64)); // (total, active, dl_bps, ul_bps)
+    let guardian_stats = RwSignal::new((0i64, 0i64, 0i64, 0i64, 0i64)); // (prot_total, hnr, bonus, tag, eligible_prune)
+    let indexer_stats = RwSignal::new((0usize, 0usize)); // (healthy_enabled, total)
     let scorer_in = RwSignal::new(String::new());
     let scorer_out = RwSignal::new(Value::Null);
     let ev_filter = RwSignal::new("all".to_string());
@@ -30,15 +35,86 @@ pub fn OverviewView() -> impl IntoView {
                 plex_sessions.set(arr_field(&v, &["sessions", "items"]).to_vec());
             }
             if let Ok(v) = api_get("/api/v1/calendar").await {
-                let items = if let Some(a) = v.as_array() {
-                    a.clone()
+                let mut items = arr_field(&v, &["events", "items"]).to_vec();
+                items.sort_by_key(schedule_date_str);
+                let today = js_sys::Date::new_0()
+                    .to_iso_string()
+                    .as_string()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(10)
+                    .collect::<String>();
+                let future: Vec<Value> = items
+                    .iter()
+                    .filter(|it| {
+                        let d = schedule_date_str(it);
+                        !d.is_empty() && (today.is_empty() || d >= today)
+                    })
+                    .take(8)
+                    .cloned()
+                    .collect();
+                if !future.is_empty() {
+                    upcoming.set(future);
                 } else {
-                    arr_field(&v, &["events", "items"]).to_vec()
-                };
-                upcoming.set(items.into_iter().take(8).collect());
+                    upcoming.set(items.into_iter().rev().take(8).collect());
+                }
             }
             if let Ok(v) = api_get("/api/v1/assistant/incidents").await {
                 incidents.set(arr_field(&v, &["incidents", "items"]).to_vec());
+            }
+            if let Ok(v) = api_get("/api/v1/library").await {
+                let items = arr_field(&v, &["items", "series", "movies"]);
+                let total = items.len();
+                let tv = items
+                    .iter()
+                    .filter(|x| matches!(s_field(x, &["kind", "media_kind"]), "tv" | "series"))
+                    .count();
+                let mv = items
+                    .iter()
+                    .filter(|x| matches!(s_field(x, &["kind", "media_kind"]), "movie" | "movies"))
+                    .count();
+                lib_counts.set((total, tv, mv));
+            }
+            if let Ok(v) = api_get("/api/v1/transfers").await {
+                let items = arr_field(&v, &["transfers", "items"]);
+                let total = items.len();
+                let mut active = 0usize;
+                let mut dl = 0u64;
+                let mut ul = 0u64;
+                for t in items {
+                    let t_dl = i_field(t, &["download_rate_bps", "dl_speed_bps", "download_rate"])
+                        .max(0) as u64;
+                    let t_ul = i_field(t, &["upload_rate_bps", "ul_speed_bps", "upload_rate"])
+                        .max(0) as u64;
+                    dl = dl.saturating_add(t_dl);
+                    ul = ul.saturating_add(t_ul);
+                    if t_dl > 0 || t_ul > 0 || s_field(t, &["state"]) == "downloading" {
+                        active += 1;
+                    }
+                }
+                app.dl_rate_bps.set(dl);
+                app.ul_rate_bps.set(ul);
+                xfer_stats.set((total, active, dl, ul));
+            }
+            if let Ok(v) = api_get("/api/v1/guardian/audit").await {
+                let hnr = i_field(&v, &["protected_hnr_count"]);
+                let bonus = i_field(&v, &["protected_bonus_count"]);
+                let tag = i_field(&v, &["protected_tag_count"]);
+                let hl = i_field(&v, &["protected_hardlink_count"]);
+                let prune = i_field(&v, &["eligible_prune_count"]);
+                guardian_stats.set((hnr + bonus + tag + hl, hnr, bonus, tag, prune));
+            }
+            if let Ok(v) = api_get("/api/v1/indexers").await {
+                let items = arr_field(&v, &["indexers", "items"]);
+                let total = items.len();
+                let ok = items
+                    .iter()
+                    .filter(|idx| {
+                        b_field(idx, &["enabled"])
+                            && idx.get("circuit_open_until").is_none_or(Value::is_null)
+                    })
+                    .count();
+                indexer_stats.set((ok, total));
             }
         });
     });
@@ -66,8 +142,9 @@ pub fn OverviewView() -> impl IntoView {
             // Top Actionable Banners
             {move || {
                 let st = app.status.get();
-                let read_only = b_field(&st, &["mutations_locked", "shadow_read_only", "read_only"]);
-                let pending_prunes = i_field(&st, &["pending_prune_proposals", "guardian_pending"]);
+                let read_only = b_field(&st, &["runtime_mutations_locked", "mutations_locked", "shadow_read_only", "read_only"]);
+                let (_, _, _, _, pending_prunes) = guardian_stats.get();
+                let pending_prunes = pending_prunes.max(i_field(&st, &["pending_prune_proposals", "guardian_pending"]));
                 view! {
                     {read_only.then(|| view! {
                         <div class="banner warn">
@@ -92,17 +169,12 @@ pub fn OverviewView() -> impl IntoView {
 
             // KPI Strip
             {move || {
-                let st = app.status.get();
-                let tv_cnt = i_field(&st, &["tv_count", "series_count"]);
-                let mv_cnt = i_field(&st, &["movie_count", "movies_count"]);
-                let lib_total = i_field(&st, &["library_count"]).max(tv_cnt + mv_cnt);
-                let xfer_cnt = i_field(&st, &["transfer_count", "active_transfers"]);
-                let dl = i_field(&st, &["dl_rate_bps", "download_rate_bps"]).max(0) as u64;
-                let ul = i_field(&st, &["ul_rate_bps", "upload_rate_bps"]).max(0) as u64;
-                let hnr_cnt = i_field(&st, &["hnr_protected_count", "protected_transfers"]);
-                let idx_ok = i_field(&st, &["healthy_indexers", "indexers_ready"]);
-                let idx_tot = i_field(&st, &["total_indexers", "indexers_total"]);
-                let rss = i_field(&st, &["rss_bytes", "memory_bytes"]).max(0) as u64;
+                let (lib_total, tv_cnt, mv_cnt) = lib_counts.get();
+                let (xfer_total, xfer_active, dl, ul) = xfer_stats.get();
+                let (prot_total, hnr, bonus, tag, _) = guardian_stats.get();
+                let (idx_ok, idx_tot) = indexer_stats.get();
+                let rd = readiness.get();
+                let rss_mib = f_field(&rd, &["rss_mib"]);
 
                 view! {
                     <div class="kpi-grid">
@@ -113,18 +185,18 @@ pub fn OverviewView() -> impl IntoView {
                         />
                         <KpiCard
                             label="Active Pipeline".to_string()
-                            value=xfer_cnt.to_string()
-                            detail=format!("↓ {} · ↑ {}", fmt_speed(dl), fmt_speed(ul))
+                            value=xfer_total.to_string()
+                            detail=format!("↓ {} · ↑ {} · {xfer_active} active", fmt_speed(dl), fmt_speed(ul))
                         />
                         <KpiCard
                             label="HnR Protected".to_string()
-                            value=hnr_cnt.to_string()
-                            detail="Inode & tracker obligations guarded".to_string()
+                            value=prot_total.to_string()
+                            detail=format!("{hnr} HnR · {bonus} bonus · {tag} tag")
                         />
                         <KpiCard
                             label="Indexers & Footprint".to_string()
                             value=format!("{idx_ok}/{idx_tot}")
-                            detail={if rss > 0 { format!("RSS {}", fmt_bytes(rss)) } else { "All probes nominal".to_string() }}
+                            detail={if rss_mib > 0.0 { format!("RSS {rss_mib:.1} MiB") } else { "All probes nominal".to_string() }}
                         />
                     </div>
                 }
@@ -149,20 +221,62 @@ pub fn OverviewView() -> impl IntoView {
                         return view! { <div class="skeleton" style="height:48px;"></div> }.into_any();
                     }
                     let checks = arr_field(&rd, &["checks", "items"]).to_vec();
-                    let overall = s_field(&rd, &["overall", "status"]).to_string();
+                    let is_check_ok = |c: &Value| {
+                        let st = s_field(c, &["status"]);
+                        st.eq_ignore_ascii_case("ok")
+                            || st.eq_ignore_ascii_case("pass")
+                            || b_field(c, &["ok", "passed", "ready"])
+                    };
+                    let ok_cnt = checks.iter().filter(|c| is_check_ok(c)).count();
+                    let total_cnt = checks.len();
+                    let mode_str = s_field(&rd, &["mode", "overall", "status"]).to_string();
+                    let rss_mib = f_field(&rd, &["rss_mib"]);
+                    let overall_tone = if total_cnt > 0 && ok_cnt == total_cnt {
+                        "ok"
+                    } else if ok_cnt > 0 {
+                        "warn"
+                    } else {
+                        "info"
+                    };
+                    let overall_lbl = if total_cnt > 0 && ok_cnt == total_cnt {
+                        format!("Ready ({ok_cnt}/{total_cnt})")
+                    } else if total_cnt > 0 {
+                        format!("{ok_cnt}/{total_cnt} Passing")
+                    } else {
+                        "Checking".to_string()
+                    };
+                    let summary_txt = if !mode_str.is_empty() && rss_mib > 0.0 {
+                        format!("Mode: {mode_str} · RSS {rss_mib:.1} MiB")
+                    } else if !mode_str.is_empty() {
+                        format!("Mode: {mode_str}")
+                    } else {
+                        s_field(&rd, &["summary"]).to_string()
+                    };
                     view! {
                         <div class="stack">
                             <div class="flex wrap">
-                                <StatusBadge
-                                    tone=if overall.eq_ignore_ascii_case("ready") || overall.eq_ignore_ascii_case("ok") { "ok" } else { "warn" }
-                                    label=if overall.is_empty() { "Checking".to_string() } else { overall }
-                                />
-                                <span class="field-hint">{s_field(&rd, &["summary", "mode"]).to_string()}</span>
+                                <StatusBadge tone=overall_tone label=overall_lbl />
+                                <span class="field-hint">{summary_txt}</span>
                             </div>
                             <div class="auto-grid">
                                 {checks.into_iter().map(|c| {
-                                    let name = s_field(&c, &["name", "id", "label"]).to_string();
-                                    let ok = b_field(&c, &["ok", "passed", "ready"]);
+                                    let name = s_field(&c, &["label", "name", "id"]).to_string();
+                                    let st_str = s_field(&c, &["status"]);
+                                    let ok = is_check_ok(&c);
+                                    let tone = if ok {
+                                        "ok"
+                                    } else if st_str.eq_ignore_ascii_case("error") || st_str.eq_ignore_ascii_case("fail") {
+                                        "danger"
+                                    } else {
+                                        "warn"
+                                    };
+                                    let badge_lbl = if ok {
+                                        "Pass".to_string()
+                                    } else if st_str.eq_ignore_ascii_case("warn") {
+                                        "Warn".to_string()
+                                    } else {
+                                        "Attention".to_string()
+                                    };
                                     let detail = s_field(&c, &["detail", "message"]).to_string();
                                     view! {
                                         <div class="subbox row">
@@ -170,7 +284,7 @@ pub fn OverviewView() -> impl IntoView {
                                                 <div style="font-weight:600;font-size:13px;">{name}</div>
                                                 <div class="field-hint trunc">{detail}</div>
                                             </div>
-                                            <StatusBadge tone=if ok { "ok" } else { "warn" } label=if ok { "Pass".to_string() } else { "Attention".to_string() } />
+                                            <StatusBadge tone=tone label=badge_lbl />
                                         </div>
                                     }
                                 }).collect_view()}
@@ -222,8 +336,8 @@ pub fn OverviewView() -> impl IntoView {
                             <div class="stack">
                                 {items.into_iter().map(|it| {
                                     let title = s_field(&it, &["series_title", "title"]).to_string();
-                                    let sub = s_field(&it, &["episode_title", "release_type"]).to_string();
-                                    let date = s_field(&it, &["air_date", "date"]).to_string();
+                                    let sub = schedule_detail_str(&it);
+                                    let date = schedule_date_str(&it);
                                     view! {
                                         <div class="subbox row">
                                             <div style="min-width:0;">
@@ -271,10 +385,15 @@ pub fn OverviewView() -> impl IntoView {
                 <div class="card-head">
                     <div class="flex wrap">
                         <div class="card-title">"Active Stack & Live Events"</div>
-                        <StatusBadge
-                            tone=if app.ws_state.get() == "live" { "ok" } else { "warn" }
-                            label=format!("WS: {}", app.ws_state.get())
-                        />
+                        {move || {
+                            let ws = app.ws_state.get();
+                            view! {
+                                <StatusBadge
+                                    tone=if ws == "live" { "ok" } else { "warn" }
+                                    label=format!("WS: {ws}")
+                                />
+                            }
+                        }}
                     </div>
                     <div class="flex wrap">
                         <div class="chip-bar">
@@ -348,15 +467,12 @@ pub fn OverviewView() -> impl IntoView {
                             return view! { <div class="event-row"><span class="field-hint">"Waiting for live EventBus events..."</span></div> }.into_any();
                         }
                         list.into_iter().map(|ev| {
-                            let kind = s_field(&ev, &["event_type", "kind", "type"]).to_string();
-                            let msg = s_field(&ev, &["message", "title", "summary"]).to_string();
-                            let ts = s_field(&ev, &["timestamp", "created_at", "ts"]).to_string();
-                            let fallback = if msg.is_empty() { serde_json::to_string(&ev).unwrap_or_default() } else { msg };
+                            let (kind, ts, summary) = format_event_summary(&ev);
                             view! {
                                 <div class="event-row">
                                     <div class="flex" style="min-width:0;flex:1;">
-                                        <span class="badge">{if kind.is_empty() { "event".to_string() } else { kind }}</span>
-                                        <span class="trunc sensitive-text">{fallback}</span>
+                                        <span class="badge">{kind}</span>
+                                        <span class="trunc sensitive-text">{summary}</span>
                                     </div>
                                     <span class="mono field-hint">{ts}</span>
                                 </div>

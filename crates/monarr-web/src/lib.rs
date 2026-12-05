@@ -896,7 +896,9 @@ fn normalize_route_path(path: &str) -> String {
 }
 
 fn slow_threshold_ms_for_path(norm_path: &str) -> u64 {
-    if norm_path.starts_with("/api/v1/assistant/") {
+    if norm_path == "/api/v1/horizon/sync" {
+        180_000
+    } else if norm_path.starts_with("/api/v1/assistant/") {
         60_000
     } else if norm_path == "/api/v1/guardian/prune" {
         35_000
@@ -12805,6 +12807,7 @@ mod tests {
             slow_threshold_ms_for_path("/api/v1/assistant/incidents/:id/verification"),
             60_000
         );
+        assert_eq!(slow_threshold_ms_for_path("/api/v1/horizon/sync"), 180_000);
         assert_eq!(slow_threshold_ms_for_path("/api/v1/guardian/prune"), 35_000);
         assert_eq!(slow_threshold_ms_for_path("/sonarr/api/v3/command"), 10_000);
         assert_eq!(slow_threshold_ms_for_path("/radarr/api/v3/command"), 10_000);

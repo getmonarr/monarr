@@ -2311,6 +2311,14 @@ tbody tr:last-child td { border-bottom: none; }
 }
 
 @media (max-width: 768px) {
+  .card-head {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .card-head select {
+    max-width: 100%;
+    min-width: 0;
+  }
   .subnav-bar {
     flex-direction: column;
     align-items: stretch;
