@@ -1,0 +1,1163 @@
+use crate::proxy::failover::{cooldown_secs_for_failures, FailoverState, FailoverTracker};
+use crate::proxy::ingest_pipe::{pump_upstream_stream, resolve_stream_upstream};
+use crate::proxy::ts_sync::{TsPrebuffer, TS_PREBUFFER_MAX_CHUNKS};
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use futures::Stream;
+use monarr_core::{EventBus, LiveTvModuleConfig, MonarrError, MonarrEvent, Result, SecretVault};
+use monarr_db::livetv::{LiveTvChannelRow, LiveTvSourceRow, LiveTvStreamProfileRow};
+use monarr_db::Database;
+use monarr_kernel::{
+    HttpClientPool, MemoryPressureLevel, MemoryPressureMonitor, SharedAdmissionController,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, Notify, RwLock, Semaphore};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+/// Slow-client lag eviction thresholds: `> 3` lags within `10s` evicts ONLY that client.
+pub const SLOW_CLIENT_LAG_THRESHOLD: usize = 3;
+pub const SLOW_CLIENT_LAG_WINDOW: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone)]
+pub struct StreamChunk {
+    pub seq: u64,
+    pub data: Bytes,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientSessionInfo {
+    pub client_session_id: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub profile_id: String,
+    pub token_id: Option<String>,
+    pub client_name: String,
+    pub client_ip: String,
+    pub protocol: String,
+    pub started_at: DateTime<Utc>,
+    pub bytes_sent: u64,
+    pub lag_events: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelSessionSnapshot {
+    pub channel_id: String,
+    pub channel_name: String,
+    pub profile_id: String,
+    pub state: FailoverState,
+    pub active_stream_id: Option<String>,
+    pub active_source_id: Option<String>,
+    pub client_count: usize,
+    pub bitrate_bps: u64,
+    pub bytes_total: u64,
+    pub failovers_total: u64,
+    pub started_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetrySnapshot {
+    pub active_channels: usize,
+    pub active_clients: usize,
+    pub total_bitrate_bps: u64,
+    pub max_active_channels: usize,
+    pub max_total_clients: usize,
+    pub channels: Vec<ChannelSessionSnapshot>,
+    pub clients: Vec<ClientSessionInfo>,
+    pub provider_slots: Vec<ProviderSlotStatus>,
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderSlotStatus {
+    pub source_id: String,
+    pub max_connections: usize,
+    pub in_use: usize,
+    pub available: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClientConnectMeta {
+    pub token_id: Option<String>,
+    pub client_name: String,
+    pub client_ip: String,
+    pub protocol: String,
+    pub max_concurrent_streams: u32,
+    pub is_admin: bool,
+}
+
+pub enum SubscribeOutcome {
+    Stream(Box<ClientStreamHandle>),
+    Redirect(Zeroizing<String>),
+}
+
+enum SessionControlCmd {
+    ForceFailover,
+    Reconnect,
+    Shutdown,
+}
+
+struct ActiveClientEntry {
+    info: ClientSessionInfo,
+    bytes_sent: Arc<AtomicU64>,
+    lag_events: Arc<AtomicU64>,
+    kick: CancellationToken,
+}
+
+struct ChannelSession {
+    channel_id: String,
+    channel_name: String,
+    profile_id: String,
+    tx: broadcast::Sender<StreamChunk>,
+    prebuffer: Mutex<TsPrebuffer>,
+    state: Mutex<FailoverState>,
+    active_stream_id: Mutex<Option<String>>,
+    active_source_id: Mutex<Option<String>>,
+    client_count: AtomicUsize,
+    bitrate_bps: AtomicU64,
+    bytes_total: AtomicU64,
+    failovers_total: AtomicU64,
+    started_at: DateTime<Utc>,
+    drain_notify: Notify,
+    ctrl_tx: tokio::sync::mpsc::UnboundedSender<SessionControlCmd>,
+}
+
+impl ChannelSession {
+    fn snapshot(&self) -> ChannelSessionSnapshot {
+        ChannelSessionSnapshot {
+            channel_id: self.channel_id.clone(),
+            channel_name: self.channel_name.clone(),
+            profile_id: self.profile_id.clone(),
+            state: *self.state.lock().unwrap_or_else(|e| e.into_inner()),
+            active_stream_id: self
+                .active_stream_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            active_source_id: self
+                .active_source_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            client_count: self.client_count.load(Ordering::SeqCst),
+            bitrate_bps: self.bitrate_bps.load(Ordering::Relaxed),
+            bytes_total: self.bytes_total.load(Ordering::Relaxed),
+            failovers_total: self.failovers_total.load(Ordering::Relaxed),
+            started_at: self.started_at,
+        }
+    }
+}
+
+type SessionMap = HashMap<(String, String), Arc<ChannelSession>>;
+type ProviderSemMap = HashMap<String, (usize, Arc<Semaphore>)>;
+
+/// Pure-Rust 1-to-N MPEG-TS / HLS StreamHub with bounded fan-out, provider `Semaphore` slot
+/// enforcement, per-client `AtomicU32` caps, slow-client lag eviction, and multi-stream failover.
+#[derive(Clone)]
+pub struct StreamHub {
+    cfg: LiveTvModuleConfig,
+    data_dir: PathBuf,
+    db: Database,
+    vault: SecretVault,
+    http: HttpClientPool,
+    admission: SharedAdmissionController,
+    memory: Arc<MemoryPressureMonitor>,
+    events: EventBus,
+    sessions: Arc<RwLock<SessionMap>>,
+    provider_sems: Arc<Mutex<ProviderSemMap>>,
+    client_counters: Arc<Mutex<HashMap<String, Arc<AtomicU32>>>>,
+    active_clients: Arc<RwLock<HashMap<String, ActiveClientEntry>>>,
+    telemetry_tx: broadcast::Sender<Value>,
+}
+
+impl StreamHub {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cfg: LiveTvModuleConfig,
+        data_dir: PathBuf,
+        db: Database,
+        vault: SecretVault,
+        http: HttpClientPool,
+        admission: SharedAdmissionController,
+        memory: Arc<MemoryPressureMonitor>,
+        events: EventBus,
+    ) -> Self {
+        let (telemetry_tx, _) = broadcast::channel(64);
+        Self {
+            cfg,
+            data_dir,
+            db,
+            vault,
+            http,
+            admission,
+            memory,
+            events,
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            provider_sems: Arc::new(Mutex::new(HashMap::new())),
+            client_counters: Arc::new(Mutex::new(HashMap::new())),
+            active_clients: Arc::new(RwLock::new(HashMap::new())),
+            telemetry_tx,
+        }
+    }
+
+    /// Subscribe a downstream client to `(channel, profile)`.
+    ///
+    /// - Enforces per-client `AtomicU32` cap (`RateLimited` -> HTTP 429) BEFORE touching upstream.
+    /// - Enforces global `max_total_clients` & `max_active_channels` caps and `Hard` RSS shedding.
+    /// - Shares one upstream connection across N viewers of the same `(channel_id, profile_id)`.
+    pub async fn subscribe_channel(
+        &self,
+        channel: &LiveTvChannelRow,
+        profile: &LiveTvStreamProfileRow,
+        client: ClientConnectMeta,
+    ) -> Result<SubscribeOutcome> {
+        let pressure = self.memory.pressure_level();
+        if pressure == MemoryPressureLevel::Hard && !client.is_admin {
+            return Err(MonarrError::Policy(
+                "shedding non-admin Live TV stream start under Hard memory pressure".into(),
+            ));
+        }
+
+        // Opt-in HTTP 302 redirect mode (requires explicit allow_redirect_expose == true).
+        if profile.kind.eq_ignore_ascii_case("redirect") {
+            if !profile.allow_redirect_expose {
+                return Err(MonarrError::Policy(
+                    "redirect profile disabled (allow_redirect_expose = 0)".into(),
+                ));
+            }
+            let target = self.resolve_redirect_target(channel, profile).await?;
+            return Ok(SubscribeOutcome::Redirect(target));
+        }
+
+        // Per-client concurrent stream cap (AtomicU32, checked before touching upstream).
+        let client_slot_guard = if let Some(tok_id) = &client.token_id {
+            let cap = client.max_concurrent_streams.max(1);
+            let counter = self.get_or_create_client_counter(tok_id);
+            let mut cur = counter.load(Ordering::SeqCst);
+            loop {
+                if cur >= cap {
+                    return Err(MonarrError::RateLimited {
+                        retry_after_ms: 5_000,
+                    });
+                }
+                match counter.compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+            Some(ClientSlotGuard { counter })
+        } else {
+            None
+        };
+
+        // Global total client cap
+        {
+            let clients_guard = self.active_clients.read().await;
+            if clients_guard.len() >= self.cfg.max_total_clients.max(1) {
+                return Err(MonarrError::RateLimited {
+                    retry_after_ms: 5_000,
+                });
+            }
+        }
+
+        let key = (channel.id.clone(), profile.id.clone());
+        let session = {
+            let mut map = self.sessions.write().await;
+            if let Some(existing) = map.get(&key) {
+                let st = *existing.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st != FailoverState::Exhausted {
+                    Arc::clone(existing)
+                } else {
+                    map.remove(&key);
+                    self.spawn_channel_session_locked(&mut map, channel, profile, pressure)?
+                }
+            } else {
+                self.spawn_channel_session_locked(&mut map, channel, profile, pressure)?
+            }
+        };
+
+        let rx = session.tx.subscribe();
+        let prebuffer_chunks: VecDeque<Bytes> = {
+            let pb = session.prebuffer.lock().unwrap_or_else(|e| e.into_inner());
+            pb.snapshot_for_join().into()
+        };
+
+        let new_count = session.client_count.fetch_add(1, Ordering::SeqCst) + 1;
+        session.drain_notify.notify_waiters();
+
+        let client_session_id = format!("cli-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let bytes_sent = Arc::new(AtomicU64::new(0));
+        let lag_events = Arc::new(AtomicU64::new(0));
+        let kick = CancellationToken::new();
+
+        {
+            let mut clients_guard = self.active_clients.write().await;
+            clients_guard.insert(
+                client_session_id.clone(),
+                ActiveClientEntry {
+                    info: ClientSessionInfo {
+                        client_session_id: client_session_id.clone(),
+                        channel_id: channel.id.clone(),
+                        channel_name: channel.name.clone(),
+                        profile_id: profile.id.clone(),
+                        token_id: client.token_id.clone(),
+                        client_name: client.client_name.clone(),
+                        client_ip: client.client_ip.clone(),
+                        protocol: client.protocol.clone(),
+                        started_at: Utc::now(),
+                        bytes_sent: 0,
+                        lag_events: 0,
+                    },
+                    bytes_sent: Arc::clone(&bytes_sent),
+                    lag_events: Arc::clone(&lag_events),
+                    kick: kick.clone(),
+                },
+            );
+        }
+
+        self.events.publish(MonarrEvent::LiveTvSessionChanged {
+            channel_id: channel.id.clone(),
+            channel_name: channel.name.clone(),
+            client_session_id: client_session_id.clone(),
+            action: "connected".into(),
+            client_count: new_count,
+            at: Utc::now(),
+        });
+
+        Ok(SubscribeOutcome::Stream(Box::new(ClientStreamHandle {
+            hub: self.clone(),
+            session,
+            client_session_id,
+            prebuffer_chunks,
+            rx,
+            bytes_sent,
+            lag_events,
+            lag_timestamps: VecDeque::with_capacity(SLOW_CLIENT_LAG_THRESHOLD + 2),
+            kick,
+            _client_slot_guard: client_slot_guard,
+            closed: false,
+        })))
+    }
+
+    fn spawn_channel_session_locked(
+        &self,
+        map: &mut HashMap<(String, String), Arc<ChannelSession>>,
+        channel: &LiveTvChannelRow,
+        profile: &LiveTvStreamProfileRow,
+        pressure: MemoryPressureLevel,
+    ) -> Result<Arc<ChannelSession>> {
+        if map.len() >= self.cfg.max_active_channels.max(1) {
+            return Err(MonarrError::RateLimited {
+                retry_after_ms: 5_000,
+            });
+        }
+
+        // Halve broadcast ring buffer capacity to 32 (<=1 MiB) under Hard RSS pressure.
+        let base_ring = self.cfg.ring_buffer_chunks.clamp(16, 256);
+        let ring_cap = if pressure == MemoryPressureLevel::Hard {
+            (base_ring / 2).clamp(16, 32)
+        } else {
+            base_ring
+        };
+        let (tx, _) = broadcast::channel(ring_cap);
+        let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let session = Arc::new(ChannelSession {
+            channel_id: channel.id.clone(),
+            channel_name: channel.name.clone(),
+            profile_id: profile.id.clone(),
+            tx,
+            prebuffer: Mutex::new(TsPrebuffer::new(TS_PREBUFFER_MAX_CHUNKS)),
+            state: Mutex::new(FailoverState::Connecting),
+            active_stream_id: Mutex::new(None),
+            active_source_id: Mutex::new(None),
+            client_count: AtomicUsize::new(0),
+            bitrate_bps: AtomicU64::new(0),
+            bytes_total: AtomicU64::new(0),
+            failovers_total: AtomicU64::new(0),
+            started_at: Utc::now(),
+            drain_notify: Notify::new(),
+            ctrl_tx,
+        });
+
+        let key = (channel.id.clone(), profile.id.clone());
+        map.insert(key, Arc::clone(&session));
+
+        let hub = self.clone();
+        let ch_clone = channel.clone();
+        let prof_clone = profile.clone();
+        let sess_clone = Arc::clone(&session);
+        tokio::spawn(async move {
+            hub.run_channel_supervisor(sess_clone, ch_clone, prof_clone, ctrl_rx)
+                .await;
+        });
+
+        Ok(session)
+    }
+
+    async fn resolve_redirect_target(
+        &self,
+        channel: &LiveTvChannelRow,
+        profile: &LiveTvStreamProfileRow,
+    ) -> Result<Zeroizing<String>> {
+        let candidates = self
+            .db
+            .list_livetv_channel_bound_streams(&channel.id)
+            .await?;
+        let sources: HashMap<String, LiveTvSourceRow> = self
+            .db
+            .list_livetv_sources()
+            .await?
+            .into_iter()
+            .map(|s| (s.id.clone(), s))
+            .collect();
+        for cand in candidates
+            .iter()
+            .filter(|c| c.binding.enabled && !c.stream.stale)
+        {
+            if let Some(src) = sources.get(&cand.stream.source_id) {
+                if src.enabled {
+                    let up =
+                        resolve_stream_upstream(&self.db, &self.vault, src, &cand.stream, profile)
+                            .await?;
+                    return Ok(up.dial_url);
+                }
+            }
+        }
+        Err(MonarrError::NotFound(format!(
+            "no enabled stream bound to channel '{}'",
+            channel.name
+        )))
+    }
+
+    async fn run_channel_supervisor(
+        self,
+        session: Arc<ChannelSession>,
+        channel: LiveTvChannelRow,
+        default_profile: LiveTvStreamProfileRow,
+        mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<SessionControlCmd>,
+    ) {
+        let mut tracker = FailoverTracker::new();
+        let mut seq_counter = 0u64;
+        let drain_grace = Duration::from_secs(self.cfg.drain_grace_secs.max(1));
+
+        'supervisor: loop {
+            // Check if no clients remain before starting a new upstream attempt.
+            if session.client_count.load(Ordering::SeqCst) == 0 {
+                *session.state.lock().unwrap_or_else(|e| e.into_inner()) = FailoverState::Draining;
+                if self.wait_drain_grace(&session, drain_grace).await {
+                    break 'supervisor;
+                }
+            }
+
+            let candidates = match self.db.list_livetv_channel_bound_streams(&channel.id).await {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!(channel = %channel.id, error = %e, "failed loading bound streams");
+                    break 'supervisor;
+                }
+            };
+            let sources: HashMap<String, LiveTvSourceRow> =
+                match self.db.list_livetv_sources().await {
+                    Ok(list) => list.into_iter().map(|s| (s.id.clone(), s)).collect(),
+                    Err(_) => break 'supervisor,
+                };
+
+            let Some(candidate) = tracker.pick_next_candidate(&candidates, false) else {
+                *session.state.lock().unwrap_or_else(|e| e.into_inner()) = FailoverState::Exhausted;
+                self.events.publish(MonarrEvent::LiveTvChannelUnavailable {
+                    channel_id: channel.id.clone(),
+                    channel_name: channel.name.clone(),
+                    attempted_streams: tracker.tried_streams.len(),
+                    reason: "all bound streams exhausted or unavailable".into(),
+                    at: Utc::now(),
+                });
+                break 'supervisor;
+            };
+
+            let Some(source) = sources.get(&candidate.stream.source_id) else {
+                if !tracker.register_failure(&candidate.stream.id) {
+                    *session.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                        FailoverState::Exhausted;
+                    break 'supervisor;
+                }
+                continue;
+            };
+
+            if !source.enabled {
+                if !tracker.register_failure(&candidate.stream.id) {
+                    *session.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                        FailoverState::Exhausted;
+                    break 'supervisor;
+                }
+                continue;
+            }
+
+            // Acquire per-provider Semaphore slot non-blockingly (`try_acquire_owned`) so an
+            // exhausted provider immediately fails over to an alternate provider.
+            let provider_sem = self.get_or_create_provider_sem(
+                &source.id,
+                usize::try_from(source.max_connections.max(1)).unwrap_or(1),
+            );
+            let Ok(provider_permit) = provider_sem.try_acquire_owned() else {
+                warn!(
+                    channel = %channel.id,
+                    source = %source.id,
+                    stream = %candidate.stream.id,
+                    "provider connection slots exhausted; failing over"
+                );
+                let prev_id = candidate.stream.id.clone();
+                if !tracker.register_failure(&prev_id) {
+                    *session.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                        FailoverState::Exhausted;
+                    self.events.publish(MonarrEvent::LiveTvChannelUnavailable {
+                        channel_id: channel.id.clone(),
+                        channel_name: channel.name.clone(),
+                        attempted_streams: tracker.tried_streams.len(),
+                        reason: "provider connection limit reached on all candidates".into(),
+                        at: Utc::now(),
+                    });
+                    break 'supervisor;
+                }
+                if let Some(next_c) = tracker.pick_next_candidate(&candidates, false) {
+                    session.failovers_total.fetch_add(1, Ordering::Relaxed);
+                    self.events.publish(MonarrEvent::LiveTvStreamFailover {
+                        channel_id: channel.id.clone(),
+                        channel_name: channel.name.clone(),
+                        from_stream_id: prev_id,
+                        to_stream_id: next_c.stream.id.clone(),
+                        reason: "provider_slots_full".into(),
+                        at: Utc::now(),
+                    });
+                }
+                continue;
+            };
+
+            let eff_profile = if let Some(ov_id) = &candidate.binding.profile_override_id {
+                self.db
+                    .get_livetv_stream_profile(ov_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| default_profile.clone())
+            } else {
+                default_profile.clone()
+            };
+
+            let upstream = match resolve_stream_upstream(
+                &self.db,
+                &self.vault,
+                source,
+                &candidate.stream,
+                &eff_profile,
+            )
+            .await
+            {
+                Ok(u) => u,
+                Err(err) => {
+                    drop(provider_permit);
+                    let reason = monarr_kernel::redact_error(&err);
+                    self.record_stream_failure(
+                        &candidate.stream.id,
+                        candidate.stream.consecutive_failures,
+                        &reason,
+                    )
+                    .await;
+                    if !tracker.register_failure(&candidate.stream.id) {
+                        *session.state.lock().unwrap_or_else(|e| e.into_inner()) =
+                            FailoverState::Exhausted;
+                        self.events.publish(MonarrEvent::LiveTvChannelUnavailable {
+                            channel_id: channel.id.clone(),
+                            channel_name: channel.name.clone(),
+                            attempted_streams: tracker.tried_streams.len(),
+                            reason,
+                            at: Utc::now(),
+                        });
+                        break 'supervisor;
+                    }
+                    continue;
+                }
+            };
+
+            *session.state.lock().unwrap_or_else(|e| e.into_inner()) = FailoverState::Connecting;
+            *session
+                .active_stream_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(candidate.stream.id.clone());
+            *session
+                .active_source_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(source.id.clone());
+
+            let attempt_cancel = CancellationToken::new();
+            let sess_for_pump = Arc::clone(&session);
+            let cfg_clone = self.cfg.clone();
+            let http_clone = self.http.clone();
+            let adm_clone = self.admission.clone();
+            let mem_clone = Arc::clone(&self.memory);
+            let data_dir_clone = self.data_dir.clone();
+            let ch_id_clone = channel.id.clone();
+            let attempt_cancel_pump = attempt_cancel.clone();
+
+            let mut bitrate_window_start = Instant::now();
+            let mut bitrate_window_bytes = 0u64;
+            let mut started_streaming = false;
+            let mut health_reset_needed = false;
+            let mut starved = false;
+
+            // Spawn a concurrent watcher for drain & admin control commands while pumping.
+            let mut forced_cmd: Option<SessionControlCmd> = None;
+
+            // Scope `pump_fut` inside an inner block so its borrows of `tracker`,
+            // `health_reset_needed`, and `starved` are released immediately after the attempt ends.
+            let attempt_res: Result<()> = {
+                let pump_fut = pump_upstream_stream(
+                    &cfg_clone,
+                    &http_clone,
+                    &adm_clone,
+                    &mem_clone,
+                    &data_dir_clone,
+                    &ch_id_clone,
+                    &upstream,
+                    &eff_profile,
+                    attempt_cancel_pump,
+                    |chunk, pat, pmt| {
+                        if !started_streaming {
+                            started_streaming = true;
+                            tracker.begin_streaming();
+                            *sess_for_pump
+                                .state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = FailoverState::Streaming;
+                        }
+                        let n = chunk.len() as u64;
+                        sess_for_pump.bytes_total.fetch_add(n, Ordering::Relaxed);
+                        bitrate_window_bytes = bitrate_window_bytes.saturating_add(n);
+                        let elapsed = bitrate_window_start.elapsed();
+                        if elapsed >= Duration::from_secs(1) {
+                            let bps = ((bitrate_window_bytes as f64 * 8.0) / elapsed.as_secs_f64())
+                                as u64;
+                            sess_for_pump.bitrate_bps.store(bps, Ordering::Relaxed);
+                            bitrate_window_start = Instant::now();
+                            bitrate_window_bytes = 0;
+                        }
+                        if tracker.record_bytes(n) {
+                            health_reset_needed = true;
+                        }
+                        if tracker.check_starvation() {
+                            starved = true;
+                            return false;
+                        }
+                        {
+                            let mut pb = sess_for_pump
+                                .prebuffer
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            pb.push(chunk.clone(), pat, pmt);
+                        }
+                        seq_counter = seq_counter.wrapping_add(1);
+                        let _ = sess_for_pump.tx.send(StreamChunk {
+                            seq: seq_counter,
+                            data: chunk,
+                        });
+                        true
+                    },
+                );
+                tokio::pin!(pump_fut);
+
+                let mut drain_timer_active = false;
+                let drain_sleep = tokio::time::sleep(drain_grace);
+                tokio::pin!(drain_sleep);
+
+                loop {
+                    tokio::select! {
+                        res = &mut pump_fut => break res,
+                        cmd = ctrl_rx.recv() => {
+                            if let Some(c) = cmd {
+                                forced_cmd = Some(c);
+                                attempt_cancel.cancel();
+                                let _ = (&mut pump_fut).await;
+                                break Ok(());
+                            }
+                        }
+                        _ = session.drain_notify.notified() => {
+                            if session.client_count.load(Ordering::SeqCst) == 0 {
+                                if !drain_timer_active {
+                                    drain_timer_active = true;
+                                    drain_sleep.as_mut().reset(tokio::time::Instant::now() + drain_grace);
+                                    *session.state.lock().unwrap_or_else(|e| e.into_inner()) = FailoverState::Draining;
+                                }
+                            } else if drain_timer_active {
+                                drain_timer_active = false;
+                                *session.state.lock().unwrap_or_else(|e| e.into_inner()) = FailoverState::Streaming;
+                            }
+                        }
+                        _ = &mut drain_sleep, if drain_timer_active => {
+                            if session.client_count.load(Ordering::SeqCst) == 0 {
+                                attempt_cancel.cancel();
+                                let _ = (&mut pump_fut).await;
+                                forced_cmd = Some(SessionControlCmd::Shutdown);
+                                break Ok(());
+                            } else {
+                                drain_timer_active = false;
+                            }
+                        }
+                    }
+                }
+            };
+
+            // IMMEDIATELY release provider Semaphore permit before cooldown / failover!
+            drop(provider_permit);
+            session.bitrate_bps.store(0, Ordering::Relaxed);
+
+            if health_reset_needed {
+                let _ = self
+                    .db
+                    .update_livetv_stream_health(&candidate.stream.id, 0, None, None)
+                    .await;
+            }
+
+            if let Some(cmd) = forced_cmd {
+                match cmd {
+                    SessionControlCmd::Shutdown => break 'supervisor,
+                    SessionControlCmd::Reconnect => {
+                        tracker.reset_for_reconnect();
+                        continue 'supervisor;
+                    }
+                    SessionControlCmd::ForceFailover => {
+                        let prev = candidate.stream.id.clone();
+                        let _ = tracker.register_failure(&prev);
+                        if let Some(next_c) = tracker.pick_next_candidate(&candidates, true) {
+                            session.failovers_total.fetch_add(1, Ordering::Relaxed);
+                            self.events.publish(MonarrEvent::LiveTvStreamFailover {
+                                channel_id: channel.id.clone(),
+                                channel_name: channel.name.clone(),
+                                from_stream_id: prev,
+                                to_stream_id: next_c.stream.id.clone(),
+                                reason: "admin_force_failover".into(),
+                                at: Utc::now(),
+                            });
+                        } else {
+                            tracker.reset_for_reconnect();
+                        }
+                        continue 'supervisor;
+                    }
+                }
+            }
+
+            let fail_reason = if starved {
+                "upstream_starvation_below_16kib_s".to_string()
+            } else {
+                match attempt_res {
+                    Ok(()) => "upstream_stopped".to_string(),
+                    Err(e) => monarr_kernel::redact_error(&e),
+                }
+            };
+
+            self.record_stream_failure(
+                &candidate.stream.id,
+                candidate.stream.consecutive_failures,
+                &fail_reason,
+            )
+            .await;
+
+            let can_continue = tracker.register_failure(&candidate.stream.id);
+            if !can_continue {
+                *session.state.lock().unwrap_or_else(|e| e.into_inner()) = FailoverState::Exhausted;
+                self.events.publish(MonarrEvent::LiveTvChannelUnavailable {
+                    channel_id: channel.id.clone(),
+                    channel_name: channel.name.clone(),
+                    attempted_streams: tracker.tried_streams.len(),
+                    reason: fail_reason,
+                    at: Utc::now(),
+                });
+                break 'supervisor;
+            }
+
+            if let Some(next_c) = tracker.pick_next_candidate(&candidates, false) {
+                session.failovers_total.fetch_add(1, Ordering::Relaxed);
+                info!(
+                    channel = %channel.id,
+                    from = %candidate.stream.id,
+                    to = %next_c.stream.id,
+                    reason = %fail_reason,
+                    "failing over Live TV channel to backup stream"
+                );
+                self.events.publish(MonarrEvent::LiveTvStreamFailover {
+                    channel_id: channel.id.clone(),
+                    channel_name: channel.name.clone(),
+                    from_stream_id: candidate.stream.id.clone(),
+                    to_stream_id: next_c.stream.id.clone(),
+                    reason: fail_reason,
+                    at: Utc::now(),
+                });
+            }
+        }
+
+        // Teardown: remove from active sessions map and drop broadcast sender.
+        {
+            let mut map = self.sessions.write().await;
+            let key = (session.channel_id.clone(), session.profile_id.clone());
+            if map.get(&key).is_some_and(|s| Arc::ptr_eq(s, &session)) {
+                map.remove(&key);
+            }
+        }
+        debug!(channel = %session.channel_id, profile = %session.profile_id, "channel session torn down");
+    }
+
+    async fn wait_drain_grace(&self, session: &Arc<ChannelSession>, grace: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + grace;
+        loop {
+            if session.client_count.load(Ordering::SeqCst) > 0 {
+                return false;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return true;
+            }
+            let remaining = deadline - now;
+            let _ = tokio::time::timeout(remaining, session.drain_notify.notified()).await;
+        }
+    }
+
+    async fn record_stream_failure(&self, stream_id: &str, prev_failures: i64, reason: &str) {
+        let next_failures = prev_failures.saturating_add(1);
+        let cooldown = cooldown_secs_for_failures(next_failures);
+        let until = Utc::now().timestamp().saturating_add(cooldown);
+        let _ = self
+            .db
+            .update_livetv_stream_health(
+                stream_id,
+                next_failures,
+                Some(until),
+                Some(reason.to_string()),
+            )
+            .await;
+    }
+
+    fn get_or_create_provider_sem(&self, source_id: &str, max_conns: usize) -> Arc<Semaphore> {
+        let cap = max_conns.max(1);
+        let mut guard = self.provider_sems.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((prev_cap, sem)) = guard.get(source_id) {
+            if *prev_cap == cap {
+                return Arc::clone(sem);
+            }
+        }
+        let sem = Arc::new(Semaphore::new(cap));
+        guard.insert(source_id.to_string(), (cap, Arc::clone(&sem)));
+        sem
+    }
+
+    fn get_or_create_client_counter(&self, token_id: &str) -> Arc<AtomicU32> {
+        let mut guard = self
+            .client_counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(token_id.to_string())
+                .or_insert_with(|| Arc::new(AtomicU32::new(0))),
+        )
+    }
+
+    /// Active connection count for a given client token (used by XC `active_cons`).
+    pub fn active_connections_for_token(&self, token_id: &str) -> u32 {
+        let guard = self
+            .client_counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(token_id)
+            .map(|c| c.load(Ordering::SeqCst))
+            .unwrap_or(0)
+    }
+
+    /// Snapshot of all active channels, connected clients, and provider slot usage.
+    pub async fn telemetry_snapshot(&self) -> TelemetrySnapshot {
+        let channels: Vec<ChannelSessionSnapshot> = {
+            let map = self.sessions.read().await;
+            map.values().map(|s| s.snapshot()).collect()
+        };
+        let clients: Vec<ClientSessionInfo> = {
+            let map = self.active_clients.read().await;
+            map.values()
+                .map(|e| {
+                    let mut info = e.info.clone();
+                    info.bytes_sent = e.bytes_sent.load(Ordering::Relaxed);
+                    info.lag_events = e.lag_events.load(Ordering::Relaxed);
+                    info
+                })
+                .collect()
+        };
+        let provider_slots: Vec<ProviderSlotStatus> = {
+            let guard = self.provider_sems.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .map(|(source_id, (max_c, sem))| {
+                    let avail = sem.available_permits().min(*max_c);
+                    ProviderSlotStatus {
+                        source_id: source_id.clone(),
+                        max_connections: *max_c,
+                        in_use: max_c.saturating_sub(avail),
+                        available: avail,
+                    }
+                })
+                .collect()
+        };
+        let total_bitrate_bps = channels.iter().map(|c| c.bitrate_bps).sum();
+
+        TelemetrySnapshot {
+            active_channels: channels.len(),
+            active_clients: clients.len(),
+            total_bitrate_bps,
+            max_active_channels: self.cfg.max_active_channels,
+            max_total_clients: self.cfg.max_total_clients,
+            channels,
+            clients,
+            provider_slots,
+            at: Utc::now(),
+        }
+    }
+
+    /// List active channel IDs (for orphan HLS directory cleanup).
+    pub async fn active_channel_ids(&self) -> Vec<String> {
+        let map = self.sessions.read().await;
+        map.keys().map(|(cid, _)| cid.clone()).collect()
+    }
+
+    /// Publish a 1 Hz telemetry tick ONLY when `active_channels > 0`.
+    pub async fn publish_telemetry_tick_if_active(&self) {
+        let snap = self.telemetry_snapshot().await;
+        if snap.active_channels == 0 {
+            return;
+        }
+        self.events.publish(MonarrEvent::LiveTvTelemetryTick {
+            active_channels: snap.active_channels,
+            active_clients: snap.active_clients,
+            total_bitrate_bps: snap.total_bitrate_bps,
+            at: snap.at,
+        });
+        if let Ok(val) = serde_json::to_value(&snap) {
+            let _ = self.telemetry_tx.send(val);
+        }
+    }
+
+    /// Subscribe to live JSON telemetry snapshots (used by SSE `/api/v1/livetv/telemetry/stream`).
+    pub fn telemetry_subscribe(&self) -> broadcast::Receiver<Value> {
+        self.telemetry_tx.subscribe()
+    }
+
+    /// Admin hook: disconnect a specific client session by `client_session_id`.
+    pub async fn kick_client(&self, client_session_id: &str) -> Result<bool> {
+        let map = self.active_clients.read().await;
+        if let Some(entry) = map.get(client_session_id) {
+            entry.kick.cancel();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Admin hook: trigger immediate failover on all active sessions for `channel_id`.
+    pub async fn force_failover(&self, channel_id: &str) -> Result<usize> {
+        let map = self.sessions.read().await;
+        let mut signalled = 0usize;
+        for ((cid, _), sess) in map.iter() {
+            if cid == channel_id {
+                let _ = sess.ctrl_tx.send(SessionControlCmd::ForceFailover);
+                signalled += 1;
+            }
+        }
+        Ok(signalled)
+    }
+
+    /// Admin hook: force reconnect on all active sessions for `channel_id`.
+    pub async fn reconnect_channel(&self, channel_id: &str) -> Result<usize> {
+        let map = self.sessions.read().await;
+        let mut signalled = 0usize;
+        for ((cid, _), sess) in map.iter() {
+            if cid == channel_id {
+                let _ = sess.ctrl_tx.send(SessionControlCmd::Reconnect);
+                signalled += 1;
+            }
+        }
+        Ok(signalled)
+    }
+
+    /// Gracefully shut down all active sessions (called on module stop).
+    pub async fn shutdown_all(&self) {
+        let map = self.sessions.read().await;
+        for sess in map.values() {
+            let _ = sess.ctrl_tx.send(SessionControlCmd::Shutdown);
+        }
+        let clients = self.active_clients.read().await;
+        for c in clients.values() {
+            c.kick.cancel();
+        }
+    }
+
+    pub async fn list_sessions_json(&self) -> Value {
+        let snap = self.telemetry_snapshot().await;
+        json!({
+            "active_channels": snap.active_channels,
+            "active_clients": snap.active_clients,
+            "total_bitrate_bps": snap.total_bitrate_bps,
+            "channels": snap.channels,
+            "clients": snap.clients,
+            "provider_slots": snap.provider_slots,
+        })
+    }
+}
+
+struct ClientSlotGuard {
+    counter: Arc<AtomicU32>,
+}
+
+impl Drop for ClientSlotGuard {
+    fn drop(&mut self) {
+        let _ = self
+            .counter
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                Some(v.saturating_sub(1))
+            });
+    }
+}
+
+/// Async stream handle returned to a downstream HTTP client.
+/// Enforces slow-client lag eviction (`>3` lags in `10s`) without ever blocking upstream or peers.
+pub struct ClientStreamHandle {
+    hub: StreamHub,
+    session: Arc<ChannelSession>,
+    client_session_id: String,
+    prebuffer_chunks: VecDeque<Bytes>,
+    rx: broadcast::Receiver<StreamChunk>,
+    bytes_sent: Arc<AtomicU64>,
+    lag_events: Arc<AtomicU64>,
+    lag_timestamps: VecDeque<Instant>,
+    kick: CancellationToken,
+    _client_slot_guard: Option<ClientSlotGuard>,
+    closed: bool,
+}
+
+impl ClientStreamHandle {
+    pub fn client_session_id(&self) -> &str {
+        &self.client_session_id
+    }
+
+    /// Receive the next aligned MPEG-TS chunk for this client, or `None` when closed/evicted/kicked.
+    pub async fn next_chunk(&mut self) -> Option<Bytes> {
+        if self.closed || self.kick.is_cancelled() {
+            self.closed = true;
+            return None;
+        }
+        if let Some(chunk) = self.prebuffer_chunks.pop_front() {
+            self.bytes_sent
+                .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            return Some(chunk);
+        }
+
+        loop {
+            tokio::select! {
+                _ = self.kick.cancelled() => {
+                    self.closed = true;
+                    return None;
+                }
+                res = self.rx.recv() => {
+                    match res {
+                        Ok(sc) => {
+                            self.bytes_sent.fetch_add(sc.data.len() as u64, Ordering::Relaxed);
+                            return Some(sc.data);
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            let now = Instant::now();
+                            self.lag_events.fetch_add(1, Ordering::Relaxed);
+                            while let Some(front) = self.lag_timestamps.front() {
+                                if now.saturating_duration_since(*front) > SLOW_CLIENT_LAG_WINDOW {
+                                    self.lag_timestamps.pop_front();
+                                } else {
+                                    break;
+                                }
+                            }
+                            self.lag_timestamps.push_back(now);
+                            if self.lag_timestamps.len() > SLOW_CLIENT_LAG_THRESHOLD {
+                                warn!(
+                                    client_session_id = %self.client_session_id,
+                                    channel = %self.session.channel_id,
+                                    skipped,
+                                    "SlowClientEvicted: client lagged >3 times within 10s"
+                                );
+                                self.closed = true;
+                                return None;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            self.closed = true;
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Convert into an `axum::body::Body`-compatible async byte stream.
+    pub fn into_byte_stream(
+        self,
+    ) -> Pin<Box<dyn Stream<Item = std::result::Result<Bytes, std::io::Error>> + Send + 'static>>
+    {
+        Box::pin(futures::stream::unfold(self, |mut handle| async move {
+            let chunk = handle.next_chunk().await?;
+            Some((Ok(chunk), handle))
+        }))
+    }
+}
+
+impl Drop for ClientStreamHandle {
+    fn drop(&mut self) {
+        let prev = self
+            .session
+            .client_count
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                Some(v.saturating_sub(1))
+            })
+            .unwrap_or(0);
+        let remaining = prev.saturating_sub(1);
+        if remaining == 0 {
+            self.session.drain_notify.notify_waiters();
+        }
+        let hub = self.hub.clone();
+        let cid = self.client_session_id.clone();
+        let ch_id = self.session.channel_id.clone();
+        let ch_name = self.session.channel_name.clone();
+        hub.events.publish(MonarrEvent::LiveTvSessionChanged {
+            channel_id: ch_id,
+            channel_name: ch_name,
+            client_session_id: cid.clone(),
+            action: "disconnected".into(),
+            client_count: remaining,
+            at: Utc::now(),
+        });
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                hub.active_clients.write().await.remove(&cid);
+            });
+        }
+    }
+}
+
+// Keep Poll/Context import clean if needed later; avoid unused warnings.
+#[allow(dead_code)]
+fn _assert_send<T: Send>(_: &T) {}
+#[allow(dead_code)]
+fn _dummy_poll(_: &mut Context<'_>) -> Poll<()> {
+    Poll::Ready(())
+}

@@ -3,17 +3,59 @@
 //! Strictly Layer-2 (`monarr-core`, `monarr-db`, `monarr-kernel`, `monarr-storage`) with zero
 //! dependencies on other Layer-2 sibling crates and `#![forbid(unsafe_code)]`.
 
+pub mod curation;
+pub mod epg;
+pub mod ingest;
+pub mod logos;
+pub mod protocols;
+pub mod proxy;
+
+use crate::curation::{apply_curation_rules, is_adult_group_name, preview_curation_rules, slugify};
+use crate::epg::matcher::{apply_automatch, preview_automatch};
+use crate::epg::{resolve_programmes_for_channels, sync_epg_source, EpgSecretPayload};
+use crate::ingest::m3u::parse_m3u_str;
+use crate::ingest::{
+    deterministic_stream_id, epg_vault_key, store_json_vault_secret, store_source_secret,
+    sync_source, SourceSecretPayload,
+};
+use crate::logos::LogoService;
+use crate::protocols::auth::{generate_client_token, generate_xc_password};
+use crate::protocols::m3u_out::{escape_m3u_attr, escape_xml};
+use crate::protocols::ssdp::run_ssdp_responder;
+use crate::proxy::{cleanup_orphan_hls_dirs, StreamHub};
 use async_trait::async_trait;
 use axum::Router;
-use monarr_core::{EventBus, LiveTvModuleConfig, Module, ModuleId, Result, SecretVault};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use monarr_core::{
+    redact_url_secrets, ArrArchetype, ArrModuleMeta, EventBus, LifecycleCoordinator,
+    LiveChannelSpec, LiveTvModuleConfig, MediaKind, Module, ModuleId, MonarrError, Result,
+    SecretVault, UiSurfaceSpec,
+};
+use monarr_db::livetv::{
+    encrypt_livetv_stream_url, LiveTvChannelFilter, LiveTvChannelGroupRow,
+    LiveTvChannelProfileItemRow, LiveTvChannelProfileRow, LiveTvChannelRow, LiveTvChannelStreamRow,
+    LiveTvClientTokenRow, LiveTvCurationRuleRow, LiveTvEpgSourceRow, LiveTvSourceRow,
+    LiveTvStreamFilter, LiveTvStreamProfileRow, LiveTvStreamRow,
+};
 use monarr_db::Database;
-use monarr_kernel::{HttpClientPool, MemoryPressureMonitor, SharedAdmissionController};
+use monarr_kernel::{
+    deterministic_jitter, HttpClientPool, MemoryPressureMonitor, SharedAdmissionController,
+};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, info, warn};
+use url::Url;
+use uuid::Uuid;
 
-/// Runtime skeleton for the Live TV engine (implemented fully in Stage 2).
+pub const LEGACY_KV_CHANNELS_KEY: &str = "livetv_channels";
+pub const LEGACY_KV_MIGRATED_KEY: &str = "livetv_legacy_migrated_v1";
+pub const LEGACY_IMPORTED_SOURCE_ID: &str = "legacy-imported";
+
+/// Full Dispatcharr-parity Live TV Engine (`Clone`, `Module`, `LifecycleCoordinator`).
 #[derive(Clone)]
 pub struct LiveTvEngine {
     cfg: LiveTvModuleConfig,
@@ -24,6 +66,8 @@ pub struct LiveTvEngine {
     admission: SharedAdmissionController,
     memory: Arc<MemoryPressureMonitor>,
     events: EventBus,
+    hub: Arc<StreamHub>,
+    logos: LogoService,
 }
 
 impl LiveTvEngine {
@@ -38,6 +82,23 @@ impl LiveTvEngine {
         memory: Arc<MemoryPressureMonitor>,
         events: EventBus,
     ) -> Self {
+        let hub = Arc::new(StreamHub::new(
+            cfg.clone(),
+            data_dir.clone(),
+            db.clone(),
+            vault.clone(),
+            http.clone(),
+            admission.clone(),
+            Arc::clone(&memory),
+            events.clone(),
+        ));
+        let logos = LogoService::new(&data_dir, cfg.logo_cache_max_mb, &vault, http.clone())
+            .unwrap_or_else(|e| {
+                warn!(error = %e, "falling back to temp dir for LiveTv LogoService");
+                let fallback = std::env::temp_dir().join("monarr-livetv-logos");
+                LogoService::new(&fallback, cfg.logo_cache_max_mb, &vault, http.clone())
+                    .expect("fallback LogoService dir")
+            });
         Self {
             cfg,
             data_dir,
@@ -47,6 +108,8 @@ impl LiveTvEngine {
             admission,
             memory,
             events,
+            hub,
+            logos,
         }
     }
 
@@ -82,14 +145,1899 @@ impl LiveTvEngine {
         &self.events
     }
 
+    pub fn hub(&self) -> &Arc<StreamHub> {
+        &self.hub
+    }
+
+    pub fn logos(&self) -> &LogoService {
+        &self.logos
+    }
+
     /// Downstream protocol router (`/hdhr/*`, `/xc/*`, `/livetv/*`) mounted by `bin/monarr`.
     pub fn protocol_router(&self) -> Router {
-        Router::new()
+        protocols::build_protocol_router(self.clone())
     }
 
     /// Optional Jellyfin-compatible Live TV router (`/LiveTv/*`) merged under `/media`.
     pub fn jellyfin_livetv_router(&self) -> Router {
-        Router::new()
+        protocols::build_jellyfin_livetv_router(self.clone())
+    }
+
+    // =========================================================================
+    // Idempotent Boot Migration (`kv_settings["livetv_channels"]` -> `0031`)
+    // =========================================================================
+
+    /// Idempotently migrate legacy `kv_settings["livetv_channels"]` entries into normalized
+    /// `livetv_sources("legacy-imported")` + Vault-encrypted `livetv_streams` + `livetv_channels`.
+    /// Sets `kv_settings["livetv_legacy_migrated_v1"] = true` while preserving the original KV key
+    /// intact for instant downgrade rollback.
+    pub async fn migrate_legacy_kv_channels(&self) -> Result<usize> {
+        if let Some(flag) = self.db.get_kv(LEGACY_KV_MIGRATED_KEY).await? {
+            if flag.as_bool() == Some(true) {
+                return Ok(0);
+            }
+        }
+
+        let legacy: Vec<LiveChannelSpec> = self
+            .db
+            .get_kv(LEGACY_KV_CHANNELS_KEY)
+            .await?
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+
+        if legacy.is_empty() {
+            self.db
+                .set_kv(LEGACY_KV_MIGRATED_KEY, &Value::Bool(true))
+                .await?;
+            return Ok(0);
+        }
+
+        let now = Utc::now().to_rfc3339();
+        self.ensure_legacy_source(&now).await?;
+
+        let mut migrated = 0usize;
+        for spec in &legacy {
+            self.mirror_legacy_channel_spec(spec, &now).await?;
+            migrated += 1;
+        }
+
+        self.db
+            .set_kv(LEGACY_KV_MIGRATED_KEY, &Value::Bool(true))
+            .await?;
+        info!(
+            migrated,
+            "migrated legacy kv_settings['livetv_channels'] into normalized 0031 tables"
+        );
+        Ok(migrated)
+    }
+
+    async fn ensure_legacy_source(&self, now: &str) -> Result<()> {
+        if self
+            .db
+            .get_livetv_source(LEGACY_IMPORTED_SOURCE_ID)
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+        self.db
+            .upsert_livetv_source(&LiveTvSourceRow {
+                id: LEGACY_IMPORTED_SOURCE_ID.into(),
+                name: "Legacy Imported Channels".into(),
+                kind: "custom".into(),
+                enabled: true,
+                priority: 100,
+                host_hint: None,
+                vault_secret_key: None,
+                user_agent: None,
+                max_connections: 4,
+                allow_private_ip: false,
+                refresh_interval_secs: 86_400,
+                filter_groups_json: "[]".into(),
+                max_streams_cap: 25_000,
+                account_status: Some("active".into()),
+                account_expires_at: None,
+                upstream_max_conns: None,
+                last_sync_at: Some(now.to_string()),
+                last_sync_streams: 0,
+                last_error: None,
+                created_at: now.to_string(),
+                updated_at: now.to_string(),
+            })
+            .await
+    }
+
+    async fn mirror_legacy_channel_spec(&self, spec: &LiveChannelSpec, now: &str) -> Result<()> {
+        self.ensure_legacy_source(now).await?;
+        let stream_id = deterministic_stream_id(LEGACY_IMPORTED_SOURCE_ID, "live", &spec.id);
+        let (ct, nonce, hint) =
+            encrypt_livetv_stream_url(&self.vault, &stream_id, &spec.source_url)?;
+        let stream_row = LiveTvStreamRow {
+            id: stream_id.clone(),
+            source_id: LEGACY_IMPORTED_SOURCE_ID.into(),
+            external_id: spec.id.clone(),
+            stream_kind: "live".into(),
+            name: spec.name.clone(),
+            tvg_id: spec.epg_id.clone(),
+            tvg_name: Some(spec.name.clone()),
+            tvg_logo_hint: None,
+            group_title: Some("Monarr".into()),
+            tvg_chno: Some(f64::from(spec.number)),
+            container_ext: Some("ts".into()),
+            url_ciphertext: Some(ct),
+            url_nonce: Some(nonce),
+            url_display_hint: Some(hint),
+            codec_hint_json: None,
+            catchup_meta_json: None,
+            last_seen_at: now.to_string(),
+            stale: false,
+            consecutive_failures: 0,
+            cooldown_until: None,
+            last_error: None,
+        };
+        self.db.upsert_livetv_stream(&stream_row).await?;
+
+        let slug = format!("{}-{}", slugify(&spec.name), slugify(&spec.id));
+        let ch_row = LiveTvChannelRow {
+            id: spec.id.clone(),
+            xc_stream_id: None,
+            channel_number: Some(f64::from(spec.number)),
+            name: spec.name.clone(),
+            slug,
+            group_id: None,
+            logo_url_hint: None,
+            logo_cache_key: None,
+            epg_channel_id: None,
+            epg_match_mode: "auto".into(),
+            dummy_epg_block_mins: 240,
+            timeshift_mins: 0,
+            stream_profile_id: Some("direct".into()),
+            is_hd: true,
+            is_favorite: false,
+            catchup_mode: None,
+            catchup_days: 0,
+            catchup_source_template: None,
+            enabled: true,
+            created_at: now.to_string(),
+            updated_at: now.to_string(),
+        };
+        self.db.upsert_livetv_channel(&ch_row).await?;
+        self.db
+            .set_livetv_channel_streams(
+                &spec.id,
+                &[LiveTvChannelStreamRow {
+                    channel_id: spec.id.clone(),
+                    stream_id,
+                    priority: 0,
+                    enabled: true,
+                    profile_override_id: None,
+                }],
+            )
+            .await?;
+        Ok(())
+    }
+
+    // =========================================================================
+    // 5 Legacy ControlPlane Methods (Preserved Verbatim for Backward Compat)
+    // =========================================================================
+
+    pub async fn list_live_channels(&self) -> Result<Value> {
+        let channels = self.list_legacy_specs().await?;
+        serde_json::to_value(channels).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    pub async fn upsert_live_channel(&self, req: Value) -> Result<Value> {
+        let ch: LiveChannelSpec = serde_json::from_value(req)
+            .map_err(|e| MonarrError::Parse(format!("invalid channel payload: {e}")))?;
+        let now = Utc::now().to_rfc3339();
+        let _ = self.mirror_legacy_channel_spec(&ch, &now).await;
+
+        let mut list = self.list_legacy_specs().await?;
+        list.retain(|existing| existing.id != ch.id);
+        list.push(ch);
+        list.sort_by_key(|c| c.number);
+        let val = serde_json::to_value(&list).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        self.db.set_kv(LEGACY_KV_CHANNELS_KEY, &val).await?;
+        Ok(val)
+    }
+
+    pub async fn livetv_import_m3u(&self, m3u: &str) -> Result<Value> {
+        let parsed = parse_m3u_str(m3u, &HashSet::new(), 25_000);
+        let imported_count = parsed.len();
+        let mut channels = self.list_legacy_specs().await?;
+        let mut next_number = channels.iter().map(|c| c.number).max().unwrap_or(0) + 1;
+        let now = Utc::now().to_rfc3339();
+
+        for (idx, entry) in parsed.into_iter().enumerate() {
+            let number = entry
+                .tvg_chno
+                .map(|n| n.round() as u32)
+                .filter(|n| *n > 0)
+                .unwrap_or_else(|| {
+                    let n = next_number;
+                    next_number += 1;
+                    n
+                });
+            let id = entry
+                .tvg_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("m3u-ch-{}-{}", number, idx + 1));
+            let spec = LiveChannelSpec {
+                id,
+                number,
+                name: entry.display_name,
+                source_url: entry.stream_url,
+                epg_id: entry.tvg_id,
+            };
+            let _ = self.mirror_legacy_channel_spec(&spec, &now).await;
+            channels.retain(|existing| existing.id != spec.id);
+            channels.push(spec);
+        }
+        channels.sort_by_key(|c| c.number);
+        let val =
+            serde_json::to_value(&channels).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        self.db.set_kv(LEGACY_KV_CHANNELS_KEY, &val).await?;
+        Ok(json!({
+            "imported_count": imported_count,
+            "channels": channels,
+        }))
+    }
+
+    pub async fn livetv_m3u(&self) -> Result<String> {
+        let channels = self.list_legacy_specs().await?;
+        let mut out = String::from("#EXTM3U\n");
+        for ch in channels {
+            let tvg_id = ch.epg_id.as_deref().unwrap_or(&ch.id);
+            out.push_str(&format!(
+                "#EXTINF:-1 tvg-id=\"{}\" tvg-chno=\"{}\" group-title=\"Monarr\",{}\n{}\n",
+                escape_m3u_attr(tvg_id),
+                ch.number,
+                ch.name,
+                ch.source_url
+            ));
+        }
+        Ok(out)
+    }
+
+    pub async fn livetv_xmltv(&self) -> Result<String> {
+        let channels = self.list_legacy_specs().await?;
+        let items = self.db.list_catalog_items(None).await.unwrap_or_default();
+        let now = Utc::now();
+        let mut out = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<tv generator-info-name=\"Monarr\">\n",
+        );
+        for ch in &channels {
+            let cid = ch.epg_id.as_deref().unwrap_or(&ch.id);
+            out.push_str(&format!(
+                "  <channel id=\"{}\">\n    <display-name>{}</display-name>\n  </channel>\n",
+                escape_xml(cid),
+                escape_xml(&ch.name)
+            ));
+        }
+        for (idx, ch) in channels.iter().enumerate() {
+            let cid = ch.epg_id.as_deref().unwrap_or(&ch.id);
+            let prog_title = items
+                .get(idx % items.len().max(1))
+                .map(|i| i.title.as_str())
+                .unwrap_or(&ch.name);
+            let start = now.format("%Y%m%d%H%M%S +0000");
+            let stop = (now + ChronoDuration::hours(1)).format("%Y%m%d%H%M%S +0000");
+            out.push_str(&format!(
+                "  <programme start=\"{start}\" stop=\"{stop}\" channel=\"{}\">\n    <title>{}</title>\n  </programme>\n",
+                escape_xml(cid),
+                escape_xml(prog_title)
+            ));
+        }
+        out.push_str("</tv>\n");
+        Ok(out)
+    }
+
+    async fn list_legacy_specs(&self) -> Result<Vec<LiveChannelSpec>> {
+        let v = self.db.get_kv(LEGACY_KV_CHANNELS_KEY).await?;
+        let mut channels: Vec<LiveChannelSpec> = v
+            .and_then(|x| serde_json::from_value(x).ok())
+            .unwrap_or_default();
+        channels.sort_by_key(|c| c.number);
+        Ok(channels)
+    }
+
+    // =========================================================================
+    // 49 Additive Dispatcharr-Parity ControlPlane Methods (1-to-1 Signatures)
+    // =========================================================================
+
+    pub async fn livetv_status(&self) -> Result<Value> {
+        let sources = self.db.list_livetv_sources().await?;
+        let epg_sources = self.db.list_livetv_epg_sources().await?;
+        let channels = self.db.list_livetv_channels_all().await?;
+        let groups = self.db.list_livetv_channel_groups(true, true).await?;
+        let clients = self.db.list_livetv_client_tokens().await?;
+        let profiles = self.db.list_livetv_channel_profiles().await?;
+        let telemetry = self.hub.telemetry_snapshot().await;
+        let device_id = self.db.get_or_init_livetv_hdhr_device_id().await?;
+        let enabled_channels = channels.iter().filter(|c| c.enabled).count();
+
+        Ok(json!({
+            "enabled": true,
+            "hdhr_enabled": self.cfg.hdhr_enabled,
+            "hdhr_device_id": device_id,
+            "hdhr_allow_lan_unauthenticated": self.cfg.hdhr_allow_lan_unauthenticated,
+            "hdhr_ssdp_enabled": self.cfg.hdhr_ssdp_enabled,
+            "xc_enabled": self.cfg.xc_enabled,
+            "source_count": sources.len(),
+            "epg_source_count": epg_sources.len(),
+            "channel_count": channels.len(),
+            "enabled_channel_count": enabled_channels,
+            "plex_channel_limit_warning": enabled_channels > 480,
+            "group_count": groups.len(),
+            "profile_count": profiles.len(),
+            "client_count": clients.len(),
+            "active_channels": telemetry.active_channels,
+            "active_clients": telemetry.active_clients,
+            "total_bitrate_bps": telemetry.total_bitrate_bps,
+            "max_active_channels": self.cfg.max_active_channels,
+            "max_total_clients": self.cfg.max_total_clients,
+            "provider_slots": telemetry.provider_slots,
+        }))
+    }
+
+    pub async fn livetv_list_sources(&self) -> Result<Value> {
+        let sources = self.db.list_livetv_sources().await?;
+        Ok(json!({ "sources": sources }))
+    }
+
+    pub async fn livetv_upsert_source(&self, req: Value) -> Result<Value> {
+        let now = Utc::now().to_rfc3339();
+        let id = req
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("src-{}", &Uuid::new_v4().simple().to_string()[..12]));
+        let existing = self.db.get_livetv_source(&id).await?;
+
+        let name = req
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| existing.as_ref().map(|e| e.name.clone()))
+            .ok_or_else(|| MonarrError::Parse("source 'name' is required".into()))?;
+        let kind = req
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .or_else(|| existing.as_ref().map(|e| e.kind.clone()))
+            .unwrap_or_else(|| "m3u".into());
+        if !matches!(
+            kind.as_str(),
+            "m3u" | "xtream" | "custom" | "monarr_virtual"
+        ) {
+            return Err(MonarrError::Parse(format!("invalid source kind '{kind}'")));
+        }
+
+        // Seal any write-only credentials directly into secrets_vault (zero plaintext in SQLite).
+        let url_in = opt_nonempty_str(req.get("url"));
+        let file_path_in = opt_nonempty_str(req.get("file_path"));
+        let server_url_in = opt_nonempty_str(req.get("server_url"));
+        let username_in = opt_nonempty_str(req.get("username"));
+        let password_in = opt_nonempty_str(req.get("password"));
+        let headers_in: Option<HashMap<String, String>> = req
+            .get("headers")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+
+        let has_secret_update = url_in.is_some()
+            || file_path_in.is_some()
+            || server_url_in.is_some()
+            || username_in.is_some()
+            || password_in.is_some()
+            || headers_in.is_some();
+
+        let mut vault_secret_key = existing.as_ref().and_then(|e| e.vault_secret_key.clone());
+        let mut host_hint = opt_nonempty_str(req.get("host_hint"))
+            .or_else(|| existing.as_ref().and_then(|e| e.host_hint.clone()));
+
+        if has_secret_update {
+            let mut payload = if let Some(vk) = vault_secret_key.as_deref() {
+                ingest::load_source_secret(&self.db, &self.vault, vk)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+            } else {
+                SourceSecretPayload::default()
+            };
+            if let Some(u) = url_in {
+                host_hint = Url::parse(&u)
+                    .ok()
+                    .and_then(|p| p.host_str().map(str::to_string))
+                    .or(host_hint);
+                payload.url = Some(u);
+            }
+            if let Some(fp) = file_path_in {
+                payload.file_path = Some(fp);
+            }
+            if let Some(su) = server_url_in {
+                host_hint = Url::parse(&su)
+                    .ok()
+                    .and_then(|p| p.host_str().map(str::to_string))
+                    .or(host_hint);
+                payload.server_url = Some(su);
+            }
+            if let Some(u) = username_in {
+                payload.username = Some(u);
+            }
+            if let Some(p) = password_in {
+                payload.password = Some(p);
+            }
+            if let Some(h) = headers_in {
+                payload.headers = h;
+            }
+            let vk = store_source_secret(
+                &self.db,
+                &self.vault,
+                &id,
+                &format!("Live TV Source: {name}"),
+                &payload,
+            )
+            .await?;
+            vault_secret_key = Some(vk);
+        }
+
+        let filter_groups_json = if let Some(fg) = req.get("filter_groups") {
+            serde_json::to_string(fg).unwrap_or_else(|_| "[]".into())
+        } else if let Some(s) = req.get("filter_groups_json").and_then(Value::as_str) {
+            s.to_string()
+        } else {
+            existing
+                .as_ref()
+                .map(|e| e.filter_groups_json.clone())
+                .unwrap_or_else(|| "[]".into())
+        };
+
+        let row = LiveTvSourceRow {
+            id: id.clone(),
+            name,
+            kind,
+            enabled: req
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.enabled)),
+            priority: req
+                .get("priority")
+                .and_then(Value::as_i64)
+                .map(|v| v as i32)
+                .unwrap_or_else(|| existing.as_ref().map(|e| e.priority).unwrap_or(100)),
+            host_hint,
+            vault_secret_key,
+            user_agent: opt_nonempty_str(req.get("user_agent"))
+                .or_else(|| existing.as_ref().and_then(|e| e.user_agent.clone())),
+            max_connections: req
+                .get("max_connections")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| existing.as_ref().map(|e| e.max_connections).unwrap_or(1))
+                .max(1),
+            allow_private_ip: req
+                .get("allow_private_ip")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.allow_private_ip)),
+            refresh_interval_secs: req
+                .get("refresh_interval_secs")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| {
+                    existing
+                        .as_ref()
+                        .map(|e| e.refresh_interval_secs)
+                        .unwrap_or(self.cfg.source_refresh_secs as i64)
+                })
+                .max(300),
+            filter_groups_json,
+            max_streams_cap: req
+                .get("max_streams_cap")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| {
+                    existing
+                        .as_ref()
+                        .map(|e| e.max_streams_cap)
+                        .unwrap_or(25_000)
+                })
+                .clamp(1, 200_000),
+            account_status: existing.as_ref().and_then(|e| e.account_status.clone()),
+            account_expires_at: existing.as_ref().and_then(|e| e.account_expires_at),
+            upstream_max_conns: existing.as_ref().and_then(|e| e.upstream_max_conns),
+            last_sync_at: existing.as_ref().and_then(|e| e.last_sync_at.clone()),
+            last_sync_streams: existing.as_ref().map(|e| e.last_sync_streams).unwrap_or(0),
+            last_error: existing.as_ref().and_then(|e| e.last_error.clone()),
+            created_at: existing
+                .as_ref()
+                .map(|e| e.created_at.clone())
+                .unwrap_or_else(|| now.clone()),
+            updated_at: now,
+        };
+
+        self.db.upsert_livetv_source(&row).await?;
+        Ok(json!({ "source": row }))
+    }
+
+    pub async fn livetv_delete_source(&self, id: &str) -> Result<Value> {
+        if let Some(src) = self.db.get_livetv_source(id).await? {
+            if let Some(vk) = src.vault_secret_key {
+                let _ = self.db.delete_vault_secret(&vk).await;
+            }
+        }
+        let deleted = self.db.delete_livetv_source(id).await?;
+        Ok(json!({ "deleted": deleted, "id": id }))
+    }
+
+    pub async fn livetv_sync_source(&self, id: &str) -> Result<Value> {
+        let source = self
+            .db
+            .get_livetv_source(id)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("Live TV source '{id}' not found")))?;
+        let summary = sync_source(
+            &self.db,
+            &self.vault,
+            &self.http,
+            &self.events,
+            &self.data_dir,
+            &source,
+        )
+        .await?;
+        serde_json::to_value(summary).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    pub async fn livetv_list_stream_profiles(&self) -> Result<Value> {
+        let profiles = self.db.list_livetv_stream_profiles().await?;
+        Ok(json!({ "stream_profiles": profiles }))
+    }
+
+    pub async fn livetv_upsert_stream_profile(&self, req: Value) -> Result<Value> {
+        let now = Utc::now().to_rfc3339();
+        let id = opt_nonempty_str(req.get("id"))
+            .unwrap_or_else(|| format!("sp-{}", &Uuid::new_v4().simple().to_string()[..10]));
+        let existing = self.db.get_livetv_stream_profile(&id).await?;
+        let name = opt_nonempty_str(req.get("name"))
+            .or_else(|| existing.as_ref().map(|e| e.name.clone()))
+            .ok_or_else(|| MonarrError::Parse("stream profile 'name' is required".into()))?;
+        let kind = opt_nonempty_str(req.get("kind"))
+            .map(|s| s.to_ascii_lowercase())
+            .or_else(|| existing.as_ref().map(|e| e.kind.clone()))
+            .unwrap_or_else(|| "direct_ts".into());
+        if !matches!(
+            kind.as_str(),
+            "direct_ts" | "redirect" | "hls_to_ts" | "ffmpeg_remux" | "ffmpeg_transcode"
+        ) {
+            return Err(MonarrError::Parse(format!(
+                "invalid stream profile kind '{kind}'"
+            )));
+        }
+
+        let ffmpeg_args_json = if let Some(arr) = req.get("ffmpeg_args") {
+            serde_json::to_string(arr).unwrap_or_else(|_| "[]".into())
+        } else if let Some(s) = req.get("ffmpeg_args_json").and_then(Value::as_str) {
+            s.to_string()
+        } else {
+            existing
+                .as_ref()
+                .map(|e| e.ffmpeg_args_json.clone())
+                .unwrap_or_else(|| "[]".into())
+        };
+
+        let row = LiveTvStreamProfileRow {
+            id,
+            name,
+            kind,
+            output_format: opt_nonempty_str(req.get("output_format"))
+                .or_else(|| existing.as_ref().map(|e| e.output_format.clone()))
+                .unwrap_or_else(|| "mpegts".into()),
+            audio_codec: opt_nonempty_str(req.get("audio_codec"))
+                .or_else(|| existing.as_ref().map(|e| e.audio_codec.clone()))
+                .unwrap_or_else(|| "copy".into()),
+            hw_accel_override: opt_nonempty_str(req.get("hw_accel_override"))
+                .or_else(|| existing.as_ref().and_then(|e| e.hw_accel_override.clone())),
+            ffmpeg_args_json,
+            user_agent_override: opt_nonempty_str(req.get("user_agent_override")).or_else(|| {
+                existing
+                    .as_ref()
+                    .and_then(|e| e.user_agent_override.clone())
+            }),
+            startup_timeout_secs: req
+                .get("startup_timeout_secs")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| {
+                    existing
+                        .as_ref()
+                        .map(|e| e.startup_timeout_secs)
+                        .unwrap_or(10)
+                })
+                .clamp(2, 60),
+            read_timeout_secs: req
+                .get("read_timeout_secs")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| existing.as_ref().map(|e| e.read_timeout_secs).unwrap_or(12))
+                .clamp(2, 120),
+            allow_redirect_expose: req
+                .get("allow_redirect_expose")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.allow_redirect_expose)),
+            is_default: req
+                .get("is_default")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.is_default)),
+            created_at: existing
+                .as_ref()
+                .map(|e| e.created_at.clone())
+                .unwrap_or_else(|| now.clone()),
+            updated_at: now,
+        };
+        self.db.upsert_livetv_stream_profile(&row).await?;
+        Ok(json!({ "stream_profile": row }))
+    }
+
+    pub async fn livetv_delete_stream_profile(&self, id: &str) -> Result<Value> {
+        let deleted = self.db.delete_livetv_stream_profile(id).await?;
+        Ok(json!({ "deleted": deleted, "id": id }))
+    }
+
+    pub async fn livetv_list_groups(
+        &self,
+        include_adult: bool,
+        include_hidden: bool,
+    ) -> Result<Value> {
+        let groups = self
+            .db
+            .list_livetv_channel_groups(include_adult, include_hidden)
+            .await?;
+        Ok(json!({ "groups": groups }))
+    }
+
+    pub async fn livetv_upsert_group(&self, req: Value) -> Result<Value> {
+        let now = Utc::now().to_rfc3339();
+        let id = opt_nonempty_str(req.get("id"))
+            .unwrap_or_else(|| format!("grp-{}", &Uuid::new_v4().simple().to_string()[..12]));
+        let existing = self.db.get_livetv_channel_group(&id).await?;
+        let name = opt_nonempty_str(req.get("name"))
+            .or_else(|| existing.as_ref().map(|e| e.name.clone()))
+            .ok_or_else(|| MonarrError::Parse("group 'name' is required".into()))?;
+        let row = LiveTvChannelGroupRow {
+            id,
+            xc_category_id: req
+                .get("xc_category_id")
+                .and_then(Value::as_i64)
+                .or_else(|| existing.as_ref().and_then(|e| e.xc_category_id)),
+            is_adult: req
+                .get("is_adult")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    existing
+                        .as_ref()
+                        .map(|e| e.is_adult)
+                        .unwrap_or_else(|| is_adult_group_name(&name))
+                }),
+            name,
+            sort_order: req
+                .get("sort_order")
+                .and_then(Value::as_i64)
+                .map(|v| v as i32)
+                .unwrap_or_else(|| existing.as_ref().map(|e| e.sort_order).unwrap_or(0)),
+            hidden: req
+                .get("hidden")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.hidden)),
+            created_at: existing
+                .as_ref()
+                .map(|e| e.created_at.clone())
+                .unwrap_or_else(|| now.clone()),
+            updated_at: now,
+        };
+        self.db.upsert_livetv_channel_group(&row).await?;
+        Ok(json!({ "group": row }))
+    }
+
+    pub async fn livetv_delete_group(&self, id: &str) -> Result<Value> {
+        let deleted = self.db.delete_livetv_channel_group(id).await?;
+        Ok(json!({ "deleted": deleted, "id": id }))
+    }
+
+    pub async fn livetv_list_channels_page(&self, query: Value) -> Result<Value> {
+        let filter = LiveTvChannelFilter {
+            group_id: opt_nonempty_str(query.get("group_id")),
+            profile_id: opt_nonempty_str(query.get("profile_id")),
+            search: opt_nonempty_str(query.get("search"))
+                .or_else(|| opt_nonempty_str(query.get("q"))),
+            enabled_only: query
+                .get("enabled_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            include_adult: query
+                .get("include_adult")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            include_hidden_groups: query
+                .get("include_hidden_groups")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            limit: query
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(100),
+            offset: query
+                .get("offset")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(0),
+        };
+        let page = self.db.list_livetv_channels_page(filter).await?;
+        serde_json::to_value(page).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    pub async fn livetv_get_channel(&self, id: &str) -> Result<Value> {
+        let ch = self
+            .db
+            .get_livetv_channel(id)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("channel '{id}' not found")))?;
+        let streams = self.db.list_livetv_channel_bound_streams(id).await?;
+        let logo_signed_path = ch
+            .logo_url_hint
+            .as_ref()
+            .map(|_| self.logos.signed_logo_path(&ch.id));
+        Ok(json!({
+            "channel": ch,
+            "bound_streams": streams,
+            "logo_signed_path": logo_signed_path,
+        }))
+    }
+
+    pub async fn livetv_upsert_channel(&self, req: Value) -> Result<Value> {
+        let now = Utc::now().to_rfc3339();
+        let id = opt_nonempty_str(req.get("id"))
+            .unwrap_or_else(|| format!("ch-{}", &Uuid::new_v4().simple().to_string()[..12]));
+        let existing = self.db.get_livetv_channel(&id).await?;
+        let name = opt_nonempty_str(req.get("name"))
+            .or_else(|| existing.as_ref().map(|e| e.name.clone()))
+            .ok_or_else(|| MonarrError::Parse("channel 'name' is required".into()))?;
+        let slug = opt_nonempty_str(req.get("slug"))
+            .or_else(|| existing.as_ref().map(|e| e.slug.clone()))
+            .unwrap_or_else(|| format!("{}-{}", slugify(&name), &id[id.len().saturating_sub(6)..]));
+
+        let row = LiveTvChannelRow {
+            id: id.clone(),
+            xc_stream_id: req
+                .get("xc_stream_id")
+                .and_then(Value::as_i64)
+                .or_else(|| existing.as_ref().and_then(|e| e.xc_stream_id)),
+            channel_number: req
+                .get("channel_number")
+                .and_then(Value::as_f64)
+                .or_else(|| existing.as_ref().and_then(|e| e.channel_number)),
+            name,
+            slug,
+            group_id: if req.get("group_id").is_some() {
+                opt_nonempty_str(req.get("group_id"))
+            } else {
+                existing.as_ref().and_then(|e| e.group_id.clone())
+            },
+            logo_url_hint: if req.get("logo_url_hint").is_some() {
+                opt_nonempty_str(req.get("logo_url_hint"))
+            } else {
+                existing.as_ref().and_then(|e| e.logo_url_hint.clone())
+            },
+            logo_cache_key: existing.as_ref().and_then(|e| e.logo_cache_key.clone()),
+            epg_channel_id: if req.get("epg_channel_id").is_some() {
+                opt_nonempty_str(req.get("epg_channel_id"))
+            } else {
+                existing.as_ref().and_then(|e| e.epg_channel_id.clone())
+            },
+            epg_match_mode: opt_nonempty_str(req.get("epg_match_mode"))
+                .or_else(|| existing.as_ref().map(|e| e.epg_match_mode.clone()))
+                .unwrap_or_else(|| "auto".into()),
+            dummy_epg_block_mins: req
+                .get("dummy_epg_block_mins")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| {
+                    existing
+                        .as_ref()
+                        .map(|e| e.dummy_epg_block_mins)
+                        .unwrap_or(240)
+                })
+                .clamp(15, 1440),
+            timeshift_mins: req
+                .get("timeshift_mins")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| existing.as_ref().map(|e| e.timeshift_mins).unwrap_or(0))
+                .clamp(-1440, 1440),
+            stream_profile_id: if req.get("stream_profile_id").is_some() {
+                opt_nonempty_str(req.get("stream_profile_id"))
+            } else {
+                existing.as_ref().and_then(|e| e.stream_profile_id.clone())
+            },
+            is_hd: req
+                .get("is_hd")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.is_hd)),
+            is_favorite: req
+                .get("is_favorite")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.is_favorite)),
+            catchup_mode: if req.get("catchup_mode").is_some() {
+                opt_nonempty_str(req.get("catchup_mode"))
+            } else {
+                existing.as_ref().and_then(|e| e.catchup_mode.clone())
+            },
+            catchup_days: req
+                .get("catchup_days")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| existing.as_ref().map(|e| e.catchup_days).unwrap_or(0))
+                .clamp(0, 30),
+            catchup_source_template: if req.get("catchup_source_template").is_some() {
+                opt_nonempty_str(req.get("catchup_source_template"))
+            } else {
+                existing
+                    .as_ref()
+                    .and_then(|e| e.catchup_source_template.clone())
+            },
+            enabled: req
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.enabled)),
+            created_at: existing
+                .as_ref()
+                .map(|e| e.created_at.clone())
+                .unwrap_or_else(|| now.clone()),
+            updated_at: now,
+        };
+        self.db.upsert_livetv_channel(&row).await?;
+        let saved = self.db.get_livetv_channel(&id).await?.unwrap_or(row);
+        Ok(json!({ "channel": saved }))
+    }
+
+    pub async fn livetv_delete_channel(&self, id: &str) -> Result<Value> {
+        let deleted = self.db.delete_livetv_channel(id).await?;
+        Ok(json!({ "deleted": deleted, "id": id }))
+    }
+
+    pub async fn livetv_get_channel_streams(&self, channel_id: &str) -> Result<Value> {
+        let streams = self
+            .db
+            .list_livetv_channel_bound_streams(channel_id)
+            .await?;
+        Ok(json!({ "channel_id": channel_id, "streams": streams }))
+    }
+
+    pub async fn livetv_set_channel_streams(&self, channel_id: &str, req: Value) -> Result<Value> {
+        let raw_items = req
+            .get("streams")
+            .or_else(|| req.get("bindings"))
+            .or_else(|| req.as_array().map(|_| &req))
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                MonarrError::Parse("expected 'streams' array for channel bindings".into())
+            })?;
+
+        let mut bindings = Vec::with_capacity(raw_items.len());
+        for (idx, item) in raw_items.iter().enumerate() {
+            let stream_id = item
+                .get("stream_id")
+                .and_then(Value::as_str)
+                .or_else(|| item.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| MonarrError::Parse("binding missing stream_id".into()))?
+                .to_string();
+            let priority = item
+                .get("priority")
+                .and_then(Value::as_i64)
+                .map(|v| v as i32)
+                .unwrap_or(idx as i32);
+            let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let profile_override_id = opt_nonempty_str(item.get("profile_override_id"));
+            bindings.push(LiveTvChannelStreamRow {
+                channel_id: channel_id.to_string(),
+                stream_id,
+                priority,
+                enabled,
+                profile_override_id,
+            });
+        }
+        self.db
+            .set_livetv_channel_streams(channel_id, &bindings)
+            .await?;
+        let updated = self
+            .db
+            .list_livetv_channel_bound_streams(channel_id)
+            .await?;
+        Ok(json!({ "channel_id": channel_id, "streams": updated }))
+    }
+
+    pub async fn livetv_list_streams_page(&self, query: Value) -> Result<Value> {
+        let filter = LiveTvStreamFilter {
+            source_id: opt_nonempty_str(query.get("source_id")),
+            stream_kind: opt_nonempty_str(query.get("stream_kind")),
+            group_title: opt_nonempty_str(query.get("group_title")),
+            search: opt_nonempty_str(query.get("search"))
+                .or_else(|| opt_nonempty_str(query.get("q"))),
+            include_stale: query
+                .get("include_stale")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            limit: query
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(100),
+            offset: query
+                .get("offset")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(0),
+        };
+        let page = self.db.list_livetv_streams_page(filter).await?;
+        serde_json::to_value(page).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    pub async fn livetv_list_channel_profiles(&self) -> Result<Value> {
+        let profiles = self.db.list_livetv_channel_profiles().await?;
+        let mut enriched = Vec::with_capacity(profiles.len());
+        for p in profiles {
+            let items = self.db.list_livetv_channel_profile_items(&p.id).await?;
+            let count = items.len();
+            enriched.push(json!({
+                "profile": p,
+                "channel_count": count,
+                "plex_channel_limit_warning": count > 480,
+                "items": items,
+            }));
+        }
+        Ok(json!({ "channel_profiles": enriched }))
+    }
+
+    pub async fn livetv_upsert_channel_profile(&self, req: Value) -> Result<Value> {
+        let now = Utc::now().to_rfc3339();
+        let id = opt_nonempty_str(req.get("id"))
+            .unwrap_or_else(|| format!("cp-{}", &Uuid::new_v4().simple().to_string()[..12]));
+        let existing = self.db.get_livetv_channel_profile(&id).await?;
+        let name = opt_nonempty_str(req.get("name"))
+            .or_else(|| existing.as_ref().map(|e| e.name.clone()))
+            .ok_or_else(|| MonarrError::Parse("channel profile 'name' is required".into()))?;
+        let row = LiveTvChannelProfileRow {
+            id,
+            name,
+            description: opt_nonempty_str(req.get("description"))
+                .or_else(|| existing.as_ref().and_then(|e| e.description.clone())),
+            default_stream_profile_id: if req.get("default_stream_profile_id").is_some() {
+                opt_nonempty_str(req.get("default_stream_profile_id"))
+            } else {
+                existing
+                    .as_ref()
+                    .and_then(|e| e.default_stream_profile_id.clone())
+            },
+            hdhr_tuner_cap: req
+                .get("hdhr_tuner_cap")
+                .and_then(Value::as_i64)
+                .filter(|v| *v > 0)
+                .or_else(|| existing.as_ref().and_then(|e| e.hdhr_tuner_cap)),
+            is_hdhr_default: req
+                .get("is_hdhr_default")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.is_hdhr_default)),
+            created_at: existing
+                .as_ref()
+                .map(|e| e.created_at.clone())
+                .unwrap_or_else(|| now.clone()),
+            updated_at: now,
+        };
+        self.db.upsert_livetv_channel_profile(&row).await?;
+        Ok(json!({ "channel_profile": row }))
+    }
+
+    pub async fn livetv_delete_channel_profile(&self, id: &str) -> Result<Value> {
+        let deleted = self.db.delete_livetv_channel_profile(id).await?;
+        Ok(json!({ "deleted": deleted, "id": id }))
+    }
+
+    pub async fn livetv_set_channel_profile_items(
+        &self,
+        profile_id: &str,
+        req: Value,
+    ) -> Result<Value> {
+        let raw_items = req
+            .get("items")
+            .or_else(|| req.get("channels"))
+            .or_else(|| req.as_array().map(|_| &req))
+            .and_then(Value::as_array)
+            .ok_or_else(|| MonarrError::Parse("expected 'items' array for profile items".into()))?;
+        let mut items = Vec::with_capacity(raw_items.len());
+        for it in raw_items {
+            let channel_id = it
+                .get("channel_id")
+                .and_then(Value::as_str)
+                .or_else(|| it.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| MonarrError::Parse("profile item missing channel_id".into()))?
+                .to_string();
+            let custom_number = it.get("custom_number").and_then(Value::as_f64);
+            items.push(LiveTvChannelProfileItemRow {
+                profile_id: profile_id.to_string(),
+                channel_id,
+                custom_number,
+            });
+        }
+        self.db
+            .set_livetv_channel_profile_items(profile_id, &items)
+            .await?;
+        let count = items.len();
+        Ok(json!({
+            "profile_id": profile_id,
+            "channel_count": count,
+            "plex_channel_limit_warning": count > 480,
+            "items": items,
+        }))
+    }
+
+    pub async fn livetv_list_rules(&self) -> Result<Value> {
+        let rules = self.db.list_livetv_curation_rules().await?;
+        Ok(json!({ "rules": rules }))
+    }
+
+    pub async fn livetv_upsert_rule(&self, req: Value) -> Result<Value> {
+        let now = Utc::now().to_rfc3339();
+        let id = opt_nonempty_str(req.get("id"))
+            .unwrap_or_else(|| format!("rule-{}", &Uuid::new_v4().simple().to_string()[..12]));
+        let name = opt_nonempty_str(req.get("name"))
+            .ok_or_else(|| MonarrError::Parse("curation rule 'name' is required".into()))?;
+        let action_kind = opt_nonempty_str(req.get("action_kind"))
+            .unwrap_or_else(|| "auto_create_channel".into());
+        let action_params_json = if let Some(p) = req.get("action_params") {
+            serde_json::to_string(p).unwrap_or_else(|_| "{}".into())
+        } else if let Some(s) = req.get("action_params_json").and_then(Value::as_str) {
+            s.to_string()
+        } else {
+            "{}".into()
+        };
+
+        let row = LiveTvCurationRuleRow {
+            id,
+            name,
+            priority: req
+                .get("priority")
+                .and_then(Value::as_i64)
+                .map(|v| v as i32)
+                .unwrap_or(100),
+            enabled: req.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+            match_source_id: opt_nonempty_str(req.get("match_source_id")),
+            match_group_regex: opt_nonempty_str(req.get("match_group_regex")),
+            match_name_regex: opt_nonempty_str(req.get("match_name_regex")),
+            action_kind,
+            action_params_json,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        self.db.upsert_livetv_curation_rule(&row).await?;
+        Ok(json!({ "rule": row }))
+    }
+
+    pub async fn livetv_delete_rule(&self, id: &str) -> Result<Value> {
+        let deleted = self.db.delete_livetv_curation_rule(id).await?;
+        Ok(json!({ "deleted": deleted, "id": id }))
+    }
+
+    pub async fn livetv_rules_preview(&self, req: Value) -> Result<Value> {
+        let rule_ids: Option<Vec<String>> =
+            req.get("rule_ids").and_then(Value::as_array).map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            });
+        let plan = preview_curation_rules(&self.db, rule_ids.as_deref()).await?;
+        serde_json::to_value(plan).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    pub async fn livetv_rules_apply(&self, req: Value) -> Result<Value> {
+        let rule_ids: Option<Vec<String>> =
+            req.get("rule_ids").and_then(Value::as_array).map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            });
+        let expected_hash = opt_nonempty_str(req.get("plan_hash"));
+        let res =
+            apply_curation_rules(&self.db, rule_ids.as_deref(), expected_hash.as_deref()).await?;
+        serde_json::to_value(res).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    pub async fn livetv_list_epg_sources(&self) -> Result<Value> {
+        let sources = self.db.list_livetv_epg_sources().await?;
+        Ok(json!({ "epg_sources": sources }))
+    }
+
+    pub async fn livetv_upsert_epg_source(&self, req: Value) -> Result<Value> {
+        let now = Utc::now().to_rfc3339();
+        let id = opt_nonempty_str(req.get("id"))
+            .unwrap_or_else(|| format!("epg-{}", &Uuid::new_v4().simple().to_string()[..12]));
+        let existing = self.db.get_livetv_epg_source(&id).await?;
+        let name = opt_nonempty_str(req.get("name"))
+            .or_else(|| existing.as_ref().map(|e| e.name.clone()))
+            .ok_or_else(|| MonarrError::Parse("EPG source 'name' is required".into()))?;
+        let kind = opt_nonempty_str(req.get("kind"))
+            .map(|s| s.to_ascii_lowercase())
+            .or_else(|| existing.as_ref().map(|e| e.kind.clone()))
+            .unwrap_or_else(|| "xmltv_url".into());
+        if !matches!(
+            kind.as_str(),
+            "xmltv_url" | "xmltv_file" | "xtream_epg" | "schedules_direct"
+        ) {
+            return Err(MonarrError::Parse(format!(
+                "invalid EPG source kind '{kind}'"
+            )));
+        }
+
+        let mut vault_secret_key = existing.as_ref().and_then(|e| e.vault_secret_key.clone());
+        let mut url_hint = opt_nonempty_str(req.get("url_hint"))
+            .or_else(|| existing.as_ref().and_then(|e| e.url_hint.clone()));
+
+        if kind == "schedules_direct" {
+            if let (Some(u), Some(p)) = (
+                opt_nonempty_str(req.get("username")),
+                opt_nonempty_str(req.get("password"))
+                    .or_else(|| opt_nonempty_str(req.get("password_sha1"))),
+            ) {
+                let vk = epg_vault_key(&id);
+                let sd_secret = epg::sd::SchedulesDirectSecret {
+                    username: u,
+                    password_sha1: opt_nonempty_str(req.get("password_sha1")),
+                    password: opt_nonempty_str(req.get("password")).or(Some(p)),
+                    api_base: opt_nonempty_str(req.get("api_base")),
+                    lineups: req
+                        .get("lineups")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                };
+                store_json_vault_secret(
+                    &self.db,
+                    &self.vault,
+                    &vk,
+                    &format!("Live TV Schedules Direct: {name}"),
+                    "schedules_direct",
+                    &sd_secret,
+                )
+                .await?;
+                vault_secret_key = Some(vk);
+            }
+        } else {
+            let url_in = opt_nonempty_str(req.get("url"));
+            let file_in = opt_nonempty_str(req.get("file_path"));
+            let headers_in: Option<HashMap<String, String>> = req
+                .get("headers")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            if url_in.is_some() || file_in.is_some() || headers_in.is_some() {
+                if let Some(ref u) = url_in {
+                    url_hint = Some(redact_url_secrets(u));
+                }
+                let vk = epg_vault_key(&id);
+                let payload = EpgSecretPayload {
+                    url: url_in,
+                    file_path: file_in,
+                    headers: headers_in.unwrap_or_default(),
+                };
+                store_json_vault_secret(
+                    &self.db,
+                    &self.vault,
+                    &vk,
+                    &format!("Live TV EPG: {name}"),
+                    url_hint.as_deref().unwrap_or("configured"),
+                    &payload,
+                )
+                .await?;
+                vault_secret_key = Some(vk);
+            }
+        }
+
+        let row = LiveTvEpgSourceRow {
+            id,
+            name,
+            kind,
+            source_id: opt_nonempty_str(req.get("source_id"))
+                .or_else(|| existing.as_ref().and_then(|e| e.source_id.clone())),
+            vault_secret_key,
+            url_hint,
+            priority: req
+                .get("priority")
+                .and_then(Value::as_i64)
+                .map(|v| v as i32)
+                .unwrap_or_else(|| existing.as_ref().map(|e| e.priority).unwrap_or(100)),
+            refresh_interval_secs: req
+                .get("refresh_interval_secs")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| {
+                    existing
+                        .as_ref()
+                        .map(|e| e.refresh_interval_secs)
+                        .unwrap_or(self.cfg.epg_refresh_secs as i64)
+                })
+                .max(300),
+            retention_past_hours: req
+                .get("retention_past_hours")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| {
+                    existing
+                        .as_ref()
+                        .map(|e| e.retention_past_hours)
+                        .unwrap_or(i64::from(self.cfg.default_retention_past_hours))
+                })
+                .clamp(1, 168),
+            retention_future_hours: req
+                .get("retention_future_hours")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| {
+                    existing
+                        .as_ref()
+                        .map(|e| e.retention_future_hours)
+                        .unwrap_or(i64::from(self.cfg.default_retention_future_hours))
+                })
+                .clamp(1, 336),
+            ingest_matched_only: req
+                .get("ingest_matched_only")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.ingest_matched_only)),
+            allow_private_ip: req
+                .get("allow_private_ip")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.allow_private_ip)),
+            enabled: req
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.enabled)),
+            etag: existing.as_ref().and_then(|e| e.etag.clone()),
+            last_modified: existing.as_ref().and_then(|e| e.last_modified.clone()),
+            last_sync_at: existing.as_ref().and_then(|e| e.last_sync_at.clone()),
+            last_channel_count: existing.as_ref().map(|e| e.last_channel_count).unwrap_or(0),
+            last_programme_count: existing
+                .as_ref()
+                .map(|e| e.last_programme_count)
+                .unwrap_or(0),
+            last_error: existing.as_ref().and_then(|e| e.last_error.clone()),
+            created_at: existing
+                .as_ref()
+                .map(|e| e.created_at.clone())
+                .unwrap_or_else(|| now.clone()),
+            updated_at: now,
+        };
+        self.db.upsert_livetv_epg_source(&row).await?;
+        Ok(json!({ "epg_source": row }))
+    }
+
+    pub async fn livetv_delete_epg_source(&self, id: &str) -> Result<Value> {
+        if let Some(src) = self.db.get_livetv_epg_source(id).await? {
+            if let Some(vk) = src.vault_secret_key {
+                let _ = self.db.delete_vault_secret(&vk).await;
+            }
+        }
+        let deleted = self.db.delete_livetv_epg_source(id).await?;
+        Ok(json!({ "deleted": deleted, "id": id }))
+    }
+
+    pub async fn livetv_sync_epg_source(&self, id: &str) -> Result<Value> {
+        let source = self
+            .db
+            .get_livetv_epg_source(id)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("EPG source '{id}' not found")))?;
+        let summary = sync_epg_source(
+            &self.db,
+            &self.vault,
+            &self.http,
+            &self.admission,
+            &self.memory,
+            &self.events,
+            &self.data_dir,
+            &source,
+            true,
+        )
+        .await?;
+        serde_json::to_value(summary).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    pub async fn livetv_epg_guide(&self, query: Value) -> Result<Value> {
+        let now_utc = Utc::now().timestamp();
+        let start_utc = query
+            .get("start_utc")
+            .and_then(Value::as_i64)
+            .unwrap_or(now_utc);
+        let hours = query
+            .get("hours")
+            .and_then(Value::as_i64)
+            .unwrap_or(6)
+            .clamp(1, 168);
+        let end_utc = query
+            .get("end_utc")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| start_utc.saturating_add(hours * 3600));
+        let limit = query
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(5000);
+        let include_adult = query
+            .get("include_adult")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let filter_channel_ids: Option<HashSet<String>> =
+            query.get("channel_ids").and_then(Value::as_array).map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            });
+
+        let page = self
+            .db
+            .list_livetv_channels_page(LiveTvChannelFilter {
+                group_id: opt_nonempty_str(query.get("group_id")),
+                profile_id: opt_nonempty_str(query.get("profile_id")),
+                enabled_only: true,
+                include_adult,
+                include_hidden_groups: false,
+                limit: 500,
+                offset: 0,
+                ..Default::default()
+            })
+            .await?;
+
+        let channels: Vec<LiveTvChannelRow> = page
+            .items
+            .into_iter()
+            .filter(|c| {
+                filter_channel_ids
+                    .as_ref()
+                    .is_none_or(|s| s.contains(&c.id))
+            })
+            .collect();
+
+        let progs =
+            resolve_programmes_for_channels(&self.db, &channels, start_utc, end_utc, limit).await?;
+        Ok(json!({
+            "start_utc": start_utc,
+            "end_utc": end_utc,
+            "channels": channels,
+            "programmes": progs,
+        }))
+    }
+
+    pub async fn livetv_epg_now(&self, query: Value) -> Result<Value> {
+        let now_utc = query
+            .get("at_utc")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| Utc::now().timestamp());
+        let include_adult = query
+            .get("include_adult")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let page = self
+            .db
+            .list_livetv_channels_page(LiveTvChannelFilter {
+                group_id: opt_nonempty_str(query.get("group_id")),
+                profile_id: opt_nonempty_str(query.get("profile_id")),
+                enabled_only: true,
+                include_adult,
+                include_hidden_groups: false,
+                limit: 500,
+                offset: 0,
+                ..Default::default()
+            })
+            .await?;
+
+        let progs_map = resolve_programmes_for_channels(
+            &self.db,
+            &page.items,
+            now_utc.saturating_sub(3600),
+            now_utc.saturating_add(12 * 3600),
+            5000,
+        )
+        .await?;
+
+        let entries: Vec<Value> = page
+            .items
+            .iter()
+            .map(|ch| {
+                let list = progs_map.get(&ch.id).map(Vec::as_slice).unwrap_or(&[]);
+                let now_p = list
+                    .iter()
+                    .find(|p| p.start_utc <= now_utc && p.stop_utc > now_utc);
+                let next_p = list.iter().find(|p| p.start_utc > now_utc);
+                json!({
+                    "channel_id": ch.id,
+                    "channel_number": ch.channel_number,
+                    "channel_name": ch.name,
+                    "now": now_p,
+                    "next": next_p,
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "at_utc": now_utc,
+            "items": entries,
+        }))
+    }
+
+    pub async fn livetv_epg_automatch_preview(&self, req: Value) -> Result<Value> {
+        let channel_ids: Option<Vec<String>> =
+            req.get("channel_ids").and_then(Value::as_array).map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            });
+        let min_conf = req
+            .get("min_confidence")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.86);
+        let preview = preview_automatch(&self.db, channel_ids.as_deref(), min_conf).await?;
+        serde_json::to_value(preview).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    pub async fn livetv_epg_automatch_apply(&self, req: Value) -> Result<Value> {
+        let explicit: Option<Vec<(String, String)>> =
+            req.get("assignments").and_then(Value::as_array).map(|a| {
+                a.iter()
+                    .filter_map(|item| {
+                        let cid = item.get("channel_id")?.as_str()?.to_string();
+                        let eid = item.get("epg_channel_id")?.as_str()?.to_string();
+                        Some((cid, eid))
+                    })
+                    .collect()
+            });
+        let channel_ids: Option<Vec<String>> =
+            req.get("channel_ids").and_then(Value::as_array).map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            });
+        let min_conf = req
+            .get("min_confidence")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.86);
+        let res = apply_automatch(
+            &self.db,
+            explicit.as_deref(),
+            channel_ids.as_deref(),
+            min_conf,
+        )
+        .await?;
+        serde_json::to_value(res).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    pub async fn livetv_list_clients(&self) -> Result<Value> {
+        let clients = self.db.list_livetv_client_tokens().await?;
+        Ok(json!({ "clients": clients }))
+    }
+
+    pub async fn livetv_upsert_client(&self, req: Value) -> Result<Value> {
+        let now = Utc::now().to_rfc3339();
+        let id = opt_nonempty_str(req.get("id"))
+            .unwrap_or_else(|| format!("cli-{}", &Uuid::new_v4().simple().to_string()[..12]));
+        let existing = self.db.get_livetv_client_token(&id).await?;
+        let name = opt_nonempty_str(req.get("name"))
+            .or_else(|| existing.as_ref().map(|e| e.name.clone()))
+            .ok_or_else(|| MonarrError::Parse("client 'name' is required".into()))?;
+
+        let (token_prefix, token_hash, raw_token_once) = if let Some(ref ex) = existing {
+            (ex.token_prefix.clone(), ex.token_hash.clone(), None)
+        } else {
+            let (raw, prefix, hash) = generate_client_token()?;
+            (prefix, hash, Some(raw))
+        };
+
+        let allow_xc = req
+            .get("allow_xc")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.allow_xc));
+
+        let xc_username = if req.get("xc_username").is_some() {
+            opt_nonempty_str(req.get("xc_username"))
+        } else if let Some(ref ex) = existing {
+            ex.xc_username.clone()
+        } else if allow_xc {
+            Some(format!("u_{}", &Uuid::new_v4().simple().to_string()[..10]))
+        } else {
+            None
+        };
+
+        let (xc_password_hash, xc_password_once) = if let Some(ref ex) = existing {
+            if xc_username.is_some() && ex.xc_password_hash.is_none() {
+                let (pw, hash) = generate_xc_password(&self.vault)?;
+                (Some(hash), Some(pw))
+            } else {
+                (ex.xc_password_hash.clone(), None)
+            }
+        } else if xc_username.is_some() {
+            let (pw, hash) = generate_xc_password(&self.vault)?;
+            (Some(hash), Some(pw))
+        } else {
+            (None, None)
+        };
+
+        let allowed_cidrs_json = if let Some(arr) = req.get("allowed_cidrs") {
+            serde_json::to_string(arr).unwrap_or_else(|_| "[]".into())
+        } else if let Some(s) = req.get("allowed_cidrs_json").and_then(Value::as_str) {
+            s.to_string()
+        } else {
+            existing
+                .as_ref()
+                .map(|e| e.allowed_cidrs_json.clone())
+                .unwrap_or_else(|| "[]".into())
+        };
+
+        let row = LiveTvClientTokenRow {
+            id,
+            name,
+            user_id: opt_nonempty_str(req.get("user_id"))
+                .or_else(|| existing.as_ref().and_then(|e| e.user_id.clone())),
+            profile_id: if req.get("profile_id").is_some() {
+                opt_nonempty_str(req.get("profile_id"))
+            } else {
+                existing.as_ref().and_then(|e| e.profile_id.clone())
+            },
+            stream_profile_id: if req.get("stream_profile_id").is_some() {
+                opt_nonempty_str(req.get("stream_profile_id"))
+            } else {
+                existing.as_ref().and_then(|e| e.stream_profile_id.clone())
+            },
+            token_prefix,
+            token_hash,
+            xc_username,
+            xc_password_hash,
+            allowed_cidrs_json,
+            max_concurrent_streams: req
+                .get("max_concurrent_streams")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| {
+                    existing
+                        .as_ref()
+                        .map(|e| e.max_concurrent_streams)
+                        .unwrap_or(2)
+                })
+                .clamp(1, 32),
+            allow_hdhr: req
+                .get("allow_hdhr")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.allow_hdhr)),
+            allow_xc,
+            allow_m3u: req
+                .get("allow_m3u")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.allow_m3u)),
+            allow_vod: req
+                .get("allow_vod")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.allow_vod)),
+            allow_adult_groups: req
+                .get("allow_adult_groups")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.allow_adult_groups)),
+            enabled: req
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.enabled)),
+            expires_at: if req.get("expires_at").is_some() {
+                opt_nonempty_str(req.get("expires_at"))
+            } else {
+                existing.as_ref().and_then(|e| e.expires_at.clone())
+            },
+            revoked_at: existing.as_ref().and_then(|e| e.revoked_at.clone()),
+            last_used_at: existing.as_ref().and_then(|e| e.last_used_at.clone()),
+            last_ip: existing.as_ref().and_then(|e| e.last_ip.clone()),
+            created_at: existing
+                .as_ref()
+                .map(|e| e.created_at.clone())
+                .unwrap_or(now),
+        };
+        self.db.upsert_livetv_client_token(&row).await?;
+        Ok(json!({
+            "client": row,
+            "token_once": raw_token_once,
+            "xc_password_once": xc_password_once,
+        }))
+    }
+
+    pub async fn livetv_rotate_client(&self, id: &str) -> Result<Value> {
+        let mut row = self
+            .db
+            .get_livetv_client_token(id)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("client token '{id}' not found")))?;
+        let (raw_token, prefix, hash) = generate_client_token()?;
+        row.token_prefix = prefix;
+        row.token_hash = hash;
+        row.enabled = true;
+        row.revoked_at = None;
+        let xc_password_once = if row.xc_username.is_some() {
+            let (pw, pw_hash) = generate_xc_password(&self.vault)?;
+            row.xc_password_hash = Some(pw_hash);
+            Some(pw)
+        } else {
+            None
+        };
+        self.db.upsert_livetv_client_token(&row).await?;
+        Ok(json!({
+            "client": row,
+            "token_once": raw_token,
+            "xc_password_once": xc_password_once,
+        }))
+    }
+
+    pub async fn livetv_revoke_client(&self, id: &str) -> Result<Value> {
+        let revoked = self.db.revoke_livetv_client_token(id).await?;
+        Ok(json!({ "revoked": revoked, "id": id }))
+    }
+
+    pub async fn livetv_delete_client(&self, id: &str) -> Result<Value> {
+        let deleted = self.db.delete_livetv_client_token(id).await?;
+        Ok(json!({ "deleted": deleted, "id": id }))
+    }
+
+    pub async fn livetv_endpoints_preview(
+        &self,
+        client_id: Option<&str>,
+        base_url: Option<&str>,
+    ) -> Result<Value> {
+        let base = base_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(self.cfg.hdhr_base_url.as_deref())
+            .unwrap_or("http://127.0.0.1:8787")
+            .trim_end_matches('/');
+        let device_id = self.db.get_or_init_livetv_hdhr_device_id().await?;
+
+        let client = if let Some(cid) = client_id.filter(|s| !s.trim().is_empty()) {
+            self.db.get_livetv_client_token(cid).await?
+        } else {
+            self.db
+                .list_livetv_client_tokens()
+                .await?
+                .into_iter()
+                .next()
+        };
+
+        let token_placeholder = client
+            .as_ref()
+            .map(|c| format!("{}…", c.token_prefix))
+            .unwrap_or_else(|| "<CLIENT_TOKEN>".into());
+        let xc_user = client
+            .as_ref()
+            .and_then(|c| c.xc_username.clone())
+            .unwrap_or_else(|| "<XC_USERNAME>".into());
+
+        Ok(json!({
+            "base_url": base,
+            "hdhr_device_id": device_id,
+            "hdhr_allow_lan_unauthenticated": self.cfg.hdhr_allow_lan_unauthenticated,
+            "client": client,
+            "endpoints": {
+                "hdhr_discover": format!("{base}/hdhr/{token_placeholder}/discover.json"),
+                "hdhr_base": format!("{base}/hdhr/{token_placeholder}"),
+                "hdhr_lan_base": if self.cfg.hdhr_allow_lan_unauthenticated {
+                    Some(format!("{base}/hdhr"))
+                } else {
+                    None
+                },
+                "m3u": format!("{base}/livetv/m3u/{token_placeholder}"),
+                "xmltv": format!("{base}/livetv/epg/{token_placeholder}.xml"),
+                "xmltv_gz": format!("{base}/livetv/epg/{token_placeholder}.xml.gz"),
+                "xc_server": format!("{base}/xc"),
+                "xc_username": xc_user,
+                "xc_player_api": format!("{base}/xc/player_api.php"),
+                "jellyfin_livetv": format!("{base}/media/LiveTv/Info"),
+            }
+        }))
+    }
+
+    pub async fn livetv_list_sessions(&self) -> Result<Value> {
+        Ok(self.hub.list_sessions_json().await)
+    }
+
+    pub async fn livetv_session_kick(&self, session_id: &str) -> Result<Value> {
+        let kicked = self.hub.kick_client(session_id).await?;
+        Ok(json!({ "kicked": kicked, "session_id": session_id }))
+    }
+
+    pub async fn livetv_session_failover(&self, channel_id: &str) -> Result<Value> {
+        let signalled = self.hub.force_failover(channel_id).await?;
+        Ok(json!({ "signalled": signalled, "channel_id": channel_id }))
+    }
+
+    pub async fn livetv_session_reconnect(&self, channel_id: &str) -> Result<Value> {
+        let signalled = self.hub.reconnect_channel(channel_id).await?;
+        Ok(json!({ "signalled": signalled, "channel_id": channel_id }))
+    }
+
+    pub async fn livetv_telemetry_snapshot(&self) -> Result<Value> {
+        let snap = self.hub.telemetry_snapshot().await;
+        serde_json::to_value(snap).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    pub async fn livetv_telemetry_subscribe(
+        &self,
+    ) -> Result<tokio::sync::broadcast::Receiver<Value>> {
+        Ok(self.hub.telemetry_subscribe())
+    }
+
+    pub async fn livetv_vod_mappings(&self, query: Value) -> Result<Value> {
+        let source_id = opt_nonempty_str(query.get("source_id"));
+        let vod_kind = opt_nonempty_str(query.get("vod_kind"));
+        let limit = query
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(100);
+        let offset = query
+            .get("offset")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(0);
+        let page = self
+            .db
+            .list_livetv_vod_mappings(source_id.as_deref(), vod_kind.as_deref(), limit, offset)
+            .await?;
+        serde_json::to_value(page).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    pub async fn livetv_vod_sync(&self, req: Value) -> Result<Value> {
+        let target_source_id = opt_nonempty_str(req.get("source_id"));
+        let sources = self.db.list_livetv_sources().await?;
+        let mut results = Vec::new();
+        for src in sources
+            .into_iter()
+            .filter(|s| s.enabled && s.kind.eq_ignore_ascii_case("xtream"))
+        {
+            if let Some(ref tid) = target_source_id {
+                if &src.id != tid {
+                    continue;
+                }
+            }
+            let summary = sync_source(
+                &self.db,
+                &self.vault,
+                &self.http,
+                &self.events,
+                &self.data_dir,
+                &src,
+            )
+            .await?;
+            results.push(summary);
+        }
+        Ok(json!({ "synced": results }))
+    }
+
+    // =========================================================================
+    // Background Scheduler Helpers
+    // =========================================================================
+
+    async fn run_due_source_syncs(&self) {
+        let Ok(sources) = self.db.list_livetv_sources().await else {
+            return;
+        };
+        let now = Utc::now();
+        for src in sources.into_iter().filter(|s| s.enabled) {
+            if matches!(src.kind.as_str(), "custom" | "monarr_virtual") {
+                continue;
+            }
+            let interval = src.refresh_interval_secs.max(300);
+            let due = match src
+                .last_sync_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            {
+                Some(last) => (now - last.with_timezone(&Utc)).num_seconds() >= interval,
+                None => true,
+            };
+            if due {
+                if let Err(e) = sync_source(
+                    &self.db,
+                    &self.vault,
+                    &self.http,
+                    &self.events,
+                    &self.data_dir,
+                    &src,
+                )
+                .await
+                {
+                    warn!(source = %src.id, error = %e, "scheduled Live TV source sync failed");
+                }
+            }
+        }
+    }
+
+    async fn run_due_epg_syncs(&self) {
+        let Ok(sources) = self.db.list_livetv_epg_sources().await else {
+            return;
+        };
+        let now = Utc::now();
+        for src in sources.into_iter().filter(|s| s.enabled) {
+            let interval = src.refresh_interval_secs.max(300);
+            let due = match src
+                .last_sync_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            {
+                Some(last) => (now - last.with_timezone(&Utc)).num_seconds() >= interval,
+                None => true,
+            };
+            if due {
+                if let Err(e) = sync_epg_source(
+                    &self.db,
+                    &self.vault,
+                    &self.http,
+                    &self.admission,
+                    &self.memory,
+                    &self.events,
+                    &self.data_dir,
+                    &src,
+                    false,
+                )
+                .await
+                {
+                    debug!(epg_source = %src.id, error = %e, "scheduled Live TV EPG sync skipped/failed");
+                }
+            }
+        }
+        // Always prune expired EPG rows even if no source synced this cycle.
+        let past_cutoff = now
+            .timestamp()
+            .saturating_sub(i64::from(self.cfg.default_retention_past_hours.max(1)) * 3600);
+        let _ = self.db.prune_livetv_epg_programmes(past_cutoff).await;
+    }
+
+    async fn run_maintenance(&self) {
+        let _ = self.logos.prune_if_over_quota().await;
+        let active = self.hub.active_channel_ids().await;
+        let _ = cleanup_orphan_hls_dirs(&self.data_dir, &active);
+    }
+}
+
+#[async_trait]
+impl LifecycleCoordinator for LiveTvEngine {
+    fn meta(&self) -> ArrModuleMeta {
+        ArrModuleMeta {
+            id: ModuleId::LiveTv,
+            archetype: ArrArchetype::RequestsAndOps,
+            upstream_projects: vec!["Dispatcharr", "Tunarr"],
+            display_name: "Live IPTV & Virtual Tuner Proxy (Dispatcharr)",
+            shared_foundation: "Pure-Rust 1-to-N StreamHub + Streaming XMLTV + HDHR/XC",
+            dissimilar_axes: vec![
+                "Multi-provider M3U/Xtream ingestion & multi-stream failover",
+                "Streaming XMLTV EPG, 4-tier auto-matcher & HDHomeRun/XC tuner emulation",
+            ],
+            supported_kinds: vec![MediaKind::LiveChannel],
+            default_categories: vec![],
+            ui_surface: UiSurfaceSpec {
+                primary_tab: "ops",
+                supports_provenance: false,
+                supports_dry_run: true,
+                safety_badges: vec!["Vault Encrypted", "SSRF Pinned", "Scoped Tokens"],
+            },
+        }
+    }
+
+    async fn evaluate_dry_run(&self) -> Result<Value> {
+        let plan = preview_curation_rules(&self.db, None).await?;
+        serde_json::to_value(plan).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 }
 
@@ -111,9 +2059,84 @@ impl Module for LiveTvEngine {
         debug!(
             epg_refresh_secs = self.cfg.epg_refresh_secs,
             max_active_channels = self.cfg.max_active_channels,
-            "monarr-livetv module active"
+            "monarr-livetv module starting"
         );
-        cancel.cancelled().await;
+
+        if let Err(e) = self.migrate_legacy_kv_channels().await {
+            warn!(error = %e, "legacy kv_settings['livetv_channels'] migration warning");
+        }
+
+        let device_id = self
+            .db
+            .get_or_init_livetv_hdhr_device_id()
+            .await
+            .unwrap_or_else(|_| "00000001".into());
+
+        // Spawn opt-in pure-Rust UDP SSDP responder if enabled.
+        let ssdp_handle = if self.cfg.hdhr_enabled && self.cfg.hdhr_ssdp_enabled {
+            let base = self
+                .cfg
+                .hdhr_base_url
+                .clone()
+                .unwrap_or_else(|| "http://127.0.0.1:8787".into());
+            let c = cancel.child_token();
+            Some(tokio::spawn(run_ssdp_responder(base, device_id, c)))
+        } else {
+            None
+        };
+
+        // Spawn jittered background maintenance & sync loop.
+        let jitter = deterministic_jitter("monarr-livetv-sync", Duration::from_secs(30), 25);
+        let engine_bg = self.clone();
+        let cancel_bg = cancel.child_token();
+        let sync_handle = tokio::spawn(async move {
+            tokio::select! {
+                _ = cancel_bg.cancelled() => return,
+                _ = tokio::time::sleep(jitter) => {}
+            }
+            let mut sync_tick = tokio::time::interval(Duration::from_secs(300));
+            sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut maint_tick = tokio::time::interval(Duration::from_secs(900));
+            maint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = cancel_bg.cancelled() => break,
+                    _ = sync_tick.tick() => {
+                        engine_bg.run_due_source_syncs().await;
+                        engine_bg.run_due_epg_syncs().await;
+                    }
+                    _ = maint_tick.tick() => {
+                        engine_bg.run_maintenance().await;
+                    }
+                }
+            }
+        });
+
+        // 1 Hz active-only LiveTvTelemetryTick publisher.
+        let mut telemetry_tick = tokio::time::interval(Duration::from_secs(1));
+        telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = telemetry_tick.tick() => {
+                    self.hub.publish_telemetry_tick_if_active().await;
+                }
+            }
+        }
+
+        self.hub.shutdown_all().await;
+        let _ = sync_handle.await;
+        if let Some(h) = ssdp_handle {
+            let _ = h.await;
+        }
         Ok(())
     }
+}
+
+fn opt_nonempty_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
