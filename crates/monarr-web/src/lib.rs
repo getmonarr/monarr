@@ -1,6 +1,9 @@
 pub mod arr_compat;
+mod assets;
 pub mod auth;
+mod cache;
 pub mod globe;
+pub(crate) use cache::*;
 pub mod parity_routes;
 pub mod prowlarr_routes;
 pub mod qbit_bridge;
@@ -19,9 +22,9 @@ use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use monarr_core::config::WebConfig;
 use monarr_core::{
-    redact_url_secrets, AddTransferRequest, CatalogItem, DeletePolicy, EventBus, GlobeSnapshot,
-    MediaKind, Module, ModuleId, MonarrError, MonarrEvent, Result, SearchQuery, SecretString,
-    TransferAction, TransferInfo, TransferSource, TransferState,
+    redact_url_secrets, AddTransferRequest, CatalogItem, DeletePolicy, EventBus, MediaKind, Module,
+    ModuleId, MonarrError, MonarrEvent, Result, SearchQuery, SecretString, TransferAction,
+    TransferInfo, TransferSource, TransferState,
 };
 use monarr_kernel::ControlPlane;
 use monarr_mcp::McpServer;
@@ -37,16 +40,6 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-const UI_INDEX_HTML: &str = include_str!("ui/index.html");
-const UI_APP_CSS: &str = include_str!("ui/app.css");
-const UI_APP_JS: &str = include_str!("ui/app.js");
-
-static RENDERED_DASHBOARD_HTML: LazyLock<String> = LazyLock::new(|| {
-    UI_INDEX_HTML
-        .replace("/*__MONARR_CSS__*/", UI_APP_CSS)
-        .replace("/*__MONARR_JS__*/", UI_APP_JS)
-});
-
 #[derive(Clone)]
 pub struct WebAppState {
     pub cfg: WebConfig,
@@ -60,682 +53,7 @@ const MAX_TELEMETRY_ERRORS: usize = 200;
 const MAX_ACTIVE_SITE_ERRORS: usize = 64;
 const AUTO_REMEDIATE_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 const AUTO_REMEDIATE_MAX_PER_HOUR: usize = 6;
-const MAX_WANTED_CACHE_KEYS: usize = 32;
-const MAX_CONCURRENT_HEAVY_FETCHES: usize = 2;
 const MAX_CONCURRENT_WS_CONNECTIONS: usize = 32;
-
-static CACHE_ACCESS_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn next_cache_access_seq() -> u64 {
-    CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed)
-}
-
-/// Coalesces concurrent misses on expensive read endpoints and serves cached `Arc<T>` values.
-pub(crate) struct SingleFlightCache<T> {
-    ttl: Duration,
-    last_accessed: AtomicU64,
-    inner: tokio::sync::RwLock<Option<(Instant, Arc<T>)>>,
-    refresh_lock: tokio::sync::Mutex<()>,
-}
-
-impl<T> SingleFlightCache<T> {
-    fn new(ttl: Duration) -> Self {
-        Self {
-            ttl,
-            last_accessed: AtomicU64::new(next_cache_access_seq()),
-            inner: tokio::sync::RwLock::new(None),
-            refresh_lock: tokio::sync::Mutex::new(()),
-        }
-    }
-
-    fn touch(&self) {
-        self.last_accessed
-            .store(next_cache_access_seq(), Ordering::Relaxed);
-    }
-
-    fn last_accessed(&self) -> u64 {
-        self.last_accessed.load(Ordering::Relaxed)
-    }
-
-    async fn get_or_fetch<F, Fut>(&self, fetch: F) -> Result<Arc<T>>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<T>>,
-    {
-        {
-            let guard = self.inner.read().await;
-            if let Some((at, val)) = guard.as_ref() {
-                if at.elapsed() < self.ttl {
-                    return Ok(Arc::clone(val));
-                }
-            }
-        }
-        let _refresh = self.refresh_lock.lock().await;
-        {
-            let guard = self.inner.read().await;
-            if let Some((at, val)) = guard.as_ref() {
-                if at.elapsed() < self.ttl {
-                    return Ok(Arc::clone(val));
-                }
-            }
-        }
-        let fresh = Arc::new(fetch().await?);
-        let mut guard = self.inner.write().await;
-        *guard = Some((Instant::now(), Arc::clone(&fresh)));
-        Ok(fresh)
-    }
-
-    async fn invalidate(&self) {
-        let mut guard = self.inner.write().await;
-        *guard = None;
-    }
-
-    async fn prune_if_expired(&self, max_age: Duration) -> bool {
-        let should_evict = {
-            let guard = self.inner.read().await;
-            matches!(guard.as_ref(), Some((at, _)) if at.elapsed() >= max_age)
-        };
-        if !should_evict {
-            return false;
-        }
-        let mut guard = self.inner.write().await;
-        if let Some((at, _)) = guard.as_ref() {
-            if at.elapsed() >= max_age {
-                *guard = None;
-                return true;
-            }
-        }
-        false
-    }
-}
-
-pub(crate) struct CachedGlobeSnapshot {
-    pub(crate) snapshot: Arc<GlobeSnapshot>,
-    pub(crate) raw_json: Bytes,
-}
-
-/// Shared short-TTL read cache across heavy web API endpoints so concurrent sessions share one fetch and serialization.
-pub(crate) struct WebReadCache {
-    heavy_fetch_sem: Arc<Semaphore>,
-    status_json: SingleFlightCache<Bytes>,
-    onboarding_status_json: SingleFlightCache<Bytes>,
-    transfers: SingleFlightCache<Vec<TransferInfo>>,
-    transfers_full_json: SingleFlightCache<Bytes>,
-    library_all: SingleFlightCache<Vec<CatalogItem>>,
-    library_full_json: SingleFlightCache<Bytes>,
-    sonarr_series_all: SingleFlightCache<Bytes>,
-    radarr_movies_all: SingleFlightCache<Bytes>,
-    sonarr_queue: SingleFlightCache<Value>,
-    radarr_queue: SingleFlightCache<Value>,
-    activity_queue: SingleFlightCache<Bytes>,
-    wanted_missing: Mutex<HashMap<String, Arc<SingleFlightCache<Value>>>>,
-    wanted_cutoff: Mutex<HashMap<String, Arc<SingleFlightCache<Value>>>>,
-    wanted_unreleased: Mutex<HashMap<String, Arc<SingleFlightCache<Value>>>>,
-    wanted_full_json: Mutex<HashMap<String, Arc<SingleFlightCache<Bytes>>>>,
-    calendar_json: Mutex<HashMap<String, Arc<SingleFlightCache<Bytes>>>>,
-    globe_snapshots: Mutex<HashMap<String, Arc<SingleFlightCache<CachedGlobeSnapshot>>>>,
-    guardian_audit_json: SingleFlightCache<Bytes>,
-}
-
-impl WebReadCache {
-    pub(crate) fn new() -> Self {
-        Self {
-            heavy_fetch_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_HEAVY_FETCHES)),
-            status_json: SingleFlightCache::new(Duration::from_secs(4)),
-            onboarding_status_json: SingleFlightCache::new(Duration::from_secs(5)),
-            transfers: SingleFlightCache::new(Duration::from_secs(4)),
-            transfers_full_json: SingleFlightCache::new(Duration::from_secs(4)),
-            library_all: SingleFlightCache::new(Duration::from_secs(5)),
-            library_full_json: SingleFlightCache::new(Duration::from_secs(5)),
-            sonarr_series_all: SingleFlightCache::new(Duration::from_secs(8)),
-            radarr_movies_all: SingleFlightCache::new(Duration::from_secs(8)),
-            sonarr_queue: SingleFlightCache::new(Duration::from_secs(3)),
-            radarr_queue: SingleFlightCache::new(Duration::from_secs(3)),
-            activity_queue: SingleFlightCache::new(Duration::from_secs(3)),
-            wanted_missing: Mutex::new(HashMap::new()),
-            wanted_cutoff: Mutex::new(HashMap::new()),
-            wanted_unreleased: Mutex::new(HashMap::new()),
-            wanted_full_json: Mutex::new(HashMap::new()),
-            calendar_json: Mutex::new(HashMap::new()),
-            globe_snapshots: Mutex::new(HashMap::new()),
-            guardian_audit_json: SingleFlightCache::new(Duration::from_secs(25)),
-        }
-    }
-
-    async fn acquire_heavy(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
-        self.heavy_fetch_sem
-            .acquire()
-            .await
-            .map_err(|_| MonarrError::Internal("web read semaphore closed".into()))
-    }
-
-    fn slot_for_key<T>(
-        map: &Mutex<HashMap<String, Arc<SingleFlightCache<T>>>>,
-        key: &str,
-        ttl: Duration,
-    ) -> Arc<SingleFlightCache<T>> {
-        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = guard.get(key) {
-            existing.touch();
-            return Arc::clone(existing);
-        }
-        if guard.len() >= MAX_WANTED_CACHE_KEYS {
-            if let Some(oldest_key) = guard
-                .iter()
-                .min_by_key(|(_, slot)| slot.last_accessed())
-                .map(|(k, _)| k.clone())
-            {
-                guard.remove(&oldest_key);
-            }
-        }
-        let created = Arc::new(SingleFlightCache::new(ttl));
-        guard.insert(key.to_string(), Arc::clone(&created));
-        created
-    }
-
-    pub(crate) async fn get_status_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
-        self.status_json
-            .get_or_fetch(|| async {
-                let val = st.control.status_json().await?;
-                let raw =
-                    serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
-                Ok(Bytes::from(raw))
-            })
-            .await
-    }
-
-    pub(crate) async fn get_status_value(&self, st: &WebAppState) -> Result<Value> {
-        let raw = self.get_status_json(st).await?;
-        serde_json::from_slice(raw.as_ref()).map_err(|e| MonarrError::Internal(e.to_string()))
-    }
-
-    pub(crate) async fn get_onboarding_status_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
-        self.onboarding_status_json
-            .get_or_fetch(|| async {
-                let val = st.control.onboarding_status().await?;
-                let raw =
-                    serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
-                Ok(Bytes::from(raw))
-            })
-            .await
-    }
-
-    pub(crate) async fn invalidate_status(&self) {
-        self.status_json.invalidate().await;
-        self.onboarding_status_json.invalidate().await;
-    }
-
-    pub(crate) async fn get_transfers(&self, st: &WebAppState) -> Result<Arc<Vec<TransferInfo>>> {
-        self.transfers
-            .get_or_fetch(|| async {
-                let _permit = self.acquire_heavy().await?;
-                st.control.list_transfers().await
-            })
-            .await
-    }
-
-    pub(crate) async fn get_transfers_full_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
-        #[derive(Serialize)]
-        struct TransfersPayload<'a> {
-            transfers: &'a [TransferInfo],
-            total: usize,
-        }
-        self.transfers_full_json
-            .get_or_fetch(|| async {
-                let list = self.get_transfers(st).await?;
-                let raw = serde_json::to_vec(&TransfersPayload {
-                    transfers: list.as_slice(),
-                    total: list.len(),
-                })
-                .map_err(|e| MonarrError::Internal(e.to_string()))?;
-                Ok(Bytes::from(raw))
-            })
-            .await
-    }
-
-    pub(crate) async fn get_library_all(&self, st: &WebAppState) -> Result<Arc<Vec<CatalogItem>>> {
-        self.library_all
-            .get_or_fetch(|| async {
-                let _permit = self.acquire_heavy().await?;
-                st.control.list_library(None).await
-            })
-            .await
-    }
-
-    pub(crate) async fn get_library_full_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
-        #[derive(Serialize)]
-        struct LibraryPayload<'a> {
-            items: &'a [Value],
-            total: usize,
-        }
-        self.library_full_json
-            .get_or_fetch(|| async {
-                let items = self.get_library_all(st).await?;
-                let art_enrich = st
-                    .control
-                    .library_artwork_enrichment()
-                    .await
-                    .unwrap_or_else(|_| json!({ "artwork_mode": "off", "items": {} }));
-                let now = chrono::Utc::now();
-                let mut enriched = Vec::with_capacity(items.len());
-                for item in items.iter() {
-                    let mut val = enrich_library_item_value(item, now);
-                    apply_plex_enrichment_to_value(&mut val, &item.id, &art_enrich);
-                    sanitize_unsigned_artwork_urls(&mut val);
-                    enriched.push(val);
-                }
-                let raw = serde_json::to_vec(&LibraryPayload {
-                    items: enriched.as_slice(),
-                    total: enriched.len(),
-                })
-                .map_err(|e| MonarrError::Internal(e.to_string()))?;
-                Ok(Bytes::from(raw))
-            })
-            .await
-    }
-
-    pub(crate) async fn get_sonarr_series_all_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
-        self.sonarr_series_all
-            .get_or_fetch(|| async {
-                let _permit = self.acquire_heavy().await?;
-                let mut val = st.control.sonarr_compat_series_list(None).await?;
-                sanitize_unsigned_artwork_urls(&mut val);
-                let raw =
-                    serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
-                Ok(Bytes::from(raw))
-            })
-            .await
-    }
-
-    pub(crate) async fn get_radarr_movies_all_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
-        self.radarr_movies_all
-            .get_or_fetch(|| async {
-                let _permit = self.acquire_heavy().await?;
-                let mut val = st.control.radarr_compat_movie_list(None).await?;
-                sanitize_unsigned_artwork_urls(&mut val);
-                let raw =
-                    serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
-                Ok(Bytes::from(raw))
-            })
-            .await
-    }
-
-    pub(crate) async fn get_sonarr_queue(&self, st: &WebAppState) -> Result<Arc<Value>> {
-        self.sonarr_queue
-            .get_or_fetch(|| async {
-                let _permit = self.acquire_heavy().await?;
-                st.control.sonarr_compat_queue().await
-            })
-            .await
-    }
-
-    pub(crate) async fn get_radarr_queue(&self, st: &WebAppState) -> Result<Arc<Value>> {
-        self.radarr_queue
-            .get_or_fetch(|| async {
-                let _permit = self.acquire_heavy().await?;
-                st.control.radarr_compat_queue().await
-            })
-            .await
-    }
-
-    pub(crate) async fn get_activity_queue_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
-        self.activity_queue
-            .get_or_fetch(|| async {
-                let _permit = self.acquire_heavy().await?;
-                let val = st.control.activity_queue().await?;
-                let raw =
-                    serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
-                Ok(Bytes::from(raw))
-            })
-            .await
-    }
-
-    pub(crate) async fn get_wanted_missing(
-        &self,
-        st: &WebAppState,
-        kind: Option<MediaKind>,
-    ) -> Result<Arc<Value>> {
-        let key = media_kind_cache_key(kind);
-        let slot = Self::slot_for_key(&self.wanted_missing, &key, Duration::from_secs(5));
-        slot.get_or_fetch(|| async {
-            let _permit = self.acquire_heavy().await?;
-            let mut val = st.control.wanted_missing(kind).await?;
-            sanitize_unsigned_artwork_urls(&mut val);
-            Ok(val)
-        })
-        .await
-    }
-
-    pub(crate) async fn get_wanted_cutoff(
-        &self,
-        st: &WebAppState,
-        kind: Option<MediaKind>,
-    ) -> Result<Arc<Value>> {
-        let key = media_kind_cache_key(kind);
-        let slot = Self::slot_for_key(&self.wanted_cutoff, &key, Duration::from_secs(5));
-        slot.get_or_fetch(|| async {
-            let _permit = self.acquire_heavy().await?;
-            let mut val = st.control.wanted_cutoff(kind).await?;
-            sanitize_unsigned_artwork_urls(&mut val);
-            Ok(val)
-        })
-        .await
-    }
-
-    pub(crate) async fn get_wanted_unreleased(
-        &self,
-        st: &WebAppState,
-        kind: Option<MediaKind>,
-        stage: Option<&str>,
-    ) -> Result<Arc<Value>> {
-        if !is_cacheable_unreleased_stage(stage) {
-            let _permit = self.acquire_heavy().await?;
-            let mut val = st.control.wanted_unreleased(kind, stage).await?;
-            sanitize_unsigned_artwork_urls(&mut val);
-            return Ok(Arc::new(val));
-        }
-        let key = format!(
-            "{}:{}",
-            media_kind_cache_key(kind),
-            stage.unwrap_or("").trim()
-        );
-        let slot = Self::slot_for_key(&self.wanted_unreleased, &key, Duration::from_secs(5));
-        slot.get_or_fetch(|| async {
-            let _permit = self.acquire_heavy().await?;
-            let mut val = st.control.wanted_unreleased(kind, stage).await?;
-            sanitize_unsigned_artwork_urls(&mut val);
-            Ok(val)
-        })
-        .await
-    }
-
-    pub(crate) async fn get_wanted_full_json<F, Fut>(
-        &self,
-        full_key: &str,
-        cacheable: bool,
-        fetch_val: F,
-    ) -> Result<Arc<Bytes>>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<Value>>,
-    {
-        if !cacheable || full_key.len() > 40 {
-            let _permit = self.acquire_heavy().await?;
-            let mut val = fetch_val().await?;
-            sanitize_unsigned_artwork_urls(&mut val);
-            let raw = serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
-            return Ok(Arc::new(Bytes::from(raw)));
-        }
-        let slot = Self::slot_for_key(&self.wanted_full_json, full_key, Duration::from_secs(5));
-        slot.get_or_fetch(|| async {
-            let _permit = self.acquire_heavy().await?;
-            let mut val = fetch_val().await?;
-            sanitize_unsigned_artwork_urls(&mut val);
-            let raw = serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
-            Ok(Bytes::from(raw))
-        })
-        .await
-    }
-
-    pub(crate) async fn get_guardian_audit_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
-        self.guardian_audit_json
-            .get_or_fetch(|| async {
-                let _permit = self.acquire_heavy().await?;
-                let val = st.control.guardian_audit().await?;
-                let raw =
-                    serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
-                Ok(Bytes::from(raw))
-            })
-            .await
-    }
-
-    pub(crate) async fn get_calendar_json(
-        &self,
-        st: &WebAppState,
-        start: Option<&str>,
-        end: Option<&str>,
-        include_unmonitored: bool,
-        horizon_overlay: Option<&str>,
-    ) -> Result<Arc<Bytes>> {
-        let fetch_raw = || async {
-            let ev_res = {
-                let _permit = self.acquire_heavy().await?;
-                st.control
-                    .calendar_events(start, end, include_unmonitored, horizon_overlay)
-                    .await
-            };
-            let mut val = match ev_res {
-                Ok(val) => val,
-                Err(MonarrError::ModuleUnavailable(_)) => {
-                    let items = self.get_library_all(st).await?;
-                    let mut entries: Vec<(String, Value)> = items
-                        .iter()
-                        .map(|item| {
-                            let release_date = item
-                                .metadata_json
-                                .get("release_date")
-                                .and_then(|v| v.as_str())
-                                .map(ToOwned::to_owned)
-                                .or_else(|| item.year.map(|y| format!("{y:04}-01-01")))
-                                .unwrap_or_else(|| item.updated_at.format("%Y-%m-%d").to_string());
-                            let row = json!({
-                                "id": item.id,
-                                "kind": item.kind,
-                                "title": item.title,
-                                "year": item.year,
-                                "monitored": item.monitored,
-                                "status": item.status,
-                                "release_date": release_date,
-                                "quality_profile": item.quality_profile,
-                            });
-                            (release_date, row)
-                        })
-                        .collect();
-                    entries.sort_by(|a, b| a.0.cmp(&b.0));
-                    let out: Vec<Value> = entries.into_iter().map(|(_, v)| v).collect();
-                    json!({ "count": out.len(), "items": out })
-                }
-                Err(e) => return Err(e),
-            };
-            sanitize_unsigned_artwork_urls(&mut val);
-            let raw = serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
-            Ok(Bytes::from(raw))
-        };
-        if !is_cacheable_calendar_params(start, end, horizon_overlay) {
-            return fetch_raw().await.map(Arc::new);
-        }
-        let key = format!(
-            "{}|{}|{}|{}",
-            start.unwrap_or(""),
-            end.unwrap_or(""),
-            include_unmonitored,
-            horizon_overlay.unwrap_or("")
-        );
-        let slot = Self::slot_for_key(&self.calendar_json, &key, Duration::from_secs(5));
-        slot.get_or_fetch(fetch_raw).await
-    }
-
-    pub(crate) async fn get_globe_snapshot(
-        &self,
-        st: &WebAppState,
-        hash: Option<&str>,
-        backend: Option<&str>,
-    ) -> Result<Arc<CachedGlobeSnapshot>> {
-        let parse = |val: Value| -> Result<CachedGlobeSnapshot> {
-            let raw = serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
-            let snapshot: GlobeSnapshot =
-                serde_json::from_value(val).map_err(|e| MonarrError::Internal(e.to_string()))?;
-            Ok(CachedGlobeSnapshot {
-                snapshot: Arc::new(snapshot),
-                raw_json: Bytes::from(raw),
-            })
-        };
-        if !(is_cacheable_globe_hash(hash) && is_cacheable_globe_backend(backend)) {
-            let _permit = self.acquire_heavy().await?;
-            let val = st.control.globe_snapshot(hash, backend).await?;
-            return Ok(Arc::new(parse(val)?));
-        }
-        let key = format!("{}:{}", backend.unwrap_or("all"), hash.unwrap_or("__all__"));
-        let slot = Self::slot_for_key(&self.globe_snapshots, &key, Duration::from_millis(750));
-        slot.get_or_fetch(|| async {
-            let _permit = self.acquire_heavy().await?;
-            let val = st.control.globe_snapshot(hash, backend).await?;
-            parse(val)
-        })
-        .await
-    }
-
-    pub(crate) async fn get_globe_snapshot_json(
-        &self,
-        st: &WebAppState,
-        hash: Option<&str>,
-        backend: Option<&str>,
-    ) -> Result<Bytes> {
-        let cached = self.get_globe_snapshot(st, hash, backend).await?;
-        Ok(cached.raw_json.clone())
-    }
-
-    pub(crate) async fn prune_expired(&self) {
-        let short = Duration::from_secs(6);
-        let compat = Duration::from_secs(9);
-        let tiny = Duration::from_secs(5);
-        self.status_json.prune_if_expired(short).await;
-        self.onboarding_status_json.prune_if_expired(short).await;
-        self.transfers.prune_if_expired(short).await;
-        self.transfers_full_json.prune_if_expired(short).await;
-        self.library_all.prune_if_expired(short).await;
-        self.library_full_json.prune_if_expired(short).await;
-        self.sonarr_series_all.prune_if_expired(compat).await;
-        self.radarr_movies_all.prune_if_expired(compat).await;
-        let queue_ttl = Duration::from_secs(4);
-        self.sonarr_queue.prune_if_expired(queue_ttl).await;
-        self.radarr_queue.prune_if_expired(queue_ttl).await;
-        self.activity_queue.prune_if_expired(queue_ttl).await;
-        self.guardian_audit_json
-            .prune_if_expired(Duration::from_secs(30))
-            .await;
-        Self::prune_map(&self.wanted_missing, short).await;
-        Self::prune_map(&self.wanted_cutoff, short).await;
-        Self::prune_map(&self.wanted_unreleased, short).await;
-        Self::prune_map(&self.wanted_full_json, short).await;
-        Self::prune_map(&self.calendar_json, short).await;
-        Self::prune_map(&self.globe_snapshots, tiny).await;
-    }
-
-    async fn prune_map<T>(
-        map: &Mutex<HashMap<String, Arc<SingleFlightCache<T>>>>,
-        max_age: Duration,
-    ) {
-        let entries: Vec<(String, Arc<SingleFlightCache<T>>)> = {
-            let guard = map.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .iter()
-                .map(|(k, v)| (k.clone(), Arc::clone(v)))
-                .collect()
-        };
-        let mut evicted = Vec::new();
-        for (k, slot) in entries {
-            if slot.prune_if_expired(max_age).await {
-                evicted.push(k);
-            }
-        }
-        if !evicted.is_empty() {
-            let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-            for k in evicted {
-                guard.remove(&k);
-            }
-        }
-    }
-
-    pub(crate) async fn invalidate_transfers(&self) {
-        self.transfers.invalidate().await;
-        self.transfers_full_json.invalidate().await;
-        self.sonarr_queue.invalidate().await;
-        self.radarr_queue.invalidate().await;
-        self.activity_queue.invalidate().await;
-    }
-
-    pub(crate) async fn invalidate_arr_compat(&self) {
-        self.sonarr_series_all.invalidate().await;
-        self.radarr_movies_all.invalidate().await;
-    }
-
-    pub(crate) async fn invalidate_library_and_wanted(&self) {
-        self.library_all.invalidate().await;
-        self.library_full_json.invalidate().await;
-        self.invalidate_arr_compat().await;
-        Self::invalidate_map(&self.wanted_missing).await;
-        Self::invalidate_map(&self.wanted_cutoff).await;
-        Self::invalidate_map(&self.wanted_unreleased).await;
-        Self::invalidate_map(&self.wanted_full_json).await;
-        Self::invalidate_map(&self.calendar_json).await;
-    }
-
-    pub(crate) async fn invalidate_guardian_and_transfers(&self) {
-        self.guardian_audit_json.invalidate().await;
-        self.invalidate_transfers().await;
-    }
-
-    async fn invalidate_map<T>(map: &Mutex<HashMap<String, Arc<SingleFlightCache<T>>>>) {
-        let slots: Vec<_> = {
-            let guard = map.lock().unwrap_or_else(|e| e.into_inner());
-            guard.values().cloned().collect()
-        };
-        for slot in slots {
-            slot.invalidate().await;
-        }
-    }
-}
-
-fn media_kind_cache_key(kind: Option<MediaKind>) -> String {
-    kind.map_or_else(|| "all".to_string(), |k| format!("{k:?}"))
-}
-
-fn is_cacheable_unreleased_stage(stage: Option<&str>) -> bool {
-    let s = stage.unwrap_or("").trim();
-    matches!(s, "" | "in_cinemas" | "upcoming" | "tba")
-}
-
-fn is_cacheable_calendar_params(
-    start: Option<&str>,
-    end: Option<&str>,
-    horizon_overlay: Option<&str>,
-) -> bool {
-    let valid_date = |opt: Option<&str>| {
-        opt.is_none_or(|s| {
-            let t = s.trim();
-            t.len() <= 24
-                && t.bytes().all(|b| {
-                    b.is_ascii_alphanumeric()
-                        || matches!(b, b'-' | b':' | b'T' | b'Z' | b'.' | b'+')
-                })
-        })
-    };
-    valid_date(start) && valid_date(end) && horizon_overlay.is_none_or(|h| h.trim().len() <= 24)
-}
-
-fn is_cacheable_globe_hash(hash: Option<&str>) -> bool {
-    hash.is_none_or(|h| {
-        let t = h.trim();
-        t.is_empty() || (t.len() == 40 && t.bytes().all(|b| b.is_ascii_hexdigit()))
-    })
-}
-
-fn is_cacheable_globe_backend(backend: Option<&str>) -> bool {
-    backend.is_none_or(|b| {
-        matches!(
-            b.trim().to_ascii_lowercase().as_str(),
-            "" | "all"
-                | "qbittorrent"
-                | "qbit"
-                | "native_bt"
-                | "native-bt"
-                | "monarr_bt"
-                | "monarr-bt"
-                | "transmission"
-        )
-    })
-}
 
 fn is_unsafe_unsigned_artwork_url(s: &str) -> bool {
     let trimmed = s.trim();
@@ -1693,7 +1011,10 @@ async fn web_telemetry_middleware(
     let duration_ms = started.elapsed().as_millis() as u64;
     tel.record_http(&method, &path, status, duration_ms);
     let slow_threshold_ms = slow_threshold_ms_for_path(&norm_path).max(1_000);
+    let is_module_unavailable =
+        status == 503 && resp.headers().contains_key("x-monarr-module-unavailable");
     if !matches!(status, 401 | 403 | 404)
+        && !is_module_unavailable
         && (is_authenticated || is_internal_ui)
         && (status >= 500 || duration_ms >= slow_threshold_ms)
     {
@@ -2354,6 +1675,29 @@ fn transfer_state_str(s: TransferState) -> &'static str {
     }
 }
 
+const CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' ws: wss:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
+async fn security_headers_middleware(req: axum::extract::Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        return resp;
+    }
+    let headers = resp.headers_mut();
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(header::X_FRAME_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert_with(|| HeaderValue::from_static(CONTENT_SECURITY_POLICY_VALUE));
+    resp
+}
+
 pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> Router {
     let web_tel = Arc::new(WebTelemetryState::with_runtime(
         state.events.clone(),
@@ -2372,7 +1716,24 @@ fn build_router_with_telemetry(
         .route("/favicon.ico", get(favicon_svg))
         .route("/api/v1/health", get(healthz))
         .route("/", get(index_html))
+        .route("/overview", get(index_html))
+        .route("/library", get(index_html))
+        .route("/library/{*rest}", get(index_html))
+        .route("/schedule", get(index_html))
+        .route("/schedule/{*rest}", get(index_html))
         .route("/requests", get(index_html))
+        .route("/requests/{*rest}", get(index_html))
+        .route("/pipeline", get(index_html))
+        .route("/pipeline/{*rest}", get(index_html))
+        .route("/globe", get(index_html))
+        .route("/ops", get(index_html))
+        .route("/ops/{*rest}", get(index_html))
+        .route("/settings", get(index_html))
+        .route("/settings/{*rest}", get(index_html))
+        .route("/assets/monarr-ui.css", get(asset_monarr_ui_css))
+        .route("/assets/monarr-ui.js", get(asset_monarr_ui_js))
+        .route("/assets/monarr-ui.wasm", get(asset_monarr_ui_wasm))
+        .route("/assets/monarr-boot.js", get(asset_monarr_boot_js))
         .route("/api/v1/status", get(api_status))
         .route(
             "/api/v1/system/cutover-readiness",
@@ -2503,7 +1864,10 @@ fn build_router_with_telemetry(
             "/api/v1/retention/queue/execute",
             post(api_retention_queue_execute),
         )
-        .route("/api/v1/retention/execute", post(api_retention_queue_execute))
+        .route(
+            "/api/v1/retention/execute",
+            post(api_retention_queue_execute),
+        )
         .route("/api/v1/telemetry", get(api_telemetry_summary))
         .route("/api/v1/telemetry/events", post(api_telemetry_record))
         .route(
@@ -2923,6 +2287,7 @@ fn build_router_with_telemetry(
             tel_state,
             web_telemetry_middleware,
         ))
+        .layer(middleware::from_fn(security_headers_middleware))
 }
 
 async fn api_web_telemetry(
@@ -2947,6 +2312,14 @@ async fn api_web_telemetry_client_error(
     }
     if body.message.trim().is_empty() {
         return json_err(StatusCode::BAD_REQUEST, "message is required");
+    }
+    let lower = body.message.to_ascii_lowercase();
+    if lower.contains("503")
+        && (lower.contains("disabled or unavailable")
+            || lower.contains("not compiled")
+            || lower.contains("module unavailable"))
+    {
+        return Json(json!({ "ok": true, "ignored": "module_unavailable" })).into_response();
     }
     tel.record_client_error(&body);
     let sev = body.severity.as_deref().unwrap_or("error");
@@ -3043,19 +2416,74 @@ async fn favicon_svg() -> Response {
         .into_response()
 }
 
-async fn index_html(State(st): State<WebAppState>) -> impl IntoResponse {
+async fn index_html(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
     if !st.cfg.enable_ui {
         return (StatusCode::NOT_FOUND, Html("UI disabled".to_string())).into_response();
     }
-    (
-        [(header::CACHE_CONTROL, "no-cache")],
-        Html(RENDERED_DASHBOARD_HTML.as_str()),
+    assets::serve_precompressed_asset(
+        &headers,
+        assets::DASHBOARD_HTML_GZ,
+        "text/html; charset=utf-8",
+        assets::DASHBOARD_HTML_ETAG,
+        "no-cache",
     )
-        .into_response()
+}
+
+async fn asset_monarr_ui_css(headers: HeaderMap) -> Response {
+    assets::serve_precompressed_asset(
+        &headers,
+        assets::MONARR_UI_CSS_GZ,
+        "text/css; charset=utf-8",
+        assets::MONARR_UI_CSS_ETAG,
+        "public, max-age=31536000, immutable",
+    )
+}
+
+async fn asset_monarr_ui_js(headers: HeaderMap) -> Response {
+    assets::serve_precompressed_asset(
+        &headers,
+        assets::MONARR_UI_JS_GZ,
+        "application/javascript; charset=utf-8",
+        assets::MONARR_UI_JS_ETAG,
+        "public, max-age=31536000, immutable",
+    )
+}
+
+async fn asset_monarr_ui_wasm(headers: HeaderMap) -> Response {
+    assets::serve_precompressed_asset(
+        &headers,
+        assets::MONARR_UI_WASM_GZ,
+        "application/wasm",
+        assets::MONARR_UI_WASM_ETAG,
+        "public, max-age=31536000, immutable",
+    )
+}
+
+async fn asset_monarr_boot_js(headers: HeaderMap) -> Response {
+    assets::serve_precompressed_asset(
+        &headers,
+        assets::MONARR_BOOT_JS_GZ,
+        "application/javascript; charset=utf-8",
+        assets::MONARR_BOOT_JS_ETAG,
+        "public, max-age=31536000, immutable",
+    )
 }
 
 pub(crate) fn json_err(status: StatusCode, msg: impl Into<String>) -> Response {
-    (status, Json(json!({ "error": msg.into() }))).into_response()
+    let msg = msg.into();
+    let lower = msg.to_ascii_lowercase();
+    let is_module_disabled = status == StatusCode::SERVICE_UNAVAILABLE
+        && (lower.contains("disabled or unavailable")
+            || lower.contains("not compiled")
+            || lower.contains("module unavailable"));
+    let mut resp = (status, Json(json!({ "error": msg }))).into_response();
+    if is_module_disabled {
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("x-monarr-module-unavailable"),
+            HeaderValue::from_static("1"),
+        );
+    }
+    resp
 }
 
 async fn api_status(
@@ -3144,7 +2572,9 @@ fn validate_outbound_service_url(field: &str, val: &Value) -> std::result::Resul
     match parsed.host() {
         Some(url::Host::Ipv4(ip)) => {
             if ip.is_link_local() || ip.is_unspecified() {
-                return Err(format!("{field} cannot target link-local or unspecified IP"));
+                return Err(format!(
+                    "{field} cannot target link-local or unspecified IP"
+                ));
             }
         }
         Some(url::Host::Ipv6(ip)) => {
@@ -3153,7 +2583,9 @@ fn validate_outbound_service_url(field: &str, val: &Value) -> std::result::Resul
                 .to_ipv4_mapped()
                 .is_some_and(|v4| v4.is_link_local() || v4.is_unspecified());
             if ip.is_unspecified() || is_link_local_v6 || mapped_blocked {
-                return Err(format!("{field} cannot target link-local or unspecified IP"));
+                return Err(format!(
+                    "{field} cannot target link-local or unspecified IP"
+                ));
             }
         }
         Some(url::Host::Domain(dom)) => {
@@ -4237,16 +3669,20 @@ async fn api_scoring_explain(
         }
     }
 
-    let kind = p.kind.as_deref().and_then(MediaKind::parse).unwrap_or_else(|| {
-        if !ep_parsed.season_numbers.is_empty()
-            || !ep_parsed.episode_numbers.is_empty()
-            || !ep_parsed.absolute_episode_numbers.is_empty()
-        {
-            MediaKind::Tv
-        } else {
-            MediaKind::Movie
-        }
-    });
+    let kind = p
+        .kind
+        .as_deref()
+        .and_then(MediaKind::parse)
+        .unwrap_or_else(|| {
+            if !ep_parsed.season_numbers.is_empty()
+                || !ep_parsed.episode_numbers.is_empty()
+                || !ep_parsed.absolute_episode_numbers.is_empty()
+            {
+                MediaKind::Tv
+            } else {
+                MediaKind::Movie
+            }
+        });
     let profile_ident = p.profile.as_deref().unwrap_or("default");
     let (qps_res, cfs_res, qds_res, rps_res, dps_res) = tokio::join!(
         st.control.quality_profiles_list(Some(kind)),
@@ -4469,7 +3905,10 @@ async fn api_movie_update(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let Some(obj) = body.as_object() else {
-        return json_err(StatusCode::BAD_REQUEST, "movie update body must be a JSON object");
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "movie update body must be a JSON object",
+        );
     };
     let mut patch = serde_json::Map::new();
     let monitored = obj.get("monitored").and_then(Value::as_bool);
@@ -4503,7 +3942,11 @@ async fn api_movie_update(
         ("root_path", "rootPath", Some("path")),
         ("move_files", "moveFiles", None),
         ("allow_hardcoded_subs", "allowHardcodedSubs", None),
-        ("whitelisted_hardcoded_subs", "whitelistedHardcodedSubs", None),
+        (
+            "whitelisted_hardcoded_subs",
+            "whitelistedHardcodedSubs",
+            None,
+        ),
         ("edition", "edition", None),
         ("release_group", "releaseGroup", None),
         ("certification", "certification", None),
@@ -4540,7 +3983,11 @@ async fn api_movie_update(
             "at least one movie update field is required",
         );
     }
-    let res = match st.control.movie_update_patch(&id, Value::Object(patch)).await {
+    let res = match st
+        .control
+        .movie_update_patch(&id, Value::Object(patch))
+        .await
+    {
         Err(MonarrError::ModuleUnavailable(_)) => {
             st.control.movie_update(&id, monitored, qp_i64).await
         }
@@ -5902,7 +5349,9 @@ async fn api_collections_sync_plex(
         Err(resp) => return resp,
     };
     let res = match st.control.kometa_sync_plex(payload.clone()).await {
-        Err(MonarrError::ModuleUnavailable(_)) => st.control.sync_collections_to_plex(payload).await,
+        Err(MonarrError::ModuleUnavailable(_)) => {
+            st.control.sync_collections_to_plex(payload).await
+        }
         other => other,
     };
     json_control_result(res)
@@ -6760,15 +6209,17 @@ async fn api_youtube_oauth_device_poll(
     }
 }
 
-fn parse_valid_host_header(headers: &HeaderMap) -> std::result::Result<Option<String>, &'static str> {
+fn parse_valid_host_header(
+    headers: &HeaderMap,
+) -> std::result::Result<Option<String>, &'static str> {
     let Some(raw_val) = headers.get(header::HOST) else {
         return Ok(None);
     };
     let raw = raw_val.to_str().map_err(|_| "invalid Host header")?;
     if raw.is_empty()
-        || raw
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '?' | '#'))
+        || raw.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '@' | '?' | '#')
+        })
     {
         return Err("invalid Host header");
     }
@@ -6938,9 +6389,7 @@ async fn api_youtube_oauth_web_callback(
                 .unwrap_or("YouTube Account");
             html_page(
                 "YouTube Connected",
-                &format!(
-                    "Linked {label}. Returning to Monarr and syncing your subscriptions..."
-                ),
+                &format!("Linked {label}. Returning to Monarr and syncing your subscriptions..."),
                 true,
                 Some(label),
             )
@@ -10286,19 +9735,18 @@ mod tests {
         )
         .unwrap();
         for needle in [
-            r#"id="auth-gate""#,
-            r#"id="cmd-palette""#,
-            r#"id="detail-drawer""#,
-            r#"data-tab="overview""#,
-            r#"data-tab="tv""#,
-            r#"data-tab="movies""#,
-            r#"data-tab="wanted""#,
-            "TV Series",
-            "Movies",
-            "interactive-search-modal",
+            r#"id="app""#,
+            r#"id="monarr-boot-splash""#,
+            "/assets/monarr-ui.css?v=",
+            "/assets/monarr-boot.js?v=",
+            "/assets/globe.js?v=",
+            "Monarr",
         ] {
             assert!(html.contains(needle), "dashboard missing {needle}");
         }
+        assert!(!html.contains("__CSS_V__"));
+        assert!(!html.contains("__BOOT_V__"));
+        assert!(!html.contains("__GLOBE_V__"));
         assert!(!html.contains("/*__MONARR_CSS__*/"));
         assert!(!html.contains("/*__MONARR_JS__*/"));
 
@@ -11020,192 +10468,156 @@ mod tests {
     }
 
     #[test]
-    fn ui_html_handlers_and_dom_ids_are_wired() {
+    fn wasm_ui_bundle_and_csp_invariants_hold() {
+        use flate2::read::GzDecoder;
+        use std::io::Read as _;
+
+        let total_gz = assets::MONARR_UI_WASM_GZ.len()
+            + assets::MONARR_UI_JS_GZ.len()
+            + assets::MONARR_UI_CSS_GZ.len()
+            + assets::MONARR_BOOT_JS_GZ.len();
         assert!(
-            !UI_APP_JS.contains(".innerHTML"),
-            "app.js must not use innerHTML"
+            total_gz <= 1_048_576,
+            "combined gzipped WASM UI bundle ({total_gz} B) exceeds 1 MiB limit"
         );
 
-        // 1. Every inline HTML on<event>="..." call must resolve to a `window.<fn> =` export.
-        let mut rest = UI_INDEX_HTML;
-        let mut handler_count = 0usize;
-        while let Some(on_pos) = rest.find(" on") {
-            let after_on = &rest[on_pos + 3..];
-            let Some(eq_quote) = after_on.find("=\"") else {
-                rest = after_on;
-                continue;
-            };
-            let attr_name = &after_on[..eq_quote];
-            if attr_name.is_empty() || !attr_name.chars().all(|c| c.is_ascii_alphabetic()) {
-                rest = after_on;
-                continue;
-            }
-            let val_start = &after_on[eq_quote + 2..];
-            let Some(val_end) = val_start.find('"') else {
-                break;
-            };
-            let expr = &val_start[..val_end];
-            rest = &val_start[val_end + 1..];
+        assert!(CONTENT_SECURITY_POLICY_VALUE.contains("'wasm-unsafe-eval'"));
+        assert!(!CONTENT_SECURITY_POLICY_VALUE.contains("script-src 'self' 'unsafe-inline'"));
 
-            // Strip single-quoted string literals so labels like 'Backlog Hunt (Dry-Run)'
-            // are not mistaken for function calls.
-            let mut stripped = String::with_capacity(expr.len());
-            let mut in_sq = false;
-            for ch in expr.chars() {
-                if ch == '\'' {
-                    in_sq = !in_sq;
-                } else if !in_sq {
-                    stripped.push(ch);
-                }
-            }
-
-            let bytes = stripped.as_bytes();
-            let mut i = 0usize;
-            while i < bytes.len() {
-                if bytes[i] == b'(' && i > 0 {
-                    let mut start = i;
-                    while start > 0
-                        && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_')
-                    {
-                        start -= 1;
-                    }
-                    let ident = &stripped[start..i];
-                    let is_method_call = start > 0
-                        && bytes[start - 1] == b'.'
-                        && !stripped[..start].ends_with("window.");
-                    if !ident.is_empty()
-                        && !is_method_call
-                        && !matches!(ident, "event" | "this" | "if" | "return")
-                        && (ident.as_bytes()[0].is_ascii_alphabetic() || ident.starts_with('_'))
-                    {
-                        handler_count += 1;
-                        let eq_sp = format!("window.{ident} =");
-                        let eq_nosp = format!("window.{ident}=");
-                        assert!(
-                            UI_APP_JS.contains(&eq_sp) || UI_APP_JS.contains(&eq_nosp),
-                            "HTML inline handler `{ident}()` in `{expr}` is missing `window.{ident} = ...` export in app.js"
-                        );
-                    }
-                }
-                i += 1;
-            }
-        }
-        assert!(
-            handler_count >= 35,
-            "expected >=35 inline handlers, found {handler_count}"
-        );
-
-        // 2. Every getElementById('...') in app.js must exist in index.html or app.js dynamic elements.
-        let mut js_rest = UI_APP_JS;
-        let mut id_count = 0usize;
-        while let Some(pos) = js_rest.find("getElementById(") {
-            let after = &js_rest[pos + "getElementById(".len()..];
-            let Some(quote) = after.chars().next().filter(|c| *c == '\'' || *c == '"') else {
-                js_rest = after;
-                continue;
-            };
-            let after_q = &after[1..];
-            let Some(end_q) = after_q.find(quote) else {
-                break;
-            };
-            let id = &after_q[..end_q];
-            let trailing = &after_q[end_q + 1..];
-            js_rest = trailing;
-            // Skip prefix expressions such as getElementById('tab-' + tab).
-            if id.is_empty() || !trailing.trim_start().starts_with(')') {
-                continue;
-            }
-            id_count += 1;
-            let html_pat = format!("id=\"{id}\"");
-            let js_pat1 = format!("id: '{id}'");
-            let js_pat2 = format!("id: \"{id}\"");
+        let mut html = String::new();
+        GzDecoder::new(assets::DASHBOARD_HTML_GZ)
+            .read_to_string(&mut html)
+            .unwrap();
+        assert!(html.contains(r#"id="app""#));
+        assert!(html.contains("/assets/monarr-ui.css?v="));
+        assert!(html.contains("/assets/monarr-boot.js?v="));
+        assert!(html.contains("/assets/globe.js?v="));
+        assert!(!html.contains("__CSS_V__"));
+        assert!(!html.contains("__BOOT_V__"));
+        assert!(!html.contains("__GLOBE_V__"));
+        assert!(!html.contains("onclick="));
+        assert!(!html.contains(".innerHTML"));
+        // Verify no inline <script> body exists (every <script ...> immediately closes with </script>).
+        let mut rest = html.as_str();
+        while let Some(pos) = rest.find("<script") {
+            let after = &rest[pos..];
+            let gt = after.find('>').expect("script open tag closes");
+            let after_gt = &after[gt + 1..];
             assert!(
-                UI_INDEX_HTML.contains(&html_pat)
-                    || UI_APP_JS.contains(&js_pat1)
-                    || UI_APP_JS.contains(&js_pat2),
-                "getElementById(`{id}`) in app.js has no matching element id"
+                after_gt.starts_with("</script>"),
+                "inline script body forbidden under strict CSP: {}",
+                &after[..after.len().min(120)]
             );
+            rest = &after_gt["</script>".len()..];
         }
-        assert!(
-            id_count >= 80,
-            "expected >=80 getElementById references, found {id_count}"
-        );
+
+        let mut css = String::new();
+        GzDecoder::new(assets::MONARR_UI_CSS_GZ)
+            .read_to_string(&mut css)
+            .unwrap();
+        assert!(css.contains(":root {"));
+        assert_eq!(css.matches('{').count(), css.matches('}').count());
     }
 
-    #[test]
-    fn rendered_dashboard_contains_multi_view_calendar_and_inlined_assets() {
-        assert!(
-            UI_APP_CSS.contains(":root {") || UI_APP_CSS.contains(":root{"),
-            "app.css must contain valid :root selector block"
+    #[tokio::test]
+    async fn wasm_spa_routes_and_assets_serve_with_gzip_etag_and_csp() {
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig::default(),
+                control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
         );
-        assert!(
-            !UI_APP_CSS.contains(":root--bg:"),
-            "app.css appears corrupted with stripped CSS braces"
-        );
-        let open_braces = UI_APP_CSS.matches('{').count();
-        let close_braces = UI_APP_CSS.matches('}').count();
-        assert_eq!(
-            open_braces, close_braces,
-            "app.css must have balanced CSS braces ({open_braces} != {close_braces})"
-        );
-        assert!(
-            open_braces >= 350,
-            "expected >=350 CSS rule blocks in app.css, found {open_braces}"
-        );
-        assert!(
-            UI_APP_CSS.contains("flex-shrink: 0"),
-            "app.css must prevent flex event items from shrinking into slivers"
-        );
-        assert!(
-            UI_APP_CSS.contains(".onb-idx-head"),
-            "app.css must define .onb-idx-head for onboarding indexer row headers"
-        );
-        assert!(
-            UI_APP_CSS.contains(".onb-idx-feedback"),
-            "app.css must define .onb-idx-feedback for wrapped indexer test messages"
-        );
-        let html = RENDERED_DASHBOARD_HTML.as_str();
-        assert!(!html.contains("/*__MONARR_CSS__*/"));
-        assert!(!html.contains("/*__MONARR_JS__*/"));
-        assert!(!html.contains(r#"data-tab="horizon""#));
-        assert!(!html.contains(r#"id="tab-horizon""#));
-        for marker in [
-            r#"data-cal-view="month""#,
-            r#"data-cal-view="week""#,
-            r#"data-cal-view="agenda""#,
-            r#"data-cal-view="forecast""#,
-            r#"id="cal-stage""#,
-            r#"id="cal-status-chips""#,
-            r#"id="cal-horizon-mode""#,
-            r#"id="cal-radar-ops-btn""#,
-            r#"id="horizon-drawer""#,
-            r#"id="ui-scale-label""#,
-            r#"id="tv-nag-banner""#,
-            r#"id="help-assistant-modal""#,
-            ".cal-month-layout",
-            ".cal-radar-new",
-            "function classifyCalendarItem",
-            "function collapseBingeDrops",
-            "function renderHeatMeter",
-            "window.stepUiScale",
-            "window.openHelpAssistant",
-            r#"data-tab="youtube""#,
-            r#"id="yt-kpis""#,
-            r#"id="yt-onboarding-card""#,
-            r#"id="yt-bulk-bar""#,
-            r#"id="yt-view-cards""#,
-            r#"id="yt-view-table""#,
-            r#"role="tab""#,
-            "function openYoutubeChannelDrawer",
-            "function openYoutubeConfirmModal",
-            "kpi:yt-selected",
-            ".yt-switch",
+
+        for route in [
+            "/",
+            "/overview",
+            "/library/tv",
+            "/schedule",
+            "/requests",
+            "/pipeline/transfers",
+            "/globe",
+            "/ops/guardian",
+            "/settings/vault",
         ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(route)
+                        .header(header::ACCEPT_ENCODING, "gzip")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "route={route}");
+            let csp = resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(csp.contains("'wasm-unsafe-eval'"), "route={route}");
             assert!(
-                html.contains(marker),
-                "expected rendered dashboard HTML to contain '{marker}'"
+                !csp.contains("script-src 'self' 'unsafe-inline'"),
+                "route={route}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_ENCODING)
+                    .and_then(|v| v.to_str().ok()),
+                Some("gzip"),
+                "route={route}"
             );
         }
+
+        let wasm_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/monarr-ui.wasm")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wasm_resp.status(), StatusCode::OK);
+        assert_eq!(
+            wasm_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/wasm")
+        );
+        assert_eq!(
+            wasm_resp
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let etag = wasm_resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert_eq!(etag, assets::MONARR_UI_WASM_ETAG);
+
+        let not_mod = app
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/monarr-ui.wasm")
+                    .header(header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
     }
 
     #[tokio::test]
@@ -13393,10 +12805,7 @@ mod tests {
             slow_threshold_ms_for_path("/api/v1/assistant/incidents/:id/verification"),
             60_000
         );
-        assert_eq!(
-            slow_threshold_ms_for_path("/api/v1/guardian/prune"),
-            35_000
-        );
+        assert_eq!(slow_threshold_ms_for_path("/api/v1/guardian/prune"), 35_000);
         assert_eq!(slow_threshold_ms_for_path("/sonarr/api/v3/command"), 10_000);
         assert_eq!(slow_threshold_ms_for_path("/radarr/api/v3/command"), 10_000);
         assert_eq!(slow_threshold_ms_for_path("/api/v1/library"), 3_000);
@@ -15425,11 +14834,15 @@ mod tests {
             }
             async fn sonarr_compat_queue(&self) -> Result<Value> {
                 self.sonarr_q_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(json!({ "page": 1, "pageSize": 20, "totalRecords": 1, "records": [{ "id": 1, "title": "Show.S01E01" }] }))
+                Ok(
+                    json!({ "page": 1, "pageSize": 20, "totalRecords": 1, "records": [{ "id": 1, "title": "Show.S01E01" }] }),
+                )
             }
             async fn radarr_compat_queue(&self) -> Result<Value> {
                 self.radarr_q_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(json!({ "page": 1, "pageSize": 20, "totalRecords": 1, "records": [{ "id": 2, "title": "Movie.2025" }] }))
+                Ok(
+                    json!({ "page": 1, "pageSize": 20, "totalRecords": 1, "records": [{ "id": 2, "title": "Movie.2025" }] }),
+                )
             }
             async fn activity_queue(&self) -> Result<Value> {
                 self.activity_q_calls.fetch_add(1, Ordering::SeqCst);
@@ -15989,14 +15402,15 @@ mod tests {
                     allowed_write_categories: vec![],
                     audit_concurrency: 4,
                 });
-                cfg.arr.notifications.channels = vec![monarr_core::config::NotificationChannelConfig {
-                    name: "Discord".into(),
-                    kind: "webhook".into(),
-                    target: "https://discord.com/api/webhooks/123?token=secret_tok".into(),
-                    webhook_secret: Some(SecretString::new("wh-secret")),
-                    enabled: true,
-                    allow_local: false,
-                }];
+                cfg.arr.notifications.channels =
+                    vec![monarr_core::config::NotificationChannelConfig {
+                        name: "Discord".into(),
+                        kind: "webhook".into(),
+                        target: "https://discord.com/api/webhooks/123?token=secret_tok".into(),
+                        webhook_secret: Some(SecretString::new("wh-secret")),
+                        enabled: true,
+                        allow_local: false,
+                    }];
                 cfg.to_redacted_json()
             }
             async fn patch_config(&self, _patch: Value) -> Result<Value> {
@@ -16037,15 +15451,29 @@ mod tests {
                 }))
             }
             async fn sonarr_compat_history(&self, _page_size: usize) -> Result<Value> {
-                let recs: Vec<Value> = (1..=5).map(|i| json!({ "id": i, "sourceTitle": format!("Hist{i}") })).collect();
+                let recs: Vec<Value> = (1..=5)
+                    .map(|i| json!({ "id": i, "sourceTitle": format!("Hist{i}") }))
+                    .collect();
                 Ok(json!({ "page": 1, "pageSize": 50, "totalRecords": 5, "records": recs }))
             }
-            async fn sonarr_compat_wanted(&self, _cutoff: bool, _page_size: usize) -> Result<Value> {
-                let recs: Vec<Value> = (1..=5).map(|i| json!({ "id": i, "title": format!("Want{i}") })).collect();
+            async fn sonarr_compat_wanted(
+                &self,
+                _cutoff: bool,
+                _page_size: usize,
+            ) -> Result<Value> {
+                let recs: Vec<Value> = (1..=5)
+                    .map(|i| json!({ "id": i, "title": format!("Want{i}") }))
+                    .collect();
                 Ok(json!({ "page": 1, "pageSize": 50, "totalRecords": 5, "records": recs }))
             }
-            async fn radarr_compat_wanted(&self, _cutoff: bool, _page_size: usize) -> Result<Value> {
-                let recs: Vec<Value> = (1..=5).map(|i| json!({ "id": i, "title": format!("Cutoff{i}") })).collect();
+            async fn radarr_compat_wanted(
+                &self,
+                _cutoff: bool,
+                _page_size: usize,
+            ) -> Result<Value> {
+                let recs: Vec<Value> = (1..=5)
+                    .map(|i| json!({ "id": i, "title": format!("Cutoff{i}") }))
+                    .collect();
                 Ok(json!({ "page": 1, "pageSize": 50, "totalRecords": 5, "records": recs }))
             }
             async fn control_transfer(
@@ -16111,7 +15539,9 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK);
             let v: Value = serde_json::from_slice(
-                &axum::body::to_bytes(resp.into_body(), 16 * 1024).await.unwrap(),
+                &axum::body::to_bytes(resp.into_body(), 16 * 1024)
+                    .await
+                    .unwrap(),
             )
             .unwrap();
             assert_eq!(v["urlBase"], exp_base);
@@ -16147,7 +15577,8 @@ mod tests {
                     .header("X-Api-Key", "sk")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        json!({ "renameEpisodes": false, "seriesFolderFormat": "{Series Title}" }).to_string(),
+                        json!({ "renameEpisodes": false, "seriesFolderFormat": "{Series Title}" })
+                            .to_string(),
                     ))
                     .unwrap(),
             )
@@ -16155,7 +15586,9 @@ mod tests {
             .unwrap();
         assert_eq!(naming_put.status(), StatusCode::OK);
         let naming_v: Value = serde_json::from_slice(
-            &axum::body::to_bytes(naming_put.into_body(), 16 * 1024).await.unwrap(),
+            &axum::body::to_bytes(naming_put.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(naming_v["renameEpisodes"], false);
@@ -16233,7 +15666,9 @@ mod tests {
             .unwrap();
         assert_eq!(qd_ok.status(), StatusCode::OK);
         let qd_arr: Value = serde_json::from_slice(
-            &axum::body::to_bytes(qd_ok.into_body(), 16 * 1024).await.unwrap(),
+            &axum::body::to_bytes(qd_ok.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(qd_arr.as_array().unwrap().len(), 1);
@@ -16259,7 +15694,11 @@ mod tests {
             "/sonarr/api/v3/wanted/missing?page=2&pageSize=2",
             "/radarr/api/v3/wanted/cutoff?page=2&pageSize=2",
         ] {
-            let key = if uri.starts_with("/radarr") { "rk" } else { "sk" };
+            let key = if uri.starts_with("/radarr") {
+                "rk"
+            } else {
+                "sk"
+            };
             let r = app
                 .clone()
                 .oneshot(
@@ -16273,13 +15712,19 @@ mod tests {
                 .unwrap();
             assert_eq!(r.status(), StatusCode::OK, "{uri}");
             let v: Value = serde_json::from_slice(
-                &axum::body::to_bytes(r.into_body(), 16 * 1024).await.unwrap(),
+                &axum::body::to_bytes(r.into_body(), 16 * 1024)
+                    .await
+                    .unwrap(),
             )
             .unwrap();
             assert_eq!(v["page"], 2, "{uri}");
             assert_eq!(v["pageSize"], 2, "{uri}");
             let expected_len = if uri.contains("/queue") { 1 } else { 2 };
-            assert_eq!(v["records"].as_array().unwrap().len(), expected_len, "{uri}");
+            assert_eq!(
+                v["records"].as_array().unwrap().len(),
+                expected_len,
+                "{uri}"
+            );
         }
 
         // POST /queue/grab/{id}
@@ -16356,7 +15801,9 @@ mod tests {
                     .uri("/sonarr/api/v3/episode/monitor")
                     .header("X-Api-Key", "sk")
                     .header("content-type", "application/json")
-                    .body(Body::from(json!({ "episodeIds": [999], "monitored": false }).to_string()))
+                    .body(Body::from(
+                        json!({ "episodeIds": [999], "monitored": false }).to_string(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -16481,7 +15928,11 @@ mod tests {
         }
 
         // Unauthenticated 404/401/403 probe traffic must NOT capture site errors.
-        for uri in ["/nonexistent-probe", "/api/v1/status", "/sonarr/api/v3/system/status"] {
+        for uri in [
+            "/nonexistent-probe",
+            "/api/v1/status",
+            "/sonarr/api/v3/system/status",
+        ] {
             let _ = app
                 .clone()
                 .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
@@ -16500,7 +15951,9 @@ mod tests {
             .await
             .unwrap();
         let errs_json: Value = serde_json::from_slice(
-            &axum::body::to_bytes(errs_resp.into_body(), 16 * 1024).await.unwrap(),
+            &axum::body::to_bytes(errs_resp.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(errs_json["total_count"], 0);
@@ -16508,6 +15961,104 @@ mod tests {
         assert!(!should_capture_http_site_error("/api/v1/library", 404));
         assert!(!should_capture_http_site_error("/api/v1/status", 401));
         assert!(!should_capture_http_site_error("/api/v1/status", 403));
+
+        // Disabled optional modules return 503 with x-monarr-module-unavailable and do NOT trigger auto-triage site errors.
+        let mod_err = json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "module 'notifications' is disabled or unavailable",
+        );
+        assert_eq!(mod_err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            mod_err
+                .headers()
+                .get("x-monarr-module-unavailable")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let notif_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/notifications/channels")
+                    .header(header::AUTHORIZATION, "Bearer sec-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(notif_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            notif_resp
+                .headers()
+                .get("x-monarr-module-unavailable")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let errs_after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/web/errors")
+                    .header(header::AUTHORIZATION, "Bearer sec-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let errs_after_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(errs_after.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(errs_after_json["total_count"], 0);
+
+        let ce_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/web/telemetry/client-error")
+                    .header(header::AUTHORIZATION, "Bearer sec-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "kind": "wasm_ui_error",
+                            "message": "HTTP 503: module 'postprocess' is disabled or unavailable",
+                            "tab": "/api/v1/postprocess/jobs"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ce_resp.status(), StatusCode::OK);
+        let ce_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(ce_resp.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ce_json["ignored"], "module_unavailable");
+        let errs_after_ce = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/web/errors")
+                    .header(header::AUTHORIZATION, "Bearer sec-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let errs_after_ce_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(errs_after_ce.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(errs_after_ce_json["total_count"], 0);
 
         // Outbound assistant diagnose & auto-remediate payloads redact secret keys and URLs.
         let diag = app
@@ -16634,7 +16185,9 @@ mod tests {
             .unwrap();
         assert_eq!(ok_xfp.status(), StatusCode::OK);
         let ok_xfp_v: Value = serde_json::from_slice(
-            &axum::body::to_bytes(ok_xfp.into_body(), 16 * 1024).await.unwrap(),
+            &axum::body::to_bytes(ok_xfp.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -16727,7 +16280,10 @@ mod tests {
         // savepath outside download_roots or with '..' must be rejected with 400.
         for bad_save in ["../escape", "/etc/evil"] {
             let body = url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("urls", "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+                .append_pair(
+                    "urls",
+                    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                )
                 .append_pair("savepath", bad_save)
                 .finish();
             let r = app
@@ -16747,6 +16303,177 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn precompressed_assets_and_security_headers_work() {
+        let control: Arc<dyn ControlPlane> =
+            Arc::new(TestControl::with_cfg(MonarrConfig::default()));
+        let state = WebAppState {
+            cfg: WebConfig {
+                enable_ui: true,
+                ..Default::default()
+            },
+            control,
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let app = build_router(state, None);
+
+        // 1. /healthz sets strict security headers.
+        let hz = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hz.status(), StatusCode::OK);
+        assert_eq!(
+            hz.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            hz.headers()
+                .get(header::X_FRAME_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            hz.headers()
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        let csp = hz
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("frame-ancestors 'none'"));
+
+        // 2. Dashboard / serves pre-compressed gzip when Accept-Encoding: gzip, plus ETag + security headers.
+        let gz_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::ACCEPT_ENCODING, "gzip, deflate")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gz_resp.status(), StatusCode::OK);
+        assert_eq!(
+            gz_resp
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let etag = gz_resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert_eq!(etag, assets::DASHBOARD_HTML_ETAG);
+
+        // 3. If-None-Match returns 304 Not Modified with empty body.
+        let not_mod = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+
+        // 4. Identity fallback without Accept-Encoding decodes cleanly.
+        let plain_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/assets/globe.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plain_resp.status(), StatusCode::OK);
+        assert!(plain_resp.headers().get(header::CONTENT_ENCODING).is_none());
+        let body = axum::body::to_bytes(plain_resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), globe::UI_GLOBE_JS.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn cached_transfers_shares_single_fetch_across_json_and_typed() {
+        struct CountingTransferControl {
+            calls: AtomicU64,
+        }
+        #[async_trait]
+        impl ControlPlane for CountingTransferControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: "m".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![])
+            }
+        }
+
+        let ctrl = Arc::new(CountingTransferControl {
+            calls: AtomicU64::new(0),
+        });
+        let st = WebAppState {
+            cfg: WebConfig::default(),
+            control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let cache = WebReadCache::new();
+        let raw = cache.get_transfers_full_json(&st).await.unwrap();
+        let typed = cache.get_transfers(&st).await.unwrap();
+        assert_eq!(typed.len(), 0);
+        assert!(raw.starts_with(b"{"));
+        assert_eq!(
+            ctrl.calls.load(Ordering::SeqCst),
+            1,
+            "typed list and pre-serialized JSON must share one ControlPlane fetch"
+        );
     }
 }
 

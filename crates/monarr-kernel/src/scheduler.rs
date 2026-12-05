@@ -1,0 +1,200 @@
+use crate::{AdmissionKind, ModuleRegistry, SharedAdmissionController};
+use monarr_core::ModuleId;
+use std::future::Future;
+use std::time::Duration;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone)]
+pub struct PeriodicJobSpec {
+    pub name: &'static str,
+    pub module_id: Option<ModuleId>,
+    pub cadence: Duration,
+    pub initial_delay: Duration,
+    pub jitter_pct: u8,
+    pub admission: Option<AdmissionKind>,
+}
+
+/// Deterministic FNV-1a phase jitter in `[0, (base * jitter_pct) / 100]` so multiple
+/// background loops never wake up in lockstep after boot or at minute boundaries.
+pub fn deterministic_jitter(name: &str, base: Duration, jitter_pct: u8) -> Duration {
+    let clamped_pct = jitter_pct.min(50) as u64;
+    if clamped_pct == 0 || base.is_zero() {
+        return Duration::ZERO;
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in name.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let max_jitter_ms = (base.as_millis() as u64).saturating_mul(clamped_pct) / 100;
+    if max_jitter_ms == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_millis(hash % (max_jitter_ms + 1))
+}
+
+/// Unified jittered, module-aware, admission-gated periodic task coordinator.
+#[derive(Clone)]
+pub struct PeriodicScheduler {
+    registry: ModuleRegistry,
+    admission: SharedAdmissionController,
+    cancel: CancellationToken,
+}
+
+impl PeriodicScheduler {
+    pub fn new(
+        registry: ModuleRegistry,
+        admission: SharedAdmissionController,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            registry,
+            admission,
+            cancel,
+        }
+    }
+
+    pub fn spawn_job<F, Fut>(&self, spec: PeriodicJobSpec, mut task: F) -> JoinHandle<()>
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send,
+    {
+        let registry = self.registry.clone();
+        let admission = self.admission.clone();
+        let cancel = self.cancel.child_token();
+
+        tokio::spawn(async move {
+            let initial_jitter =
+                deterministic_jitter(spec.name, spec.initial_delay.max(spec.cadence), spec.jitter_pct);
+            let first_wait = spec.initial_delay.saturating_add(initial_jitter);
+            if !first_wait.is_zero() {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(first_wait) => {}
+                }
+            }
+
+            loop {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let module_enabled = match spec.module_id {
+                    Some(id) => registry.is_enabled(id).await,
+                    None => true,
+                };
+                if module_enabled {
+                    let permit = match spec.admission {
+                        Some(kind) => admission.acquire(kind).await.ok(),
+                        None => None,
+                    };
+                    if spec.admission.is_none() || permit.is_some() {
+                        task().await;
+                    }
+                    drop(permit);
+                }
+
+                let next_wait = spec
+                    .cadence
+                    .saturating_add(deterministic_jitter(spec.name, spec.cadence, spec.jitter_pct));
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(next_wait) => {}
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ContainerMemoryBudget;
+    use async_trait::async_trait;
+    use monarr_core::{EventBus, Module, MonarrError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct DummyMod;
+    #[async_trait]
+    impl Module for DummyMod {
+        fn id(&self) -> ModuleId {
+            ModuleId::Collections
+        }
+        fn display_name(&self) -> &'static str {
+            "Collections"
+        }
+        fn description(&self) -> &'static str {
+            "Dummy module for scheduler test"
+        }
+        async fn run(&self, _cancel: CancellationToken) -> std::result::Result<(), MonarrError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn deterministic_jitter_is_repeatable_and_bounded() {
+        let base = Duration::from_secs(100);
+        let j1 = deterministic_jitter("db_maintenance", base, 10);
+        let j2 = deterministic_jitter("db_maintenance", base, 10);
+        assert_eq!(j1, j2);
+        assert!(j1 <= Duration::from_secs(10));
+        assert_eq!(deterministic_jitter("zero", base, 0), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn scheduler_skips_disabled_modules_and_honors_cancellation() {
+        let cancel = CancellationToken::new();
+        let reg = ModuleRegistry::new(EventBus::default(), cancel.clone());
+        reg.register(Arc::new(DummyMod), false).await;
+
+        let adm = SharedAdmissionController::new(&ContainerMemoryBudget::detect());
+        let sched = PeriodicScheduler::new(reg.clone(), adm, cancel.clone());
+
+        let runs_disabled = Arc::new(AtomicUsize::new(0));
+        let rd = Arc::clone(&runs_disabled);
+        let h_dis = sched.spawn_job(
+            PeriodicJobSpec {
+                name: "disabled_job",
+                module_id: Some(ModuleId::Collections),
+                cadence: Duration::from_millis(15),
+                initial_delay: Duration::from_millis(1),
+                jitter_pct: 10,
+                admission: Some(AdmissionKind::DbMaintenance),
+            },
+            move || {
+                let rd = Arc::clone(&rd);
+                async move {
+                    rd.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        );
+
+        let runs_enabled = Arc::new(AtomicUsize::new(0));
+        let re = Arc::clone(&runs_enabled);
+        let h_en = sched.spawn_job(
+            PeriodicJobSpec {
+                name: "enabled_job",
+                module_id: None,
+                cadence: Duration::from_millis(15),
+                initial_delay: Duration::from_millis(1),
+                jitter_pct: 10,
+                admission: Some(AdmissionKind::InodeWalk),
+            },
+            move || {
+                let re = Arc::clone(&re);
+                async move {
+                    re.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        );
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(1), h_dis).await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), h_en).await;
+
+        assert_eq!(runs_disabled.load(Ordering::SeqCst), 0);
+        assert!(runs_enabled.load(Ordering::SeqCst) >= 2);
+    }
+}

@@ -1,20 +1,19 @@
 pub mod bandit;
 pub mod bencode;
 pub mod controller;
-#[cfg(feature = "bt-public-discovery")]
-pub mod dht;
 pub mod dials;
-pub mod lsd;
 pub mod merkle;
-pub mod metadata_exchange;
 pub mod metainfo;
 pub mod mse;
 pub mod net_guard;
 pub mod partfile;
-pub mod pex;
 pub mod piece_picker;
 pub mod policy;
 pub mod portmap;
+#[cfg(feature = "bt-public-discovery")]
+pub mod public_discovery;
+#[cfg(feature = "bt-public-discovery")]
+pub use public_discovery::{dht, lsd, metadata_exchange, pex, webseed};
 pub mod queue;
 pub mod resume;
 pub mod storage_io;
@@ -23,11 +22,15 @@ pub mod telemetry;
 pub mod tracker;
 pub mod transport;
 pub mod utp;
-pub mod webseed;
 pub mod wire;
+
+/// Compile-time truth indicating whether public-swarm discovery modules (`dht`, `lsd`, `pex`,
+/// `metadata_exchange`, `webseed`) are compiled into this binary.
+pub const PUBLIC_DISCOVERY_COMPILED: bool = cfg!(feature = "bt-public-discovery");
 
 use async_trait::async_trait;
 use chrono::Utc;
+#[cfg(feature = "bt-public-discovery")]
 use metadata_exchange::{build_torrent_bytes_from_raw_info, MetadataAssembler};
 use metainfo::TorrentMetainfo;
 use monarr_core::config::{BtNativeConfig, PrivateTrackerMode};
@@ -45,8 +48,8 @@ use monarr_storage::StorageEngine;
 use partfile::verify_partfile_permissions_0600;
 use piece_picker::compute_piece_priorities;
 use policy::{
-    check_strict_whitelist_interlock, generate_honest_peer_id, validate_honest_user_agent,
-    SwarmPolicy,
+    check_public_discovery_quarantine, check_strict_whitelist_interlock, generate_honest_peer_id,
+    validate_honest_user_agent, SwarmPolicy,
 };
 use queue::{
     plan_queue_rebalance, BtCategoryRecord, BtOpsStore, BtQueueConfig, BtTagRecord,
@@ -60,7 +63,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use storage_io::{Bitfield, DiskIoEngine, PieceMap};
-use swarm::{BandwidthLimiter, MetadataFetchState, SwarmCoordinator, TorrentRuntimeEntry};
+#[cfg(feature = "bt-public-discovery")]
+use swarm::MetadataFetchState;
+use swarm::{BandwidthLimiter, SwarmCoordinator, TorrentRuntimeEntry};
 use telemetry::{
     append_security_event_jsonl, append_telemetry_jsonl, read_host_memory_snapshot_async,
     BtComplianceAuditReport, BtEngineTelemetry, BtSecurityEvent, BtTelemetryCounters,
@@ -285,6 +290,17 @@ impl NativeBtEngine {
                         info_hash = %meta.info_hash_v1_hex,
                         error = %e,
                         "skipping persisted torrent blocked by strict-whitelist interlock"
+                    );
+                    continue;
+                }
+                if let Err(e) = check_public_discovery_quarantine(&meta) {
+                    self.telemetry
+                        .strict_whitelist_blocks
+                        .fetch_add(1, Ordering::Relaxed);
+                    warn!(
+                        info_hash = %meta.info_hash_v1_hex,
+                        error = %e,
+                        "skipping persisted private torrent blocked by bt-public-discovery quarantine"
                     );
                     continue;
                 }
@@ -892,6 +908,7 @@ impl NativeBtEngine {
             listener_running: self.coordinator.listener_running.load(Ordering::Relaxed),
             private_tracker_mode,
             strict_private_mode_active: strict_active,
+            public_discovery_compiled: PUBLIC_DISCOVERY_COMPILED,
             dht_socket_running: dht_running,
             active_torrents: torrents.len(),
             downloading_torrents,
@@ -926,7 +943,9 @@ impl NativeBtEngine {
     }
 
     pub async fn set_strict_private_mode(&self, enabled: bool) -> BtEngineTelemetry {
-        let forced_strict = if !enabled {
+        let forced_strict = if !PUBLIC_DISCOVERY_COMPILED {
+            true
+        } else if !enabled {
             match self.cfg.private_tracker_mode {
                 PrivateTrackerMode::AlwaysStrict => true,
                 PrivateTrackerMode::Auto => self.entries.read().await.values().any(|e| {
@@ -1015,6 +1034,12 @@ impl NativeBtEngine {
             }
         };
         let is_magnet_pending = meta.pieces_v1.is_empty() && meta.piece_layers.is_empty();
+        if is_magnet_pending && !PUBLIC_DISCOVERY_COMPILED {
+            return Err(MonarrError::Policy(
+                "magnet metadata exchange unavailable: binary compiled without bt-public-discovery"
+                    .to_string(),
+            ));
+        }
 
         if let Err(e) = check_strict_whitelist_interlock(&meta, &self.cfg.approved_private_trackers)
         {
@@ -1023,6 +1048,19 @@ impl NativeBtEngine {
                 .fetch_add(1, Ordering::Relaxed);
             self.telemetry.record_security_event(
                 "strict_whitelist_blocked",
+                "warn",
+                None,
+                Some(&meta.info_hash_v1_hex),
+                e.to_string(),
+            );
+            return Err(e);
+        }
+        if let Err(e) = check_public_discovery_quarantine(&meta) {
+            self.telemetry
+                .strict_whitelist_blocks
+                .fetch_add(1, Ordering::Relaxed);
+            self.telemetry.record_security_event(
+                "public_discovery_quarantine_blocked",
                 "warn",
                 None,
                 Some(&meta.info_hash_v1_hex),
@@ -1320,6 +1358,7 @@ impl NativeBtEngine {
         if !xpe_peers.is_empty() {
             entry.merge_peer_candidates(&xpe_peers, self.listen_port());
         }
+        #[cfg(feature = "bt-public-discovery")]
         if is_magnet_pending {
             let permit = Arc::clone(&self.coordinator.metadata_fetch_sem)
                 .try_acquire_owned()
@@ -1336,6 +1375,8 @@ impl NativeBtEngine {
                 });
             }
         }
+        #[cfg(not(feature = "bt-public-discovery"))]
+        let _ = (is_magnet_pending, meta_trackers);
         if let Some(raw) = raw_torrent.as_deref() {
             entry.set_raw_info_from_torrent_bytes(raw);
         }
@@ -3790,6 +3831,7 @@ mod tests {
         assert_eq!(meta_v2.name, "PureV2");
     }
 
+    #[cfg(feature = "bt-public-discovery")]
     #[tokio::test]
     async fn magnet_bep9_blocks_resolved_strict_whitelist_domain_fail_closed() {
         let dir = tempdir().unwrap();

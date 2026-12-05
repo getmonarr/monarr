@@ -56,7 +56,9 @@ pub struct BtTelemetryCounters {
     pub announces_ok: AtomicU64,
     pub announces_failed: AtomicU64,
     pub announces_suppressed_min_interval: AtomicU64,
+    pub announces_suppressed_permanent: AtomicU64,
     pub announces_retried_backoff: AtomicU64,
+    pub bep27_tracker_switches: AtomicU64,
     pub events_started_sent: AtomicU64,
     pub events_completed_sent: AtomicU64,
     pub events_stopped_sent: AtomicU64,
@@ -192,7 +194,11 @@ impl BtTelemetryCounters {
             announces_suppressed_min_interval: self
                 .announces_suppressed_min_interval
                 .load(Ordering::Relaxed),
+            announces_suppressed_permanent: self
+                .announces_suppressed_permanent
+                .load(Ordering::Relaxed),
             announces_retried_backoff: self.announces_retried_backoff.load(Ordering::Relaxed),
+            bep27_tracker_switches: self.bep27_tracker_switches.load(Ordering::Relaxed),
             events_started_sent: self.events_started_sent.load(Ordering::Relaxed),
             events_completed_sent: self.events_completed_sent.load(Ordering::Relaxed),
             events_stopped_sent: self.events_stopped_sent.load(Ordering::Relaxed),
@@ -274,7 +280,11 @@ pub struct BtGlobalCountersSnapshot {
     pub announces_ok: u64,
     pub announces_failed: u64,
     pub announces_suppressed_min_interval: u64,
+    #[serde(default)]
+    pub announces_suppressed_permanent: u64,
     pub announces_retried_backoff: u64,
+    #[serde(default)]
+    pub bep27_tracker_switches: u64,
     pub events_started_sent: u64,
     pub events_completed_sent: u64,
     pub events_stopped_sent: u64,
@@ -438,6 +448,8 @@ pub struct BtEngineTelemetry {
     pub private_tracker_mode: String,
     #[serde(default)]
     pub strict_private_mode_active: bool,
+    #[serde(default)]
+    pub public_discovery_compiled: bool,
     #[serde(default)]
     pub dht_socket_running: bool,
     pub active_torrents: usize,

@@ -180,6 +180,7 @@ impl ArtworkEnrichmentCache {
 pub struct MonarrRuntime {
     pub config: Arc<RwLock<MonarrConfig>>,
     pub db: Database,
+    pub telemetry_db: monarr_db::TelemetryDb,
     pub vault: SecretVault,
     pub storage: StorageEngine,
     pub artwork_store: Arc<monarr_storage::ArtworkStore>,
@@ -270,7 +271,9 @@ pub struct MonarrRuntime {
 
 impl MonarrRuntime {
     pub async fn build(mut cfg: MonarrConfig) -> Result<Arc<Self>> {
-        let db = Database::open(&cfg.resolved_db_path())?;
+        let db_path = cfg.resolved_db_path();
+        let db = Database::open(&db_path)?;
+        let telemetry_db = monarr_db::TelemetryDb::open_sibling(&db_path)?;
         let vault = match SecretVault::load_or_init(&cfg.general.data_dir) {
             Ok(v) => v,
             Err(err) => {
@@ -1312,6 +1315,7 @@ impl MonarrRuntime {
         let runtime = Arc::new(Self {
             config: shared_cfg,
             db,
+            telemetry_db,
             vault,
             storage,
             artwork_store,
@@ -1618,6 +1622,52 @@ impl MonarrRuntime {
             Arc::clone(&runtime) as Arc<dyn ControlPlane>,
             heartbeat_cancel,
         );
+
+        // Staggered DB & TelemetryDb maintenance coordinated via unified jittered scheduler.
+        {
+            let scheduler = monarr_kernel::PeriodicScheduler::new(
+                runtime.registry.clone(),
+                runtime.admission.clone(),
+                runtime.root_cancel.child_token(),
+            );
+            let maint_db = runtime.db.clone();
+            let maint_tel = runtime.telemetry_db.clone();
+            let retain_days = cfg.globe.history_hourly_retention_days.max(1) as i64;
+            let maint_cadence = if runtime.memory_budget.constrained_256m {
+                std::time::Duration::from_secs(4 * 3600)
+            } else {
+                std::time::Duration::from_secs(6 * 3600)
+            };
+            scheduler.spawn_job(
+                monarr_kernel::PeriodicJobSpec {
+                    name: "db_telemetry_maintenance",
+                    module_id: None,
+                    cadence: maint_cadence,
+                    initial_delay: std::time::Duration::from_secs(30),
+                    jitter_pct: 10,
+                    admission: Some(monarr_kernel::AdmissionKind::DbMaintenance),
+                },
+                move || {
+                    let maint_db = maint_db.clone();
+                    let maint_tel = maint_tel.clone();
+                    async move {
+                        let _ = maint_tel.flush().await;
+                        if let Err(err) = maint_tel.prune_older_than(retain_days).await {
+                            warn!(error = %err, "periodic telemetry_db prune failed");
+                        }
+                        if let Err(err) = maint_db
+                            .with_conn(|c| {
+                                c.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+                                    .map_err(|e| MonarrError::Database(e.to_string()))
+                            })
+                            .await
+                        {
+                            warn!(error = %err, "periodic passive WAL checkpoint failed");
+                        }
+                    }
+                },
+            );
+        }
 
         // Background email notifier + IRC two-way bridge outbound notifier & AGY summarizer.
         let email_cfg_handle = Arc::clone(&runtime.config);
@@ -2148,7 +2198,7 @@ impl MonarrRuntime {
         ))]
         {
             let g_cfg = Arc::clone(&runtime.config);
-            let g_db = runtime.db.clone();
+            let g_tel_db = runtime.telemetry_db.clone();
             let g_svc = Arc::clone(&runtime.globe);
             let g_transfers = runtime.transfers.clone();
             tokio::spawn(async move {
@@ -2164,14 +2214,12 @@ impl MonarrRuntime {
                     };
                     if enabled {
                         if let Ok(batches) = g_transfers.list_all_peers().await {
-                            if let Err(e) = g_svc.flush_history_tick(&batches, &g_db).await {
-                                warn!(error = %e, "globe history flush failed");
-                            }
+                            g_svc.flush_history_tick_to_telemetry(&batches, &g_tel_db);
                         }
                         ticks = ticks.wrapping_add(1);
                         if ticks % 60 == 0 {
-                            if let Err(e) = g_db.prune_globe_hourly(retain_days).await {
-                                warn!(error = %e, "globe hourly prune failed");
+                            if let Err(e) = g_tel_db.prune_older_than(retain_days as i64).await {
+                                warn!(error = %e, "telemetry_db globe hourly prune failed");
                             }
                         }
                     }
@@ -3896,6 +3944,10 @@ impl ControlPlane for MonarrRuntime {
         } else {
             requested_roots
         };
+        let _inode_permit = self
+            .admission
+            .acquire(monarr_kernel::AdmissionKind::InodeWalk)
+            .await?;
         let rep = self
             .storage
             .scan_roots(&roots, compute_fingerprints)
@@ -10747,7 +10799,7 @@ impl ControlPlane for MonarrRuntime {
                 "provide 'torrent_base64' or 'info_hash'".into(),
             ));
         };
-        let meta = monarr_bt::metainfo::TorrentMetainfo::from_bytes(&raw_bytes)?;
+        let meta = monarr_crossseed::TorrentMetainfo::from_bytes(&raw_bytes)?;
         let plan = self
             .crossseed
             .evaluate_season_pack_migration(&meta, dry_run)

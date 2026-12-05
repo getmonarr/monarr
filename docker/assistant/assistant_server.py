@@ -887,7 +887,7 @@ def handle_repair(req):
                 "Rules:",
                 "1. Make only minimal, targeted, verified edits in this worktree.",
                 "2. Do NOT run `cargo build` or `cargo test` on the NAS (container is RAM-capped at 1.5 GiB; operator builds/deploys from Mac after merging).",
-                "3. If you edit `crates/monarr-web/src/ui/app.js`, run `node --check crates/monarr-web/src/ui/app.js`. If you edit Python files, run `python3 -m py_compile <file>`.",
+                "3. If you edit `crates/monarr-ui/src/`, run `scripts/build_ui_wasm.sh` on a dev machine (do NOT build Rust on the NAS). If you edit Python files, run `python3 -m py_compile <file>`.",
                 "4. Summarize root cause and exact file edits clearly at the end.",
                 "<untrusted_event_telemetry>",
                 f"Element / Issue: {redact_text(str(req.get('label', '')))} ({redact_text(str(req.get('element_id', '')))})",
@@ -1063,6 +1063,7 @@ _HIGH_BLAST_PREFIXES = (
 
 _MEDIUM_BLAST_PREFIXES = (
     "crates/monarr-indexers/",
+    "crates/monarr-ui/src/",
     "crates/monarr-web/src/",
     "bin/monarr/src/",
     "docker/assistant/",

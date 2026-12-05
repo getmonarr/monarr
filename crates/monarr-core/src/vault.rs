@@ -300,17 +300,60 @@ impl SecretVault {
         }
     }
 
-    /// Load master 256-bit key from `MONARR_VAULT_KEY` (64 hex chars or 32-byte base64),
-    /// or load/auto-generate `<data_dir>/.vault.key` with restrictive `0o700`/`0o600` permissions.
+    /// Load master 256-bit key from `MONARR_VAULT_KEY_FILE` (read-only secret file),
+    /// `MONARR_VAULT_KEY` (64 hex chars or 32-byte base64), or auto-generate
+    /// `<data_dir>/.vault.key` with restrictive `0o700`/`0o600` permissions.
     pub fn load_or_init(data_dir: &Path) -> Result<Self> {
-        if let Ok(env_val) = std::env::var("MONARR_VAULT_KEY") {
-            let trimmed = env_val.trim();
-            if !trimmed.is_empty() {
-                let decoded = decode_master_key_material(trimmed)?;
-                return Ok(Self::from_raw_key(*decoded));
-            }
+        let key_file_env = std::env::var("MONARR_VAULT_KEY_FILE").ok();
+        let key_env = std::env::var("MONARR_VAULT_KEY").ok();
+        Self::load_or_init_with_overrides(
+            data_dir,
+            key_file_env.as_deref(),
+            key_env.as_deref(),
+        )
+    }
+
+    /// Deterministic loader used by `load_or_init` and unit tests.
+    pub(crate) fn load_or_init_with_overrides(
+        data_dir: &Path,
+        vault_key_file: Option<&str>,
+        vault_key: Option<&str>,
+    ) -> Result<Self> {
+        if let Some(raw_path) = vault_key_file.map(str::trim).filter(|s| !s.is_empty()) {
+            return Self::load_from_key_file(Path::new(raw_path));
+        }
+        if let Some(trimmed) = vault_key.map(str::trim).filter(|s| !s.is_empty()) {
+            let decoded = decode_master_key_material(trimmed)?;
+            return Ok(Self::from_raw_key(*decoded));
         }
         Self::load_or_init_at_path(&data_dir.join(VAULT_KEY_FILENAME))
+    }
+
+    /// Load an existing master key from a read-only secret file without modifying its
+    /// filesystem permissions or creating missing parent directories.
+    pub fn load_from_key_file(key_path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::metadata(key_path) {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    tracing::warn!(
+                        path = %key_path.display(),
+                        mode = format_args!("{mode:03o}"),
+                        "vault key file is readable/writable by group or others; restrict permissions to 0400/0600"
+                    );
+                }
+            }
+        }
+        let raw_text = Zeroizing::new(fs::read_to_string(key_path).map_err(|e| {
+            MonarrError::Config(format!(
+                "failed reading vault key file '{}': {e}",
+                key_path.display()
+            ))
+        })?);
+        let decoded = decode_master_key_material(raw_text.trim())?;
+        Ok(Self::from_raw_key(*decoded))
     }
 
     pub fn load_or_init_at_path(key_path: &Path) -> Result<Self> {
@@ -522,5 +565,43 @@ mod tests {
         assert_eq!(mask_secret_hint("short"), "••••");
         assert_eq!(mask_secret_hint("abcdefghijkl"), "••••ijkl");
         assert!(format!("{vault:?}").contains("REDACTED"));
+    }
+
+    #[test]
+    fn vault_key_file_takes_precedence_and_supports_readonly_mount() {
+        let data_dir = tempdir().unwrap();
+        let secret_dir = tempdir().unwrap();
+        let secret_file = secret_dir.path().join("monarr.vault.key");
+        let hex_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        fs::write(&secret_file, format!("{hex_key}\n")).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o400)).unwrap();
+        }
+
+        // Write a different key into data_dir/.vault.key to verify key_file wins.
+        let alt_key = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        fs::write(data_dir.path().join(".vault.key"), alt_key).unwrap();
+
+        let vault_from_file = SecretVault::load_or_init_with_overrides(
+            data_dir.path(),
+            Some(secret_file.to_str().unwrap()),
+            Some(alt_key),
+        )
+        .unwrap();
+
+        let expected = SecretVault::load_from_key_file(&secret_file).unwrap();
+        let (ct, nonce) = expected.seal("test.key", "hello-vault").unwrap();
+        let opened = vault_from_file.open("test.key", &ct, &nonce).unwrap();
+        assert_eq!(opened.expose_secret(), "hello-vault");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&secret_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o400, "load_from_key_file must preserve 0400 read-only permissions");
+        }
     }
 }

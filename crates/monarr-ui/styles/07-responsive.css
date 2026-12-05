@@ -1,0 +1,136 @@
+/* ==========================================================================
+   Clean 3-Breakpoint Responsive System + >=44px Touch Ergonomics
+   ========================================================================== */
+
+@media (max-width: 1200px) {
+  .cal-layout {
+    grid-template-columns: 1fr;
+  }
+  .two-col {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 900px) {
+  .app-shell,
+  .app-shell.rail-collapsed {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: var(--topbar-h) minmax(0, 1fr);
+  }
+  .app-rail {
+    position: fixed;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 260px;
+    z-index: calc(var(--z-drawer) + 2);
+    transform: translateX(-100%);
+    transition: transform 0.2s ease;
+    box-shadow: var(--shadow-lg);
+  }
+  .app-rail.open {
+    transform: translateX(0);
+  }
+  .rail-backdrop.open {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: calc(var(--z-drawer) + 1);
+    background: var(--bg-backdrop);
+  }
+  .app-topbar {
+    grid-column: 1;
+  }
+  .app-main {
+    grid-column: 1;
+  }
+  .mobile-only {
+    display: inline-flex;
+  }
+  .desktop-only {
+    display: none !important;
+  }
+  .cmd-trigger {
+    min-width: 40px;
+    padding: 0 10px;
+  }
+  .cmd-trigger-text, .cmd-trigger kbd {
+    display: none;
+  }
+  .rail-item, .btn, .subnav-tab, .seg-btn, .chip {
+    min-height: 44px;
+  }
+  .btn.sm, .btn.xs {
+    min-height: 38px;
+  }
+}
+
+@media (max-width: 600px) {
+  :root {
+    --pad-page: 12px;
+    --pad-card: 12px;
+  }
+  .three-col {
+    grid-template-columns: 1fr;
+  }
+  .poster-grid {
+    grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+    gap: 10px;
+  }
+  .alpha-wall {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .alpha-rail {
+    position: static;
+    flex-direction: row;
+    flex-wrap: wrap;
+    justify-content: center;
+    max-height: none;
+  }
+  .portal-bottom-nav {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: var(--z-topbar);
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    background: var(--bg-rail);
+    border-top: 1px solid var(--border);
+    padding: 4px 8px env(safe-area-inset-bottom);
+  }
+  .portal-bottom-btn {
+    min-height: 48px;
+    border: none;
+    background: transparent;
+    color: var(--ink-3);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .portal-bottom-btn.active {
+    color: var(--accent-fg);
+  }
+}
+
+@media (max-width: 768px) {
+  .subnav-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .portal-search-bar {
+    width: 100%;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .portal-search-input {
+    flex: 1 1 160px;
+    min-width: 0;
+    width: auto !important;
+  }
+}

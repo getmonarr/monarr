@@ -2,6 +2,7 @@ pub mod admission;
 pub mod control;
 pub mod http;
 pub mod memory;
+pub mod scheduler;
 
 pub use admission::{
     AdmissionKind, AdmissionPermit, AdmissionSnapshot, AdmissionTier, SharedAdmissionController,
@@ -15,6 +16,7 @@ pub use memory::{
     BoundedRing, ContainerMemoryBudget, LruCache, MemoryBudget, MemoryPressureLevel,
     MemoryPressureMonitor, DEFAULT_HARD_RSS_BYTES, DEFAULT_SOFT_RSS_BYTES, MIB,
 };
+pub use scheduler::{deterministic_jitter, PeriodicJobSpec, PeriodicScheduler};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use monarr_core::{
@@ -231,6 +233,10 @@ impl ModuleRegistry {
                 task: None,
             },
         );
+    }
+
+    pub async fn is_enabled(&self, id: ModuleId) -> bool {
+        self.modules.read().await.get(&id).is_some_and(|e| e.enabled)
     }
 
     pub async fn start_enabled(&self) {

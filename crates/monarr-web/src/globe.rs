@@ -4,7 +4,7 @@ use crate::{
 };
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use monarr_core::GlobePeerView;
@@ -14,9 +14,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
 pub(crate) const WORLD_LAND_BIN: &[u8] = include_bytes!("ui/world_land.bin");
+#[cfg(test)]
 pub(crate) const WORLD_BORDERS_BIN: &[u8] = include_bytes!("ui/world_borders.bin");
+#[cfg(test)]
 pub(crate) const WORLD_FIBER_BIN: &[u8] = include_bytes!("ui/world_fiber.bin");
+#[cfg(test)]
 pub(crate) const UI_GLOBE_JS: &str = include_str!("ui/globe.js");
 
 #[derive(Debug, Deserialize)]
@@ -56,52 +60,44 @@ pub(crate) struct GlobeGeocodeQuery {
     q: Option<String>,
 }
 
-pub(crate) async fn asset_world_land() -> Response {
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "application/octet-stream"),
-            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-        ],
-        WORLD_LAND_BIN,
+pub(crate) async fn asset_world_land(headers: HeaderMap) -> Response {
+    crate::assets::serve_precompressed_asset(
+        &headers,
+        crate::assets::WORLD_LAND_BIN_GZ,
+        "application/octet-stream",
+        crate::assets::WORLD_LAND_ETAG,
+        "public, max-age=31536000, immutable",
     )
-        .into_response()
 }
 
-pub(crate) async fn asset_world_borders() -> Response {
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "application/octet-stream"),
-            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-        ],
-        WORLD_BORDERS_BIN,
+pub(crate) async fn asset_world_borders(headers: HeaderMap) -> Response {
+    crate::assets::serve_precompressed_asset(
+        &headers,
+        crate::assets::WORLD_BORDERS_BIN_GZ,
+        "application/octet-stream",
+        crate::assets::WORLD_BORDERS_ETAG,
+        "public, max-age=31536000, immutable",
     )
-        .into_response()
 }
 
-pub(crate) async fn asset_world_fiber() -> Response {
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "application/octet-stream"),
-            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-        ],
-        WORLD_FIBER_BIN,
+pub(crate) async fn asset_world_fiber(headers: HeaderMap) -> Response {
+    crate::assets::serve_precompressed_asset(
+        &headers,
+        crate::assets::WORLD_FIBER_BIN_GZ,
+        "application/octet-stream",
+        crate::assets::WORLD_FIBER_ETAG,
+        "public, max-age=31536000, immutable",
     )
-        .into_response()
 }
 
-pub(crate) async fn asset_globe_js() -> Response {
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        UI_GLOBE_JS,
+pub(crate) async fn asset_globe_js(headers: HeaderMap) -> Response {
+    crate::assets::serve_precompressed_asset(
+        &headers,
+        crate::assets::GLOBE_JS_GZ,
+        "application/javascript; charset=utf-8",
+        crate::assets::GLOBE_JS_ETAG,
+        "public, max-age=300, must-revalidate",
     )
-        .into_response()
 }
 
 pub(crate) async fn api_globe_status(

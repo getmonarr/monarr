@@ -46,6 +46,26 @@ full = [
     "web",
     "mcp",
 ]
+nas-mediacenter = [
+    "indexers",
+    "bt-external",
+    "media-tv",
+    "media-movies",
+    "media-subtitles",
+    "media-feeds",
+    "crossseed",
+    "guardian",
+    "racer",
+    "collections",
+    "policy-sync",
+    "requests",
+    "retention",
+    "telemetry",
+    "plex",
+    "horizon",
+    "web",
+    "mcp",
+]
 arr-ecosystem = [
     "media-comics",
     "media-manga",
@@ -65,6 +85,7 @@ arr-ecosystem = [
 ]
 indexers = ["dep:monarr-indexers"]
 bt-native = ["dep:monarr-bt", "dep:monarr-clients"]
+bt-public-bench = ["bt-native", "monarr-bt/bt-public-discovery"]
 bt-external = ["dep:monarr-clients", "dep:monarr-arr", "monarr-arr/cleanuperr"]
 usenet = ["dep:monarr-usenet", "dep:monarr-clients"]
 media-tv = ["dep:monarr-media", "monarr-media/tv", "dep:monarr-arr", "monarr-arr/sonarr", "indexers", "bt-external"]

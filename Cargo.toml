@@ -25,6 +25,7 @@ members = [
     "crates/monarr-mcp",
     "bin/monarr",
 ]
+exclude = ["crates/monarr-ui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -47,7 +48,7 @@ monarr-db = { path = "crates/monarr-db" }
 monarr-storage = { path = "crates/monarr-storage" }
 monarr-kernel = { path = "crates/monarr-kernel" }
 monarr-indexers = { path = "crates/monarr-indexers" }
-monarr-bt = { path = "crates/monarr-bt" }
+monarr-bt = { path = "crates/monarr-bt", default-features = false }
 monarr-clients = { path = "crates/monarr-clients" }
 monarr-usenet = { path = "crates/monarr-usenet" }
 monarr-scoring = { path = "crates/monarr-scoring" }

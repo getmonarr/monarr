@@ -211,6 +211,9 @@ enum Commands {
         #[command(subcommand)]
         action: GuardianCommands,
     },
+    /// Internal isolated overlay renderer worker (reads JSON from stdin, writes JSON to stdout)
+    #[command(hide = true)]
+    WorkerRenderOverlay,
 }
 
 #[derive(Subcommand)]
@@ -645,6 +648,17 @@ async fn async_main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::WorkerRenderOverlay => {
+            #[cfg(feature = "collections")]
+            {
+                monarr_arr::postops::kometa::overlays::run_overlay_worker_stdio()?;
+                return Ok(());
+            }
+            #[cfg(not(feature = "collections"))]
+            {
+                anyhow::bail!("worker-render-overlay requires 'collections' feature");
+            }
+        }
         Commands::InitConfig { output, force } => {
             if output.exists() && !force {
                 anyhow::bail!(
@@ -977,6 +991,9 @@ async fn async_main() -> Result<()> {
             shutdown_signal().await;
             info!("shutdown signal received; flushing active modules and announces");
             rt.registry.shutdown_all(shutdown_timeout).await;
+            if let Err(e) = rt.telemetry_db.flush().await {
+                tracing::warn!(error = %e, "telemetry_db coalescer flush on shutdown failed");
+            }
             match rt.db.checkpoint_truncate().await {
                 Ok((busy, log, checkpointed)) => {
                     info!(

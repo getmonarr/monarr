@@ -800,6 +800,15 @@ pub struct BtNativeConfig {
     /// Whether global default share limits are enabled.
     #[serde(default)]
     pub default_share_limits_enabled: bool,
+    /// Report complementary global IPv6/IPv4 address on dual-stack HTTP announces (auto-disabled under proxy).
+    #[serde(default = "default_true")]
+    pub announce_dual_stack_ip: bool,
+    /// Optional explicit global IPv4 override for BEP-7 dual-stack tracker hints.
+    #[serde(default)]
+    pub announce_ipv4: Option<std::net::Ipv4Addr>,
+    /// Optional explicit global IPv6 override for BEP-7 dual-stack tracker hints.
+    #[serde(default)]
+    pub announce_ipv6: Option<std::net::Ipv6Addr>,
 }
 
 fn default_bt_telemetry_interval_secs() -> u64 {
@@ -852,6 +861,9 @@ impl Default for BtNativeConfig {
             enable_webseeds_public: false,
             encryption_mode: EncryptionMode::Prefer,
             default_share_limits_enabled: false,
+            announce_dual_stack_ip: true,
+            announce_ipv4: None,
+            announce_ipv6: None,
         }
     }
 }

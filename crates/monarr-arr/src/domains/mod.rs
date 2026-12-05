@@ -17,6 +17,10 @@ pub mod whisparr;
 #[cfg(feature = "feeds")]
 pub mod youtube;
 #[cfg(feature = "feeds")]
+pub mod youtube_native_extractor;
+#[cfg(feature = "feeds")]
+pub mod youtube_native_muxer;
+#[cfg(feature = "feeds")]
 pub mod youtube_qr;
 
 use monarr_core::{ArrCatalogDomain, ModuleId};

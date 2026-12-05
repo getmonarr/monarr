@@ -1,5 +1,5 @@
 use crate::bencode::{decode, BencodeValue};
-use crate::metadata_exchange::OUR_UT_METADATA_ID;
+use super::metadata_exchange::OUR_UT_METADATA_ID;
 use monarr_core::{MonarrError, Result};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
