@@ -87,7 +87,12 @@ pub struct CrossSeedWebhookPayload {
     #[serde(alias = "infoHash", alias = "hash")]
     pub info_hash: Option<String>,
     pub name: Option<String>,
-    #[serde(alias = "save_path", alias = "savePath", alias = "content_path", alias = "contentPath")]
+    #[serde(
+        alias = "save_path",
+        alias = "savePath",
+        alias = "content_path",
+        alias = "contentPath"
+    )]
     pub path: Option<String>,
     pub category: Option<String>,
     pub tracker: Option<String>,
@@ -277,7 +282,12 @@ pub async fn dispatch_webhook(
         .path
         .as_deref()
         .or_else(|| payload.movie_file.as_ref().and_then(|f| f.path.as_deref()))
-        .or_else(|| payload.episode_file.as_ref().and_then(|f| f.path.as_deref()))
+        .or_else(|| {
+            payload
+                .episode_file
+                .as_ref()
+                .and_then(|f| f.path.as_deref())
+        })
         .or_else(|| payload.movie.as_ref().and_then(|m| m.path.as_deref()))
         .or_else(|| payload.series.as_ref().and_then(|s| s.path.as_deref()))
         .map(str::trim)
@@ -379,7 +389,9 @@ pub async fn dispatch_webhook(
             injected,
             reports,
             search_report: None,
-            message: format!("searched release '{effective_name}': {matched} matched, {injected} injected"),
+            message: format!(
+                "searched release '{effective_name}': {matched} matched, {injected} injected"
+            ),
         });
     }
 

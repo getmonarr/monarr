@@ -31,10 +31,7 @@ fn parse_strict_u32(v: &str) -> std::result::Result<u32, ()> {
 
 fn parse_strict_hex_u32(v: &str) -> std::result::Result<u32, ()> {
     let trimmed = v.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 8
-        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if trimmed.is_empty() || trimmed.len() > 8 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(());
     }
     u32::from_str_radix(trimmed, 16).map_err(|_| ())
@@ -197,35 +194,36 @@ fn parse_ybegin(line: &[u8]) -> Result<YBeginHeader> {
 
     // Support both standard yEnc (`name=` at end with spaces in filename) and unordered keys
     // (`=ybegin name=foo.bin size=10 line=128`) as well as optional quoted `name="..."`.
-    let (raw_name, trailing_tokens): (&str, Vec<&str>) = if let Some(quoted_rest) = after_name.strip_prefix('"') {
-        if let Some(end_quote) = quoted_rest.find('"') {
-            let name_part = &quoted_rest[..end_quote];
-            let rem = quoted_rest[end_quote + 1..].trim();
-            (name_part, rem.split_ascii_whitespace().collect())
-        } else {
-            (after_name, Vec::new())
-        }
-    } else {
-        let mut name_slice = after_name.trim_end();
-        let mut trailing = Vec::new();
-        loop {
-            let trimmed = name_slice.trim_end();
-            let Some(last_ws) = trimmed.rfind(|c: char| c.is_ascii_whitespace()) else {
-                break;
-            };
-            let candidate = &trimmed[last_ws + 1..];
-            if let Some((k, _)) = candidate.split_once('=') {
-                if matches!(k, "line" | "size" | "part" | "total") {
-                    trailing.push(candidate);
-                    name_slice = &trimmed[..last_ws];
-                    continue;
-                }
+    let (raw_name, trailing_tokens): (&str, Vec<&str>) =
+        if let Some(quoted_rest) = after_name.strip_prefix('"') {
+            if let Some(end_quote) = quoted_rest.find('"') {
+                let name_part = &quoted_rest[..end_quote];
+                let rem = quoted_rest[end_quote + 1..].trim();
+                (name_part, rem.split_ascii_whitespace().collect())
+            } else {
+                (after_name, Vec::new())
             }
-            break;
-        }
-        trailing.reverse();
-        (name_slice, trailing)
-    };
+        } else {
+            let mut name_slice = after_name.trim_end();
+            let mut trailing = Vec::new();
+            loop {
+                let trimmed = name_slice.trim_end();
+                let Some(last_ws) = trimmed.rfind(|c: char| c.is_ascii_whitespace()) else {
+                    break;
+                };
+                let candidate = &trimmed[last_ws + 1..];
+                if let Some((k, _)) = candidate.split_once('=') {
+                    if matches!(k, "line" | "size" | "part" | "total") {
+                        trailing.push(candidate);
+                        name_slice = &trimmed[..last_ws];
+                        continue;
+                    }
+                }
+                break;
+            }
+            trailing.reverse();
+            (name_slice, trailing)
+        };
 
     let name = sanitize_filename(raw_name)?;
     let mut line_length = None;
@@ -533,8 +531,8 @@ fn decode_yenc_inner(input: &[u8], unstuff_nntp: bool) -> Result<YencSegment> {
 
     let begin_hdr = begin_hdr
         .ok_or_else(|| MonarrError::Parse("yEnc payload missing =ybegin header".into()))?;
-    let footer = end_footer
-        .ok_or_else(|| MonarrError::Parse("yEnc payload missing =yend footer".into()))?;
+    let footer =
+        end_footer.ok_or_else(|| MonarrError::Parse("yEnc payload missing =yend footer".into()))?;
 
     if let (Some(bp), Some(fp)) = (begin_hdr.part, footer.part) {
         if bp != fp {
@@ -620,8 +618,7 @@ pub(crate) fn encode_yenc_bytes(data: &[u8], line_len: usize) -> Vec<u8> {
     let limit = line_len.max(16);
     for &b in data {
         let enc = b.wrapping_add(42);
-        let needs_escape = matches!(enc, 0x00 | 0x0A | 0x0D | b'=')
-            || (col == 0 && enc == b'.');
+        let needs_escape = matches!(enc, 0x00 | 0x0A | 0x0D | b'=') || (col == 0 && enc == b'.');
         if needs_escape {
             out.push(b'=');
             out.push(enc.wrapping_add(64));
@@ -654,8 +651,11 @@ mod tests {
     fn decodes_single_part_with_crc32() {
         let payload = b"Hello, Usenet yEnc world!\x00\r\n=test.";
         let crc = crc32(payload);
-        let mut raw = format!("=ybegin line=128 size={} name=hello world.bin\r\n", payload.len())
-            .into_bytes();
+        let mut raw = format!(
+            "=ybegin line=128 size={} name=hello world.bin\r\n",
+            payload.len()
+        )
+        .into_bytes();
         raw.extend_from_slice(&encode_yenc_bytes(payload, 128));
         raw.extend_from_slice(
             format!("=yend size={} crc32={crc:08x}\r\n", payload.len()).as_bytes(),
@@ -687,7 +687,7 @@ mod tests {
         )
         .into_bytes();
         nntp_raw.extend_from_slice(b"...hello\r\n"); // Wait: '..' -> '.' (one dot) + '.' + 'hello' => "..." on wire = ".." decoded!
-        // Let's fix the encoded 'hello' bytes:
+                                                     // Let's fix the encoded 'hello' bytes:
         nntp_raw.truncate(nntp_raw.len() - b"...hello\r\n".len());
         nntp_raw.extend_from_slice(b"...");
         for &b in b"hello" {
@@ -695,7 +695,11 @@ mod tests {
         }
         nntp_raw.extend_from_slice(b"\r\n");
         nntp_raw.extend_from_slice(
-            format!("=yend size={} crc32={dot_crc:08x}\r\n.\r\n", dot_payload.len()).as_bytes(),
+            format!(
+                "=yend size={} crc32={dot_crc:08x}\r\n.\r\n",
+                dot_payload.len()
+            )
+            .as_bytes(),
         );
         let decoded_dot = decode_yenc_nntp(&nntp_raw).unwrap();
         assert_eq!(decoded_dot.data, dot_payload);
@@ -728,7 +732,8 @@ mod tests {
 
     #[test]
     fn rejects_corrupt_crc32_and_pcrc32() {
-        let raw_single = b"=ybegin line=128 size=2 name=bad.bin\r\nr\x93\r\n=yend size=2 crc32=deadbeef\r\n";
+        let raw_single =
+            b"=ybegin line=128 size=2 name=bad.bin\r\nr\x93\r\n=yend size=2 crc32=deadbeef\r\n";
         let err = decode_yenc_segment(raw_single).unwrap_err();
         assert!(matches!(err, MonarrError::Parse(_)));
 
@@ -758,7 +763,10 @@ mod tests {
                 "expected filename {bad:?} to be rejected"
             );
         }
-        assert_eq!(sanitize_filename("Movie.2024.mkv").unwrap(), "Movie.2024.mkv");
+        assert_eq!(
+            sanitize_filename("Movie.2024.mkv").unwrap(),
+            "Movie.2024.mkv"
+        );
         assert_eq!(
             sanitize_filename("My Movie (2024) [1080p].mkv").unwrap(),
             "My Movie (2024) [1080p].mkv"
@@ -800,9 +808,8 @@ mod tests {
         );
         unordered.extend_from_slice(b"=ypart end=2 begin=1   \r\n");
         unordered.extend_from_slice(b"r\x93\r\n");
-        unordered.extend_from_slice(
-            format!("=yend pcrc32={crc:08x} part=1 size=2   \r\n").as_bytes(),
-        );
+        unordered
+            .extend_from_slice(format!("=yend pcrc32={crc:08x} part=1 size=2   \r\n").as_bytes());
         let seg = decode_yenc_segment(&unordered).unwrap();
         assert_eq!(seg.name, "My Unordered File.bin");
         assert_eq!(seg.part, Some(1));

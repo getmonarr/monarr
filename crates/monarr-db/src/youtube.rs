@@ -2372,7 +2372,10 @@ impl Database {
 
     // ---- YouTube Presets (`0026_ytdl_sub_parity`) ----
 
-    pub async fn upsert_youtube_preset(&self, input: &YouTubePresetInput) -> Result<YouTubePresetRow> {
+    pub async fn upsert_youtube_preset(
+        &self,
+        input: &YouTubePresetInput,
+    ) -> Result<YouTubePresetRow> {
         let input = input.clone();
         if input.id.trim().is_empty() || input.name.trim().is_empty() {
             return Err(MonarrError::Config(
@@ -2712,11 +2715,9 @@ impl Database {
             };
             let count_sql = format!("SELECT COUNT(*) FROM rss_feeds f {where_sql}");
             let total: i64 = conn
-                .query_row(
-                    &count_sql,
-                    rusqlite::params_from_iter(args.iter()),
-                    |r| r.get(0),
-                )
+                .query_row(&count_sql, rusqlite::params_from_iter(args.iter()), |r| {
+                    r.get(0)
+                })
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let mut list_args = args;
             list_args.push(limit.into());
@@ -2730,7 +2731,10 @@ impl Database {
                 .prepare(&list_sql)
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let rows = stmt
-                .query_map(rusqlite::params_from_iter(list_args.iter()), map_rss_feed_row)
+                .query_map(
+                    rusqlite::params_from_iter(list_args.iter()),
+                    map_rss_feed_row,
+                )
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let mut out = Vec::new();
             for r in rows {
@@ -2741,10 +2745,15 @@ impl Database {
         .await
     }
 
-    pub async fn update_rss_feed(&self, id: &str, patch: RssFeedPatch) -> Result<Option<RssFeedRow>> {
+    pub async fn update_rss_feed(
+        &self,
+        id: &str,
+        patch: RssFeedPatch,
+    ) -> Result<Option<RssFeedRow>> {
         let id = id.to_string();
         self.with_conn(move |conn| {
-            let select_sql = format!("SELECT {RSS_FEED_SELECT_COLS} FROM rss_feeds f WHERE f.id = ?1");
+            let select_sql =
+                format!("SELECT {RSS_FEED_SELECT_COLS} FROM rss_feeds f WHERE f.id = ?1");
             let Some(current) = conn
                 .query_row(&select_sql, params![id], map_rss_feed_row)
                 .optional()
@@ -3089,8 +3098,12 @@ impl Database {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<RssFeedItemRow>, usize)> {
-        let feed_id = feed_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        let status = status.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let feed_id = feed_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let status = status
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let limit = limit.clamp(1, 500) as i64;
         let offset = offset as i64;
         self.with_conn(move |conn| {
@@ -3111,11 +3124,9 @@ impl Database {
             };
             let count_sql = format!("SELECT COUNT(*) FROM rss_feed_items i {where_sql}");
             let total: i64 = conn
-                .query_row(
-                    &count_sql,
-                    rusqlite::params_from_iter(args.iter()),
-                    |r| r.get(0),
-                )
+                .query_row(&count_sql, rusqlite::params_from_iter(args.iter()), |r| {
+                    r.get(0)
+                })
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let mut list_args = args;
             list_args.push(limit.into());
@@ -3132,7 +3143,10 @@ impl Database {
                 .prepare(&list_sql)
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let rows = stmt
-                .query_map(rusqlite::params_from_iter(list_args.iter()), map_rss_item_row)
+                .query_map(
+                    rusqlite::params_from_iter(list_args.iter()),
+                    map_rss_item_row,
+                )
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let mut out = Vec::new();
             for r in rows {
@@ -3173,7 +3187,9 @@ impl Database {
 }
 
 pub mod rss_feeds {
-    pub use super::{NewRssFeedInput, RssFeedItemRow, RssFeedPatch, RssFeedRow, NewRssFeedItemInput};
+    pub use super::{
+        NewRssFeedInput, NewRssFeedItemInput, RssFeedItemRow, RssFeedPatch, RssFeedRow,
+    };
 }
 
 #[cfg(test)]
@@ -3361,7 +3377,11 @@ mod tests {
         assert_eq!(existing.account_id.as_deref(), Some("acct-existing"));
         assert_eq!(existing.source, "oauth_subscription");
 
-        let newly_added = db.get_youtube_channel("UC_TAKEOUT_2").await.unwrap().unwrap();
+        let newly_added = db
+            .get_youtube_channel("UC_TAKEOUT_2")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!newly_added.download_enabled);
         assert_eq!(newly_added.source, "takeout_csv");
         assert!(newly_added.account_id.is_none());
@@ -3382,7 +3402,11 @@ mod tests {
             .unwrap();
         assert_eq!(s2.added, 0);
         assert_eq!(s2.updated, 2);
-        let after = db.get_youtube_channel("UC_TAKEOUT_2").await.unwrap().unwrap();
+        let after = db
+            .get_youtube_channel("UC_TAKEOUT_2")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(after.download_enabled);
     }
 

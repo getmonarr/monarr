@@ -28,9 +28,7 @@ pub use geoip::{
 pub use irc_locator::{
     AnnounceDownloadResolver, IrcAnnounceLocator, IrcDownloadLocator, ResolvedTorrentBytes,
 };
-pub use mediainfo::{
-    mediainfo_fingerprint, MediaAudioTrack, MediaInfoSummary, MediaSubtitleTrack,
-};
+pub use mediainfo::{mediainfo_fingerprint, MediaAudioTrack, MediaInfoSummary, MediaSubtitleTrack};
 pub use passkey::{
     canonical_passkey_slot, encode_torrent_bytes_base64, extract_announce_urls_from_torrent,
     extract_passkey_from_announce_url, extract_passkeys_from_torrent,

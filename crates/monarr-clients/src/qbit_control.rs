@@ -1,11 +1,11 @@
 use crate::qbit_sync::parse_qbit_tracker_rows;
 use crate::{QbitFileJson, QbitTorrentJson, QbitTrackerJson, QbittorrentBackend};
+use futures::stream::{self, StreamExt};
 use monarr_bt::metainfo::TorrentMetainfo;
 use monarr_core::{
     GlobalSpeedLimits, MonarrError, Result, TorrentPeerBatch, TransferBackendKind,
     TransferDetailView, TransferFile, TransferFilePriority, TransferPeerInfo, TransferTuningPatch,
 };
-use futures::stream::{self, StreamExt};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -849,12 +849,9 @@ impl QbittorrentBackend {
             "max_inactive_seeding_time_enabled": false,
         })
         .to_string();
-        self.post_form_with_retry_checked(
-            "/api/v2/app/setPreferences",
-            &[("json", prefs.as_str())],
-        )
-        .await
-        .map(|_| ())
+        self.post_form_with_retry_checked("/api/v2/app/setPreferences", &[("json", prefs.as_str())])
+            .await
+            .map(|_| ())
     }
 
     pub async fn create_category(&self, category: &str, save_path: &str) -> Result<()> {

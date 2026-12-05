@@ -170,7 +170,10 @@ fn extract_irc_tracker_domain(url: &str) -> String {
     "unknown-tracker".to_string()
 }
 
-async fn read_torrent_body_capped(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+async fn read_torrent_body_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
     if let Some(len) = resp.content_length() {
         if len > max_bytes as u64 {
             return Err(MonarrError::Parse(format!(
@@ -418,24 +421,27 @@ impl CrossSeedEngine {
             };
             let tid_str = t.torrent_id.map(|id| id.to_string());
 
-            let (disposition, conflicting_tracker, conflicting_backend, note) =
-                if let Ok(Some(existing)) = self.transfers.get_transfer(&info_hash).await {
-                    if is_btn_tracker_domain(existing.tracker_domain.as_deref()) {
-                        already_snatched += 1;
-                        (
-                            BtnHashMatchDisposition::AlreadySnatchedOnBtn,
-                            existing.tracker_domain,
-                            Some(existing.backend.to_string()),
-                            "Already loaded on BTN in transfer client".to_string(),
-                        )
-                    } else {
-                        collision_blocked += 1;
-                        let trk = existing
-                            .tracker_domain
-                            .clone()
-                            .unwrap_or_else(|| "other-tracker".to_string());
-                        let bkd = existing.backend.to_string();
-                        (
+            let (disposition, conflicting_tracker, conflicting_backend, note) = if let Ok(Some(
+                existing,
+            )) =
+                self.transfers.get_transfer(&info_hash).await
+            {
+                if is_btn_tracker_domain(existing.tracker_domain.as_deref()) {
+                    already_snatched += 1;
+                    (
+                        BtnHashMatchDisposition::AlreadySnatchedOnBtn,
+                        existing.tracker_domain,
+                        Some(existing.backend.to_string()),
+                        "Already loaded on BTN in transfer client".to_string(),
+                    )
+                } else {
+                    collision_blocked += 1;
+                    let trk = existing
+                        .tracker_domain
+                        .clone()
+                        .unwrap_or_else(|| "other-tracker".to_string());
+                    let bkd = existing.backend.to_string();
+                    (
                             BtnHashMatchDisposition::InfohashCollisionRequiresSeparateClient,
                             Some(trk.clone()),
                             Some(bkd.clone()),
@@ -443,31 +449,31 @@ impl CrossSeedEngine {
                                 "Pre-2023 shared-infohash collision with active transfer on '{trk}' ({bkd}); requires a separate whitelisted client instance rather than adding BTN into the same client"
                             ),
                         )
-                    }
-                } else if self
-                    .db
-                    .has_been_snatched("broadcasthe.net", Some(&info_hash), tid_str.as_deref())
-                    .await
-                    .unwrap_or(false)
-                {
-                    already_snatched += 1;
-                    (
-                        BtnHashMatchDisposition::AlreadySnatchedOnBtn,
-                        None,
-                        None,
-                        "Already recorded in persistent BTN tracker_snatches ledger (rules.php 1.11)"
-                            .to_string(),
-                    )
-                } else {
-                    safe_candidates += 1;
-                    (
-                        BtnHashMatchDisposition::SafeCrossSeedCandidate,
-                        None,
-                        None,
-                        "Matched exact infohash on BTN with no local collision or prior snatch record"
-                            .to_string(),
-                    )
-                };
+                }
+            } else if self
+                .db
+                .has_been_snatched("broadcasthe.net", Some(&info_hash), tid_str.as_deref())
+                .await
+                .unwrap_or(false)
+            {
+                already_snatched += 1;
+                (
+                    BtnHashMatchDisposition::AlreadySnatchedOnBtn,
+                    None,
+                    None,
+                    "Already recorded in persistent BTN tracker_snatches ledger (rules.php 1.11)"
+                        .to_string(),
+                )
+            } else {
+                safe_candidates += 1;
+                (
+                    BtnHashMatchDisposition::SafeCrossSeedCandidate,
+                    None,
+                    None,
+                    "Matched exact infohash on BTN with no local collision or prior snatch record"
+                        .to_string(),
+                )
+            };
 
             hits.push(BtnHashLookupHit {
                 info_hash,
@@ -759,7 +765,8 @@ impl CrossSeedEngine {
             && meta.protocol_version == TorrentVersion::V2
             && (!meta.piece_layers.is_empty()
                 || meta.files.iter().any(|f| f.pieces_root.is_some()));
-        let piece_verified = if cfg.verify_pieces_before_inject && (has_v1_pieces || has_v2_pieces) {
+        let piece_verified = if cfg.verify_pieces_before_inject && (has_v1_pieces || has_v2_pieces)
+        {
             let _permit = self
                 .verify_sem
                 .clone()
@@ -848,8 +855,7 @@ impl CrossSeedEngine {
                             );
                         }
                         Err(e) => {
-                            last_failure_reason =
-                                format!("partial piece verification failed: {e}");
+                            last_failure_reason = format!("partial piece verification failed: {e}");
                         }
                     }
                 }
@@ -987,21 +993,20 @@ impl CrossSeedEngine {
             tags.push("cross-seed-partial".to_string());
         }
 
-        let inject_paused = if is_partial
-            || (is_strict_tracker && !cfg.strict_tracker_auto_resume_verified)
-        {
-            true
-        } else {
-            cfg.inject_paused
-        };
+        let inject_paused =
+            if is_partial || (is_strict_tracker && !cfg.strict_tracker_auto_resume_verified) {
+                true
+            } else {
+                cfg.inject_paused
+            };
         let skip_hash_check = !is_partial && cfg.skip_hash_check_on_verified && piece_verified;
         let initial_file_priorities = if is_partial {
             Some(build_partial_file_priorities(&chosen_paths))
         } else {
             None
         };
-        let preferred_backend_name = collision_separate_backend
-            .or_else(|| cfg.separate_client_backend_name.clone());
+        let preferred_backend_name =
+            collision_separate_backend.or_else(|| cfg.separate_client_backend_name.clone());
 
         if let Err(err) = self
             .transfers
@@ -1165,8 +1170,14 @@ impl CrossSeedEngine {
         let cfg = self.config_snapshot().await;
         let dry_run = dry_run_override.unwrap_or(cfg.dry_run);
         let eval_guard = self.safety_eval.read().await.clone();
-        execute_season_pack_migration(&self.transfers, &cfg, pack_meta, eval_guard.as_ref(), dry_run)
-            .await
+        execute_season_pack_migration(
+            &self.transfers,
+            &cfg,
+            pack_meta,
+            eval_guard.as_ref(),
+            dry_run,
+        )
+        .await
     }
 }
 
@@ -1194,9 +1205,8 @@ impl Module for CrossSeedEngine {
         rss_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         rss_tick.tick().await;
 
-        let mut search_tick = tokio::time::interval(Duration::from_secs(
-            cfg_init.search_interval_secs.max(60),
-        ));
+        let mut search_tick =
+            tokio::time::interval(Duration::from_secs(cfg_init.search_interval_secs.max(60)));
         search_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         search_tick.tick().await;
 
@@ -1359,7 +1369,9 @@ fn verify_v2_piece_layers(
     }
     let piece_len = meta.piece_length as usize;
     if piece_len == 0 {
-        return Err(MonarrError::Parse("invalid zero piece_length in BEP-52 torrent".into()));
+        return Err(MonarrError::Parse(
+            "invalid zero piece_length in BEP-52 torrent".into(),
+        ));
     }
     let mut verified = 0usize;
     let mut total = 0usize;
@@ -1377,9 +1389,8 @@ fn verify_v2_piece_layers(
             }
             continue;
         };
-        let fs_meta = std::fs::metadata(path).map_err(|e| {
-            MonarrError::Storage(format!("missing file '{}': {e}", path.display()))
-        })?;
+        let fs_meta = std::fs::metadata(path)
+            .map_err(|e| MonarrError::Storage(format!("missing file '{}': {e}", path.display())))?;
         if fs_meta.len() != f.length {
             return Err(MonarrError::Storage(format!(
                 "size mismatch on '{}': expected {}, got {}",
@@ -1409,7 +1420,6 @@ fn verify_v2_piece_layers(
     Ok((verified, total))
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1428,7 +1438,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
 
-    fn make_single_file_torrent(name: &str, payload: &[u8], piece_len: usize, announce: &str) -> Vec<u8> {
+    fn make_single_file_torrent(
+        name: &str,
+        payload: &[u8],
+        piece_len: usize,
+        announce: &str,
+    ) -> Vec<u8> {
         let mut pieces = Vec::new();
         for chunk in payload.chunks(piece_len) {
             pieces.extend_from_slice(&Sha1::digest(chunk));
@@ -1439,7 +1454,10 @@ mod tests {
             BencodeValue::Bytes(name.as_bytes().to_vec()),
         );
         info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
-        info.insert(b"piece length".to_vec(), BencodeValue::Int(piece_len as i64));
+        info.insert(
+            b"piece length".to_vec(),
+            BencodeValue::Int(piece_len as i64),
+        );
         info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces));
         info.insert(b"private".to_vec(), BencodeValue::Int(1));
 
@@ -1481,7 +1499,10 @@ mod tests {
             BencodeValue::Bytes(name.as_bytes().to_vec()),
         );
         info.insert(b"files".to_vec(), BencodeValue::List(file_entries));
-        info.insert(b"piece length".to_vec(), BencodeValue::Int(piece_len as i64));
+        info.insert(
+            b"piece length".to_vec(),
+            BencodeValue::Int(piece_len as i64),
+        );
         info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces));
         info.insert(b"private".to_vec(), BencodeValue::Int(1));
 
@@ -2272,7 +2293,11 @@ mod tests {
 
         let candidate_bytes = make_multi_file_torrent(
             "Show.S01",
-            &[(&["ep01.mkv"], &p1), (&["ep02.mkv"], &p2), (&["ep03.mkv"], &p3)],
+            &[
+                (&["ep01.mkv"], &p1),
+                (&["ep02.mkv"], &p2),
+                (&["ep03.mkv"], &p3),
+            ],
             16_384,
             "http://127.0.0.1:9/announce",
         );
@@ -2452,7 +2477,10 @@ mod tests {
         assert!(flex_rep.injected);
         let captured = last_req.lock().await.take().unwrap();
         assert_eq!(captured.auto_tmm, Some(false));
-        assert_eq!(captured.content_layout, Some(TransferContentLayout::Original));
+        assert_eq!(
+            captured.content_layout,
+            Some(TransferContentLayout::Original)
+        );
         assert!(captured.initial_file_priorities.is_none());
 
         // 3. Partial mode skips missing sidecar via TransferFilePriority::DoNotDownload (Skip)
@@ -2490,7 +2518,9 @@ mod tests {
         assert_eq!(partial_rep.skipped_files, 1);
         let captured_partial = last_req.lock().await.take().unwrap();
         assert!(captured_partial.paused);
-        assert!(captured_partial.tags.contains(&"cross-seed-partial".to_string()));
+        assert!(captured_partial
+            .tags
+            .contains(&"cross-seed-partial".to_string()));
         assert_eq!(
             captured_partial
                 .initial_file_priorities
@@ -2548,7 +2578,11 @@ mod tests {
 
         // Dry run should retry alternate candidate after dir_a/Movie.2025.mkv fails piece verification!
         let rep = engine.try_match_and_inject(&torrent, true).await.unwrap();
-        assert!(rep.piece_verified, "alternate candidate retry must pass verification: {}", rep.reason);
+        assert!(
+            rep.piece_verified,
+            "alternate candidate retry must pass verification: {}",
+            rep.reason
+        );
     }
 
     #[test]
@@ -2604,8 +2638,14 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("failed"));
-        assert!(!dst_ok.exists(), "mid-link failure must roll back earlier links");
-        assert!(!link_root.exists(), "rollback must remove newly created link_root");
+        assert!(
+            !dst_ok.exists(),
+            "mid-link failure must roll back earlier links"
+        );
+        assert!(
+            !link_root.exists(),
+            "rollback must remove newly created link_root"
+        );
 
         // Symlink mode succeeds cleanly.
         let dst_sym = link_root.join("Pack/ok.mkv");
@@ -2925,7 +2965,11 @@ mod tests {
         assert_eq!(plan.deferred_hnr_risk.len(), 1);
         assert_eq!(plan.deferred_hnr_risk[0].info_hash, "ep1_hash");
         assert!((plan.deferred_hnr_risk[0].remaining_hnr_hours - 22.0).abs() < 0.05);
-        assert_eq!(deleted.load(Ordering::SeqCst), 0, "must NEVER delete episodes directly");
+        assert_eq!(
+            deleted.load(Ordering::SeqCst),
+            0,
+            "must NEVER delete episodes directly"
+        );
         assert_eq!(plan.tagged_count, 2);
         let tags = tuned.lock().await;
         assert!(tags
@@ -3362,7 +3406,9 @@ mod tests {
         .await
         .unwrap();
         assert!(!store::has_crossseed_rss_seen(&db, "idx:old").await.unwrap());
-        assert!(store::has_crossseed_rss_seen(&db, "idx:fresh").await.unwrap());
+        assert!(store::has_crossseed_rss_seen(&db, "idx:fresh")
+            .await
+            .unwrap());
     }
 
     #[tokio::test]

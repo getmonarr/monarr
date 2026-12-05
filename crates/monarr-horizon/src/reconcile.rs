@@ -260,12 +260,7 @@ pub async fn reconcile_sightings_batch(
 
     let epguides_map: HashMap<String, (Option<u64>, Option<String>)> = epguides_entries
         .iter()
-        .map(|e| {
-            (
-                e.normalized_title.clone(),
-                (e.tvmaze_id, e.network.clone()),
-            )
-        })
+        .map(|e| (e.normalized_title.clone(), (e.tvmaze_id, e.network.clone())))
         .collect();
 
     db.horizon_in_tx(move |tx| {

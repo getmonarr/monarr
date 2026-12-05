@@ -44,7 +44,10 @@ pub fn router() -> Router<WebAppState> {
             post(api_tv_season_monitored),
         )
         .route("/api/v1/movies/discover", get(api_movies_discover))
-        .route("/api/v1/movies/collections/sync", post(api_movies_collections_sync))
+        .route(
+            "/api/v1/movies/collections/sync",
+            post(api_movies_collections_sync),
+        )
         .route(
             "/api/v1/import-lists",
             get(api_import_lists_list).post(api_import_lists_upsert),
@@ -55,7 +58,10 @@ pub fn router() -> Router<WebAppState> {
                 .patch(api_import_lists_update)
                 .delete(api_import_lists_delete),
         )
-        .route("/api/v1/import-lists/{id}/sync", post(api_import_lists_sync))
+        .route(
+            "/api/v1/import-lists/{id}/sync",
+            post(api_import_lists_sync),
+        )
         .route(
             "/api/v1/import-exclusions",
             get(api_import_exclusions_list).post(api_import_exclusions_add),
@@ -138,7 +144,10 @@ pub fn router() -> Router<WebAppState> {
                 .patch(api_racer_actions_update)
                 .delete(api_racer_actions_delete),
         )
-        .route("/api/v1/racer/actions/{id}/test", post(api_racer_actions_test))
+        .route(
+            "/api/v1/racer/actions/{id}/test",
+            post(api_racer_actions_test),
+        )
         .route("/api/v1/racer/announces", get(api_racer_announces))
         .route(
             "/api/v1/racer/announces/{id}/replay",
@@ -299,7 +308,10 @@ pub fn router() -> Router<WebAppState> {
             "/api/v1/subtitles/providers/{id}/test",
             post(api_subtitles_provider_test),
         )
-        .route("/api/v1/subtitles/items/{id}", get(api_subtitles_item_tracks))
+        .route(
+            "/api/v1/subtitles/items/{id}",
+            get(api_subtitles_item_tracks),
+        )
         .route(
             "/api/v1/subtitles/items/{id}/profile",
             put(api_subtitles_item_profile).post(api_subtitles_item_profile),
@@ -330,7 +342,10 @@ pub fn router() -> Router<WebAppState> {
             "/api/v1/subtitles/tracks/{id}/sync",
             post(api_subtitles_track_sync),
         )
-        .route("/api/v1/subtitles/blacklist", get(api_subtitles_blacklist_list))
+        .route(
+            "/api/v1/subtitles/blacklist",
+            get(api_subtitles_blacklist_list),
+        )
         .route(
             "/api/v1/subtitles/tracks/{id}/blacklist",
             post(api_subtitles_track_blacklist),
@@ -369,7 +384,10 @@ pub fn router() -> Router<WebAppState> {
         )
         .route("/api/v1/collections/dry-run", post(api_kometa_dry_run))
         .route("/api/v1/collections/sync", post(api_kometa_sync))
-        .route("/api/v1/collections/overlays", get(api_kometa_overlay_status))
+        .route(
+            "/api/v1/collections/overlays",
+            get(api_kometa_overlay_status),
+        )
         .route(
             "/api/v1/collections/overlays/status",
             get(api_kometa_overlay_status),
@@ -444,7 +462,9 @@ async fn api_library_wall(
             st.control.list_catalog_wall_items(MediaKind::ChannelFeed),
             st.control.list_catalog_wall_items(MediaKind::LiveChannel),
         );
-        let results = [r_tv, r_mv, r_mu, r_bk, r_sub, r_ab, r_cm, r_mg, r_ad, r_cf, r_lc];
+        let results = [
+            r_tv, r_mv, r_mu, r_bk, r_sub, r_ab, r_cm, r_mg, r_ad, r_cf, r_lc,
+        ];
         let mut merged: Vec<Value> = Vec::new();
         let mut seen_ids = std::collections::HashSet::<String>::new();
         let mut first_err: Option<MonarrError> = None;
@@ -508,7 +528,10 @@ async fn api_library_wall(
         .into_response();
     }
     let Some(kind) = MediaKind::parse(raw_kind) else {
-        return json_err(StatusCode::BAD_REQUEST, format!("invalid kind '{raw_kind}'"));
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("invalid kind '{raw_kind}'"),
+        );
     };
     json_control_result(st.control.list_catalog_wall_items(kind).await)
 }
@@ -700,7 +723,11 @@ async fn api_movies_collections_sync(
         .or_else(|| payload.get("force_refresh"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    match st.control.sync_movie_collections(collection_id, force).await {
+    match st
+        .control
+        .sync_movie_collections(collection_id, force)
+        .await
+    {
         Ok(v) => {
             cache.invalidate_library_and_wanted().await;
             Json(v).into_response()
@@ -1050,7 +1077,10 @@ async fn api_naming_preview(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let Some(kind) = MediaKind::parse(&kind_raw) else {
-        return json_err(StatusCode::BAD_REQUEST, format!("invalid kind '{kind_raw}'"));
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("invalid kind '{kind_raw}'"),
+        );
     };
     let patch = match parse_optional_json_body(&body) {
         Ok(v) => v,
@@ -1315,7 +1345,9 @@ fn normalize_racer_action(
         ] {
             if let Some(val) = obj.get(key) {
                 if !val.is_null() {
-                    cfg_obj.entry(key.to_string()).or_insert_with(|| val.clone());
+                    cfg_obj
+                        .entry(key.to_string())
+                        .or_insert_with(|| val.clone());
                 }
             }
         }
@@ -1408,7 +1440,10 @@ async fn api_racer_actions_test(
                         .any(|a| a.get("id").and_then(Value::as_str) == Some(id.as_str()))
                 });
             if !found {
-                return json_err(StatusCode::NOT_FOUND, format!("racer action '{id}' not found"));
+                return json_err(
+                    StatusCode::NOT_FOUND,
+                    format!("racer action '{id}' not found"),
+                );
             }
         }
         Err(e) => return json_err(err_status(&e), e.to_string()),
@@ -1662,7 +1697,12 @@ async fn api_rss_items_list(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    if let Some(ref fid) = q.feed_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(fid) = q
+        .feed_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         return json_control_result(st.control.rss_list_items(fid, q.status.as_deref()).await);
     }
     match st.control.rss_list_feeds().await {
@@ -1786,7 +1826,10 @@ async fn api_crossseed_inject(
         let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
             return json_err(StatusCode::BAD_REQUEST, "invalid base64 torrent payload");
         };
-        let dry_run = body.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+        let dry_run = body
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         return json_control_result(st.control.crossseed_scan(bytes, dry_run).await);
     }
     json_control_result(st.control.crossseed_webhook(body).await)
@@ -1894,23 +1937,27 @@ async fn api_crossseed_upload(
         for part in parts {
             let pname = part.name.as_deref().unwrap_or("");
             if pname == "dry_run" {
-                let s = String::from_utf8_lossy(&part.data).trim().to_ascii_lowercase();
+                let s = String::from_utf8_lossy(&part.data)
+                    .trim()
+                    .to_ascii_lowercase();
                 dry_run_field = match s.as_str() {
                     "false" | "0" | "no" => Some(false),
                     "true" | "1" | "yes" => Some(true),
                     _ => None,
                 };
-            } else if matches!(pname, "torrent" | "file" | "upload")
+            } else if (matches!(pname, "torrent" | "file" | "upload")
                 || part.filename.is_some()
-                || file_bytes.is_none()
+                || file_bytes.is_none())
+                && !part.data.is_empty()
             {
-                if !part.data.is_empty() {
-                    file_bytes = Some(part.data);
-                }
+                file_bytes = Some(part.data);
             }
         }
         let Some(bytes) = file_bytes.filter(|b| !b.is_empty()) else {
-            return json_err(StatusCode::BAD_REQUEST, "missing .torrent file in multipart payload");
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "missing .torrent file in multipart payload",
+            );
         };
         let dry_run = q.dry_run.or(dry_run_field).unwrap_or(true);
         return json_control_result(st.control.crossseed_scan(bytes, dry_run).await);
@@ -2093,11 +2140,7 @@ fn normalize_season_pack_req(mut body: Value, default_dry_run: bool) -> Value {
             }
         }
         if !obj.contains_key("info_hash") {
-            if let Some(ih) = obj
-                .get("hash")
-                .or_else(|| obj.get("infoHash"))
-                .cloned()
-            {
+            if let Some(ih) = obj.get("hash").or_else(|| obj.get("infoHash")).cloned() {
                 obj.insert("info_hash".to_string(), ih);
             }
         }
@@ -2248,8 +2291,7 @@ async fn api_guardian_orphans_list(
     }
     match st.control.guardian_scan_orphans().await {
         Ok(mut v) => {
-            if let Some(ref want_state) = q.state.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            {
+            if let Some(want_state) = q.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 if let Some(arr) = v
                     .get("items")
                     .or_else(|| v.get("orphans"))
@@ -2300,10 +2342,12 @@ async fn api_guardian_orphans_stage(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let ids: Option<Vec<String>> = payload
-        .get("ids")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect());
+    let ids: Option<Vec<String>> = payload.get("ids").and_then(Value::as_array).map(|a| {
+        a.iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect()
+    });
     let dry_run = payload.get("dry_run").and_then(Value::as_bool);
     json_control_result(st.control.guardian_stage_orphans(ids, dry_run).await)
 }
@@ -2344,10 +2388,12 @@ async fn api_guardian_orphans_clean(
     {
         return json_control_result(st.control.guardian_purge_orphans(dry_run).await);
     }
-    let ids: Option<Vec<String>> = payload
-        .get("ids")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect());
+    let ids: Option<Vec<String>> = payload.get("ids").and_then(Value::as_array).map(|a| {
+        a.iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect()
+    });
     json_control_result(st.control.guardian_stage_orphans(ids, dry_run).await)
 }
 
@@ -2471,8 +2517,9 @@ async fn api_subtitles_wanted(
         None => "__wanted__".to_string(),
     };
     let res = match st.control.subtitles_item_tracks(&wanted_key).await {
-        Ok(v) if v.get("items").and_then(Value::as_array).is_some()
-            || v.get("wanted").and_then(Value::as_array).is_some() =>
+        Ok(v)
+            if v.get("items").and_then(Value::as_array).is_some()
+                || v.get("wanted").and_then(Value::as_array).is_some() =>
         {
             Ok(v)
         }
@@ -2591,10 +2638,7 @@ async fn api_subtitles_providers(State(st): State<WebAppState>, headers: HeaderM
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let (secrets, cfg) = tokio::join!(
-        st.control.secrets_list(),
-        st.control.get_redacted_config(),
-    );
+    let (secrets, cfg) = tokio::join!(st.control.secrets_list(), st.control.get_redacted_config(),);
     let secrets = secrets.unwrap_or_else(|_| json!({}));
     let cfg = cfg.unwrap_or_else(|_| json!({}));
     let is_configured = |key: &str| {
@@ -2604,7 +2648,9 @@ async fn api_subtitles_providers(State(st): State<WebAppState>, headers: HeaderM
             .is_some_and(|arr| {
                 arr.iter().any(|s| {
                     s.get("key").and_then(Value::as_str) == Some(key)
-                        && s.get("configured").and_then(Value::as_bool).unwrap_or(false)
+                        && s.get("configured")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
                 })
             })
     };
@@ -2944,7 +2990,10 @@ async fn api_subtitles_file_upload(
             }
         }
         let Some(bytes) = sub_data.filter(|b| !b.is_empty()) else {
-            return json_err(StatusCode::BAD_REQUEST, "missing subtitle file in multipart payload");
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "missing subtitle file in multipart payload",
+            );
         };
         bytes
     } else if let Ok(v) = serde_json::from_slice::<Value>(&body) {
@@ -2977,7 +3026,9 @@ async fn api_subtitles_file_upload(
         {
             match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
                 Ok(b) => b,
-                Err(_) => return json_err(StatusCode::BAD_REQUEST, "invalid base64 subtitle payload"),
+                Err(_) => {
+                    return json_err(StatusCode::BAD_REQUEST, "invalid base64 subtitle payload")
+                }
             }
         } else if let Some(txt) = v
             .get("content")
@@ -3034,7 +3085,8 @@ async fn api_subtitles_track_sync(
         Err(resp) => return resp,
     };
     if let Some(obj) = payload.as_object_mut() {
-        obj.entry("track_id".to_string()).or_insert_with(|| json!(id));
+        obj.entry("track_id".to_string())
+            .or_insert_with(|| json!(id));
     }
     json_control_result(st.control.subtitles_sync(payload).await)
 }
@@ -3201,10 +3253,7 @@ fn normalize_kometa_rule(mut body: Value, id_override: Option<&str>) -> Value {
             obj.insert("builder_type".to_string(), b);
         }
         if !obj.contains_key("builder_config_json") {
-            let cfg = obj
-                .get("filter_json")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let cfg = obj.get("filter_json").cloned().unwrap_or_else(|| json!({}));
             obj.insert("builder_config_json".to_string(), cfg);
         }
         if !obj.contains_key("presentation_json") {
@@ -3304,10 +3353,13 @@ async fn api_kometa_dry_run(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let rule_ids: Option<Vec<String>> = payload
-        .get("rule_ids")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect());
+    let rule_ids: Option<Vec<String>> =
+        payload.get("rule_ids").and_then(Value::as_array).map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        });
     json_control_result(st.control.kometa_dry_run(rule_ids).await)
 }
 
@@ -3325,10 +3377,13 @@ async fn api_kometa_sync(
     };
     let dry_run = payload.get("dry_run").and_then(Value::as_bool);
     if dry_run == Some(true) {
-        let rule_ids: Option<Vec<String>> = payload
-            .get("rule_ids")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect());
+        let rule_ids: Option<Vec<String>> =
+            payload.get("rule_ids").and_then(Value::as_array).map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            });
         match st.control.kometa_dry_run(rule_ids).await {
             Ok(v) => return Json(v).into_response(),
             Err(MonarrError::ModuleUnavailable(_)) => {}
@@ -3344,10 +3399,7 @@ async fn api_kometa_sync(
     }
 }
 
-async fn api_kometa_overlay_status(
-    State(st): State<WebAppState>,
-    headers: HeaderMap,
-) -> Response {
+async fn api_kometa_overlay_status(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }

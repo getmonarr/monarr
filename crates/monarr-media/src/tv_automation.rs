@@ -1239,13 +1239,7 @@ impl MediaManager {
         for nid in &resolved_node_ids {
             if let Some(ep) = nodes.iter().find(|n| &n.id == nid) {
                 let _ = crate::release_metrics::record_tv_release_observation(
-                    &self.db,
-                    item,
-                    ep,
-                    "irc",
-                    tracker,
-                    title,
-                    at,
+                    &self.db, item, ep, "irc", tracker, title, at,
                 )
                 .await;
             }
@@ -1277,10 +1271,9 @@ impl MediaManager {
         }
 
         let has_wanted = resolved_node_ids.iter().any(|nid| {
-            nodes
-                .iter()
-                .find(|n| &n.id == nid)
-                .is_some_and(|n| n.monitored && (n.status != NodeStatus::Available || !n.cutoff_met))
+            nodes.iter().find(|n| &n.id == nid).is_some_and(|n| {
+                n.monitored && (n.status != NodeStatus::Available || !n.cutoff_met)
+            })
         });
         if !has_wanted {
             return Ok(None);
@@ -1424,7 +1417,10 @@ impl MediaManager {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             if let Some(resolver) = injected {
-                resolver.resolve_announced_download_url(download_url).await.is_ok()
+                resolver
+                    .resolve_announced_download_url(download_url)
+                    .await
+                    .is_ok()
             } else {
                 self.indexers
                     .resolve_announced_download_url(download_url)
@@ -1539,11 +1535,8 @@ impl MediaManager {
             return Ok(None);
         }
 
-        let eval = score_explanation_from_sonarr_decision(
-            &dec.candidate.title,
-            &dec.decision,
-            &profile,
-        );
+        let eval =
+            score_explanation_from_sonarr_decision(&dec.candidate.title, &dec.decision, &profile);
         let effective_category = category_override
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1846,9 +1839,7 @@ impl MediaManager {
         }
 
         let Some(maze_id) = tvmaze_id else {
-            let fallback_count = self
-                .refresh_tv_episodes_fallback(item, &ext_ids)
-                .await?;
+            let fallback_count = self.refresh_tv_episodes_fallback(item, &ext_ids).await?;
             self.stamp_tv_metadata_refreshed(item).await;
             return Ok(fallback_count);
         };
@@ -2001,7 +1992,8 @@ impl MediaManager {
             Ok(v) => match v.as_array() {
                 Some(arr) if !arr.is_empty() => arr.clone(),
                 _ => {
-                    if let Ok(fallback_count) = self.refresh_tv_episodes_fallback(item, &ext_ids).await
+                    if let Ok(fallback_count) =
+                        self.refresh_tv_episodes_fallback(item, &ext_ids).await
                     {
                         self.stamp_tv_metadata_refreshed(item).await;
                         return Ok(fallback_count);
@@ -2067,9 +2059,11 @@ impl MediaManager {
         // Specials (`season == 0` or `type` in `significant_special` / `insignificant_special`)
         // with `number == null` are sorted deterministically by `(airstamp, id)` and assigned
         // sequential `S00E##` numbers (preserving any existing `tvmaze_episode_id` assignment).
-        let mut normalized: Vec<(i32, i32, &Value, Option<&str>)> = Vec::with_capacity(eps_arr.len());
+        let mut normalized: Vec<(i32, i32, &Value, Option<&str>)> =
+            Vec::with_capacity(eps_arr.len());
         let mut unnumbered_specials: Vec<(&Value, Option<&str>)> = Vec::new();
-        let mut used_special_nums: HashSet<i32> = existing_special_by_maze_id.values().copied().collect();
+        let mut used_special_nums: HashSet<i32> =
+            existing_special_by_maze_id.values().copied().collect();
 
         for ep in eps_arr {
             let ep_type = ep.get("type").and_then(Value::as_str);
@@ -2424,7 +2418,13 @@ impl MediaManager {
                 "{}/tv/{tmdb_id}/season/{s_num}?api_key={api_key}",
                 base_url.trim_end_matches('/')
             );
-            let Ok(resp) = self.http.get(&url).timeout(Duration::from_secs(6)).send().await else {
+            let Ok(resp) = self
+                .http
+                .get(&url)
+                .timeout(Duration::from_secs(6))
+                .send()
+                .await
+            else {
                 continue;
             };
             if !resp.status().is_success() {
@@ -2435,7 +2435,10 @@ impl MediaManager {
             };
             if let Some(eps) = val.get("episodes").and_then(Value::as_array) {
                 for ep in eps {
-                    let e_num = ep.get("episode_number").and_then(Value::as_i64).unwrap_or(0);
+                    let e_num = ep
+                        .get("episode_number")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
                     if e_num <= 0 {
                         continue;
                     }
@@ -2533,7 +2536,9 @@ impl MediaManager {
 
     #[cfg(feature = "tv")]
     async fn tvdb_v4_token(&self, api_key: &str) -> Result<String> {
-        static TVDB_JWT_CACHE: OnceLock<Mutex<Option<(String, DateTime<Utc>)>>> = OnceLock::new();
+        /// Cached `(jwt, expires_at)` for the TVDB v4 API.
+        type TvdbJwtCache = Mutex<Option<(String, DateTime<Utc>)>>;
+        static TVDB_JWT_CACHE: OnceLock<TvdbJwtCache> = OnceLock::new();
         let cache = TVDB_JWT_CACHE.get_or_init(|| Mutex::new(None));
         if let Ok(guard) = cache.lock() {
             if let Some((tok, exp)) = guard.as_ref() {
@@ -3701,10 +3706,7 @@ impl MediaManager {
 
     #[cfg(feature = "tv")]
     pub async fn sonarr_compat_episode_file_delete(&self, file_id: u64) -> Result<Value> {
-        let resolved_id = self
-            .db
-            .resolve_compat_id("sonarr", "file", file_id)
-            .await?;
+        let resolved_id = self.db.resolve_compat_id("sonarr", "file", file_id).await?;
         let tv_items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
         let tv_ids: HashSet<String> = tv_items.into_iter().map(|i| i.id).collect();
         let all_files = self.db.list_media_files(None).await?;
@@ -3751,7 +3753,11 @@ impl MediaManager {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
-                .or_else(|| it.root_path.parent().map(|p| p.to_string_lossy().to_string()));
+                .or_else(|| {
+                    it.root_path
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                });
             if let Some(root_s) = r {
                 *roots.entry(root_s).or_insert(0) += 1;
             }
@@ -3863,7 +3869,9 @@ impl MediaManager {
             )
             .await?;
             eval.custom_format_score = best.custom_format_score;
-            eval.total_score = eval.base_quality_score.saturating_add(best.custom_format_score);
+            eval.total_score = eval
+                .base_quality_score
+                .saturating_add(best.custom_format_score);
             let binding = self
                 .grab_candidate_for_item(
                     &rep.item.id,
@@ -4269,7 +4277,11 @@ impl MediaManager {
     }
 
     #[cfg(feature = "tv")]
-    pub async fn sonarr_compat_history_paged(&self, page: usize, page_size: usize) -> Result<Value> {
+    pub async fn sonarr_compat_history_paged(
+        &self,
+        page: usize,
+        page_size: usize,
+    ) -> Result<Value> {
         self.arr_compat_history_paged(MediaKind::Tv, page, page_size)
             .await
     }
@@ -4475,8 +4487,9 @@ fn episode_file_to_sonarr_json(
 // =============================================================================
 
 static DEFAULT_ADMISSION: OnceLock<SharedAdmissionController> = OnceLock::new();
-static TV_FAILED_RETRY_TRACKER: OnceLock<Mutex<HashMap<(String, String), Vec<DateTime<Utc>>>>> =
-    OnceLock::new();
+/// Failed-retry timestamps keyed by `(catalog_item_id, node_id)`.
+type FailedRetryTracker = Mutex<HashMap<(String, String), Vec<DateTime<Utc>>>>;
+static TV_FAILED_RETRY_TRACKER: OnceLock<FailedRetryTracker> = OnceLock::new();
 
 const MAX_FFPROBE_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_IMPORT_LIST_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -4759,10 +4772,7 @@ pub fn parse_ffprobe_json(bytes: &[u8]) -> Result<MediaInfoSummary> {
                 summary.video_dynamic_range_type = Some(dr_type);
             }
             "audio" => {
-                let channels_raw = st
-                    .get("channels")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as u32);
+                let channels_raw = st.get("channels").and_then(Value::as_u64).map(|v| v as u32);
                 let channels_fmt = format_audio_channels(
                     channels_raw,
                     st.get("channel_layout").and_then(Value::as_str),
@@ -4876,17 +4886,18 @@ pub fn probe_container_header(path: &Path) -> Result<MediaInfoSummary> {
     };
 
     let hay = String::from_utf8_lossy(&buf);
-    let video_codec = if hay.contains("V_MPEGH/ISO/HEVC") || hay.contains("hev1") || hay.contains("hvc1") {
-        Some("x265".to_string())
-    } else if hay.contains("V_MPEG4/ISO/AVC") || hay.contains("avc1") {
-        Some("x264".to_string())
-    } else if hay.contains("V_AV1") || hay.contains("av01") {
-        Some("AV1".to_string())
-    } else if hay.contains("V_VP9") {
-        Some("VP9".to_string())
-    } else {
-        None
-    };
+    let video_codec =
+        if hay.contains("V_MPEGH/ISO/HEVC") || hay.contains("hev1") || hay.contains("hvc1") {
+            Some("x265".to_string())
+        } else if hay.contains("V_MPEG4/ISO/AVC") || hay.contains("avc1") {
+            Some("x264".to_string())
+        } else if hay.contains("V_AV1") || hay.contains("av01") {
+            Some("AV1".to_string())
+        } else if hay.contains("V_VP9") {
+            Some("VP9".to_string())
+        } else {
+            None
+        };
     let audio_codec = if hay.contains("A_TRUEHD") {
         Some("TRUEHD".to_string())
     } else if hay.contains("A_EAC3") || hay.contains("ec-3") {
@@ -5506,7 +5517,9 @@ fn delete_empty_item_folder_sync(folder: &Path, roots: &[PathBuf]) -> (bool, usi
     (!folder.exists(), sidecars_deleted)
 }
 
-fn map_import_list_row(row: &monarr_db::rusqlite::Row<'_>) -> monarr_db::rusqlite::Result<ImportListRecord> {
+fn map_import_list_row(
+    row: &monarr_db::rusqlite::Row<'_>,
+) -> monarr_db::rusqlite::Result<ImportListRecord> {
     let tags_s: String = row.get(10)?;
     let cfg_s: String = row.get(11)?;
     let last_synced_s: Option<String> = row.get(14)?;
@@ -5613,7 +5626,7 @@ pub fn parse_import_list_payload(
         }
     };
 
-    if matches!(prov.as_str(), "rss" | "imdb") && bytes.iter().any(|&b| b == b'<') {
+    if matches!(prov.as_str(), "rss" | "imdb") && bytes.contains(&b'<') {
         let text = String::from_utf8_lossy(bytes);
         let mut rest: &str = text.as_ref();
         let mut rank = 1i32;
@@ -5656,7 +5669,10 @@ pub fn parse_import_list_payload(
         return Ok(out);
     }
 
-    if prov == "imdb" && !bytes.trim_ascii_start().starts_with(b"{") && !bytes.trim_ascii_start().starts_with(b"[") {
+    if prov == "imdb"
+        && !bytes.trim_ascii_start().starts_with(b"{")
+        && !bytes.trim_ascii_start().starts_with(b"[")
+    {
         let text = String::from_utf8_lossy(bytes);
         for (idx, line) in text.lines().enumerate() {
             if idx == 0 && line.to_ascii_lowercase().contains("const") {
@@ -6117,9 +6133,10 @@ impl MediaManager {
         admission: Option<&SharedAdmissionController>,
     ) -> Result<MediaInfoSummary> {
         let path_owned = path.to_path_buf();
-        let fp = tokio::task::spawn_blocking(move || compute_path_mediainfo_fingerprint(&path_owned))
-            .await
-            .map_err(|e| MonarrError::Storage(format!("fingerprint task failed: {e}")))??;
+        let fp =
+            tokio::task::spawn_blocking(move || compute_path_mediainfo_fingerprint(&path_owned))
+                .await
+                .map_err(|e| MonarrError::Storage(format!("fingerprint task failed: {e}")))??;
 
         if let Some((cached, _, Some(cached_fp))) =
             self.get_media_file_mediainfo(media_file_id).await?
@@ -6254,7 +6271,9 @@ impl MediaManager {
     ) -> Result<ImportListRecord> {
         let name = req.name.trim().to_string();
         if name.is_empty() {
-            return Err(MonarrError::Parse("import list name cannot be empty".into()));
+            return Err(MonarrError::Parse(
+                "import list name cannot be empty".into(),
+            ));
         }
         let kind = req.kind.trim().to_ascii_lowercase();
         if !matches!(kind.as_str(), "tv" | "movie" | "any") {
@@ -6425,7 +6444,8 @@ impl MediaManager {
         items: &[ImportListItemRecord],
     ) -> Result<usize> {
         let lid = list_id.to_string();
-        let capped: Vec<ImportListItemRecord> = items.iter().take(MAX_IMPORT_LIST_ITEMS).cloned().collect();
+        let capped: Vec<ImportListItemRecord> =
+            items.iter().take(MAX_IMPORT_LIST_ITEMS).cloned().collect();
         self.db
             .with_conn(move |conn| {
                 let tx = conn
@@ -6675,14 +6695,13 @@ impl MediaManager {
                         .media_cfg()
                         .tmdb_base_url
                         .unwrap_or_else(|| "https://api.themoviedb.org/3".to_string());
-                    let endpoint = cfg
-                        .get("endpoint")
-                        .and_then(Value::as_str)
-                        .unwrap_or(if default_kind == MediaKind::Tv {
+                    let endpoint = cfg.get("endpoint").and_then(Value::as_str).unwrap_or(
+                        if default_kind == MediaKind::Tv {
                             "tv/popular"
                         } else {
                             "movie/popular"
-                        });
+                        },
+                    );
                     format!(
                         "{}/{}?api_key={api_key}",
                         base.trim_end_matches('/'),
@@ -6694,14 +6713,13 @@ impl MediaManager {
                 if let Some(u) = url_override {
                     u.to_string()
                 } else {
-                    let endpoint = cfg
-                        .get("endpoint")
-                        .and_then(Value::as_str)
-                        .unwrap_or(if default_kind == MediaKind::Tv {
+                    let endpoint = cfg.get("endpoint").and_then(Value::as_str).unwrap_or(
+                        if default_kind == MediaKind::Tv {
                             "shows/trending"
                         } else {
                             "movies/trending"
-                        });
+                        },
+                    );
                     format!("https://api.trakt.tv/{}", endpoint.trim_start_matches('/'))
                 }
             }
@@ -7024,7 +7042,9 @@ impl MediaManager {
     ) -> Result<ImportExclusionRow> {
         let ext = external_id.trim();
         if ext.is_empty() {
-            return Err(MonarrError::Parse("exclusion external_id cannot be empty".into()));
+            return Err(MonarrError::Parse(
+                "exclusion external_id cannot be empty".into(),
+            ));
         }
         let row = ImportExclusionRow {
             id: format!("monarr:ex:{}:{ext}", kind.as_str()),
@@ -7057,15 +7077,15 @@ impl MediaManager {
         ];
         roots.extend(self.discovery_roots.iter().cloned());
         roots.extend(cfg.discovery_roots.iter().cloned());
+        roots.extend(self.storage_media_roots());
         roots
     }
 
     pub async fn catalog_delete_preview(&self, item_id: &str) -> Result<CatalogDeletePreview> {
-        let item = self
-            .db
-            .get_catalog_item(item_id)
-            .await?
-            .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
+        let item =
+            self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
+                MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
+            })?;
         let files = self
             .db
             .list_media_files(Some(item.id.clone()))
@@ -7083,7 +7103,11 @@ impl MediaManager {
         let (nlinks, sidecar_count) = tokio::task::spawn_blocking(move || {
             let nl: Vec<u64> = paths
                 .into_iter()
-                .map(|p| StorageEngine::inspect_file(&p).map(|i| i.nlink).unwrap_or(1))
+                .map(|p| {
+                    StorageEngine::inspect_file(&p)
+                        .map(|i| i.nlink)
+                        .unwrap_or(1)
+                })
                 .collect();
             let sc = count_folder_sidecars_sync(&item_folder);
             (nl, sc)
@@ -7165,11 +7189,10 @@ impl MediaManager {
         item_id: &str,
         opts: CatalogDeleteOptions,
     ) -> Result<CatalogDeleteReport> {
-        let item = self
-            .db
-            .get_catalog_item(item_id)
-            .await?
-            .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
+        let item =
+            self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
+                MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
+            })?;
 
         let touches_disk_or_transfers =
             opts.delete_files || opts.delete_empty_folder || opts.remove_transfers;
@@ -7229,7 +7252,8 @@ impl MediaManager {
                     Ok(()) => transfers_removed += 1,
                     Err(e) => {
                         transfers_skipped_protected += 1;
-                        skipped_reasons.push(format!("transfer {} removal failed: {e}", tb.info_hash));
+                        skipped_reasons
+                            .push(format!("transfer {} removal failed: {e}", tb.info_hash));
                     }
                 }
             }
@@ -7245,7 +7269,11 @@ impl MediaManager {
             let nlinks: Vec<u64> = tokio::task::spawn_blocking(move || {
                 file_paths
                     .into_iter()
-                    .map(|p| StorageEngine::inspect_file(&p).map(|i| i.nlink).unwrap_or(1))
+                    .map(|p| {
+                        StorageEngine::inspect_file(&p)
+                            .map(|i| i.nlink)
+                            .unwrap_or(1)
+                    })
                     .collect()
             })
             .await
@@ -7478,11 +7506,10 @@ impl MediaManager {
         file_id: &str,
         opts: FileDeleteOptions,
     ) -> Result<FileDeleteReport> {
-        let mut item = self
-            .db
-            .get_catalog_item(item_id)
-            .await?
-            .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
+        let mut item =
+            self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
+                MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
+            })?;
         if !self
             .mutation_policy()
             .allows_destructive_delete(item.kind, opts.delete_from_disk)
@@ -7565,7 +7592,11 @@ impl MediaManager {
         // Reconcile episode nodes & item status
         let now = Utc::now();
         if item.kind == MediaKind::Tv {
-            let mut nodes = self.db.list_catalog_nodes(&item.id).await.unwrap_or_default();
+            let mut nodes = self
+                .db
+                .list_catalog_nodes(&item.id)
+                .await
+                .unwrap_or_default();
             let mut dirty = Vec::new();
             for n in &mut nodes {
                 if n.node_kind == CatalogNodeKind::Episode
@@ -7812,8 +7843,7 @@ impl MediaManager {
             let trimmed = rp.trim();
             if !trimmed.is_empty() {
                 let target_root = PathBuf::from(trimmed);
-                let target_item_path =
-                    target_root.join(sanitize_folder_name(&item.title));
+                let target_item_path = target_root.join(sanitize_folder_name(&item.title));
                 self.validate_compat_media_paths(MediaKind::Tv, &target_root, &target_item_path)
                     .await?;
                 if !item.metadata_json.is_object() {
@@ -7951,19 +7981,15 @@ impl MediaManager {
 
     /// Season-scoped TV provisioning contract consumed by `seerr-planner` (`RequestCatalogProvisioner`).
     /// Additively monitors requested seasons without unmonitoring already-monitored seasons.
-    pub async fn provision_tv_request(
-        &self,
-        req: ProvisionTvRequest,
-    ) -> Result<ProvisionTvResult> {
+    pub async fn provision_tv_request(&self, req: ProvisionTvRequest) -> Result<ProvisionTvResult> {
         self.ensure_domain_mutation_allowed(MediaKind::Tv, "provision_tv_request")?;
         let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
         let existing = items.into_iter().find(|it| {
-            req.tvdb_id
-                .is_some_and(|tid| it.metadata_json.get("tvdb_id").and_then(Value::as_u64) == Some(tid))
-                || req
-                    .tmdb_id
-                    .is_some_and(|tid| it.metadata_json.get("tmdb_id").and_then(Value::as_u64) == Some(tid))
-                || (!req.title.trim().is_empty() && it.title.eq_ignore_ascii_case(req.title.trim()))
+            req.tvdb_id.is_some_and(|tid| {
+                it.metadata_json.get("tvdb_id").and_then(Value::as_u64) == Some(tid)
+            }) || req.tmdb_id.is_some_and(|tid| {
+                it.metadata_json.get("tmdb_id").and_then(Value::as_u64) == Some(tid)
+            }) || (!req.title.trim().is_empty() && it.title.eq_ignore_ascii_case(req.title.trim()))
         });
 
         let (item, created) = if let Some(mut it) = existing {
@@ -8142,18 +8168,27 @@ impl MediaManager {
         let mut skipped_cooldown = 0usize;
         let mut errors = BTreeMap::new();
 
-        for item in items.into_iter().filter(|i| {
-            i.monitored && (!canary_only || canary_ids.contains(&i.id))
-        }) {
+        for item in items
+            .into_iter()
+            .filter(|i| i.monitored && (!canary_only || canary_ids.contains(&i.id)))
+        {
             if searched_count >= eff_limit {
                 break;
             }
-            let nodes = self.db.list_catalog_nodes(&item.id).await.unwrap_or_default();
+            let nodes = self
+                .db
+                .list_catalog_nodes(&item.id)
+                .await
+                .unwrap_or_default();
             let hunt_targets = SonarrDomain::group_missing_episodes_for_hunt(&nodes, now);
             if hunt_targets.is_empty() {
                 continue;
             }
-            let ids = self.db.list_external_ids(&item.id).await.unwrap_or_default();
+            let ids = self
+                .db
+                .list_external_ids(&item.id)
+                .await
+                .unwrap_or_default();
             let item_tags = self.db.list_item_tags(&item.id).await.unwrap_or_default();
             let delay_profile = DelayProfile::best_for_tags(&delay_profiles, &item_tags).clone();
             let profile = self
@@ -8188,10 +8223,9 @@ impl MediaManager {
                             .as_ref()
                             .and_then(|nid| nodes.iter().find(|n| &n.id == nid)),
                     ),
-                    TvHuntTarget::Episode { node_id, .. } => (
-                        node_id.clone(),
-                        nodes.iter().find(|n| &n.id == node_id),
-                    ),
+                    TvHuntTarget::Episode { node_id, .. } => {
+                        (node_id.clone(), nodes.iter().find(|n| &n.id == node_id))
+                    }
                 };
 
                 {
@@ -8203,8 +8237,10 @@ impl MediaManager {
                         continue;
                     }
                     if guard.len() >= 2048 {
-                        if let Some(oldest_k) =
-                            guard.iter().min_by_key(|(_, ts)| *ts).map(|(k, _)| k.clone())
+                        if let Some(oldest_k) = guard
+                            .iter()
+                            .min_by_key(|(_, ts)| *ts)
+                            .map(|(k, _)| k.clone())
                         {
                             guard.remove(&oldest_k);
                         }
@@ -8212,8 +8248,12 @@ impl MediaManager {
                     guard.insert(cooldown_key.clone(), now);
                 }
 
-                let queries =
-                    SonarrDomain::build_sonarr_search_queries(&item, target_node_ref, &ids, &all_scene);
+                let queries = SonarrDomain::build_sonarr_search_queries(
+                    &item,
+                    target_node_ref,
+                    &ids,
+                    &all_scene,
+                );
                 let mut candidates = Vec::new();
                 for q in &queries {
                     let rep = self
@@ -8345,8 +8385,8 @@ impl MediaManager {
                 let now = Utc::now();
                 for nid in target_nodes {
                     let allowed = {
-                        let tracker = TV_FAILED_RETRY_TRACKER
-                            .get_or_init(|| Mutex::new(HashMap::new()));
+                        let tracker =
+                            TV_FAILED_RETRY_TRACKER.get_or_init(|| Mutex::new(HashMap::new()));
                         let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
                         guard.retain(|_, times| {
                             times.retain(|t| (now - *t) < ChronoDuration::hours(24));
@@ -8357,9 +8397,7 @@ impl MediaManager {
                                 guard.remove(&k);
                             }
                         }
-                        let times = guard
-                            .entry((cid.to_string(), nid.clone()))
-                            .or_default();
+                        let times = guard.entry((cid.to_string(), nid.clone())).or_default();
                         if times.len() >= 2 {
                             false
                         } else {
@@ -8656,22 +8694,23 @@ mod tests {
         type RefreshHits = Arc<Mutex<Vec<(String, Option<String>)>>>;
         let refreshed: RefreshHits = Arc::new(Mutex::new(Vec::new()));
         let refreshed_srv = Arc::clone(&refreshed);
-        let plex_app = Router::new().route(
-            "/library/sections/{id}/refresh",
-            get(
-                |axum::extract::Path(id): axum::extract::Path<String>,
-                 headers: HeaderMap,
-                 State(hits): State<RefreshHits>| async move {
-                    let tok = headers
-                        .get("X-Plex-Token")
-                        .and_then(|v| v.to_str().ok())
-                        .map(ToOwned::to_owned);
-                    hits.lock().unwrap().push((id, tok));
-                    "ok"
-                },
-            ),
-        )
-        .with_state(refreshed_srv);
+        let plex_app = Router::new()
+            .route(
+                "/library/sections/{id}/refresh",
+                get(
+                    |axum::extract::Path(id): axum::extract::Path<String>,
+                     headers: HeaderMap,
+                     State(hits): State<RefreshHits>| async move {
+                        let tok = headers
+                            .get("X-Plex-Token")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        hits.lock().unwrap().push((id, tok));
+                        "ok"
+                    },
+                ),
+            )
+            .with_state(refreshed_srv);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let plex_addr = listener.local_addr().unwrap();
@@ -9201,7 +9240,11 @@ mod tests {
         assert_eq!(del_series["files_deleted"], 0);
         assert_eq!(del_series["exclusion_added"], true);
         assert!(hardlinked_ep_path.exists());
-        assert!(db.get_catalog_item("sonarr:399999").await.unwrap().is_none());
+        assert!(db
+            .get_catalog_item("sonarr:399999")
+            .await
+            .unwrap()
+            .is_none());
         assert!(db.is_excluded(MediaKind::Tv, "399999").await.unwrap());
     }
 
@@ -9396,7 +9439,11 @@ mod tests {
             .unwrap();
         assert_eq!(rep_chart.stored_count, 1);
         assert_eq!(rep_chart.added_count, 0);
-        assert!(mgr.list_items(Some(MediaKind::Tv)).await.unwrap().is_empty());
+        assert!(mgr
+            .list_items(Some(MediaKind::Tv))
+            .await
+            .unwrap()
+            .is_empty());
         assert_eq!(
             mgr.list_import_list_items("chart-1").await.unwrap().len(),
             1

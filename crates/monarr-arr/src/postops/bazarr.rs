@@ -2,8 +2,8 @@ use crate::ArrEcosystemRegistry;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use encoding_rs::{
-    Encoding, EUC_KR, GBK, SHIFT_JIS, UTF_16BE, UTF_16LE, WINDOWS_1250, WINDOWS_1251,
-    WINDOWS_1252, WINDOWS_1253, WINDOWS_1254, WINDOWS_1255, WINDOWS_1256,
+    Encoding, EUC_KR, GBK, SHIFT_JIS, UTF_16BE, UTF_16LE, WINDOWS_1250, WINDOWS_1251, WINDOWS_1252,
+    WINDOWS_1253, WINDOWS_1254, WINDOWS_1255, WINDOWS_1256,
 };
 use monarr_core::config::SubtitlesModuleConfig;
 use monarr_core::{
@@ -13,7 +13,9 @@ use monarr_core::{
 };
 use monarr_db::rusqlite::{params, OptionalExtension};
 use monarr_db::Database;
-use monarr_kernel::{validate_http_url, HostRateLimiter, HttpClientPool, LruCache, SharedAdmissionController};
+use monarr_kernel::{
+    validate_http_url, HostRateLimiter, HttpClientPool, LruCache, SharedAdmissionController,
+};
 use monarr_scoring::{parse_release, AudioFormat, MediaSource, Resolution, VideoCodec};
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader as XmlReader;
@@ -149,6 +151,41 @@ pub struct BazarrScoredCandidate {
     pub source_matched: bool,
 }
 
+/// Arguments for [`BazarrEngine::blacklist_subtitle`].
+#[derive(Debug, Clone, Copy)]
+pub struct SubtitleBlacklistEntry<'a> {
+    pub media_file_id: &'a str,
+    pub catalog_item_id: &'a str,
+    pub provider: &'a str,
+    pub provider_sub_id: &'a str,
+    pub language: &'a str,
+    pub release_name: Option<&'a str>,
+    pub reason: &'a str,
+}
+
+/// Search terms for [`BazarrEngine::search_podnapisi_xml`].
+#[derive(Debug, Clone, Copy)]
+pub struct PodnapisiQuery<'a> {
+    pub title: &'a str,
+    pub year: Option<u16>,
+    pub season: Option<i32>,
+    pub episode: Option<i32>,
+    pub language: &'a str,
+    pub moviehash: Option<&'a str>,
+}
+
+/// `(catalog_item_id, release_group, scene_name, edition, year)` for one media file.
+type MediaFileMetaRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<u16>,
+);
+
+/// Embedded-subtitle probe results keyed by media_file_id: `(size_bytes, tracks)`.
+type EmbeddedProbeCache = Arc<Mutex<HashMap<String, (u64, Vec<SubtitleTrackState>)>>>;
+
 #[derive(Debug, Clone)]
 struct CachedJwt {
     token: String,
@@ -185,7 +222,7 @@ pub struct BazarrEngine {
     api_base_url: Option<String>,
     allow_private_endpoints: bool,
     scan_cache: Arc<Mutex<Option<(Instant, SubtitleScanReport)>>>,
-    embedded_probe_cache: Arc<Mutex<HashMap<String, (u64, Vec<SubtitleTrackState>)>>>,
+    embedded_probe_cache: EmbeddedProbeCache,
     jwt_cache: Arc<RwLock<Option<CachedJwt>>>,
     gestdown_show_cache: Arc<Mutex<LruCache<u64, String>>>,
     admission: Option<SharedAdmissionController>,
@@ -414,7 +451,10 @@ impl BazarrEngine {
                     p.as_str(),
                     "forced" | "sdh" | "hi" | "cc" | "default" | "signs" | "songs" | "full"
                 ) || ((2..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphabetic()))
-                    || (p.contains('-') && p.split('-').next().is_some_and(|x| (2..=3).contains(&x.len())))
+                    || (p.contains('-')
+                        && p.split('-')
+                            .next()
+                            .is_some_and(|x| (2..=3).contains(&x.len())))
             });
             if !valid_tokens {
                 continue;
@@ -641,7 +681,12 @@ impl BazarrEngine {
     async fn load_effective_profile_slots(
         &self,
         catalog_item_id: &str,
-    ) -> Option<(Vec<LanguageProfileSlot>, Option<String>, Vec<String>, Vec<String>)> {
+    ) -> Option<(
+        Vec<LanguageProfileSlot>,
+        Option<String>,
+        Vec<String>,
+        Vec<String>,
+    )> {
         let cid = catalog_item_id.to_string();
         let row: Option<(String, String, Option<String>, String, String, bool)> = self
             .db
@@ -700,7 +745,8 @@ impl BazarrEngine {
             if disabled {
                 return None;
             }
-            let slots: Vec<LanguageProfileSlot> = serde_json::from_str(&items_s).unwrap_or_default();
+            let slots: Vec<LanguageProfileSlot> =
+                serde_json::from_str(&items_s).unwrap_or_default();
             if !slots.is_empty() {
                 let must_c: Vec<String> = serde_json::from_str(&must_c_s).unwrap_or_default();
                 let must_nc: Vec<String> = serde_json::from_str(&must_nc_s).unwrap_or_default();
@@ -807,23 +853,22 @@ impl BazarrEngine {
         let mut truncated_embedded_probes = false;
 
         for f in video_files {
-            let mut present =
-                match (f.path.parent(), f.path.file_stem().and_then(|s| s.to_str())) {
-                    (Some(parent), Some(stem)) => {
-                        let names = dir_cache.entry(parent.to_path_buf()).or_insert_with(|| {
-                            std::fs::read_dir(parent)
-                                .ok()
-                                .into_iter()
-                                .flat_map(|rd| {
-                                    rd.flatten()
-                                        .filter_map(|e| e.file_name().into_string().ok())
-                                })
-                                .collect()
-                        });
-                        Self::parse_sidecars_from_names(&f.id, stem, names)
-                    }
-                    _ => Vec::new(),
-                };
+            let mut present = match (f.path.parent(), f.path.file_stem().and_then(|s| s.to_str())) {
+                (Some(parent), Some(stem)) => {
+                    let names = dir_cache.entry(parent.to_path_buf()).or_insert_with(|| {
+                        std::fs::read_dir(parent)
+                            .ok()
+                            .into_iter()
+                            .flat_map(|rd| {
+                                rd.flatten()
+                                    .filter_map(|e| e.file_name().into_string().ok())
+                            })
+                            .collect()
+                    });
+                    Self::parse_sidecars_from_names(&f.id, stem, names)
+                }
+                _ => Vec::new(),
+            };
 
             let slots_opt = self.load_effective_profile_slots(&f.catalog_item_id).await;
             let wanted_slots = match slots_opt {
@@ -837,9 +882,9 @@ impl BazarrEngine {
             let sidecars_cover_all = !norm_langs.is_empty()
                 && wanted_slots.0.iter().all(|slot| {
                     let nl = normalize_lang_code(&slot.lang);
-                    present.iter().any(|t| {
-                        normalize_lang_code(&t.language) == nl && t.forced == slot.forced
-                    })
+                    present
+                        .iter()
+                        .any(|t| normalize_lang_code(&t.language) == nl && t.forced == slot.forced)
                 });
 
             let mut audio_langs = Vec::new();
@@ -853,7 +898,12 @@ impl BazarrEngine {
                     truncated_embedded_probes = true;
                 } else {
                     let (emb_tracks, aud, _) = self
-                        .resolve_embedded_tracks_for_scan(&f.id, &f.path, f.size_bytes, cached_entry)
+                        .resolve_embedded_tracks_for_scan(
+                            &f.id,
+                            &f.path,
+                            f.size_bytes,
+                            cached_entry,
+                        )
                         .await;
                     present.extend(emb_tracks);
                     audio_langs = aud;
@@ -893,13 +943,11 @@ impl BazarrEngine {
         let mut missing_count = 0usize;
         let mut jobs_to_enqueue: Vec<(String, String, String, Value)> = Vec::new();
 
-        let ep_coords_by_mf: HashMap<String, (Option<i32>, Option<i32>)> = if scanned
-            .iter()
-            .any(|(_, _, missing)| !missing.is_empty())
-        {
-            self.db
-                .with_conn(|conn| {
-                    let mut stmt = conn
+        let ep_coords_by_mf: HashMap<String, (Option<i32>, Option<i32>)> =
+            if scanned.iter().any(|(_, _, missing)| !missing.is_empty()) {
+                self.db
+                    .with_conn(|conn| {
+                        let mut stmt = conn
                         .prepare(
                             "SELECT json_extract(domain_meta, '$.episode_file_id'), season, episode
                              FROM catalog_nodes
@@ -907,36 +955,33 @@ impl BazarrEngine {
                                AND json_extract(domain_meta, '$.episode_file_id') IS NOT NULL",
                         )
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    let rows = stmt
-                        .query_map([], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, Option<i64>>(1)?
-                                    .and_then(|v| i32::try_from(v).ok()),
-                                r.get::<_, Option<i64>>(2)?
-                                    .and_then(|v| i32::try_from(v).ok()),
-                            ))
-                        })
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    let mut map = HashMap::new();
-                    for row in rows.flatten() {
-                        map.insert(row.0, (row.1, row.2));
-                    }
-                    Ok(map)
-                })
-                .await
-                .unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
+                        let rows = stmt
+                            .query_map([], |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, Option<i64>>(1)?
+                                        .and_then(|v| i32::try_from(v).ok()),
+                                    r.get::<_, Option<i64>>(2)?
+                                        .and_then(|v| i32::try_from(v).ok()),
+                                ))
+                            })
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        let mut map = HashMap::new();
+                        for row in rows.flatten() {
+                            map.insert(row.0, (row.1, row.2));
+                        }
+                        Ok(map)
+                    })
+                    .await
+                    .unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
 
         for (f, present, missing_languages) in scanned {
             if !missing_languages.is_empty() {
                 missing_count += 1;
-                let (season, episode) = ep_coords_by_mf
-                    .get(&f.id)
-                    .copied()
-                    .unwrap_or((None, None));
+                let (season, episode) = ep_coords_by_mf.get(&f.id).copied().unwrap_or((None, None));
                 jobs_to_enqueue.push((
                     format!("bazarr:fetch:{}", f.id),
                     f.catalog_item_id.clone(),
@@ -1145,16 +1190,16 @@ impl BazarrEngine {
     }
 
     /// Add a subtitle candidate/track to `subtitle_blacklist` and optionally delete its sidecar file.
-    pub async fn blacklist_subtitle(
-        &self,
-        media_file_id: &str,
-        catalog_item_id: &str,
-        provider: &str,
-        provider_sub_id: &str,
-        language: &str,
-        release_name: Option<&str>,
-        reason: &str,
-    ) -> Result<()> {
+    pub async fn blacklist_subtitle(&self, entry: SubtitleBlacklistEntry<'_>) -> Result<()> {
+        let SubtitleBlacklistEntry {
+            media_file_id,
+            catalog_item_id,
+            provider,
+            provider_sub_id,
+            language,
+            release_name,
+            reason,
+        } = entry;
         let mf = media_file_id.to_string();
         let cid = catalog_item_id.to_string();
         let prov = provider.to_string();
@@ -1257,7 +1302,7 @@ impl BazarrEngine {
                 .and_then(Result::ok);
 
         let mf_lookup = media_file_id.to_string();
-        let meta_row: Option<(String, Option<String>, Option<String>, Option<String>, Option<u16>)> =
+        let meta_row: Option<MediaFileMetaRow> =
             self.db
                 .with_conn(move |conn| {
                     conn.query_row(
@@ -1305,18 +1350,16 @@ impl BazarrEngine {
         let mut acquired = Vec::new();
         for lang in missing {
             let norm_lang = normalize_lang_code(&lang);
-            let encoded_query = percent_encoding::utf8_percent_encode(
-                &query,
-                percent_encoding::NON_ALPHANUMERIC,
-            )
-            .to_string();
-            let mut search_url = format!("{base}/subtitles?query={encoded_query}&languages={norm_lang}");
+            let encoded_query =
+                percent_encoding::utf8_percent_encode(&query, percent_encoding::NON_ALPHANUMERIC)
+                    .to_string();
+            let mut search_url =
+                format!("{base}/subtitles?query={encoded_query}&languages={norm_lang}");
             if let Some((ref mh, msz)) = hash_pair {
                 search_url.push_str(&format!("&moviehash={mh}&moviebytesize={msz}"));
             }
 
-            let Ok(validated_search) =
-                validate_http_url(&search_url, self.allow_private_endpoints)
+            let Ok(validated_search) = validate_http_url(&search_url, self.allow_private_endpoints)
             else {
                 continue;
             };
@@ -1385,14 +1428,10 @@ impl BazarrEngine {
             }
 
             let jwt = self.ensure_opensubtitles_jwt(base, &api_key).await;
-            let dl_base = jwt
-                .as_ref()
-                .and_then(|(_, b)| b.as_deref())
-                .unwrap_or(base);
-            let Ok(validated_dl) = validate_http_url(
-                &format!("{dl_base}/download"),
-                self.allow_private_endpoints,
-            ) else {
+            let dl_base = jwt.as_ref().and_then(|(_, b)| b.as_deref()).unwrap_or(base);
+            let Ok(validated_dl) =
+                validate_http_url(&format!("{dl_base}/download"), self.allow_private_endpoints)
+            else {
                 continue;
             };
             let mut dl_req = self
@@ -1442,7 +1481,8 @@ impl BazarrEngine {
             } else {
                 link.to_string()
             };
-            let Ok(validated_link) = validate_http_url(&resolved_link, self.allow_private_endpoints)
+            let Ok(validated_link) =
+                validate_http_url(&resolved_link, self.allow_private_endpoints)
             else {
                 continue;
             };
@@ -1566,7 +1606,10 @@ impl BazarrEngine {
         }
         let base = base_override.unwrap_or(GESTDOWN_BASE).trim_end_matches('/');
         let url = format!("{base}/shows/external/tvdb/{tvdb_id}");
-        let validated = validate_http_url(&url, self.allow_private_endpoints || base_override.is_some())?;
+        let validated = validate_http_url(
+            &url,
+            self.allow_private_endpoints || base_override.is_some(),
+        )?;
         self.rate_limiter.acquire_for_url(&validated).await;
 
         let resp = self
@@ -1584,10 +1627,12 @@ impl BazarrEngine {
             .await
             .map_err(|e| MonarrError::Network(e.to_string()))?;
         if bytes.len() > MAX_API_JSON_BYTES {
-            return Err(MonarrError::Policy("gestdown response exceeded 512 KiB".into()));
+            return Err(MonarrError::Policy(
+                "gestdown response exceeded 512 KiB".into(),
+            ));
         }
-        let val: Value = serde_json::from_slice(&bytes)
-            .map_err(|e| MonarrError::Parse(e.to_string()))?;
+        let val: Value =
+            serde_json::from_slice(&bytes).map_err(|e| MonarrError::Parse(e.to_string()))?;
         let show_id = val
             .pointer("/shows/0/id")
             .or_else(|| val.get("id"))
@@ -1604,15 +1649,20 @@ impl BazarrEngine {
     /// Search Podnapisi XML API via `quick_xml`.
     pub async fn search_podnapisi_xml(
         &self,
-        title: &str,
-        year: Option<u16>,
-        season: Option<i32>,
-        episode: Option<i32>,
-        language: &str,
-        moviehash: Option<&str>,
+        query: PodnapisiQuery<'_>,
         base_override: Option<&str>,
     ) -> Result<Vec<BazarrCandidate>> {
-        let base = base_override.unwrap_or(PODNAPISI_BASE).trim_end_matches('/');
+        let PodnapisiQuery {
+            title,
+            year,
+            season,
+            episode,
+            language,
+            moviehash,
+        } = query;
+        let base = base_override
+            .unwrap_or(PODNAPISI_BASE)
+            .trim_end_matches('/');
         let mut url = reqwest::Url::parse(&format!("{base}/subtitles/search/old"))
             .map_err(|e| MonarrError::Parse(e.to_string()))?;
         {
@@ -1633,8 +1683,10 @@ impl BazarrEngine {
                 qp.append_pair("sM", h);
             }
         }
-        let validated =
-            validate_http_url(url.as_str(), self.allow_private_endpoints || base_override.is_some())?;
+        let validated = validate_http_url(
+            url.as_str(),
+            self.allow_private_endpoints || base_override.is_some(),
+        )?;
         self.rate_limiter.acquire_for_url(&validated).await;
         let resp = self
             .http
@@ -2030,7 +2082,10 @@ fn parse_podnapisi_quick_xml(xml: &str, default_lang: &str) -> Vec<BazarrCandida
                                 || release.to_ascii_lowercase().contains("forced"),
                             hearing_impaired: flags.contains('h'),
                             release_name: release,
-                            uploader: fields.get("uploaderName").filter(|s| !s.is_empty()).cloned(),
+                            uploader: fields
+                                .get("uploaderName")
+                                .filter(|s| !s.is_empty())
+                                .cloned(),
                             download_count: fields
                                 .get("downloads")
                                 .and_then(|s| s.parse().ok())
@@ -2064,12 +2119,16 @@ fn audio_family_matches(a: AudioFormat, b: AudioFormat) -> bool {
     }
     matches!(
         (a, b),
-        (AudioFormat::Ddp | AudioFormat::DdpAtmos, AudioFormat::Ddp | AudioFormat::DdpAtmos)
-            | (AudioFormat::TrueHd | AudioFormat::TrueHdAtmos, AudioFormat::TrueHd | AudioFormat::TrueHdAtmos)
-            | (
-                AudioFormat::Dts | AudioFormat::DtsHdHra | AudioFormat::DtsHdMa,
-                AudioFormat::Dts | AudioFormat::DtsHdHra | AudioFormat::DtsHdMa
-            )
+        (
+            AudioFormat::Ddp | AudioFormat::DdpAtmos,
+            AudioFormat::Ddp | AudioFormat::DdpAtmos
+        ) | (
+            AudioFormat::TrueHd | AudioFormat::TrueHdAtmos,
+            AudioFormat::TrueHd | AudioFormat::TrueHdAtmos
+        ) | (
+            AudioFormat::Dts | AudioFormat::DtsHdHra | AudioFormat::DtsHdMa,
+            AudioFormat::Dts | AudioFormat::DtsHdHra | AudioFormat::DtsHdMa
+        )
     )
 }
 
@@ -2093,13 +2152,19 @@ pub fn score_candidates_with_monarr_scoring(
     let v_group = video_release_group
         .map(|g| g.trim().to_ascii_lowercase())
         .filter(|g| !g.is_empty())
-        .or_else(|| v_parsed.release_group.as_deref().map(str::to_ascii_lowercase));
+        .or_else(|| {
+            v_parsed
+                .release_group
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+        });
     let v_lower = video_release_name.to_ascii_lowercase();
 
     let mut out: Vec<BazarrScoredCandidate> = candidates
         .into_iter()
         .map(|cand| {
-            let blacklisted = blacklist.contains(&(cand.provider.clone(), cand.provider_sub_id.clone()));
+            let blacklisted =
+                blacklist.contains(&(cand.provider.clone(), cand.provider_sub_id.clone()));
             if cand.forced != forced_required {
                 return BazarrScoredCandidate {
                     candidate: cand,
@@ -2205,15 +2270,22 @@ pub fn score_candidates_with_monarr_scoring(
                 }
             }
             if is_episode {
-                if season.is_some() && (cand.season == season || c_parsed.season.map(|s| s as i32) == season) {
+                if season.is_some()
+                    && (cand.season == season || c_parsed.season.map(|s| s as i32) == season)
+                {
                     pts += 30;
                 }
-                if episode.is_some() && (cand.episode == episode || c_parsed.episode.map(|e| e as i32) == episode) {
+                if episode.is_some()
+                    && (cand.episode == episode || c_parsed.episode.map(|e| e as i32) == episode)
+                {
                     pts += 30;
                 }
             }
 
-            let c_group = c_parsed.release_group.as_deref().map(str::to_ascii_lowercase);
+            let c_group = c_parsed
+                .release_group
+                .as_deref()
+                .map(str::to_ascii_lowercase);
             let group_matched = v_group.is_some() && v_group == c_group;
             if group_matched {
                 pts += 15;
@@ -2226,7 +2298,8 @@ pub fn score_candidates_with_monarr_scoring(
                     source_matched = true;
                 } else if matches!(
                     (v_parsed.source, c_parsed.source),
-                    (MediaSource::BluRay, MediaSource::Remux) | (MediaSource::Remux, MediaSource::BluRay)
+                    (MediaSource::BluRay, MediaSource::Remux)
+                        | (MediaSource::Remux, MediaSource::BluRay)
                 ) {
                     pts += 5;
                     source_matched = true;
@@ -2313,7 +2386,11 @@ pub fn canonical_sidecar_filename(
         name.push_str(".forced");
     }
     name.push('.');
-    name.push_str(if clean_ext.is_empty() { "srt" } else { &clean_ext });
+    name.push_str(if clean_ext.is_empty() {
+        "srt"
+    } else {
+        &clean_ext
+    });
     name
 }
 
@@ -2335,7 +2412,9 @@ fn fallback_encoding_for_lang(lang_hint: Option<&str>) -> &'static Encoding {
 
 pub fn decode_subtitle_to_utf8(bytes: &[u8], lang_hint: Option<&str>) -> Result<String> {
     if bytes.is_empty() || bytes.len() > MAX_SUBTITLE_BYTES {
-        return Err(MonarrError::Parse("subtitle payload empty or oversized".into()));
+        return Err(MonarrError::Parse(
+            "subtitle payload empty or oversized".into(),
+        ));
     }
     let decoded = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         encoding_rs::UTF_8.decode(rest).0.into_owned()
@@ -2364,7 +2443,11 @@ fn is_valid_subtitle_text(text: &str, ext: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let head: String = trimmed.chars().take(256).collect::<String>().to_ascii_lowercase();
+    let head: String = trimmed
+        .chars()
+        .take(256)
+        .collect::<String>()
+        .to_ascii_lowercase();
     if head.contains("<!doctype html") || head.contains("<html") {
         return false;
     }
@@ -2392,15 +2475,22 @@ pub fn validate_sidecar_target_path(video_path: &Path, sidecar_path: &Path) -> R
     let cvp = std::fs::canonicalize(vp)?;
     let csp = std::fs::canonicalize(sp)?;
     if cvp != csp {
-        return Err(MonarrError::Policy("sidecar path escapes video parent".into()));
+        return Err(MonarrError::Policy(
+            "sidecar path escapes video parent".into(),
+        ));
     }
-    let vname = video_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let vname = video_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
     let sname = sidecar_path
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| MonarrError::Parse("invalid sidecar filename".into()))?;
     if vname == sname {
-        return Err(MonarrError::Policy("sidecar cannot alias video file".into()));
+        return Err(MonarrError::Policy(
+            "sidecar cannot alias video file".into(),
+        ));
     }
     let ext = sidecar_path
         .extension()
@@ -2541,7 +2631,12 @@ fn compute_file_fingerprint(path: &Path) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Some(mediainfo_fingerprint(meta.dev(), meta.ino(), meta.len(), mtime))
+        Some(mediainfo_fingerprint(
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            mtime,
+        ))
     }
     #[cfg(not(unix))]
     {
@@ -2648,7 +2743,9 @@ fn probe_mkv_subtitles(media_file_id: &str, data: &[u8]) -> Vec<SubtitleTrackSta
                 let start = i + 1 + sz_len;
                 let end = start.saturating_add(sz).min(data.len());
                 if end > start {
-                    if let Some((lang, forced, hi, codec)) = parse_mkv_track_entry(&data[start..end]) {
+                    if let Some((lang, forced, hi, codec)) =
+                        parse_mkv_track_entry(&data[start..end])
+                    {
                         tracks.push(SubtitleTrackState {
                             media_file_id: media_file_id.to_string(),
                             language: lang,
@@ -2698,7 +2795,9 @@ fn parse_mkv_track_entry(entry: &[u8]) -> Option<(String, bool, bool, Option<Str
         match id {
             0x83 if payload.len() == 1 && payload[0] == 0x11 => is_sub = true,
             0x86 => {
-                let c = String::from_utf8_lossy(payload).trim_matches('\0').to_string();
+                let c = String::from_utf8_lossy(payload)
+                    .trim_matches('\0')
+                    .to_string();
                 if !c.is_empty() {
                     codec = Some(c);
                 }
@@ -2706,19 +2805,25 @@ fn parse_mkv_track_entry(entry: &[u8]) -> Option<(String, bool, bool, Option<Str
             0x55AA => forced = read_ebml_uint(payload) != 0,
             0x55AB => hi = read_ebml_uint(payload) != 0,
             0x536E => {
-                let s = String::from_utf8_lossy(payload).trim_matches('\0').to_string();
+                let s = String::from_utf8_lossy(payload)
+                    .trim_matches('\0')
+                    .to_string();
                 let (nf, nhi) = detect_flags_from_name(&s);
                 forced |= nf;
                 hi |= nhi;
             }
             0x22B59C => {
-                let s = String::from_utf8_lossy(payload).trim_matches('\0').to_string();
+                let s = String::from_utf8_lossy(payload)
+                    .trim_matches('\0')
+                    .to_string();
                 if !s.is_empty() {
                     lang = Some(normalize_lang_code(&s));
                 }
             }
             0x22B59D => {
-                let s = String::from_utf8_lossy(payload).trim_matches('\0').to_string();
+                let s = String::from_utf8_lossy(payload)
+                    .trim_matches('\0')
+                    .to_string();
                 if !s.is_empty() {
                     bcp47 = Some(normalize_lang_code(&s));
                 }
@@ -2728,7 +2833,12 @@ fn parse_mkv_track_entry(entry: &[u8]) -> Option<(String, bool, bool, Option<Str
         pos = val_end;
     }
     if is_sub {
-        Some((bcp47.or(lang).unwrap_or_else(|| "und".to_string()), forced, hi, codec))
+        Some((
+            bcp47.or(lang).unwrap_or_else(|| "und".to_string()),
+            forced,
+            hi,
+            codec,
+        ))
     } else {
         None
     }
@@ -2756,7 +2866,10 @@ fn probe_mp4_subtitles_seek(media_file_id: &str, file: &mut File) -> Vec<Subtitl
             if to_read < 16 || file.read_exact(&mut hdr[8..16]).is_err() {
                 break;
             }
-            (16u64, u64::from_be_bytes(hdr[8..16].try_into().unwrap_or([0; 8])))
+            (
+                16u64,
+                u64::from_be_bytes(hdr[8..16].try_into().unwrap_or([0; 8])),
+            )
         } else if size32 == 0 {
             (8u64, file_len - offset)
         } else {
@@ -2803,11 +2916,7 @@ fn read_mp4_box(data: &[u8], pos: usize) -> Option<([u8; 4], &[u8], usize)> {
     Some((box_type, &data[pos + hdr..pos + total], pos + total))
 }
 
-fn collect_mp4_moov_subtitles(
-    media_file_id: &str,
-    moov: &[u8],
-    out: &mut Vec<SubtitleTrackState>,
-) {
+fn collect_mp4_moov_subtitles(media_file_id: &str, moov: &[u8], out: &mut Vec<SubtitleTrackState>) {
     let mut pos = 0usize;
     while pos + 8 <= moov.len() {
         let Some((t, payload, next)) = read_mp4_box(moov, pos) else {
@@ -2820,11 +2929,7 @@ fn collect_mp4_moov_subtitles(
     }
 }
 
-fn collect_mp4_trak_subtitle(
-    media_file_id: &str,
-    trak: &[u8],
-    out: &mut Vec<SubtitleTrackState>,
-) {
+fn collect_mp4_trak_subtitle(media_file_id: &str, trak: &[u8], out: &mut Vec<SubtitleTrackState>) {
     let mut pos = 0usize;
     let mut is_sub = false;
     let mut lang: Option<String> = None;
@@ -2846,7 +2951,9 @@ fn collect_mp4_trak_subtitle(
                     if matches!(subtype, b"sbtl" | b"text" | b"tx3g") {
                         is_sub = true;
                         if mp.len() > 24 {
-                            let s = String::from_utf8_lossy(&mp[24..]).trim_matches('\0').to_string();
+                            let s = String::from_utf8_lossy(&mp[24..])
+                                .trim_matches('\0')
+                                .to_string();
                             let (nf, nhi) = detect_flags_from_name(&s);
                             forced |= nf;
                             hi |= nhi;
@@ -3016,7 +3123,11 @@ mod tests {
         bazarr.update_config(vec!["en".into(), "es".into()], None);
         let rep2 = bazarr.scan_library(true).await.unwrap();
         assert_eq!(rep2.missing_count, 1);
-        assert!(bazarr.embedded_probe_cache.lock().unwrap().contains_key("mf-1"));
+        assert!(bazarr
+            .embedded_probe_cache
+            .lock()
+            .unwrap()
+            .contains_key("mf-1"));
 
         // Repeated dry_run scan hits 60s scan_cache even if DB changes.
         db.delete_catalog_item("tv-1").await.unwrap();

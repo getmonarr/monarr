@@ -144,7 +144,10 @@ impl CircuitBreaker {
 
     /// Records a failure and returns `(open_until, became_unhealthy)` where
     /// `became_unhealthy` is `true` only on the atomic `0 -> 1` transition.
-    pub fn record_failure_transition(&self, err: impl Into<String>) -> (Option<DateTime<Utc>>, bool) {
+    pub fn record_failure_transition(
+        &self,
+        err: impl Into<String>,
+    ) -> (Option<DateTime<Utc>>, bool) {
         let mut st = self.inner.lock().expect("circuit lock");
         let became_unhealthy = st.consecutive_failures == 0;
         st.consecutive_failures = st.consecutive_failures.saturating_add(1);
@@ -236,7 +239,11 @@ impl ModuleRegistry {
     }
 
     pub async fn is_enabled(&self, id: ModuleId) -> bool {
-        self.modules.read().await.get(&id).is_some_and(|e| e.enabled)
+        self.modules
+            .read()
+            .await
+            .get(&id)
+            .is_some_and(|e| e.enabled)
     }
 
     pub async fn start_enabled(&self) {

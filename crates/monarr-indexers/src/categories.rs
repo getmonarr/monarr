@@ -310,8 +310,8 @@ pub fn unit3d_native_to_newznab(
 pub fn avistaz_newznab_to_type(cats: &[u32], kind: Option<MediaKind>) -> Option<&'static str> {
     let has_movie = kind == Some(MediaKind::Movie)
         || cats.iter().any(|&c| (2000..=2999).contains(&c) || c == 1);
-    let has_tv = kind == Some(MediaKind::Tv)
-        || cats.iter().any(|&c| (5000..=5999).contains(&c) || c == 2);
+    let has_tv =
+        kind == Some(MediaKind::Tv) || cats.iter().any(|&c| (5000..=5999).contains(&c) || c == 2);
     let has_music = kind == Some(MediaKind::Music)
         || cats.iter().any(|&c| (3000..=3999).contains(&c) || c == 3);
 
@@ -459,7 +459,10 @@ mod tests {
         let mut extra = BTreeMap::new();
         extra.insert("cat_movie".into(), "10".into());
         extra.insert("cat_tv".into(), "20".into());
-        assert_eq!(unit3d_newznab_to_native(&[2000, 5000], &extra), vec![10, 20]);
+        assert_eq!(
+            unit3d_newznab_to_native(&[2000, 5000], &extra),
+            vec![10, 20]
+        );
         assert_eq!(
             unit3d_native_to_newznab(Some("Movies"), Some(10), &extra),
             vec![2000]
@@ -474,10 +477,7 @@ mod tests {
             gazelle_newznab_to_filter_cats(&[3000, 3030, 7000], &BTreeMap::new()),
             vec![1, 4, 3]
         );
-        assert_eq!(
-            gazelle_category_to_newznab(Some("Music"), &[]),
-            vec![3000]
-        );
+        assert_eq!(gazelle_category_to_newznab(Some("Music"), &[]), vec![3000]);
 
         assert_eq!(
             bhd_categories_param(None, &[2000]),

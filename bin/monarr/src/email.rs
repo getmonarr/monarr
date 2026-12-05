@@ -160,7 +160,8 @@ pub async fn load_email_config_from_db_with_vault(
 
     if cfg.password.is_none() {
         if let Some(blob) = db.get_vault_secret_blob(EMAIL_PASSWORD_VAULT_KEY).await? {
-            if let Ok(secret) = vault.open(EMAIL_PASSWORD_VAULT_KEY, &blob.ciphertext, &blob.nonce) {
+            if let Ok(secret) = vault.open(EMAIL_PASSWORD_VAULT_KEY, &blob.ciphertext, &blob.nonce)
+            {
                 cfg.password = Some(secret);
             }
         }
@@ -406,7 +407,9 @@ pub async fn save_irc_bridge_config_to_db_with_vault(
             .await?;
         }
         None => {
-            let _ = db.delete_vault_secret(IRC_BRIDGE_PASSWORD_VAULT_KEY).await?;
+            let _ = db
+                .delete_vault_secret(IRC_BRIDGE_PASSWORD_VAULT_KEY)
+                .await?;
         }
     }
 
@@ -487,7 +490,10 @@ pub fn merge_irc_bridge_config(
             .collect();
     }
     opt_str_update(&mut next.username, obj.get("username"));
-    opt_str_update(&mut next.trusted_authserv_id, obj.get("trusted_authserv_id"));
+    opt_str_update(
+        &mut next.trusted_authserv_id,
+        obj.get("trusted_authserv_id"),
+    );
     secret_update(&mut next.password, obj.get("password"));
     if next.username.is_none() && next.bridge_address.is_some() {
         next.username = next.bridge_address.clone();
@@ -879,9 +885,7 @@ pub async fn provision_with_muddlemail(prev: &EmailConfig, req: &Value) -> Resul
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .or_else(|| prev.address.clone())
-        .ok_or_else(|| {
-            MonarrError::Parse("missing 'address' (e.g. monarr@example.com)".into())
-        })?;
+        .ok_or_else(|| MonarrError::Parse("missing 'address' (e.g. monarr@example.com)".into()))?;
     let (_, addr_domain) = address
         .split_once('@')
         .ok_or_else(|| MonarrError::Parse("invalid email address".into()))?;
@@ -1483,10 +1487,7 @@ pub fn build_rfc5322_message_with_html(
 ) -> String {
     let clean_from = from_addr.replace(['\r', '\n', '\0'], "");
     let from_header = match display_name.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(name) => format!(
-            "{} <{clean_from}>",
-            name.replace(['\r', '\n', '\0'], " ")
-        ),
+        Some(name) => format!("{} <{clean_from}>", name.replace(['\r', '\n', '\0'], " ")),
         None => clean_from.clone(),
     };
     let domain = clean_from
@@ -1903,7 +1904,9 @@ async fn imap_read_fetch_body<R: AsyncRead + Unpin>(
                     timeout(IO_TIMEOUT, reader.read_exact(&mut scratch[..take]))
                         .await
                         .map_err(|_| MonarrError::Network("IMAP literal discard timed out".into()))?
-                        .map_err(|e| MonarrError::Network(format!("IMAP literal discard failed: {e}")))?;
+                        .map_err(|e| {
+                            MonarrError::Network(format!("IMAP literal discard failed: {e}"))
+                        })?;
                     remaining -= take;
                 }
             }
@@ -2354,7 +2357,11 @@ fn strip_rfc5322_comments(input: &str) -> String {
 fn parse_auth_results_header(raw: &str) -> Option<(String, Vec<String>)> {
     let clean = strip_rfc5322_comments(raw);
     let (prefix, rest) = clean.split_once(';')?;
-    let authserv_id = prefix.split_whitespace().next()?.trim().to_ascii_lowercase();
+    let authserv_id = prefix
+        .split_whitespace()
+        .next()?
+        .trim()
+        .to_ascii_lowercase();
     if authserv_id.is_empty() {
         return None;
     }
@@ -2469,7 +2476,11 @@ pub fn verify_bridge_sender_auth_strict(
         return true;
     }
     let sender_domain = sender_email
-        .and_then(|e| e.trim().split_once('@').map(|(_, d)| d.trim().to_ascii_lowercase()))
+        .and_then(|e| {
+            e.trim()
+                .split_once('@')
+                .map(|(_, d)| d.trim().to_ascii_lowercase())
+        })
         .filter(|d| !d.is_empty());
     let trusted = trusted_authserv_id
         .map(|s| s.trim().to_ascii_lowercase())
@@ -2481,10 +2492,8 @@ pub fn verify_bridge_sender_auth_strict(
         .collect();
 
     let selected_clauses = if let Some(ref trusted_id) = trusted {
-        let matching: Vec<&(String, Vec<String>)> = parsed
-            .iter()
-            .filter(|(id, _)| id == trusted_id)
-            .collect();
+        let matching: Vec<&(String, Vec<String>)> =
+            parsed.iter().filter(|(id, _)| id == trusted_id).collect();
         // Reject missing or spoofed duplicate headers for the trusted authserv-id.
         if matching.len() != 1 {
             return false;
@@ -2511,9 +2520,7 @@ pub fn verify_inbound_bridge_email_auth(
     if !require_auth {
         return true;
     }
-    let trusted = trusted_authserv_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let trusted = trusted_authserv_id.map(str::trim).filter(|s| !s.is_empty());
     let slice: &[String] = if trusted.is_some() || !msg.has_received_chain {
         &msg.auth_results
     } else {
@@ -3012,7 +3019,9 @@ mod tests {
     fn rfc5322_multipart_html_and_rfc2047_subject() {
         let subj = "[Monarr] Abbott Elementary · S06E07 — One Hundred";
         let text = "Line 1\nLine 2 with café — UTF-8";
-        let html = "<!doctype html><html><body><h1>Abbott Elementary</h1><p>One Hundred</p></body></html>".repeat(3);
+        let html =
+            "<!doctype html><html><body><h1>Abbott Elementary</h1><p>One Hundred</p></body></html>"
+                .repeat(3);
 
         let raw = build_rfc5322_message_with_html(
             Some("Monarr"),
@@ -3027,16 +3036,21 @@ mod tests {
 
         assert!(raw.contains("Content-Type: multipart/alternative; boundary=\"monarr-alt-"));
         assert!(raw.contains("Subject: =?UTF-8?B?"));
-        assert!(raw.contains("Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64"));
-        assert!(raw.contains("Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64"));
+        assert!(raw.contains(
+            "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64"
+        ));
+        assert!(raw.contains(
+            "Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64"
+        ));
         assert!(raw.ends_with("--\r\n.\r\n"));
 
         // Extract boundary and decode both MIME parts back to exact strings.
-        let bnd_line = raw
-            .lines()
-            .find(|l| l.contains("boundary=\""))
-            .unwrap();
-        let bnd = bnd_line.split("boundary=\"").nth(1).unwrap().trim_end_matches('"');
+        let bnd_line = raw.lines().find(|l| l.contains("boundary=\"")).unwrap();
+        let bnd = bnd_line
+            .split("boundary=\"")
+            .nth(1)
+            .unwrap()
+            .trim_end_matches('"');
         let delim = format!("--{bnd}\r\n");
         let parts: Vec<&str> = raw.split(&delim).collect();
         assert_eq!(parts.len(), 3);
@@ -3046,7 +3060,11 @@ mod tests {
             let end_marker = format!("\r\n--{bnd}");
             let b64_block = body.split(&end_marker).next().unwrap().trim();
             for line in b64_block.lines() {
-                assert!(line.len() <= 76, "base64 line exceeded 76 chars: {}", line.len());
+                assert!(
+                    line.len() <= 76,
+                    "base64 line exceeded 76 chars: {}",
+                    line.len()
+                );
             }
             let joined: String = b64_block.lines().collect();
             let decoded = B64.decode(joined.as_bytes()).unwrap();
@@ -3059,16 +3077,29 @@ mod tests {
         assert_eq!(decoded_html, html);
 
         // Verify RFC 2047 chunks decode back to exact subject.
-        let subj_hdr = raw.split_once("Subject: ").unwrap().1.split_once("\r\nDate:").unwrap().0;
+        let subj_hdr = raw
+            .split_once("Subject: ")
+            .unwrap()
+            .1
+            .split_once("\r\nDate:")
+            .unwrap()
+            .0;
         let mut decoded_subj_bytes = Vec::new();
         for chunk in subj_hdr.split("\r\n ") {
-            let inner = chunk.strip_prefix("=?UTF-8?B?").unwrap().strip_suffix("?=").unwrap();
+            let inner = chunk
+                .strip_prefix("=?UTF-8?B?")
+                .unwrap()
+                .strip_suffix("?=")
+                .unwrap();
             decoded_subj_bytes.extend_from_slice(&B64.decode(inner.as_bytes()).unwrap());
         }
         assert_eq!(String::from_utf8(decoded_subj_bytes).unwrap(), subj);
 
         // ASCII subject stays unencoded.
-        assert_eq!(encode_rfc2047_header_if_needed("Plain ASCII\r\nSubject"), "Plain ASCII  Subject");
+        assert_eq!(
+            encode_rfc2047_header_if_needed("Plain ASCII\r\nSubject"),
+            "Plain ASCII  Subject"
+        );
     }
 
     #[tokio::test]
@@ -3091,7 +3122,9 @@ mod tests {
         let (mut fw, fr) = tokio::io::duplex(4096);
         tokio::spawn(async move {
             let _ = fw
-                .write_all(b"* 1 FETCH (BODY[] {5}\r\nhello)\r\nf10 NO unrelated\r\nf1 OK FETCH done\r\n")
+                .write_all(
+                    b"* 1 FETCH (BODY[] {5}\r\nhello)\r\nf10 NO unrelated\r\nf1 OK FETCH done\r\n",
+                )
                 .await;
         });
         let mut freader = BufReader::new(fr);
@@ -3232,13 +3265,18 @@ mod tests {
         });
         db.set_kv(EMAIL_KV_KEY, &legacy_json).await.unwrap();
         let _ = db.delete_vault_secret(EMAIL_PASSWORD_VAULT_KEY).await;
-        let _ = db.delete_vault_secret(EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY).await;
+        let _ = db
+            .delete_vault_secret(EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY)
+            .await;
 
         let migrated = load_email_config_from_db_with_vault(&db, &vault)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(migrated.password.unwrap().expose_secret(), "legacy-pw-plaintext");
+        assert_eq!(
+            migrated.password.unwrap().expose_secret(),
+            "legacy-pw-plaintext"
+        );
         assert_eq!(
             migrated.muddlemail_provision_token.unwrap().expose_secret(),
             "legacy-tok-plaintext"
@@ -3273,7 +3311,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(loaded.password.unwrap().expose_secret(), "bridge-secret-pw");
-        assert_eq!(loaded.trusted_authserv_id.as_deref(), Some("mx.mail.example"));
+        assert_eq!(
+            loaded.trusted_authserv_id.as_deref(),
+            Some("mx.mail.example")
+        );
 
         // Legacy plaintext in kv_settings migrates cleanly and gets scrubbed.
         let legacy = serde_json::json!({
@@ -3288,7 +3329,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(migrated.password.unwrap().expose_secret(), "legacy-bridge-pw");
+        assert_eq!(
+            migrated.password.unwrap().expose_secret(),
+            "legacy-bridge-pw"
+        );
         let scrubbed_kv = db
             .get_kv(IRC_BRIDGE_KV_KEY)
             .await

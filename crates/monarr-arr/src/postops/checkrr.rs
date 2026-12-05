@@ -119,7 +119,10 @@ impl IntegrityEngine {
             return (false, hdr_msg);
         }
         let Ok(mut f) = File::open(path) else {
-            return (false, "file missing or unreadable for tail probe".to_string());
+            return (
+                false,
+                "file missing or unreadable for tail probe".to_string(),
+            );
         };
         let Ok(meta) = f.metadata() else {
             return (false, "metadata unreadable for tail probe".to_string());
@@ -304,8 +307,7 @@ impl IntegrityEngine {
                     }
                 }
             }
-            let probe =
-                probe_container_with_fallback(&f.path, ffprobe_bin, include_sha256).await?;
+            let probe = probe_container_with_fallback(&f.path, ffprobe_bin, include_sha256).await?;
             let healthy = probe.healthy;
             if healthy {
                 healthy_cnt += 1;
@@ -443,8 +445,8 @@ async fn probe_container_with_fallback(
                     .get("streams")
                     .and_then(|v| v.as_array())
                     .map(|a| a.len());
-                let healthy =
-                    stream_count.unwrap_or(0) > 0 || format_name.as_deref().is_some_and(|s| !s.is_empty());
+                let healthy = stream_count.unwrap_or(0) > 0
+                    || format_name.as_deref().is_some_and(|s| !s.is_empty());
                 let detail = if healthy {
                     format!(
                         "ffprobe ok (format={}, streams={})",
@@ -485,10 +487,11 @@ async fn probe_container_with_fallback(
         }
         Ok(Err(e)) if e.kind() == ErrorKind::NotFound => {
             let p = path.to_path_buf();
-            let (healthy, detail) =
-                tokio::task::spawn_blocking(move || IntegrityEngine::verify_file_magic_and_tail(&p))
-                    .await
-                    .map_err(|err| MonarrError::Internal(format!("fallback probe failed: {err}")))?;
+            let (healthy, detail) = tokio::task::spawn_blocking(move || {
+                IntegrityEngine::verify_file_magic_and_tail(&p)
+            })
+            .await
+            .map_err(|err| MonarrError::Internal(format!("fallback probe failed: {err}")))?;
             Ok(ContainerProbeResult {
                 healthy,
                 probe_method: "magic_tail_fallback".to_string(),
@@ -501,10 +504,11 @@ async fn probe_container_with_fallback(
         }
         Ok(Err(e)) => {
             let p = path.to_path_buf();
-            let (healthy, detail) =
-                tokio::task::spawn_blocking(move || IntegrityEngine::verify_file_magic_and_tail(&p))
-                    .await
-                    .map_err(|err| MonarrError::Internal(format!("fallback probe failed: {err}")))?;
+            let (healthy, detail) = tokio::task::spawn_blocking(move || {
+                IntegrityEngine::verify_file_magic_and_tail(&p)
+            })
+            .await
+            .map_err(|err| MonarrError::Internal(format!("fallback probe failed: {err}")))?;
             Ok(ContainerProbeResult {
                 healthy,
                 probe_method: "magic_tail_fallback".to_string(),

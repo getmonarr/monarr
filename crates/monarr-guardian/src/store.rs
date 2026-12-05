@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackerRuleRecord {
+    #[serde(default)]
     pub id: String,
     pub tracker_domain: String,
     pub display_name: String,
@@ -27,11 +28,13 @@ pub struct TrackerRuleRecord {
     pub delete_policy: DeletePolicy,
     pub priority: i32,
     pub enabled: bool,
+    #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShareLimitRuleRecord {
+    #[serde(default)]
     pub id: String,
     pub name: String,
     pub priority: i32,
@@ -62,6 +65,7 @@ pub struct ShareLimitRuleRecord {
     pub delete_hardlinked: bool,
     pub resume_torrent_after_change: bool,
     pub add_group_to_tag: bool,
+    #[serde(default = "Utc::now")]
     pub updated_at: DateTime<Utc>,
 }
 
@@ -302,7 +306,9 @@ impl GuardianStore {
     }
 
     pub async fn list_tracker_rules(&self) -> Result<Vec<TrackerRuleRecord>> {
-        self.db.with_conn(|conn| Self::query_tracker_rules(conn)).await
+        self.db
+            .with_conn(|conn| Self::query_tracker_rules(conn))
+            .await
     }
 
     pub async fn upsert_tracker_rule(&self, rule: &TrackerRuleRecord) -> Result<()> {
@@ -378,7 +384,9 @@ impl GuardianStore {
     }
 
     pub async fn list_share_limit_rules(&self) -> Result<Vec<ShareLimitRuleRecord>> {
-        self.db.with_conn(|conn| Self::query_share_limit_rules(conn)).await
+        self.db
+            .with_conn(|conn| Self::query_share_limit_rules(conn))
+            .await
     }
 
     pub async fn upsert_share_limit_rule(&self, rule: &ShareLimitRuleRecord) -> Result<()> {
@@ -465,7 +473,9 @@ impl GuardianStore {
     }
 
     pub async fn list_automation_rules(&self) -> Result<Vec<AutomationRuleRecord>> {
-        self.db.with_conn(|conn| Self::query_automation_rules(conn)).await
+        self.db
+            .with_conn(|conn| Self::query_automation_rules(conn))
+            .await
     }
 
     pub async fn upsert_automation_rule(&self, rule: &AutomationRuleRecord) -> Result<()> {
@@ -524,7 +534,10 @@ impl GuardianStore {
             .await
     }
 
-    pub async fn upsert_orphan_detected_batch(&self, rows: &[OrphanRecycleRecord]) -> Result<usize> {
+    pub async fn upsert_orphan_detected_batch(
+        &self,
+        rows: &[OrphanRecycleRecord],
+    ) -> Result<usize> {
         if rows.is_empty() {
             return Ok(0);
         }
@@ -741,8 +754,8 @@ impl GuardianStore {
         let batch = rows.to_vec();
         self.db
             .with_conn(move |conn| {
-                let cutoff = (Utc::now() - Duration::days(i64::from(retention_days.max(1))))
-                    .to_rfc3339();
+                let cutoff =
+                    (Utc::now() - Duration::days(i64::from(retention_days.max(1)))).to_rfc3339();
                 let tx = conn
                     .unchecked_transaction()
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -1285,23 +1298,25 @@ pub fn builtin_tracker_presets() -> Vec<TrackerRuleRecord> {
     specs
         .iter()
         .enumerate()
-        .map(|(idx, &(domain, name, tag, min_h, min_r, enforce))| TrackerRuleRecord {
-            id: format!("preset-{tag}"),
-            tracker_domain: domain.into(),
-            display_name: name.into(),
-            tracker_tag: Some(tag.into()),
-            min_seed_hours: min_h,
-            min_ratio: min_r,
-            max_seed_days: None,
-            max_ratio: None,
-            max_inactive_days: None,
-            enforce_hnr: enforce,
-            protect_bonus_points: false,
-            delete_policy: DeletePolicy::SafeHardlink,
-            priority: 100 + (idx as i32) * 10,
-            enabled: true,
-            updated_at: now,
-        })
+        .map(
+            |(idx, &(domain, name, tag, min_h, min_r, enforce))| TrackerRuleRecord {
+                id: format!("preset-{tag}"),
+                tracker_domain: domain.into(),
+                display_name: name.into(),
+                tracker_tag: Some(tag.into()),
+                min_seed_hours: min_h,
+                min_ratio: min_r,
+                max_seed_days: None,
+                max_ratio: None,
+                max_inactive_days: None,
+                enforce_hnr: enforce,
+                protect_bonus_points: false,
+                delete_policy: DeletePolicy::SafeHardlink,
+                priority: 100 + (idx as i32) * 10,
+                enabled: true,
+                updated_at: now,
+            },
+        )
         .collect()
 }
 
@@ -1344,7 +1359,9 @@ fn parse_rfc3339(raw: &str) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
-fn map_orphan_row(row: &monarr_db::rusqlite::Row<'_>) -> monarr_db::rusqlite::Result<OrphanRecycleRecord> {
+fn map_orphan_row(
+    row: &monarr_db::rusqlite::Row<'_>,
+) -> monarr_db::rusqlite::Result<OrphanRecycleRecord> {
     let orig: String = row.get(1)?;
     let staged: Option<String> = row.get(2)?;
     let first_s: String = row.get(8)?;

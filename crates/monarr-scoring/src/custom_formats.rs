@@ -577,7 +577,9 @@ fn validate_specification(spec: &CustomFormatSpecification) -> Result<(), String
                 return Err("size specification bounds must be finite non-negative numbers".into());
             }
             if *max_gb > 0.0 && min_gb > max_gb {
-                return Err(format!("size specification min ({min_gb}) > max ({max_gb})"));
+                return Err(format!(
+                    "size specification min ({min_gb}) > max ({max_gb})"
+                ));
             }
         }
         CustomFormatSpecKind::Year { min, max } => {
@@ -700,7 +702,10 @@ fn parse_resolution_value(v: Option<&Value>) -> Option<u32> {
     trimmed.parse::<u32>().ok()
 }
 
-fn parse_single_spec_checked(val: &Value, is_movie: bool) -> Result<CustomFormatSpecification, String> {
+fn parse_single_spec_checked(
+    val: &Value,
+    is_movie: bool,
+) -> Result<CustomFormatSpecification, String> {
     let obj = val
         .as_object()
         .ok_or_else(|| "specification must be a JSON object".to_string())?;
@@ -1100,7 +1105,10 @@ mod tests {
         });
 
         let ccf = CustomFormat::from_canonical_or_arr_json(&arr_json, MediaKind::Movie).unwrap();
-        assert_eq!(ccf.trash_id.as_deref(), Some("11111111111111111111111111111111"));
+        assert_eq!(
+            ccf.trash_id.as_deref(),
+            Some("11111111111111111111111111111111")
+        );
         assert_eq!(ccf.score_for_set(Some("anime")), Some(900));
         assert_eq!(ccf.score_for_set(None), Some(450));
         assert_eq!(ccf.format.specifications.len(), 12);

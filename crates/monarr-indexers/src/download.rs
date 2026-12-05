@@ -6,7 +6,10 @@ use crate::flaresolverr::{is_cloudflare_challenge, is_flaresolverr_forbidden};
 use crate::telemetry::{
     is_btn_torrent_already_snatched, record_indexer_download_telemetry, LatencyWindow,
 };
-use crate::{is_permanent_auth_error, validate_proxy_url, IndexerHub, ManagedIndexer, PERMANENT_AUTH_BACKOFF_SECS};
+use crate::{
+    is_permanent_auth_error, validate_proxy_url, IndexerHub, ManagedIndexer,
+    PERMANENT_AUTH_BACKOFF_SECS,
+};
 use monarr_core::config::IndexerKind;
 use monarr_core::{redact_url_secrets, IndexerSearchIntent, MonarrError, Result, SecretString};
 use monarr_kernel::http::validate_http_url;
@@ -120,11 +123,7 @@ fn is_restricted_ip(ip: IpAddr) -> bool {
             let seg0 = v6.segments()[0];
             let is_ula = (seg0 & 0xfe00) == 0xfc00;
             let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || is_ula
-                || is_link_local
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
         }
     }
 }
@@ -246,7 +245,9 @@ pub fn validate_torrent_or_nzb_payload(
         return Err("downloaded payload is empty".to_string());
     }
     if looks_like_html_or_challenge(bytes, content_type) {
-        return Err("tracker returned HTML/Cloudflare interstitial instead of torrent payload".to_string());
+        return Err(
+            "tracker returned HTML/Cloudflare interstitial instead of torrent payload".to_string(),
+        );
     }
 
     let is_nzb_ct = content_type.is_some_and(|ct| {
@@ -259,7 +260,11 @@ pub fn validate_torrent_or_nzb_payload(
         .is_some_and(|p| p.to_ascii_lowercase().ends_with(".nzb"));
     let prefix = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]);
     let prefix_trim = prefix.trim_start();
-    if is_nzb_ct || is_nzb_url || prefix_trim.starts_with("<?xml") || prefix_trim.starts_with("<nzb") {
+    if is_nzb_ct
+        || is_nzb_url
+        || prefix_trim.starts_with("<?xml")
+        || prefix_trim.starts_with("<nzb")
+    {
         let sample = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).to_ascii_lowercase();
         if sample.contains("<nzb") {
             return Ok(());
@@ -272,9 +277,7 @@ pub fn validate_torrent_or_nzb_payload(
         || !bytes.get(1).is_some_and(u8::is_ascii_digit)
         || bytes.last() != Some(&b'e')
     {
-        return Err(
-            "downloaded payload is not a valid bencoded .torrent dictionary".to_string(),
-        );
+        return Err("downloaded payload is not a valid bencoded .torrent dictionary".to_string());
     }
 
     Ok(())
@@ -353,7 +356,10 @@ pub(crate) fn managed_requires_no_proxy(m: &ManagedIndexer) -> bool {
 
 pub(crate) fn extract_domain(raw_url: &str) -> Option<String> {
     let parsed = Url::parse(raw_url.trim()).ok()?;
-    let host = parsed.host_str()?.trim_matches(['[', ']']).to_ascii_lowercase();
+    let host = parsed
+        .host_str()?
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
     if host.is_empty() {
         None
     } else {
@@ -504,20 +510,17 @@ impl IndexerHub {
                     })
             };
 
-            let matched = req
-                .indexer_id
-                .and_then(find_by_hint)
-                .or_else(|| {
-                    target_host.as_ref().and_then(|th| {
-                        guard.iter().find(|m| {
-                            extract_domain(&m.cfg.url).is_some_and(|dom| {
-                                dom == *th
-                                    || th.ends_with(&format!(".{dom}"))
-                                    || dom.ends_with(&format!(".{th}"))
-                            })
+            let matched = req.indexer_id.and_then(find_by_hint).or_else(|| {
+                target_host.as_ref().and_then(|th| {
+                    guard.iter().find(|m| {
+                        extract_domain(&m.cfg.url).is_some_and(|dom| {
+                            dom == *th
+                                || th.ends_with(&format!(".{dom}"))
+                                || dom.ends_with(&format!(".{th}"))
                         })
                     })
-                });
+                })
+            });
 
             let meta = matched.map(|m| ResolvedMeta {
                 id: m.cfg.id.clone(),
@@ -618,20 +621,19 @@ impl IndexerHub {
 
         let started = Instant::now();
         let flaresolverr_guard = self.flaresolverr.read().await.clone();
-        let mut cf_override: Option<(SecretString, String)> = if let (Some(ref m), Some(ref fs)) =
-            (&resolved, &flaresolverr_guard)
-        {
-            if m.cfg.flaresolverr_enabled
-                && !is_flaresolverr_forbidden(m.cfg.kind, &m.cfg.url, &m.cfg.name)
-            {
-                fs.cached_clearance_for_url(initial_url.as_str())
-                    .map(|c| (c.cookie_header, c.user_agent))
+        let mut cf_override: Option<(SecretString, String)> =
+            if let (Some(ref m), Some(ref fs)) = (&resolved, &flaresolverr_guard) {
+                if m.cfg.flaresolverr_enabled
+                    && !is_flaresolverr_forbidden(m.cfg.kind, &m.cfg.url, &m.cfg.name)
+                {
+                    fs.cached_clearance_for_url(initial_url.as_str())
+                        .map(|c| (c.cookie_header, c.user_agent))
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
 
         let mut solved_cf_once = false;
 
@@ -705,7 +707,8 @@ impl IndexerHub {
                             )));
                         }
                     };
-                    if let Err(e) = validate_ssrf_target(next_url.as_str(), &configured_origins).await
+                    if let Err(e) =
+                        validate_ssrf_target(next_url.as_str(), &configured_origins).await
                     {
                         break 'attempt Err(e);
                     }
@@ -736,16 +739,16 @@ impl IndexerHub {
                     {
                         if let (Some(ref m), Some(ref fs)) = (&resolved, &flaresolverr_guard) {
                             if m.cfg.flaresolverr_enabled
-                                && !is_flaresolverr_forbidden(
-                                    m.cfg.kind,
-                                    &m.cfg.url,
-                                    &m.cfg.name,
-                                )
+                                && !is_flaresolverr_forbidden(m.cfg.kind, &m.cfg.url, &m.cfg.name)
                                 && fs.is_configured()
                             {
                                 fs.invalidate_for_url(initial_url.as_str());
                                 let sol = fs
-                                    .solve_get(&m.cfg, initial_url.as_str(), m.cfg.proxy_url.as_deref())
+                                    .solve_get(
+                                        &m.cfg,
+                                        initial_url.as_str(),
+                                        m.cfg.proxy_url.as_deref(),
+                                    )
                                     .await?;
                                 cf_override = Some((sol.cookie_header, sol.user_agent));
                                 solved_cf_once = true;
@@ -776,8 +779,7 @@ impl IndexerHub {
                 {
                     if cl > cap {
                         break 'attempt Err(MonarrError::Policy(format!(
-                            "download Content-Length ({cl} bytes) exceeds {} byte cap",
-                            cap
+                            "download Content-Length ({cl} bytes) exceeds {cap} byte cap"
                         )));
                     }
                 }
@@ -787,18 +789,17 @@ impl IndexerHub {
                     Err(e) => break 'attempt Err(e),
                 };
 
-                if let Err(reason) =
-                    validate_torrent_or_nzb_payload(&bytes, content_type.as_deref(), current_url.as_str())
-                {
+                if let Err(reason) = validate_torrent_or_nzb_payload(
+                    &bytes,
+                    content_type.as_deref(),
+                    current_url.as_str(),
+                ) {
                     break 'attempt Err(MonarrError::Indexer {
                         indexer: resolved
                             .as_ref()
                             .map(|m| m.id.clone())
                             .unwrap_or_else(|| "download".into()),
-                        message: format!(
-                            "{reason} ({})",
-                            redact_url_secrets(current_url.as_str())
-                        ),
+                        message: format!("{reason} ({})", redact_url_secrets(current_url.as_str())),
                     });
                 }
 

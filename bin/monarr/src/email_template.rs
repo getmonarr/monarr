@@ -48,9 +48,7 @@ pub fn parse_imported_filename(file_name: &str, catalog_title: Option<&str>) -> 
         .map(|e| e.to_ascii_uppercase());
 
     let stem = if container.is_some() {
-        path.file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(trimmed)
+        path.file_stem().and_then(|s| s.to_str()).unwrap_or(trimmed)
     } else {
         trimmed
     };
@@ -65,15 +63,13 @@ pub fn parse_imported_filename(file_name: &str, catalog_title: Option<&str>) -> 
         let after = &stem[se_end..];
 
         let parsed_title = clean_title_segment(before);
-        let title = clean_catalog_title
-            .filter(|_| true)
-            .unwrap_or_else(|| {
-                if parsed_title.is_empty() {
-                    clean_title_segment(stem)
-                } else {
-                    parsed_title
-                }
-            });
+        let title = clean_catalog_title.filter(|_| true).unwrap_or_else(|| {
+            if parsed_title.is_empty() {
+                clean_title_segment(stem)
+            } else {
+                parsed_title
+            }
+        });
 
         let (ep_title, mut tags) = parse_after_episode_tokens(after);
         if tags.is_empty() {
@@ -200,13 +196,13 @@ fn strip_trailing_release_tokens(stem: &str) -> String {
 fn is_year_token(tok: &str) -> bool {
     tok.len() == 4
         && tok.bytes().all(|b| b.is_ascii_digit())
-        && tok
-            .parse::<u16>()
-            .is_ok_and(|y| (1900..=2099).contains(&y))
+        && tok.parse::<u16>().is_ok_and(|y| (1900..=2099).contains(&y))
 }
 
 fn parse_after_episode_tokens(after: &str) -> (Option<String>, Vec<String>) {
-    let cleaned = after.trim().trim_start_matches(['-', '–', '—', '.', '_', ' ']);
+    let cleaned = after
+        .trim()
+        .trim_start_matches(['-', '–', '—', '.', '_', ' ']);
     if cleaned.is_empty() {
         return (None, Vec::new());
     }
@@ -294,7 +290,11 @@ fn classify_quality_tokens(token: &str) -> Vec<&'static str> {
             return found;
         }
         let parts: Vec<&str> = upper.split('-').filter(|p| !p.is_empty()).collect();
-        if parts.len() >= 2 && parts.iter().any(|p| match_single_quality_token(p).is_some()) {
+        if parts.len() >= 2
+            && parts
+                .iter()
+                .any(|p| match_single_quality_token(p).is_some())
+        {
             for part in parts {
                 if let Some(tag) = match_single_quality_token(part) {
                     found.push(tag);
@@ -615,10 +615,8 @@ pub fn render_event_notification(
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("media file");
-            let parsed = parse_imported_filename(
-                file_name,
-                ctx.and_then(|c| c.item_title.as_deref()),
-            );
+            let parsed =
+                parse_imported_filename(file_name, ctx.and_then(|c| c.item_title.as_deref()));
             let kind_lbl = media_kind_label(*kind);
             let human_ts = format_human_timestamp(*at);
             let dest_str = dest_path.display().to_string();
@@ -724,11 +722,7 @@ pub fn render_event_notification(
                 ));
             } else {
                 pills_html.push_str(&render_status_pill_html(
-                    "Copied",
-                    "#f59e0b",
-                    "#451a03",
-                    "#78350f",
-                    "#fcd34d",
+                    "Copied", "#f59e0b", "#451a03", "#78350f", "#fcd34d",
                 ));
             }
 
@@ -1069,7 +1063,11 @@ pub fn render_event_notification(
                 &format!("{sender}: {message}"),
                 AccentBadge {
                     bar_hex: "#8b5cf6",
-                    pill_label: if *is_direct_message { "IRC DM" } else { "IRC MENTION" },
+                    pill_label: if *is_direct_message {
+                        "IRC DM"
+                    } else {
+                        "IRC MENTION"
+                    },
                     pill_bg: "#2e1065",
                     pill_border: "#6d28d9",
                     pill_fg: "#ddd6fe",
@@ -1244,13 +1242,18 @@ pub fn render_generic_email(subject: &str, text_body: &str) -> RenderedEmail {
                 .map(str::trim)
                 .filter(|l| !l.is_empty())
                 .collect();
-            let all_bullets = !lines.is_empty() && lines.iter().all(|l| parse_bullet_line(l).is_some());
+            let all_bullets =
+                !lines.is_empty() && lines.iter().all(|l| parse_bullet_line(l).is_some());
 
             if all_bullets {
                 let mut rows_html = String::new();
                 for (b_idx, line) in lines.iter().enumerate() {
                     if let Some(item_text) = parse_bullet_line(line) {
-                        let pad_bottom = if b_idx + 1 == lines.len() { "0" } else { "10px" };
+                        let pad_bottom = if b_idx + 1 == lines.len() {
+                            "0"
+                        } else {
+                            "10px"
+                        };
                         rows_html.push_str(&format!(
                             r#"<tr>
 <td width="16" valign="top" style="width:16px;vertical-align:top;padding:7px 8px {pad_bottom} 0;">
@@ -1328,7 +1331,10 @@ mod tests {
         assert_eq!(tv.season, Some(6));
         assert_eq!(tv.episode, Some(7));
         assert_eq!(tv.ep_code.as_deref(), Some("S06E07"));
-        assert_eq!(tv.season_episode_label.as_deref(), Some("Season 6, Episode 7"));
+        assert_eq!(
+            tv.season_episode_label.as_deref(),
+            Some("Season 6, Episode 7")
+        );
         assert_eq!(tv.episode_title.as_deref(), Some("One Hundred"));
         assert_eq!(tv.quality_tags, vec!["WEB-DL", "720p"]);
         assert_eq!(tv.container.as_deref(), Some("MKV"));
@@ -1368,7 +1374,10 @@ mod tests {
         };
 
         let basic = render_event_notification(&ev, None).unwrap();
-        assert_eq!(basic.subject, "[Monarr] Abbott Elementary · S06E07 — One Hundred");
+        assert_eq!(
+            basic.subject,
+            "[Monarr] Abbott Elementary · S06E07 — One Hundred"
+        );
         assert!(!basic.subject.contains("Imported Tv:"));
         assert!(!basic.html.contains("<svg"));
         assert!(basic.html.contains("background-color:#0f172a"));
@@ -1392,7 +1401,9 @@ mod tests {
         };
         let escaped = render_event_notification(&ev, Some(&unsafe_ctx)).unwrap();
         assert!(!escaped.html.contains("<script>"));
-        assert!(escaped.html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(escaped
+            .html
+            .contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(escaped.html.contains("&lt;b&gt;Plot&lt;/b&gt; &amp; more"));
         assert!(!escaped.html.contains("javascript:alert"));
         assert!(!escaped.html.contains("<img "));

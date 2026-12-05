@@ -54,7 +54,7 @@ pub fn parse_book_release_meta(raw: &str) -> BookReleaseMeta {
         .split(&upper)
         .filter(|t| !t.is_empty())
         .collect();
-    let has_tok = |needle: &str| tokens.iter().any(|t| *t == needle);
+    let has_tok = |needle: &str| tokens.contains(&needle);
 
     let format = if has_tok("M4B") {
         BookFormat::M4b
@@ -193,7 +193,7 @@ fn strip_trailing_release_tags(raw: &str) -> String {
     static STRIP_TAGS_RE: OnceLock<Regex> = OnceLock::new();
     let no_ext = raw
         .trim()
-        .trim_end_matches(|c: char| c == ' ')
+        .trim_end_matches(' ')
         .rsplit_once('.')
         .and_then(|(stem, ext)| {
             if matches!(
@@ -208,8 +208,10 @@ fn strip_trailing_release_tags(raw: &str) -> String {
         .unwrap_or(raw);
     STRIP_TAGS_RE
         .get_or_init(|| {
-            Regex::new(r"(?i)(?:\s*(?:\[[^\]]*\]|\([^)]*\)|\{[^}]*\}|\b(?:narrated|read)\s+by\b.*))+$")
-                .expect("strip book tags regex")
+            Regex::new(
+                r"(?i)(?:\s*(?:\[[^\]]*\]|\([^)]*\)|\{[^}]*\}|\b(?:narrated|read)\s+by\b.*))+$",
+            )
+            .expect("strip book tags regex")
         })
         .replace_all(no_ext, "")
         .trim()
@@ -360,9 +362,8 @@ mod tests {
         assert_eq!(epub.series_index.as_deref(), Some("1"));
         assert_eq!(epub.year, Some(2010));
 
-        let azw3 = parse_book_release_meta(
-            "Frank Herbert - Dune (Dune Chronicles, Book 1) [AZW3].azw3",
-        );
+        let azw3 =
+            parse_book_release_meta("Frank Herbert - Dune (Dune Chronicles, Book 1) [AZW3].azw3");
         assert_eq!(azw3.format, BookFormat::Azw3);
         assert_eq!(azw3.series.as_deref(), Some("Dune Chronicles"));
         assert_eq!(azw3.series_index.as_deref(), Some("1"));

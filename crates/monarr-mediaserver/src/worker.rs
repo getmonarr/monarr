@@ -291,7 +291,9 @@ fn parse_opt_utc(raw: Option<String>) -> Option<DateTime<Utc>> {
 
 /// Deterministic exponential backoff `min(30s * 2^(attempts-1), 6h) + 0..=15% jitter`.
 pub fn compute_retry_backoff(attempts: i32, job_id: &str) -> Duration {
-    let exp = u32::try_from(attempts.saturating_sub(1)).unwrap_or(0).min(12);
+    let exp = u32::try_from(attempts.saturating_sub(1))
+        .unwrap_or(0)
+        .min(12);
     let base = BASE_BACKOFF_SECS
         .saturating_mul(1u64 << exp)
         .min(MAX_BACKOFF_SECS);
@@ -367,8 +369,8 @@ pub async fn enqueue_or_requeue_postprocess_job(
         } else {
             PostProcessJobStatus::Queued
         };
-        let detail_s =
-            serde_json::to_string(&s.detail_json).map_err(|e| MonarrError::Database(e.to_string()))?;
+        let detail_s = serde_json::to_string(&s.detail_json)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
 
         let existing: Option<PostProcessJobRecord> = conn
             .query_row(
@@ -740,7 +742,8 @@ pub async fn update_postprocess_progress(
 ) -> Result<()> {
     let id = job_id.to_string();
     let boot = boot_id.to_string();
-    let res_s = serde_json::to_string(result_json).map_err(|e| MonarrError::Database(e.to_string()))?;
+    let res_s =
+        serde_json::to_string(result_json).map_err(|e| MonarrError::Database(e.to_string()))?;
     let now_s = fmt_utc(Utc::now());
 
     db.with_conn(move |conn| {
@@ -902,10 +905,7 @@ pub async fn retry_postprocess_job_manual(
     .await
 }
 
-pub async fn cancel_postprocess_job(
-    db: &Database,
-    job_id: &str,
-) -> Result<PostProcessJobRecord> {
+pub async fn cancel_postprocess_job(db: &Database, job_id: &str) -> Result<PostProcessJobRecord> {
     let id = job_id.to_string();
     let now_s = fmt_utc(Utc::now());
     db.with_conn(move |conn| {
@@ -930,9 +930,8 @@ pub async fn cancel_postprocess_job(
                 )
                 .optional()
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-            return existing.ok_or_else(|| {
-                MonarrError::NotFound(format!("postprocess job '{id}' not found"))
-            });
+            return existing
+                .ok_or_else(|| MonarrError::NotFound(format!("postprocess job '{id}' not found")));
         }
         conn.query_row(
             &format!("SELECT {SELECT_JOB_COLUMNS} FROM postprocess_jobs WHERE id = ?1"),
@@ -1006,7 +1005,11 @@ impl PostProcessWorker {
     ) -> Self {
         let global_cap = config.max_concurrent_jobs.clamp(1, 6);
         let heavy_cap = config.max_heavy_subprocesses.clamp(1, 2);
-        let boot_id = format!("boot-{}-{}", std::process::id(), Utc::now().timestamp_millis());
+        let boot_id = format!(
+            "boot-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_millis()
+        );
         Self {
             db,
             boot_id,
@@ -1041,9 +1044,7 @@ impl PostProcessWorker {
 
     /// Expose a test/diagnostic override for simulated RSS bytes (negative clears override).
     pub fn set_simulated_rss_bytes(&self, rss_bytes: Option<u64>) {
-        let val = rss_bytes
-            .and_then(|v| i64::try_from(v).ok())
-            .unwrap_or(-1);
+        let val = rss_bytes.and_then(|v| i64::try_from(v).ok()).unwrap_or(-1);
         self.test_rss_override_bytes.store(val, Ordering::Relaxed);
     }
 
@@ -1202,7 +1203,8 @@ impl PostProcessWorker {
             .unwrap_or(90);
 
         let Some(job) =
-            claim_next_postprocess_job(&self.db, &refs, &self.boot_id, ttl_secs, Utc::now()).await?
+            claim_next_postprocess_job(&self.db, &refs, &self.boot_id, ttl_secs, Utc::now())
+                .await?
         else {
             return Ok(None);
         };
@@ -1359,7 +1361,10 @@ impl PostProcessWorker {
             } => {
                 if job.attempts >= job.max_attempts {
                     let msg = format!("exhausted {} attempts: {reason}", job.max_attempts);
-                    (PostprocessCompletion::DeadLetter { error: msg.clone() }, msg)
+                    (
+                        PostprocessCompletion::DeadLetter { error: msg.clone() },
+                        msg,
+                    )
                 } else {
                     let delay =
                         retry_after.unwrap_or_else(|| compute_retry_backoff(job.attempts, &job.id));
@@ -1419,7 +1424,10 @@ impl PostProcessWorker {
     /// Run the background wakeup-driven poll loop + periodic stale-lease reaper until `cancel`.
     pub async fn run(&self, cancel: CancellationToken) -> Result<()> {
         match self.recover_on_startup().await {
-            Ok(n) if n > 0 => info!(recovered = n, "recovered stale postprocess leases at startup"),
+            Ok(n) if n > 0 => info!(
+                recovered = n,
+                "recovered stale postprocess leases at startup"
+            ),
             Ok(_) => {}
             Err(e) => warn!(error = %e, "startup postprocess lease recovery failed"),
         }
@@ -1632,22 +1640,29 @@ mod tests {
         .await
         .unwrap();
 
-        let recovered =
-            recover_stale_postprocess_leases(&db, "new-boot", Utc::now(), true)
-                .await
-                .unwrap();
+        let recovered = recover_stale_postprocess_leases(&db, "new-boot", Utc::now(), true)
+            .await
+            .unwrap();
         assert_eq!(recovered, 2);
 
-        let r1 = get_postprocess_job(&db, "stale-retry").await.unwrap().unwrap();
+        let r1 = get_postprocess_job(&db, "stale-retry")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(r1.status, PostProcessJobStatus::RetryWait);
         assert!(r1.lease_owner.is_none());
 
-        let r2 = get_postprocess_job(&db, "stale-dead").await.unwrap().unwrap();
+        let r2 = get_postprocess_job(&db, "stale-dead")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(r2.status, PostProcessJobStatus::DeadLetter);
         assert!(r2.finished_at.is_some());
 
         // Manual retry revives dead_letter job.
-        let revived = retry_postprocess_job_manual(&db, "stale-dead").await.unwrap();
+        let revived = retry_postprocess_job_manual(&db, "stale-dead")
+            .await
+            .unwrap();
         assert_eq!(revived.status, PostProcessJobStatus::Queued);
         assert_eq!(revived.attempts, 0);
 

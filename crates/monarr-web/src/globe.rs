@@ -267,7 +267,15 @@ pub(crate) async fn ws_globe(
         );
     };
     ws.on_upgrade(move |socket| {
-        handle_globe_ws(socket, st, initial_hash, initial_backend, tel, cache, permit)
+        handle_globe_ws(
+            socket,
+            st,
+            initial_hash,
+            initial_backend,
+            tel,
+            cache,
+            permit,
+        )
     })
 }
 
@@ -344,8 +352,10 @@ async fn handle_globe_ws(
                 }
                 Err(e) => {
                     consecutive_errors = consecutive_errors.saturating_add(1);
-                    let backoff_ms = (tick_ms.saturating_mul(1u64 << consecutive_errors.min(4))).min(10_000);
-                    next_retry_at = Some(tokio::time::Instant::now() + Duration::from_millis(backoff_ms));
+                    let backoff_ms =
+                        (tick_ms.saturating_mul(1u64 << consecutive_errors.min(4))).min(10_000);
+                    next_retry_at =
+                        Some(tokio::time::Instant::now() + Duration::from_millis(backoff_ms));
                     let err_msg = json!({
                         "type": "error",
                         "error": e.to_string(),
@@ -530,9 +540,7 @@ mod tests {
             _info_hash: Option<&str>,
             backend: Option<&str>,
         ) -> Result<Value> {
-            let n = self
-                .tick
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let n = self.tick.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let active_backend = match backend.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
                 Some("qbittorrent") | Some("qbit") => Some(TransferBackendKind::Qbittorrent),
                 Some("native_bt") | Some("native-bt") => Some(TransferBackendKind::NativeBt),
@@ -690,9 +698,11 @@ mod tests {
     }
 
     fn test_state(token: &str) -> WebAppState {
-        let mut cfg = WebConfig::default();
-        cfg.auth_token = Some(SecretString::new(token));
-        cfg.auth_bypass_local_lan = false;
+        let cfg = WebConfig {
+            auth_token: Some(SecretString::new(token)),
+            auth_bypass_local_lan: false,
+            ..Default::default()
+        };
         let _ = MonarrConfig::default();
         WebAppState {
             cfg,
@@ -706,7 +716,10 @@ mod tests {
 
     #[test]
     fn world_land_bin_is_valid_and_compact() {
-        assert!(WORLD_LAND_BIN.len() < 80 * 1024, "world_land.bin exceeds 80 KB");
+        assert!(
+            WORLD_LAND_BIN.len() < 80 * 1024,
+            "world_land.bin exceeds 80 KB"
+        );
         assert!(WORLD_LAND_BIN.starts_with(b"MWLD"));
         let ring_count = u16::from_le_bytes([WORLD_LAND_BIN[4], WORLD_LAND_BIN[5]]) as usize;
         assert!(ring_count >= 100, "expected >= 100 landmass rings");
@@ -720,14 +733,22 @@ mod tests {
         );
         assert!(WORLD_BORDERS_BIN.starts_with(b"MWBD"));
         let intl_count = u16::from_le_bytes([WORLD_BORDERS_BIN[4], WORLD_BORDERS_BIN[5]]) as usize;
-        assert!(intl_count >= 300, "expected >= 300 international border lines");
+        assert!(
+            intl_count >= 300,
+            "expected >= 300 international border lines"
+        );
         let mut off = 6usize;
         for _ in 0..intl_count {
-            let pt_count = u16::from_le_bytes([WORLD_BORDERS_BIN[off], WORLD_BORDERS_BIN[off + 1]]) as usize;
+            let pt_count =
+                u16::from_le_bytes([WORLD_BORDERS_BIN[off], WORLD_BORDERS_BIN[off + 1]]) as usize;
             off += 2 + pt_count * 4;
         }
-        let state_count = u16::from_le_bytes([WORLD_BORDERS_BIN[off], WORLD_BORDERS_BIN[off + 1]]) as usize;
-        assert!(state_count >= 90, "expected >= 90 state/province border lines");
+        let state_count =
+            u16::from_le_bytes([WORLD_BORDERS_BIN[off], WORLD_BORDERS_BIN[off + 1]]) as usize;
+        assert!(
+            state_count >= 90,
+            "expected >= 90 state/province border lines"
+        );
     }
 
     #[test]
@@ -743,9 +764,18 @@ mod tests {
         let node_count = u16::from_le_bytes([WORLD_FIBER_BIN[6], WORLD_FIBER_BIN[7]]) as usize;
         let edge_count = u16::from_le_bytes([WORLD_FIBER_BIN[8], WORLD_FIBER_BIN[9]]) as usize;
         let name_count = u16::from_le_bytes([WORLD_FIBER_BIN[10], WORLD_FIBER_BIN[11]]) as usize;
-        assert!(node_count >= 500, "expected >= 500 fiber nodes, got {node_count}");
-        assert!(edge_count >= 1200, "expected >= 1200 fiber edges, got {edge_count}");
-        assert!(name_count >= 100, "expected >= 100 cable names, got {name_count}");
+        assert!(
+            node_count >= 500,
+            "expected >= 500 fiber nodes, got {node_count}"
+        );
+        assert!(
+            edge_count >= 1200,
+            "expected >= 1200 fiber edges, got {edge_count}"
+        );
+        assert!(
+            name_count >= 100,
+            "expected >= 100 cable names, got {name_count}"
+        );
 
         let mut off = 12usize;
         for _ in 0..name_count {
@@ -760,7 +790,8 @@ mod tests {
         let mut overland_edges = 0usize;
         for _ in 0..edge_count {
             let kind = WORLD_FIBER_BIN[off + 4];
-            let pt_count = u16::from_le_bytes([WORLD_FIBER_BIN[off + 9], WORLD_FIBER_BIN[off + 10]]) as usize;
+            let pt_count =
+                u16::from_le_bytes([WORLD_FIBER_BIN[off + 9], WORLD_FIBER_BIN[off + 10]]) as usize;
             if kind == 0 {
                 undersea_edges += 1;
             } else {
@@ -768,9 +799,19 @@ mod tests {
             }
             off += 11 + pt_count * 4;
         }
-        assert_eq!(off, WORLD_FIBER_BIN.len(), "expected exact EOF after parsing MWFB");
-        assert!(undersea_edges >= 600, "expected >= 600 undersea edges, got {undersea_edges}");
-        assert!(overland_edges >= 200, "expected >= 200 overland edges, got {overland_edges}");
+        assert_eq!(
+            off,
+            WORLD_FIBER_BIN.len(),
+            "expected exact EOF after parsing MWFB"
+        );
+        assert!(
+            undersea_edges >= 600,
+            "expected >= 600 undersea edges, got {undersea_edges}"
+        );
+        assert!(
+            overland_edges >= 200,
+            "expected >= 200 overland edges, got {overland_edges}"
+        );
     }
 
     #[tokio::test]
@@ -807,7 +848,10 @@ mod tests {
             .await
             .unwrap();
         let raw_json = String::from_utf8(body_bytes.to_vec()).unwrap();
-        assert!(!raw_json.contains("\"ip\""), "raw ip field must never exist");
+        assert!(
+            !raw_json.contains("\"ip\""),
+            "raw ip field must never exist"
+        );
         let parsed: Value = serde_json::from_str(&raw_json).unwrap();
         assert_eq!(parsed["peers"][0]["peer_token"], "p_a1b2c3d4e5f6");
         assert_eq!(parsed["peers"][0]["area_label"], "Amsterdam, NL");
@@ -973,7 +1017,10 @@ mod tests {
         let cache = WebReadCache::new();
         let s1 = cache.get_globe_snapshot(&st, None, None).await.unwrap();
         let s2 = cache.get_globe_snapshot(&st, None, None).await.unwrap();
-        let raw = cache.get_globe_snapshot_json(&st, None, None).await.unwrap();
+        let raw = cache
+            .get_globe_snapshot_json(&st, None, None)
+            .await
+            .unwrap();
         assert!(Arc::ptr_eq(&s1.snapshot, &s2.snapshot));
         assert_eq!(s1.raw_json, raw);
         assert_eq!(ctrl.tick.load(std::sync::atomic::Ordering::Relaxed), 1);

@@ -161,7 +161,8 @@ impl UpgradableSpecification {
 
         // 3. Revision upgrade (PROPER/REPACK/REAL) when propers preferred & upgrades allowed -> accept
         let rev_compare = new_quality.revision.cmp(&current_quality.revision);
-        if proper_pref == ProperDownloadTypes::PreferAndUpgrade && rev_compare == Ordering::Greater {
+        if proper_pref == ProperDownloadTypes::PreferAndUpgrade && rev_compare == Ordering::Greater
+        {
             return Ok(());
         }
 
@@ -404,7 +405,9 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
             let target_lang = if req_lang == Language::Original {
                 cf_input
                     .original_language
-                    .filter(|l| !matches!(l, Language::Unknown | Language::Original | Language::Any))
+                    .filter(|l| {
+                        !matches!(l, Language::Unknown | Language::Original | Language::Any)
+                    })
                     .unwrap_or(Language::English)
             } else {
                 req_lang
@@ -412,7 +415,9 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
             let eff_langs = if cf_input.languages.is_empty() {
                 vec![cf_input
                     .original_language
-                    .filter(|l| !matches!(l, Language::Unknown | Language::Original | Language::Any))
+                    .filter(|l| {
+                        !matches!(l, Language::Unknown | Language::Original | Language::Any)
+                    })
                     .unwrap_or(Language::English)]
             } else {
                 cf_input.languages.clone()
@@ -566,8 +571,11 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
             // or season packs lacking per-episode runtime breakdown)
             if input.size_bytes > 0 && !parsed.special {
                 if parsed.full_season {
-                    let known_season_runtime: u32 =
-                        episode_runtimes_mins.iter().copied().filter(|&r| r > 0).sum();
+                    let known_season_runtime: u32 = episode_runtimes_mins
+                        .iter()
+                        .copied()
+                        .filter(|&r| r > 0)
+                        .sum();
                     if !episode_runtimes_mins.is_empty() && known_season_runtime > 0 {
                         check_size_bounds(
                             input.size_bytes,
@@ -1106,7 +1114,10 @@ mod tests {
             0,
         )
         .unwrap_err();
-        assert_eq!(err_rev.reason, DownloadRejectionReason::CustomFormatScoreNotImproved);
+        assert_eq!(
+            err_rev.reason,
+            DownloadRejectionReason::CustomFormatScoreNotImproved
+        );
 
         // 9. Season pack with empty runtimes & movie with runtime == 0 skip size checks cleanly
         let parsed_sp = crate::parser::parse_episode_title("Severance.S01.1080p.WEB-DL-GRP");
@@ -1144,7 +1155,11 @@ mod tests {
                 original_language: Some(Language::English),
             },
         });
-        assert!(tv_dec.approved, "season pack skipped size limit: {:?}", tv_dec.rejections);
+        assert!(
+            tv_dec.approved,
+            "season pack skipped size limit: {:?}",
+            tv_dec.rejections
+        );
 
         let mv_dec = evaluate_download_decision(&DecisionEvaluationInput {
             release_title: parsed_mv.release_title.clone(),
@@ -1177,7 +1192,11 @@ mod tests {
                 original_language: Some(Language::English),
             },
         });
-        assert!(mv_dec.approved, "runtime=0 movie skipped size limit: {:?}", mv_dec.rejections);
+        assert!(
+            mv_dec.approved,
+            "runtime=0 movie skipped size limit: {:?}",
+            mv_dec.rejections
+        );
 
         // 10. Symmetry of compare_decisions_descending with prefer_indexer_flags
         let left_flag = ComparableDecision {
@@ -1208,8 +1227,23 @@ mod tests {
             ..left_flag.clone()
         };
         assert_eq!(
-            compare_decisions_descending(&left_flag, &right_no_flag, &profile, &delay, ProperDownloadTypes::PreferAndUpgrade, true),
-            compare_decisions_descending(&right_no_flag, &left_flag, &profile, &delay, ProperDownloadTypes::PreferAndUpgrade, true).reverse()
+            compare_decisions_descending(
+                &left_flag,
+                &right_no_flag,
+                &profile,
+                &delay,
+                ProperDownloadTypes::PreferAndUpgrade,
+                true
+            ),
+            compare_decisions_descending(
+                &right_no_flag,
+                &left_flag,
+                &profile,
+                &delay,
+                ProperDownloadTypes::PreferAndUpgrade,
+                true
+            )
+            .reverse()
         );
     }
 }

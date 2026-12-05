@@ -582,8 +582,14 @@ mod tests {
         assert_eq!(user.username, "alice");
         assert!(user.home);
 
-        assert!(auth.verify_server_access("cid", &tok, "machine-xyz").await.unwrap());
-        assert!(!auth.verify_server_access("cid", &tok, "other-machine").await.unwrap());
+        assert!(auth
+            .verify_server_access("cid", &tok, "machine-xyz")
+            .await
+            .unwrap());
+        assert!(!auth
+            .verify_server_access("cid", &tok, "other-machine")
+            .await
+            .unwrap());
 
         let friends = auth.list_shared_friends("cid", &tok).await.unwrap();
         assert_eq!(friends.len(), 1);

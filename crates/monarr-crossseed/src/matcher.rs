@@ -202,13 +202,11 @@ pub async fn should_fetch_candidate(
         let ih = raw_ih.trim().to_ascii_lowercase();
         if !ih.is_empty() {
             if let Ok(Some(existing)) = transfers.get_transfer(&ih).await {
-                let same_tracker = match (
-                    existing.tracker_domain.as_deref(),
-                    candidate.tracker_domain,
-                ) {
-                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                    _ => true,
-                };
+                let same_tracker =
+                    match (existing.tracker_domain.as_deref(), candidate.tracker_domain) {
+                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                        _ => true,
+                    };
                 if same_tracker || cfg.separate_client_backend_name.is_none() {
                     return Ok(PreFetchDecision {
                         should_fetch: false,
@@ -324,11 +322,7 @@ fn is_media_extension(path: &Path) -> bool {
     )
 }
 
-fn score_candidate(
-    expected_rel: &Path,
-    rec: &InodeRecord,
-    anchor_dirs: &HashSet<PathBuf>,
-) -> i32 {
+fn score_candidate(expected_rel: &Path, rec: &InodeRecord, anchor_dirs: &HashSet<PathBuf>) -> i32 {
     let mut score = 0i32;
     let exp_name = expected_rel
         .file_name()
@@ -702,13 +696,13 @@ fn rollback_links(created: &[PathBuf], link_root: &Path, remove_root: bool) {
     }
 }
 
-pub fn resolve_crossseed_category(
-    cfg: &CrossSeedConfig,
-    source_category: Option<&str>,
-) -> String {
+pub fn resolve_crossseed_category(cfg: &CrossSeedConfig, source_category: Option<&str>) -> String {
     if let (Some(src_cat), Some(suffix)) = (
         source_category.map(str::trim).filter(|s| !s.is_empty()),
-        cfg.category_suffix.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        cfg.category_suffix
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
     ) {
         if src_cat.ends_with(suffix) {
             return src_cat.to_string();

@@ -244,7 +244,10 @@ impl RequestsEngine {
         };
 
         let week_ago = Utc::now() - ChronoDuration::days(7);
-        let user_recent = self.db.count_user_requests_since(&user_label, week_ago).await?;
+        let user_recent = self
+            .db
+            .count_user_requests_since(&user_label, week_ago)
+            .await?;
         if user_recent >= usize::try_from(cfg.default_weekly_quota).unwrap_or(10) {
             return Err(MonarrError::Policy(format!(
                 "user '{user_label}' reached weekly request quota ({})",
@@ -492,15 +495,16 @@ impl RequestsEngine {
                     .collect();
                 if remaining.is_empty() {
                     return Err(MonarrError::Policy(format!(
-                        "all requested seasons for '{}' are already requested or available",
-                        title
+                        "all requested seasons for '{title}' are already requested or available"
                     )));
                 }
                 requested_seasons = Some(remaining);
-            } else if !matching_requests.iter().all(|r| matches!(r.status.as_str(), "declined" | "failed")) {
+            } else if !matching_requests
+                .iter()
+                .all(|r| matches!(r.status.as_str(), "declined" | "failed"))
+            {
                 return Err(MonarrError::Policy(format!(
-                    "duplicate active or available request for '{}'",
-                    title
+                    "duplicate active or available request for '{title}'"
                 )));
             }
         } else {
@@ -533,8 +537,12 @@ impl RequestsEngine {
         let base_auto = user.is_admin()
             || user.permissions.contains(Permission::AutoApprove)
             || match input.kind {
-                MediaKind::Movie => user.auto_approve_movies || cfg.auto_approve_movies || cfg.auto_approve_default,
-                MediaKind::Tv => user.auto_approve_tv || cfg.auto_approve_tv || cfg.auto_approve_default,
+                MediaKind::Movie => {
+                    user.auto_approve_movies || cfg.auto_approve_movies || cfg.auto_approve_default
+                }
+                MediaKind::Tv => {
+                    user.auto_approve_tv || cfg.auto_approve_tv || cfg.auto_approve_default
+                }
                 _ => cfg.auto_approve_default,
             };
         let auto_approve = if input.is_4k {
@@ -665,7 +673,10 @@ impl RequestsEngine {
         let movie_limit = if user.is_admin() {
             None
         } else {
-            Some(user.movie_quota_limit.unwrap_or(cfg.default_movie_weekly_quota))
+            Some(
+                user.movie_quota_limit
+                    .unwrap_or(cfg.default_movie_weekly_quota),
+            )
         };
         let tv_limit = if user.is_admin() {
             None
@@ -964,7 +975,10 @@ impl RequestsEngine {
         self.issues().list_issues(filter).await
     }
 
-    pub async fn add_issue_comment(&self, input: AddIssueCommentInput) -> Result<MediaIssueComment> {
+    pub async fn add_issue_comment(
+        &self,
+        input: AddIssueCommentInput,
+    ) -> Result<MediaIssueComment> {
         self.issues().add_comment(input).await
     }
 
@@ -1029,7 +1043,9 @@ impl RequestsEngine {
                 .root_path
                 .as_ref()
                 .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(format!("./monarr-data/media/{}", req.kind.as_str()))),
+                .unwrap_or_else(|| {
+                    PathBuf::from(format!("./monarr-data/media/{}", req.kind.as_str()))
+                }),
             status: "wanted".to_string(),
             metadata_json: json!({
                 "requested_by": req.requested_by,
@@ -1081,12 +1097,10 @@ impl RequestsEngine {
                 return Ok(Some(found.clone()));
             }
         }
-        Ok(catalog
-            .into_iter()
-            .find(|c| {
-                c.title.eq_ignore_ascii_case(title)
-                    || external_id.is_some_and(|eid| c.external_id.as_deref() == Some(eid))
-            }))
+        Ok(catalog.into_iter().find(|c| {
+            c.title.eq_ignore_ascii_case(title)
+                || external_id.is_some_and(|eid| c.external_id.as_deref() == Some(eid))
+        }))
     }
 }
 
@@ -1574,10 +1588,16 @@ async fn evaluate_catalog_availability(
                 if !plex_configured || plex_rating_key.is_some() {
                     ("available".to_string(), "available".to_string())
                 } else {
-                    ("partially_available".to_string(), "partially_available".to_string())
+                    (
+                        "partially_available".to_string(),
+                        "partially_available".to_string(),
+                    )
                 }
             } else if aired_avail > 0 {
-                ("partially_available".to_string(), "partially_available".to_string())
+                (
+                    "partially_available".to_string(),
+                    "partially_available".to_string(),
+                )
             } else {
                 ("approved".to_string(), "processing".to_string())
             };

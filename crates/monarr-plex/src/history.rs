@@ -24,15 +24,14 @@ pub async fn sync_watch_history(
     events: &EventBus,
     mask_usernames: bool,
 ) -> Result<PlexHistorySyncReport> {
-    let since_epoch = db
-        .get_kv(KV_WATERMARK_KEY)
-        .await?
-        .and_then(|v| v.as_i64());
+    let since_epoch = db.get_kv(KV_WATERMARK_KEY).await?.and_then(|v| v.as_i64());
 
     let mut records = Vec::new();
     let mut start = 0usize;
     for _ in 0..MAX_HISTORY_PAGES {
-        let page = client.history(since_epoch, start, HISTORY_PAGE_SIZE).await?;
+        let page = client
+            .history(since_epoch, start, HISTORY_PAGE_SIZE)
+            .await?;
         let page_len = page.len();
         records.extend(page);
         if page_len < HISTORY_PAGE_SIZE {
@@ -128,9 +127,7 @@ pub async fn sync_watch_history(
     }
 
     if max_epoch > since_epoch.unwrap_or(0) {
-        let _ = db
-            .set_kv(KV_WATERMARK_KEY, &Value::from(max_epoch))
-            .await;
+        let _ = db.set_kv(KV_WATERMARK_KEY, &Value::from(max_epoch)).await;
     }
 
     Ok(report)
@@ -150,33 +147,35 @@ mod tests {
     async fn sync_watch_history_paginates_beyond_200_records() {
         let app = Router::new().route(
             "/status/sessions/history/all",
-            get(|headers: HeaderMap, _q: Query<HashMap<String, String>>| async move {
-                let start: usize = headers
-                    .get("X-Plex-Container-Start")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-                let size: usize = headers
-                    .get("X-Plex-Container-Size")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(200);
-                let total = 250usize;
-                let end = (start + size).min(total);
-                let items: Vec<Value> = (start..end)
-                    .map(|idx| {
-                        json!({
-                            "ratingKey": "rk-1",
-                            "title": "Arrival",
-                            "type": "movie",
-                            "accountID": idx as i64 + 1,
-                            "account": format!("User{idx}"),
-                            "viewedAt": 1_700_000_000i64 + idx as i64
+            get(
+                |headers: HeaderMap, _q: Query<HashMap<String, String>>| async move {
+                    let start: usize = headers
+                        .get("X-Plex-Container-Start")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let size: usize = headers
+                        .get("X-Plex-Container-Size")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(200);
+                    let total = 250usize;
+                    let end = (start + size).min(total);
+                    let items: Vec<Value> = (start..end)
+                        .map(|idx| {
+                            json!({
+                                "ratingKey": "rk-1",
+                                "title": "Arrival",
+                                "type": "movie",
+                                "accountID": idx as i64 + 1,
+                                "account": format!("User{idx}"),
+                                "viewedAt": 1_700_000_000i64 + idx as i64
+                            })
                         })
-                    })
-                    .collect();
-                Json(json!({ "MediaContainer": { "Metadata": items } }))
-            }),
+                        .collect();
+                    Json(json!({ "MediaContainer": { "Metadata": items } }))
+                },
+            ),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

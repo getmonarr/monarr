@@ -47,7 +47,10 @@ pub fn parse_comic_release_meta(raw: &str) -> ComicReleaseMeta {
             let up = raw.to_ascii_uppercase();
             ["CBZ", "CBR", "CB7", "PDF"]
                 .into_iter()
-                .find(|ext| up.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == *ext))
+                .find(|ext| {
+                    up.split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|t| t == *ext)
+                })
                 .map(str::to_string)
         });
 
@@ -67,7 +70,8 @@ pub fn parse_comic_release_meta(raw: &str) -> ComicReleaseMeta {
             let end = c.get(2)?.as_str().parse::<i32>().ok()?;
             // Avoid mistaking (2020-2024) year spans unless explicit # or issue prefix,
             // or start < 1900.
-            if end >= start && !(start >= 1900 && end <= 2100 && !c.get(0)?.as_str().contains('#')) {
+            if end >= start && !(start >= 1900 && end <= 2100 && !c.get(0)?.as_str().contains('#'))
+            {
                 Some((start, end))
             } else {
                 None
@@ -105,7 +109,10 @@ pub fn parse_comic_release_meta(raw: &str) -> ComicReleaseMeta {
         .and_then(|c| c.get(1)?.as_str().parse::<u16>().ok());
 
     let release_group = PAREN_GROUP_RE
-        .get_or_init(|| Regex::new(r"[\[(]([^\]\)]{2,40})[\])]\s*(?:\.[a-z0-9]{2,4})?$").expect("comic group regex"))
+        .get_or_init(|| {
+            Regex::new(r"[\[(]([^\]\)]{2,40})[\])]\s*(?:\.[a-z0-9]{2,4})?$")
+                .expect("comic group regex")
+        })
         .captures(raw.trim())
         .map(|c| c.get(1).expect("group").as_str().trim().to_string())
         .filter(|g| !g.chars().all(|c| c.is_ascii_digit()));
@@ -385,10 +392,8 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
-        let covered = KapowarrDomain::covered_issue_numbers(&[
-            make_tpb("a", 4, 6),
-            make_tpb("b", 1, 5),
-        ]);
+        let covered =
+            KapowarrDomain::covered_issue_numbers(&[make_tpb("a", 4, 6), make_tpb("b", 1, 5)]);
         assert_eq!(covered, vec![1, 2, 3, 4, 5, 6]);
     }
 }

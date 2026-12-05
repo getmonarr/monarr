@@ -1,6 +1,4 @@
-use crate::client::{
-    PlexClient, PlexCollectionInfo, PlexMetadataUpdate, PlexPlaylistInfo,
-};
+use crate::client::{PlexClient, PlexCollectionInfo, PlexMetadataUpdate, PlexPlaylistInfo};
 use monarr_core::{MonarrError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -98,11 +96,8 @@ impl<'a> PlexCollectionSyncer<'a> {
             .iter()
             .find(|c| c.title.trim().to_ascii_lowercase() == target_norm);
 
-        let desired_set: HashSet<&str> = req
-            .desired_rating_keys
-            .iter()
-            .map(String::as_str)
-            .collect();
+        let desired_set: HashSet<&str> =
+            req.desired_rating_keys.iter().map(String::as_str).collect();
         let min_items = req.minimum_items.max(1);
 
         let mut outcome = PlexCollectionSyncOutcome {
@@ -409,9 +404,7 @@ impl<'a> PlexCollectionSyncer<'a> {
                     )
                     .await
             }
-            PlexLibraryOperation::SplitDuplicates => {
-                self.client.split_duplicates(rating_key).await
-            }
+            PlexLibraryOperation::SplitDuplicates => self.client.split_duplicates(rating_key).await,
         }
     }
 }
@@ -432,18 +425,18 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::net::TcpListener;
 
+    type RecordedRequest = (String, String, Option<String>);
+    type UploadedPoster = (String, Vec<u8>);
+
     #[tokio::test]
     async fn collection_sync_creates_chunks_50_removes_stale_updates_meta_and_uploads_poster() {
-        let requests: Arc<Mutex<Vec<(String, String, Option<String>)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let requests: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let reqs_srv = requests.clone();
 
-        let collections_state: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![
-            "10".into(),
-            "stale-99".into(),
-        ]));
+        let collections_state: Arc<Mutex<Vec<String>>> =
+            Arc::new(Mutex::new(vec!["10".into(), "stale-99".into()]));
         let cols_srv = collections_state.clone();
-        let uploaded_poster: Arc<Mutex<Option<(String, Vec<u8>)>>> = Arc::new(Mutex::new(None));
+        let uploaded_poster: Arc<Mutex<Option<UploadedPoster>>> = Arc::new(Mutex::new(None));
         let up_srv = uploaded_poster.clone();
 
         let app = Router::new()
@@ -529,7 +522,8 @@ mod tests {
                 "/library/collections/{col}/items",
                 put({
                     let reqs_srv = reqs_srv.clone();
-                    move |AxumPath(col): AxumPath<String>, Query(q): Query<HashMap<String, String>>| async move {
+                    move |AxumPath(col): AxumPath<String>,
+                          Query(q): Query<HashMap<String, String>>| async move {
                         reqs_srv.lock().unwrap().push((
                             "PUT".into(),
                             format!("/library/collections/{col}/items"),
@@ -585,7 +579,8 @@ mod tests {
                 "/library/sections/{sec}/all",
                 put({
                     let reqs_srv = reqs_srv.clone();
-                    move |AxumPath(sec): AxumPath<String>, Query(q): Query<HashMap<String, String>>| async move {
+                    move |AxumPath(sec): AxumPath<String>,
+                          Query(q): Query<HashMap<String, String>>| async move {
                         // Must never use destructive collection[0].tag.tag overwrite!
                         assert!(!q.contains_key("collection[0].tag.tag"));
                         reqs_srv.lock().unwrap().push((
@@ -599,18 +594,20 @@ mod tests {
             )
             .route(
                 "/library/metadata/{rk}/posters",
-                post(move |AxumPath(rk): AxumPath<String>, headers: HeaderMap, body: Bytes| {
-                    let up_srv = up_srv.clone();
-                    async move {
-                        let ct = headers
-                            .get(header::CONTENT_TYPE)
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("")
-                            .to_string();
-                        *up_srv.lock().unwrap() = Some((ct, body.to_vec()));
-                        Json(json!({ "ok": true, "rk": rk }))
-                    }
-                }),
+                post(
+                    move |AxumPath(rk): AxumPath<String>, headers: HeaderMap, body: Bytes| {
+                        let up_srv = up_srv.clone();
+                        async move {
+                            let ct = headers
+                                .get(header::CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            *up_srv.lock().unwrap() = Some((ct, body.to_vec()));
+                            Json(json!({ "ok": true, "rk": rk }))
+                        }
+                    },
+                ),
             )
             .route(
                 "/library/metadata/{rk}",
@@ -677,19 +674,20 @@ mod tests {
         assert!(outcome.metadata_updated);
         assert!(outcome.labels_synced);
 
-        let reqs = requests.lock().unwrap();
-        let put_item_calls: Vec<_> = reqs
-            .iter()
-            .filter(|(m, p, _)| m == "PUT" && p == "/library/collections/col-500/items")
-            .collect();
-        assert_eq!(put_item_calls.len(), 3);
-        assert!(reqs
-            .iter()
-            .any(|(m, p, _)| m == "DELETE" && p == "/library/collections/col-500/items/stale-99"));
+        let before_count = {
+            let reqs = requests.lock().unwrap();
+            let put_item_calls: Vec<_> = reqs
+                .iter()
+                .filter(|(m, p, _)| m == "PUT" && p == "/library/collections/col-500/items")
+                .collect();
+            assert_eq!(put_item_calls.len(), 3);
+            assert!(reqs.iter().any(
+                |(m, p, _)| m == "DELETE" && p == "/library/collections/col-500/items/stale-99"
+            ));
 
-        // 2. Dry-run create collection makes zero mutating calls.
-        let before_count = reqs.len();
-        drop(reqs);
+            // 2. Dry-run create collection makes zero mutating calls.
+            reqs.len()
+        };
         let dry_out = syncer
             .sync_collection(
                 &PlexCollectionSyncRequest {
@@ -740,38 +738,37 @@ mod tests {
             .without_v07_checks()
             .route(
                 "/playlists",
-                get(|| async { Json(json!({ "MediaContainer": { "Metadata": [] } })) }).post(
-                    {
-                        let ops_srv = ops_srv.clone();
-                        move |Query(q): Query<HashMap<String, String>>| async move {
-                            ops_srv.lock().unwrap().push((
-                                "POST /playlists".into(),
-                                q.get("title").cloned().unwrap_or_default(),
-                            ));
-                            Json(json!({
-                                "MediaContainer": {
-                                    "Metadata": [{
-                                        "ratingKey": "pl-1",
-                                        "title": q.get("title").cloned().unwrap_or_default(),
-                                        "playlistType": "video",
-                                        "smart": false,
-                                        "leafCount": 2
-                                    }]
-                                }
-                            }))
-                        }
-                    },
-                ),
+                get(|| async { Json(json!({ "MediaContainer": { "Metadata": [] } })) }).post({
+                    let ops_srv = ops_srv.clone();
+                    move |Query(q): Query<HashMap<String, String>>| async move {
+                        ops_srv.lock().unwrap().push((
+                            "POST /playlists".into(),
+                            q.get("title").cloned().unwrap_or_default(),
+                        ));
+                        Json(json!({
+                            "MediaContainer": {
+                                "Metadata": [{
+                                    "ratingKey": "pl-1",
+                                    "title": q.get("title").cloned().unwrap_or_default(),
+                                    "playlistType": "video",
+                                    "smart": false,
+                                    "leafCount": 2
+                                }]
+                            }
+                        }))
+                    }
+                }),
             )
             .route(
                 "/library/sections/{sec}/all",
                 put({
                     let ops_srv = ops_srv.clone();
-                    move |AxumPath(sec): AxumPath<String>, Query(q): Query<HashMap<String, String>>| async move {
-                        ops_srv.lock().unwrap().push((
-                            format!("PUT /library/sections/{sec}/all"),
-                            format!("{q:?}"),
-                        ));
+                    move |AxumPath(sec): AxumPath<String>,
+                          Query(q): Query<HashMap<String, String>>| async move {
+                        ops_srv
+                            .lock()
+                            .unwrap()
+                            .push((format!("PUT /library/sections/{sec}/all"), format!("{q:?}")));
                         StatusCode::OK
                     }
                 }),
@@ -795,10 +792,7 @@ mod tests {
                     // 4.5 MiB JPEG exceeds OVERLAY_SOURCE_MAX_BYTES (4 MiB)
                     let mut big = vec![0u8; 4 * 1024 * 1024 + 512];
                     big[0..4].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0]);
-                    (
-                        [(header::CONTENT_TYPE, "image/jpeg")],
-                        big,
-                    )
+                    ([(header::CONTENT_TYPE, "image/jpeg")], big)
                 }),
             );
 

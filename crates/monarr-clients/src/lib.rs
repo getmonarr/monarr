@@ -41,7 +41,11 @@ pub const STRICT_WHITELIST_TRACKERS: &[&str] =
     &["broadcasthe.net", "landof.tv", "passthepopcorn.me"];
 
 pub fn is_strict_whitelist_tracker_domain(domain: &str) -> bool {
-    let d = domain.trim().to_ascii_lowercase().trim_end_matches('.').to_string();
+    let d = domain
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches('.')
+        .to_string();
     STRICT_WHITELIST_TRACKERS
         .iter()
         .any(|r| d == *r || d.ends_with(&format!(".{r}")))
@@ -157,6 +161,7 @@ pub fn validate_btn_external_client(client_name: &str, version: &str) -> Result<
 type QbitFileCache = Arc<RwLock<HashMap<(String, PathBuf), Vec<TransferFile>>>>;
 type QbitVersionCache = Arc<RwLock<Option<(Instant, ClientVersionInfo)>>>;
 type QbitPeersCache = Arc<tokio::sync::Mutex<Option<(Instant, Vec<TorrentPeerBatch>)>>>;
+type RouterVersionCache = Arc<RwLock<Option<(Instant, Vec<ClientVersionInfo>)>>>;
 type QbitTransferSnapshotCache = Arc<RwLock<Option<(Instant, Vec<TransferInfo>)>>>;
 
 struct ResetBoolOnDrop(Arc<AtomicBool>);
@@ -742,7 +747,8 @@ impl QbittorrentBackend {
                 info
             }
             Err(_) => {
-                let info = self.unreachable_version_info("qBittorrent client_version timed out".into());
+                let info =
+                    self.unreachable_version_info("qBittorrent client_version timed out".into());
                 *self.version_cache.write().await = Some((Instant::now(), info.clone()));
                 *self.version_refresh_cooldown.write().await = Some(Instant::now());
                 info
@@ -822,7 +828,8 @@ impl TransferBackend for QbittorrentBackend {
             return Ok(fallback);
         }
 
-        match tokio::time::timeout(QBIT_TRANSFERS_FETCH_TIMEOUT, self.fetch_transfers_live()).await {
+        match tokio::time::timeout(QBIT_TRANSFERS_FETCH_TIMEOUT, self.fetch_transfers_live()).await
+        {
             Ok(Ok(items)) => {
                 *self.last_known_transfers.write().await = Some((Instant::now(), items.clone()));
                 *self.transfer_refresh_cooldown.write().await = None;
@@ -858,7 +865,10 @@ impl TransferBackend for QbittorrentBackend {
 
     async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
         let cfg = self.cfg();
-        let effective_category = req.category.clone().or_else(|| cfg.default_category.clone());
+        let effective_category = req
+            .category
+            .clone()
+            .or_else(|| cfg.default_category.clone());
         if cfg.read_only {
             let category_allowed = !cfg.allowed_write_categories.is_empty()
                 && effective_category.as_deref().is_some_and(|cat| {
@@ -1121,7 +1131,9 @@ impl TransferBackend for QbittorrentBackend {
         }
 
         if cooldown_active {
-            return Some(self.unreachable_version_info("qBittorrent client_version in cooldown".into()));
+            return Some(
+                self.unreachable_version_info("qBittorrent client_version in cooldown".into()),
+            );
         }
 
         Some(self.fetch_client_version_bounded().await)
@@ -1703,7 +1715,7 @@ pub struct TransferRouter {
     cfg: Arc<StdRwLock<ExternalClientsConfig>>,
     backends: Arc<RwLock<Vec<Arc<dyn TransferBackend>>>>,
     approved_native_trackers: Arc<StdRwLock<Vec<String>>>,
-    version_cache: Arc<RwLock<Option<(Instant, Vec<ClientVersionInfo>)>>>,
+    version_cache: RouterVersionCache,
 }
 
 impl TransferRouter {
@@ -1740,17 +1752,11 @@ impl TransferRouter {
     }
 
     pub fn cfg_snapshot(&self) -> ExternalClientsConfig {
-        self.cfg
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn routing_snapshot(&self) -> (TransferBackendKind, BTreeMap<String, TransferBackendKind>) {
-        let cfg = self
-            .cfg
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
         (cfg.default_backend, cfg.tracker_routes.clone())
     }
 
@@ -1776,28 +1782,19 @@ impl TransferRouter {
                 "tracker '{key}' requires a staff-whitelisted external BT client; routing to native_bt is prohibited until approved in bt_native.approved_private_trackers"
             )));
         }
-        let mut cfg = self
-            .cfg
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
         cfg.tracker_routes.insert(key, kind);
         Ok(())
     }
 
     pub fn remove_tracker_route(&self, domain: &str) -> bool {
         let key = domain.trim().to_ascii_lowercase();
-        let mut cfg = self
-            .cfg
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
         cfg.tracker_routes.remove(&key).is_some()
     }
 
     pub fn set_default_backend(&self, kind: TransferBackendKind) {
-        let mut cfg = self
-            .cfg
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
         cfg.default_backend = kind;
     }
 
@@ -1950,10 +1947,7 @@ impl TransferRouter {
                 None
             }
         });
-        let cfg = self
-            .cfg
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
+        let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
         if let Some(domain) = tracker_domain {
             let d_low = domain.to_ascii_lowercase();
             for (pattern, kind) in &cfg.tracker_routes {
@@ -4766,7 +4760,9 @@ mod tests {
     fn make_qbit_test_torrent(announce: &str) -> Vec<u8> {
         let piece_hash = [0x11u8; 20];
         let mut info = Vec::new();
-        info.extend_from_slice(b"d6:lengthi16384e4:name8:test.bin12:piece lengthi16384e6:pieces20:");
+        info.extend_from_slice(
+            b"d6:lengthi16384e4:name8:test.bin12:piece lengthi16384e6:pieces20:",
+        );
         info.extend_from_slice(&piece_hash);
         info.push(b'e');
         let mut root = Vec::new();
@@ -4799,15 +4795,19 @@ mod tests {
             )
             .route(
                 "/api/v2/app/setPreferences",
-                post(move |axum::extract::Form(form): axum::extract::Form<HashMap<String, String>>| {
-                    let rec = Arc::clone(&rec_prefs);
-                    async move {
-                        if let Some(j) = form.get("json") {
-                            rec.lock().unwrap().push(j.clone());
+                post(
+                    move |axum::extract::Form(form): axum::extract::Form<
+                        HashMap<String, String>,
+                    >| {
+                        let rec = Arc::clone(&rec_prefs);
+                        async move {
+                            if let Some(j) = form.get("json") {
+                                rec.lock().unwrap().push(j.clone());
+                            }
+                            "Ok."
                         }
-                        "Ok."
-                    }
-                }),
+                    },
+                ),
             );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

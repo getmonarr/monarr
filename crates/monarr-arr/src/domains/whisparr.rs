@@ -43,7 +43,7 @@ pub fn parse_adult_scene_meta(raw: &str) -> AdultSceneMeta {
         .split(&upper)
         .filter(|t| !t.is_empty())
         .collect();
-    let has_tok = |needle: &str| tokens.iter().any(|t| *t == needle);
+    let has_tok = |needle: &str| tokens.contains(&needle);
 
     let resolution = RES_RE
         .get_or_init(|| Regex::new(r"(?i)\b(2160p|1080p|720p|480p|4k)\b").expect("adult res regex"))
@@ -153,25 +153,25 @@ pub fn parse_adult_scene_meta(raw: &str) -> AdultSceneMeta {
 
     let split_perf = |segment: &str| -> Vec<String> {
         SPLIT_PERF_RE
-            .get_or_init(|| Regex::new(r"(?i)(?:\s+and\s+|\s*&\s*|\s*,\s*)").expect("perf split regex"))
+            .get_or_init(|| {
+                Regex::new(r"(?i)(?:\s+and\s+|\s*&\s*|\s*,\s*)").expect("perf split regex")
+            })
             .split(&segment.replace(['.', '_'], " "))
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty())
             .collect()
     };
 
-    let (performers, scene_title) = if let Some((perf_part, title_part)) = cleaned_body.split_once(" - ") {
-        let perfs = split_perf(perf_part);
-        let t = title_part
-            .replace(['.', '_'], " ")
-            .trim()
-            .to_string();
-        (perfs, (!t.is_empty()).then_some(t))
-    } else if !cleaned_body.is_empty() {
-        (split_perf(cleaned_body), None)
-    } else {
-        (Vec::new(), None)
-    };
+    let (performers, scene_title) =
+        if let Some((perf_part, title_part)) = cleaned_body.split_once(" - ") {
+            let perfs = split_perf(perf_part);
+            let t = title_part.replace(['.', '_'], " ").trim().to_string();
+            (perfs, (!t.is_empty()).then_some(t))
+        } else if !cleaned_body.is_empty() {
+            (split_perf(cleaned_body), None)
+        } else {
+            (Vec::new(), None)
+        };
 
     AdultSceneMeta {
         studio,
@@ -369,10 +369,7 @@ mod tests {
     #[test]
     fn whisparr_enforces_root_isolation_and_privacy_gate() {
         let cfg = AdultDomainConfig::default();
-        let non_adult = vec![
-            PathBuf::from("/media/tv"),
-            PathBuf::from("/media/movies"),
-        ];
+        let non_adult = vec![PathBuf::from("/media/tv"), PathBuf::from("/media/movies")];
         assert!(WhisparrDomain::validate_isolated_root(
             &cfg,
             Path::new("/media/private-adult"),

@@ -45,7 +45,10 @@ pub fn parse_manga_release_meta(raw: &str) -> MangaReleaseMeta {
             let up = raw.to_ascii_uppercase();
             ["CBZ", "CBR", "CB7", "EPUB", "PDF"]
                 .into_iter()
-                .find(|ext| up.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == *ext))
+                .find(|ext| {
+                    up.split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|t| t == *ext)
+                })
                 .map(str::to_string)
         });
 

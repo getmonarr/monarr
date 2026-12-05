@@ -122,10 +122,7 @@ pub async fn audit_drift(db: &Database) -> Result<PlexDriftReport> {
             let p = Path::new(&p_str);
             // Only flag stale if an ancestor volume/root exists on this host (avoids false positives
             // when Monarr and Plex mount paths differently or root isn't locally mounted).
-            let parent_mounted = p
-                .ancestors()
-                .nth(2)
-                .is_some_and(Path::exists);
+            let parent_mounted = p.ancestors().nth(2).is_some_and(Path::exists);
             if parent_mounted && !p.exists() {
                 stale.insert(idx);
             }

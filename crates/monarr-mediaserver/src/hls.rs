@@ -27,7 +27,10 @@ impl std::fmt::Display for HlsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::CapacityExceeded { max } => {
-                write!(f, "HLS transcode capacity exceeded (max {max} concurrent sessions)")
+                write!(
+                    f,
+                    "HLS transcode capacity exceeded (max {max} concurrent sessions)"
+                )
             }
             Self::InvalidSegment(seg) => write!(f, "invalid HLS segment filename: {seg}"),
             Self::SessionNotFound => write!(f, "no active HLS session for media item"),
@@ -666,11 +669,7 @@ impl HlsSessionManager {
     /// Return current active (non-expired) session count after reaping expired sessions.
     pub async fn active_count(&self) -> usize {
         let _ = self.reap_expired().await;
-        self.inner
-            .sessions
-            .lock()
-            .map(|g| g.len())
-            .unwrap_or(0)
+        self.inner.sessions.lock().map(|g| g.len()).unwrap_or(0)
     }
 
     /// Terminate all active HLS sessions and delete their temporary directories.
@@ -788,10 +787,7 @@ mod tests {
             base.path(),
         );
 
-        let first = mgr
-            .start_or_reuse("v_crash", |_| Vec::new())
-            .await
-            .unwrap();
+        let first = mgr.start_or_reuse("v_crash", |_| Vec::new()).await.unwrap();
         assert!(!first.reused);
 
         // Wait deterministically until the first child process has exited.
@@ -816,20 +812,14 @@ mod tests {
 
         // Even with max_sessions=1 and a long idle timeout, start_or_reuse must detect the
         // exited child via try_wait(), evict the dead session, clean up its dir, and restart.
-        let second = mgr
-            .start_or_reuse("v_crash", |_| Vec::new())
-            .await
-            .unwrap();
+        let second = mgr.start_or_reuse("v_crash", |_| Vec::new()).await.unwrap();
         assert!(!second.reused);
         assert_ne!(second.session_id, first.session_id);
         assert!(!first.session_dir.exists());
         assert!(second.session_dir.exists());
 
         // Subsequent call while alive reuses the healthy restarted session.
-        let third = mgr
-            .start_or_reuse("v_crash", |_| Vec::new())
-            .await
-            .unwrap();
+        let third = mgr.start_or_reuse("v_crash", |_| Vec::new()).await.unwrap();
         assert!(third.reused);
         assert_eq!(third.session_id, second.session_id);
 
@@ -839,12 +829,8 @@ mod tests {
     #[tokio::test]
     async fn isolates_hls_sessions_strictly_by_owner_uid() {
         let base = tempdir().unwrap();
-        let mgr = HlsSessionManager::with_base_dir(
-            "/bin/sleep",
-            4,
-            Duration::from_secs(60),
-            base.path(),
-        );
+        let mgr =
+            HlsSessionManager::with_base_dir("/bin/sleep", 4, Duration::from_secs(60), base.path());
 
         let alice_s = mgr
             .start_or_reuse_for_user("alice", "mf1", |_| vec!["30".into()])
@@ -867,9 +853,14 @@ mod tests {
             HlsError::Forbidden
         );
         assert_eq!(
-            mgr.seek_session_for_user("bob", &alice_s.session_id, 42.0, |_, _, _| vec!["30".into()])
-                .await
-                .unwrap_err(),
+            mgr.seek_session_for_user(
+                "bob",
+                &alice_s.session_id,
+                42.0,
+                |_, _, _| vec!["30".into()]
+            )
+            .await
+            .unwrap_err(),
             HlsError::Forbidden
         );
         assert_eq!(
@@ -886,7 +877,9 @@ mod tests {
             .unwrap();
         assert_eq!(inspected.owner_uid, "alice");
         let sought = mgr
-            .seek_session_for_user("alice", &alice_s.session_id, 120.0, |_, _, _| vec!["30".into()])
+            .seek_session_for_user("alice", &alice_s.session_id, 120.0, |_, _, _| {
+                vec!["30".into()]
+            })
             .await
             .unwrap();
         assert_eq!(sought.position_secs, 120.0);

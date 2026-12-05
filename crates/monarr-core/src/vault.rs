@@ -306,11 +306,7 @@ impl SecretVault {
     pub fn load_or_init(data_dir: &Path) -> Result<Self> {
         let key_file_env = std::env::var("MONARR_VAULT_KEY_FILE").ok();
         let key_env = std::env::var("MONARR_VAULT_KEY").ok();
-        Self::load_or_init_with_overrides(
-            data_dir,
-            key_file_env.as_deref(),
-            key_env.as_deref(),
-        )
+        Self::load_or_init_with_overrides(data_dir, key_file_env.as_deref(), key_env.as_deref())
     }
 
     /// Deterministic loader used by `load_or_init` and unit tests.
@@ -601,7 +597,10 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&secret_file).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o400, "load_from_key_file must preserve 0400 read-only permissions");
+            assert_eq!(
+                mode, 0o400,
+                "load_from_key_file must preserve 0400 read-only permissions"
+            );
         }
     }
 }

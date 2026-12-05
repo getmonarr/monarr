@@ -115,7 +115,10 @@ impl BeyondHdAdapter {
             message: scrub_secrets(&format!("BeyondHD JSON parse failed: {e}"), &secrets),
         })?;
 
-        let status_code = json.get("status_code").and_then(|v| v.as_i64()).unwrap_or(0);
+        let status_code = json
+            .get("status_code")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
         if status_code != 1 {
             let msg = json
                 .get("status_message")
@@ -273,7 +276,12 @@ impl BeyondHdAdapter {
         if let Some(rss) = rss_key {
             body.insert("rsskey".to_string(), Value::String(rss.to_string()));
         }
-        if let Some(text) = query.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(text) = query
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             body.insert("search".to_string(), Value::String(text.to_string()));
         }
         if let Some(imdb) = query.imdb_id.as_deref().and_then(normalize_imdb) {
@@ -347,13 +355,8 @@ impl IndexerClient for BeyondHdAdapter {
 
     async fn test_connection(&self) -> Result<String> {
         let (api_key, rss_key) = self.credentials()?;
-        let summary = Self::verify_credentials(
-            &self.http,
-            api_key,
-            rss_key,
-            Some(self.base_url()),
-        )
-        .await?;
+        let summary =
+            Self::verify_credentials(&self.http, api_key, rss_key, Some(self.base_url())).await?;
         let count = summary
             .get("results_count")
             .and_then(|v| v.as_u64())
@@ -372,10 +375,12 @@ impl IndexerClient for BeyondHdAdapter {
                 message: format!("invalid BeyondHD torrent_id '{torrent_id}'"),
             })?;
         let (_, rss_key) = self.credentials()?;
-        let rss = rss_key.ok_or_else(|| MonarrError::Config(format!(
-            "BeyondHD indexer '{}' requires rss_key/passkey for direct download resolution",
-            self.cfg.id
-        )))?;
+        let rss = rss_key.ok_or_else(|| {
+            MonarrError::Config(format!(
+                "BeyondHD indexer '{}' requires rss_key/passkey for direct download resolution",
+                self.cfg.id
+            ))
+        })?;
         let base = self.base_url();
         Ok(ResolvedDownloadSpec {
             url: SecretString::new(format!("{base}/torrent/download/{tid}.{rss}")),
@@ -423,7 +428,10 @@ fn parse_bool_lenient(v: Option<&Value>) -> bool {
 fn normalize_imdb(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let digits = trimmed.strip_prefix("tt").unwrap_or(trimmed);
-    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) || digits.chars().all(|c| c == '0') {
+    if digits.is_empty()
+        || !digits.chars().all(|c| c.is_ascii_digit())
+        || digits.chars().all(|c| c == '0')
+    {
         return None;
     }
     Some(format!("tt{digits}"))
@@ -550,7 +558,11 @@ mod tests {
         assert_eq!(r.imdb_id.as_deref(), Some("tt15239678"));
         assert_eq!(r.tmdb_id, Some(693134));
 
-        assert!(adapter.test_connection().await.unwrap().contains("BeyondHD OK"));
+        assert!(adapter
+            .test_connection()
+            .await
+            .unwrap()
+            .contains("BeyondHD OK"));
 
         let err = BeyondHdAdapter::verify_credentials(
             &test_http(),

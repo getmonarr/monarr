@@ -18,7 +18,7 @@ use monarr_storage::StorageEngine;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -206,7 +206,10 @@ impl CleanuperrRunner {
 
     pub fn update_config(&self, cfg: CleanuperrConfig, mutation_policy: MutationPolicy) {
         *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = cfg;
-        *self.mutation_policy.write().unwrap_or_else(|e| e.into_inner()) = mutation_policy;
+        *self
+            .mutation_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = mutation_policy;
     }
 
     pub fn update_policy_config(&self, policy_cfg: CleanuperrPolicyConfig) {
@@ -214,15 +217,13 @@ impl CleanuperrRunner {
     }
 
     pub async fn recent_summaries(&self) -> Vec<CleanuperrExecutionSummary> {
-        self.recent_summaries
-            .lock()
-            .await
-            .iter()
-            .cloned()
-            .collect()
+        self.recent_summaries.lock().await.iter().cloned().collect()
     }
 
-    pub async fn run_once(&self, dry_run_override: Option<bool>) -> Result<CleanuperrExecutionSummary> {
+    pub async fn run_once(
+        &self,
+        dry_run_override: Option<bool>,
+    ) -> Result<CleanuperrExecutionSummary> {
         let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
         let pcfg = self
             .policy_cfg
@@ -338,7 +339,7 @@ impl CleanuperrRunner {
                     blocklisted: false,
                     retry_emitted: false,
                     reason: cand.reason.clone(),
-                    });
+                });
                 audit_rows.push(CleanuperrAuditRecord {
                     id: next_audit_id(&t.info_hash),
                     info_hash: t.info_hash.clone(),
@@ -534,14 +535,15 @@ impl CleanuperrRunner {
             }
         }
 
-        self.events.publish(MonarrEvent::GuardianAutomationCompleted {
-            tags_added: hnr_tagged_count,
-            tags_removed: 0,
-            categories_updated: 0,
-            share_limits_updated: 0,
-            dry_run: effective_dry_run,
-            at: now,
-        });
+        self.events
+            .publish(MonarrEvent::GuardianAutomationCompleted {
+                tags_added: hnr_tagged_count,
+                tags_removed: 0,
+                categories_updated: 0,
+                share_limits_updated: 0,
+                dry_run: effective_dry_run,
+                at: now,
+            });
 
         let summary = CleanuperrExecutionSummary {
             dry_run: effective_dry_run,
@@ -619,8 +621,16 @@ fn evaluate_cleanuperr_candidates<'a>(
         .collect();
     strikes.prune_to_active(&active_hashes);
 
-    let stalled_grace = ChronoDuration::minutes(i64::try_from(cfg.stalled_threshold_minutes).unwrap_or(60).max(5));
-    let unreg_grace = ChronoDuration::minutes(i64::try_from(cfg.unregistered_grace_minutes).unwrap_or(60).max(15));
+    let stalled_grace = ChronoDuration::minutes(
+        i64::try_from(cfg.stalled_threshold_minutes)
+            .unwrap_or(60)
+            .max(5),
+    );
+    let unreg_grace = ChronoDuration::minutes(
+        i64::try_from(cfg.unregistered_grace_minutes)
+            .unwrap_or(60)
+            .max(15),
+    );
     let meta_timeout = ChronoDuration::minutes(pcfg.queue_metadata_timeout_mins.max(5));
     let unlinked_grace = ChronoDuration::minutes(pcfg.unlinked_download_grace_mins.max(5));
 
@@ -814,7 +824,7 @@ async fn quarantine_or_clean_malware(
     transfers: &TransferRouter,
     db: &Database,
     t: &TransferInfo,
-    quarantine_root: &PathBuf,
+    quarantine_root: &Path,
 ) -> Result<()> {
     // Check if any file is hardlinked; if so, remove torrent only and leave shared library inode intact.
     let mut unshared_files = Vec::new();
@@ -830,7 +840,11 @@ async fn quarantine_or_clean_malware(
     }
 
     transfers
-        .control_transfer(&t.info_hash, TransferAction::Remove, DeletePolicy::TorrentOnly)
+        .control_transfer(
+            &t.info_hash,
+            TransferAction::Remove,
+            DeletePolicy::TorrentOnly,
+        )
         .await?;
 
     if has_shared && unshared_files.is_empty() {

@@ -109,7 +109,10 @@ impl TelemetryEngine {
             top_users: agg
                 .top_users
                 .into_iter()
-                .map(|(profile_name, plays)| TelemetryUserStat { profile_name, plays })
+                .map(|(profile_name, plays)| TelemetryUserStat {
+                    profile_name,
+                    plays,
+                })
                 .collect(),
             top_items: agg
                 .top_items

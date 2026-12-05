@@ -128,8 +128,14 @@ pub fn router() -> Router<WebAppState> {
         )
         .route("/api/v3/qualitydefinition", get(quality_definitions))
         .route("/api/v3/qualityDefinition", get(quality_definitions))
-        .route("/api/v3/qualitydefinition/{id}", put(quality_definition_update))
-        .route("/api/v3/qualityDefinition/{id}", put(quality_definition_update))
+        .route(
+            "/api/v3/qualitydefinition/{id}",
+            put(quality_definition_update),
+        )
+        .route(
+            "/api/v3/qualityDefinition/{id}",
+            put(quality_definition_update),
+        )
         .route(
             "/api/v3/customformat",
             get(custom_formats).post(custom_format_create),
@@ -466,7 +472,10 @@ async fn movie_update_body(
         return unauth_response();
     }
     let Some(id) = body.get("id").and_then(Value::as_u64) else {
-        return json_err(StatusCode::BAD_REQUEST, "missing movie 'id' in request body");
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "missing movie 'id' in request body",
+        );
     };
     match st.control.radarr_compat_movie_update(id, body).await {
         Ok(v) => {
@@ -994,7 +1003,10 @@ async fn quality_profile_get(
             });
             match found {
                 Some(p) => Json(p).into_response(),
-                None => json_err(StatusCode::NOT_FOUND, format!("qualityprofile {id} not found")),
+                None => json_err(
+                    StatusCode::NOT_FOUND,
+                    format!("qualityprofile {id} not found"),
+                ),
             }
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
@@ -1169,7 +1181,10 @@ async fn quality_profile_delete(
             cache.invalidate_arr_compat().await;
             Json(v).into_response()
         }
-        Err(e) => json_err(crate::parity_routes::policy_conflict_status(&e), e.to_string()),
+        Err(e) => json_err(
+            crate::parity_routes::policy_conflict_status(&e),
+            e.to_string(),
+        ),
     }
 }
 
@@ -1224,7 +1239,10 @@ async fn custom_format_get(
             });
             match found {
                 Some(cf) => Json(cf).into_response(),
-                None => json_err(StatusCode::NOT_FOUND, format!("customformat {id} not found")),
+                None => json_err(
+                    StatusCode::NOT_FOUND,
+                    format!("customformat {id} not found"),
+                ),
             }
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
@@ -1262,8 +1280,7 @@ async fn custom_format_create(
     match st.control.custom_format_upsert(req).await {
         Ok(v) => {
             cache.invalidate_arr_compat().await;
-            let dto =
-                crate::sonarr_compat::normalize_custom_format_dto(&v, 1, MediaKind::Movie);
+            let dto = crate::sonarr_compat::normalize_custom_format_dto(&v, 1, MediaKind::Movie);
             (StatusCode::CREATED, Json(dto)).into_response()
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
@@ -1289,10 +1306,11 @@ async fn custom_format_update(
     else {
         return json_err(StatusCode::BAD_REQUEST, "custom format missing 'name'");
     };
-    let resolved_id = match crate::sonarr_compat::resolve_custom_format_id(&st, MediaKind::Movie, id).await {
-        Ok(rid) => rid,
-        Err(resp) => return resp,
-    };
+    let resolved_id =
+        match crate::sonarr_compat::resolve_custom_format_id(&st, MediaKind::Movie, id).await {
+            Ok(rid) => rid,
+            Err(resp) => return resp,
+        };
     let req = json!({
         "id": resolved_id,
         "kind": "movie",
@@ -1307,8 +1325,7 @@ async fn custom_format_update(
     match st.control.custom_format_upsert(req).await {
         Ok(v) => {
             cache.invalidate_arr_compat().await;
-            let dto =
-                crate::sonarr_compat::normalize_custom_format_dto(&v, id, MediaKind::Movie);
+            let dto = crate::sonarr_compat::normalize_custom_format_dto(&v, id, MediaKind::Movie);
             Json(dto).into_response()
         }
         Err(e) => json_err(err_status(&e), e.to_string()),
@@ -1325,10 +1342,11 @@ async fn custom_format_delete(
     if !check_arr_auth(&st.cfg, DOMAIN, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    let target_id = match crate::sonarr_compat::resolve_custom_format_id(&st, MediaKind::Movie, id).await {
-        Ok(rid) => rid,
-        Err(resp) => return resp,
-    };
+    let target_id =
+        match crate::sonarr_compat::resolve_custom_format_id(&st, MediaKind::Movie, id).await {
+            Ok(rid) => rid,
+            Err(resp) => return resp,
+        };
     match st.control.delete_custom_format(&target_id).await {
         Ok(v) => {
             cache.invalidate_arr_compat().await;
@@ -1401,7 +1419,10 @@ async fn movie_editor_delete(
         .map(|arr| arr.iter().filter_map(Value::as_u64).take(200).collect())
         .unwrap_or_default();
     if ids.is_empty() {
-        return json_err(StatusCode::BAD_REQUEST, "movie/editor delete missing 'movieIds'");
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "movie/editor delete missing 'movieIds'",
+        );
     }
     let delete_files = body
         .get("deleteFiles")
@@ -1457,7 +1478,7 @@ fn radarr_stable_id(raw: &str, fallback: u64) -> u64 {
             let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ fallback;
             for b in raw.as_bytes() {
                 h ^= u64::from(*b);
-                h = h.wrapping_mul(0x1000_0000_1b3);
+                h = h.wrapping_mul(0x0100_0000_01b3);
             }
             (h & 0x7fff_ffff).max(1)
         })
@@ -1498,8 +1519,15 @@ fn radarr_import_list_body_to_req(body: &Value, id_override: Option<String>) -> 
 }
 
 async fn resolve_radarr_import_list_id(st: &WebAppState, id: u64) -> Option<String> {
-    let v = st.control.list_import_lists(Some(MediaKind::Movie)).await.ok()?;
-    let arr = v.get("items").and_then(Value::as_array).or_else(|| v.as_array())?;
+    let v = st
+        .control
+        .list_import_lists(Some(MediaKind::Movie))
+        .await
+        .ok()?;
+    let arr = v
+        .get("items")
+        .and_then(Value::as_array)
+        .or_else(|| v.as_array())?;
     arr.iter().enumerate().find_map(|(idx, r)| {
         let raw = r.get("id").and_then(Value::as_str)?;
         if radarr_stable_id(raw, idx as u64 + 1) == id || raw == id.to_string() {
@@ -1871,7 +1899,12 @@ async fn remove_queue_id_internal(
     let rec = queue_records
         .iter()
         .find(|r| r.get("id").and_then(Value::as_u64) == Some(queue_id))
-        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("queue id {queue_id} not found")))?;
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("queue id {queue_id} not found"),
+            )
+        })?;
     let info_hash = rec
         .get("downloadId")
         .and_then(Value::as_str)
@@ -1894,7 +1927,11 @@ async fn remove_queue_id_internal(
     if remove_from_client {
         if let Err(e) = st
             .control
-            .control_transfer(info_hash, TransferAction::Remove, DeletePolicy::SafeHardlink)
+            .control_transfer(
+                info_hash,
+                TransferAction::Remove,
+                DeletePolicy::SafeHardlink,
+            )
             .await
         {
             return Err((err_status(&e), e.to_string()));
@@ -2220,7 +2257,9 @@ mod tests {
             Ok(json!({ "deleted": id }))
         }
         async fn radarr_compat_collections(&self) -> Result<Value> {
-            Ok(json!([{ "id": 422837, "tmdbId": 422837, "title": "Dune Collection", "monitored": true }]))
+            Ok(
+                json!([{ "id": 422837, "tmdbId": 422837, "title": "Dune Collection", "monitored": true }]),
+            )
         }
         async fn interactive_search(&self, _item_id: &str, _req: Value) -> Result<Value> {
             Ok(json!({
@@ -2463,13 +2502,18 @@ mod tests {
                     .uri("/radarr/api/v3/movie/editor")
                     .header("x-api-key", "rk-parity")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"movieIds":[329865],"addImportExclusion":true}"#))
+                    .body(Body::from(
+                        r#"{"movieIds":[329865],"addImportExclusion":true}"#,
+                    ))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(ed_del.status(), StatusCode::OK);
-        assert_eq!(mock.deleted_movies.lock().unwrap()[0], (329865, false, true));
+        assert_eq!(
+            mock.deleted_movies.lock().unwrap()[0],
+            (329865, false, true)
+        );
 
         // /queue/{id} DELETE with blocklist + redownload
         let q_del = app
@@ -2487,7 +2531,10 @@ mod tests {
         assert_eq!(q_del.status(), StatusCode::OK);
         assert_eq!(mock.blocklisted_transfers.lock().unwrap()[0].0, "qhash901");
         assert_eq!(mock.removed_transfers.lock().unwrap()[0], "qhash901");
-        assert_eq!(mock.executed_commands.lock().unwrap()[0]["name"], "MoviesSearch");
+        assert_eq!(
+            mock.executed_commands.lock().unwrap()[0]["name"],
+            "MoviesSearch"
+        );
 
         // /blocklist GET + DELETE by compat id
         let bl_res = app

@@ -381,7 +381,9 @@ pub fn extract_valid_torrent_url(clean: &str) -> Option<String> {
                 || lower.contains("action=download")
                 || lower.contains("id=")))
             || (lower.contains("download.php")
-                && (lower.contains("id=") || lower.contains("tid=") || lower.contains("download.php/")))
+                && (lower.contains("id=")
+                    || lower.contains("tid=")
+                    || lower.contains("download.php/")))
             || (lower.contains("details.php") && (lower.contains("id=") || lower.contains("tid=")))
             || lower.contains("/torrent/")
             || lower.contains("/torrents/")
@@ -433,9 +435,8 @@ fn extract_bracket_field(line: &str, key: &str) -> Option<String> {
 
 fn extract_release_group(title: &str) -> Option<String> {
     static GROUP_RE: OnceLock<Regex> = OnceLock::new();
-    let re = GROUP_RE.get_or_init(|| {
-        Regex::new(r"(?i)-([A-Za-z0-9]{2,20})(?:\.[a-z0-9]{2,4})?$").unwrap()
-    });
+    let re = GROUP_RE
+        .get_or_init(|| Regex::new(r"(?i)-([A-Za-z0-9]{2,20})(?:\.[a-z0-9]{2,4})?$").unwrap());
     re.captures(title.trim())
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
@@ -543,7 +544,9 @@ pub fn enrich_announce_metadata(meta: &mut AnnounceMetadata, text: &str) {
             meta.source = Some(src.to_string());
         }
     }
-    for codec in ["h.265", "x265", "hevc", "h.264", "x264", "av1", "xvid", "flac", "mp3", "aac"] {
+    for codec in [
+        "h.265", "x265", "hevc", "h.264", "x264", "av1", "xvid", "flac", "mp3", "aac",
+    ] {
         if low.contains(codec) && meta.codec.is_none() {
             meta.codec = Some(codec.to_string());
         }
@@ -879,7 +882,7 @@ const EMBEDDED_DEFINITIONS_JSON: &[&str] = &[
       "freeleech_tokens": ["freeleech", "fl"],
       "fasttorrent_tokens": ["fasttorrent"],
       "safety_profile": "standard"
-    }"##
+    }"##,
 ];
 
 #[derive(Debug, Clone)]
@@ -953,7 +956,9 @@ impl DefinitionRegistry {
 
     pub fn get(&self, id: &str) -> Option<&CompiledDefinition> {
         let key = id.trim().to_ascii_lowercase();
-        self.defs.get(&key).or_else(|| self.find_by_tracker_key(&key))
+        self.defs
+            .get(&key)
+            .or_else(|| self.find_by_tracker_key(&key))
     }
 
     pub fn find_by_tracker_key(&self, tracker_key: &str) -> Option<&CompiledDefinition> {
@@ -973,9 +978,9 @@ impl DefinitionRegistry {
             "cinemaz" | "exoticaz" => "avistaz",
             other => other,
         };
-        self.defs.values().find(|c| {
-            c.def.id == normalized || c.def.tracker_key.eq_ignore_ascii_case(normalized)
-        })
+        self.defs
+            .values()
+            .find(|c| c.def.id == normalized || c.def.tracker_key.eq_ignore_ascii_case(normalized))
     }
 
     pub fn list_summaries(&self) -> Vec<DefinitionSummary> {
@@ -1172,11 +1177,12 @@ impl MultiLineAssembler {
                     }
                     .to_uri();
                     let is_fl = def.def.safety_profile == TrackerSafetyProfile::BtnStrict
-                        || def
-                            .def
-                            .freeleech_tokens
-                            .iter()
-                            .any(|t| finished.lines.iter().any(|l| l.to_ascii_lowercase().contains(&t.to_ascii_lowercase())));
+                        || def.def.freeleech_tokens.iter().any(|t| {
+                            finished
+                                .lines
+                                .iter()
+                                .any(|l| l.to_ascii_lowercase().contains(&t.to_ascii_lowercase()))
+                        });
                     out.push(ParsedAnnounce {
                         announce: IrcAnnounce {
                             tracker: finished.tracker_label,
@@ -1512,7 +1518,10 @@ pub fn parse_with_compiled_definition(
                 .filter(|s| !s.is_empty())
                 .collect();
         }
-        if let Some(ih) = caps.name("info_hash").map(|m| m.as_str().trim().to_ascii_lowercase()) {
+        if let Some(ih) = caps
+            .name("info_hash")
+            .map(|m| m.as_str().trim().to_ascii_lowercase())
+        {
             if !ih.is_empty() {
                 meta.info_hash = Some(ih);
             }
@@ -1530,7 +1539,12 @@ pub fn parse_with_compiled_definition(
 
         let raw_url_opt = caps
             .name("download_url")
-            .map(|m| m.as_str().trim().trim_end_matches([',', ';', ')', ']']).to_string())
+            .map(|m| {
+                m.as_str()
+                    .trim()
+                    .trim_end_matches([',', ';', ')', ']'])
+                    .to_string()
+            })
             .filter(|u| !is_non_torrent_url(&u.to_ascii_lowercase()));
 
         let (download_url, raw_secret_url) = if let Some(tid) = torrent_id {
@@ -1553,7 +1567,10 @@ pub fn parse_with_compiled_definition(
             (locator, raw_url_opt.map(SecretString::new))
         } else if let Some(u) = raw_url_opt {
             if url_contains_sensitive_params(&u) {
-                (format!("irc://{tracker_key}/pending"), Some(SecretString::new(u)))
+                (
+                    format!("irc://{tracker_key}/pending"),
+                    Some(SecretString::new(u)),
+                )
             } else {
                 (u, None)
             }
@@ -1730,8 +1747,7 @@ pub fn parse_announce_body(
     let url_re = URL_RE.get_or_init(|| Regex::new(r"https?://\S+").unwrap());
     let fl_re = FL_RE.get_or_init(|| Regex::new(r"(?i)\b(fl|freeleech)\b").unwrap());
     let size_tag_re = SIZE_TAG_RE.get_or_init(|| {
-        Regex::new(r"(?i)[\[\(]?\d+(?:\.\d+)?\s*(?:tib|tb|gib|gb|mib|mb|kib|kb|b)[\]\)]?")
-            .unwrap()
+        Regex::new(r"(?i)[\[\(]?\d+(?:\.\d+)?\s*(?:tib|tb|gib|gb|mib|mb|kib|kb|b)[\]\)]?").unwrap()
     });
     let prefix_re =
         PREFIX_RE.get_or_init(|| Regex::new(r"(?i)^(?:new|uploaded|torrent):\s*").unwrap());

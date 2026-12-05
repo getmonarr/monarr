@@ -592,8 +592,13 @@ fn exec_horizon_update_title_heat(
             "UPDATE horizon_titles SET heat_score = ?2, heat_signals_json = ?3, updated_at = ?4 WHERE id = ?1",
         )
         .map_err(|e| MonarrError::Database(e.to_string()))?;
-    stmt.execute(params![title_id, score, signals_json, Utc::now().to_rfc3339()])
-        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    stmt.execute(params![
+        title_id,
+        score,
+        signals_json,
+        Utc::now().to_rfc3339()
+    ])
+    .map_err(|e| MonarrError::Database(e.to_string()))?;
     Ok(())
 }
 
@@ -965,7 +970,9 @@ fn exec_horizon_link_catalog_items(
                 tmdb_id: json_opt_u64(r.get(6)?),
                 tvdb_id: json_opt_u64(r.get(7)?),
                 tvmaze_id: json_opt_u64(r.get(8)?),
-                metadata_json: r.get::<_, Option<String>>(9)?.unwrap_or_else(|| "{}".to_string()),
+                metadata_json: r
+                    .get::<_, Option<String>>(9)?
+                    .unwrap_or_else(|| "{}".to_string()),
             })
         })
         .map_err(|e| MonarrError::Database(e.to_string()))?
@@ -1008,16 +1015,24 @@ fn exec_horizon_link_catalog_items(
             let (id, kind, norm, year, imdb, tmdb, tvdb, tvmaze) =
                 r.map_err(|e| MonarrError::Database(e.to_string()))?;
             if let Some(im) = imdb.filter(|s| !s.is_empty()) {
-                by_imdb.entry((kind.clone(), im)).or_insert_with(|| id.clone());
+                by_imdb
+                    .entry((kind.clone(), im))
+                    .or_insert_with(|| id.clone());
             }
             if let Some(tv) = tvdb {
-                by_tvdb.entry((kind.clone(), tv)).or_insert_with(|| id.clone());
+                by_tvdb
+                    .entry((kind.clone(), tv))
+                    .or_insert_with(|| id.clone());
             }
             if let Some(tm) = tmdb {
-                by_tmdb.entry((kind.clone(), tm)).or_insert_with(|| id.clone());
+                by_tmdb
+                    .entry((kind.clone(), tm))
+                    .or_insert_with(|| id.clone());
             }
             if let Some(mz) = tvmaze {
-                by_tvmaze.entry((kind.clone(), mz)).or_insert_with(|| id.clone());
+                by_tvmaze
+                    .entry((kind.clone(), mz))
+                    .or_insert_with(|| id.clone());
             }
             if let Some(y) = year {
                 by_norm_year
@@ -1054,10 +1069,14 @@ fn exec_horizon_link_catalog_items(
             .and_then(|im| by_imdb.get(&(cat.kind.clone(), im)).cloned())
             .or_else(|| tvdb.and_then(|id| by_tvdb.get(&(cat.kind.clone(), id as i64)).cloned()))
             .or_else(|| tmdb.and_then(|id| by_tmdb.get(&(cat.kind.clone(), id as i64)).cloned()))
-            .or_else(|| tvmaze.and_then(|id| by_tvmaze.get(&(cat.kind.clone(), id as i64)).cloned()))
+            .or_else(|| {
+                tvmaze.and_then(|id| by_tvmaze.get(&(cat.kind.clone(), id as i64)).cloned())
+            })
             .or_else(|| {
                 if let Some(y) = cat.year {
-                    by_norm_year.get(&(cat.kind.clone(), norm.clone(), y)).cloned()
+                    by_norm_year
+                        .get(&(cat.kind.clone(), norm.clone(), y))
+                        .cloned()
                 } else {
                     by_norm.get(&(cat.kind.clone(), norm)).cloned()
                 }
@@ -1129,7 +1148,9 @@ fn exec_horizon_link_catalog_items(
 
         let now_s = Utc::now().to_rfc3339();
         let mut upd_cat = conn
-            .prepare_cached("UPDATE catalog_items SET metadata_json = ?2, updated_at = ?3 WHERE id = ?1")
+            .prepare_cached(
+                "UPDATE catalog_items SET metadata_json = ?2, updated_at = ?3 WHERE id = ?1",
+            )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         for (title_id, cat_id, existing_meta) in &matched {
             if let Some(milestones) = milestones_by_title.get(title_id) {
@@ -1444,8 +1465,10 @@ impl Database {
         target_time: DateTime<Utc>,
     ) -> Result<Option<HorizonEventRow>> {
         let tid = title_id.to_string();
-        self.with_conn(move |conn| exec_horizon_find_matching_premiere_event(conn, &tid, target_time))
-            .await
+        self.with_conn(move |conn| {
+            exec_horizon_find_matching_premiere_event(conn, &tid, target_time)
+        })
+        .await
     }
 
     pub async fn horizon_get_event(&self, event_id: &str) -> Result<Option<HorizonEventRow>> {

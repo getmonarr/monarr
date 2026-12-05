@@ -140,8 +140,10 @@ pub struct EmailNotificationRequest {
 
 #[async_trait]
 pub trait EmailDeliveryAdapter: Send + Sync {
-    async fn send_notification(&self, req: &EmailNotificationRequest)
-        -> std::result::Result<(), String>;
+    async fn send_notification(
+        &self,
+        req: &EmailNotificationRequest,
+    ) -> std::result::Result<(), String>;
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -287,8 +289,12 @@ impl NotificationsEngine {
                 true
             }
             Err(_) => {
-                self.stats.dropped_queue_full.fetch_add(1, Ordering::Relaxed);
-                warn!("outbound notification queue full (cap={OUTBOUND_QUEUE_CAP}); dropping event");
+                self.stats
+                    .dropped_queue_full
+                    .fetch_add(1, Ordering::Relaxed);
+                warn!(
+                    "outbound notification queue full (cap={OUTBOUND_QUEUE_CAP}); dropping event"
+                );
                 false
             }
         }
@@ -328,7 +334,11 @@ impl NotificationsEngine {
             let _ = self
                 .record_delivery(
                     None,
-                    if channel.is_empty() { "default" } else { channel },
+                    if channel.is_empty() {
+                        "default"
+                    } else {
+                        channel
+                    },
                     "dry_run",
                     event_kind,
                     NotificationSeverity::Info,
@@ -643,10 +653,9 @@ impl NotificationsEngine {
     }
 
     pub async fn test_db_channel(&self, id: &str) -> Result<NotificationDeliveryRecord> {
-        let ch = self
-            .get_db_channel(id)
-            .await?
-            .ok_or_else(|| MonarrError::NotFound(format!("notification channel '{id}' not found")))?;
+        let ch = self.get_db_channel(id).await?.ok_or_else(|| {
+            MonarrError::NotFound(format!("notification channel '{id}' not found"))
+        })?;
         let resolved = self.resolve_db_channel(&ch).await;
         let notif = OutboundNotification {
             event_kind: "test_notification".into(),
@@ -975,7 +984,8 @@ impl NotificationsEngine {
                     delivery.delivered_at = Some(done_at);
                     self.update_delivery_row(&delivery).await;
                     if ch.from_db {
-                        self.update_channel_health(&ch.id, true, None, done_at).await;
+                        self.update_channel_health(&ch.id, true, None, done_at)
+                            .await;
                     }
                     return delivery;
                 }
@@ -1587,7 +1597,11 @@ impl NotificationsEngine {
                 title: format!(
                     "IRC {} {}",
                     network_name,
-                    if *connected { "Connected" } else { "Disconnected" }
+                    if *connected {
+                        "Connected"
+                    } else {
+                        "Disconnected"
+                    }
                 ),
                 message: reason.clone().unwrap_or_default(),
                 ..OutboundNotification::simple("", "", "")
@@ -2070,8 +2084,7 @@ async fn build_provider_request(
                 serde_json::to_vec(&payload).map_err(|e| format!("serialize error: {e}"))?;
             if bytes.len() > MAX_PAYLOAD_OVERRIDE_BYTES {
                 return Err(format!(
-                    "webhook payload exceeds maximum {} bytes",
-                    MAX_PAYLOAD_OVERRIDE_BYTES
+                    "webhook payload exceeds maximum {MAX_PAYLOAD_OVERRIDE_BYTES} bytes"
                 ));
             }
             headers.push(("X-Monarr-Event".to_string(), notif.event_kind.clone()));
@@ -2081,7 +2094,10 @@ async fn build_provider_request(
     };
 
     if let Some(ref sec) = secret_opt {
-        if !matches!(ch.kind.as_str(), "pushover" | "gotify" | "telegram" | "notifiarr") {
+        if !matches!(
+            ch.kind.as_str(),
+            "pushover" | "gotify" | "telegram" | "notifiarr"
+        ) {
             let key = hmac::Key::new(hmac::HMAC_SHA256, sec.as_bytes());
             let tag = hmac::sign(&key, &body);
             let sig = format!("sha256={}", hex::encode(tag.as_ref()));
@@ -2445,10 +2461,7 @@ fn check_ip_allowed(ip: IpAddr, allow_local: bool) -> std::result::Result<(), St
     Ok(())
 }
 
-async fn validate_webhook_target(
-    raw: &str,
-    allow_local: bool,
-) -> std::result::Result<Url, String> {
+async fn validate_webhook_target(raw: &str, allow_local: bool) -> std::result::Result<Url, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("webhook target URL is empty".to_string());
@@ -2465,7 +2478,9 @@ async fn validate_webhook_target(
         .map(str::trim)
         .filter(|h| !h.is_empty())
         .ok_or_else(|| "webhook URL missing host".to_string())?;
-    let host_low = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    let host_low = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
     if host_low == "metadata.google.internal"
         || host_low == "metadata.goog"
         || host_low == "169.254.169.254"
@@ -2509,13 +2524,11 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::sync::Mutex as AsyncMutex;
 
-    async fn spawn_mock_receiver() -> (
-        std::net::SocketAddr,
-        Arc<AsyncMutex<Vec<(String, HashMap<String, String>, Vec<u8>)>>>,
-        Arc<AtomicUsize>,
-    ) {
-        let captured: Arc<AsyncMutex<Vec<(String, HashMap<String, String>, Vec<u8>)>>> =
-            Arc::new(AsyncMutex::new(Vec::new()));
+    /// `(request_path, headers, body)` captured by the mock receiver.
+    type CapturedRequests = Arc<AsyncMutex<Vec<(String, HashMap<String, String>, Vec<u8>)>>>;
+
+    async fn spawn_mock_receiver() -> (std::net::SocketAddr, CapturedRequests, Arc<AtomicUsize>) {
+        let captured: CapturedRequests = Arc::new(AsyncMutex::new(Vec::new()));
         let cap_clone = Arc::clone(&captured);
         let flaky_attempts = Arc::new(AtomicUsize::new(0));
         let flaky_clone = Arc::clone(&flaky_attempts);
@@ -2635,7 +2648,13 @@ mod tests {
             .with_retry_base_delay(Duration::from_millis(5));
 
         let res = engine
-            .dispatch("default", "file_imported", "Imported Dune", "Dune.mkv", Some(false))
+            .dispatch(
+                "default",
+                "file_imported",
+                "Imported Dune",
+                "Dune.mkv",
+                Some(false),
+            )
             .await
             .unwrap()
             .unwrap();
@@ -2647,8 +2666,15 @@ mod tests {
 
         let (k0, h0, body0) = &got[0];
         assert_eq!(k0, "generic");
-        assert_eq!(h0.get("content-type").map(String::as_str), Some("application/json"));
-        let sig_hex = h0.get("x-monarr-signature-256").unwrap().strip_prefix("sha256=").unwrap();
+        assert_eq!(
+            h0.get("content-type").map(String::as_str),
+            Some("application/json")
+        );
+        let sig_hex = h0
+            .get("x-monarr-signature-256")
+            .unwrap()
+            .strip_prefix("sha256=")
+            .unwrap();
         let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
         assert!(hmac::verify(&key, body0, &hex::decode(sig_hex).unwrap()).is_ok());
 
@@ -2669,12 +2695,16 @@ mod tests {
         assert!(s2.contains("token=po-tok"));
         assert!(s2.contains("title=Imported+Dune"));
 
-        assert!(validate_webhook_target(&format!("http://{addr}/generic"), false)
-            .await
-            .is_err());
-        assert!(validate_webhook_target("http://169.254.169.254/latest/meta-data", true)
-            .await
-            .is_err());
+        assert!(
+            validate_webhook_target(&format!("http://{addr}/generic"), false)
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_webhook_target("http://169.254.169.254/latest/meta-data", true)
+                .await
+                .is_err()
+        );
 
         let err_cfg = NotificationsModuleConfig {
             dry_run: false,
@@ -2900,12 +2930,21 @@ mod tests {
 
         // Verify payloads received for Gotify, Ntfy, Telegram, Notifiarr, Apprise, Slack.
         let got = captured.lock().await;
-        assert!(got.iter().any(|(p, h, _)| p == "gotify/message" && h.get("x-gotify-key").map(String::as_str) == Some("gotify-app-token")));
-        assert!(got.iter().any(|(p, h, _)| p == "ntfy/monarr" && h.get("title").is_some()));
-        assert!(got.iter().any(|(p, _, b)| p == "tg/bot123/sendMessage" && String::from_utf8_lossy(b).contains("-100999")));
-        assert!(got.iter().any(|(p, h, _)| p == "notifiarr" && h.get("x-api-key").map(String::as_str) == Some("nf-key-123")));
-        assert!(got.iter().any(|(p, _, b)| p == "apprise" && String::from_utf8_lossy(b).contains("mailto://")));
-        assert!(got.iter().any(|(p, _, b)| p == "slack" && String::from_utf8_lossy(b).contains("blocks")));
+        assert!(got.iter().any(|(p, h, _)| p == "gotify/message"
+            && h.get("x-gotify-key").map(String::as_str) == Some("gotify-app-token")));
+        assert!(got
+            .iter()
+            .any(|(p, h, _)| p == "ntfy/monarr" && h.get("title").is_some()));
+        assert!(got.iter().any(|(p, _, b)| p == "tg/bot123/sendMessage"
+            && String::from_utf8_lossy(b).contains("-100999")));
+        assert!(got.iter().any(|(p, h, _)| p == "notifiarr"
+            && h.get("x-api-key").map(String::as_str) == Some("nf-key-123")));
+        assert!(got
+            .iter()
+            .any(|(p, _, b)| p == "apprise" && String::from_utf8_lossy(b).contains("mailto://")));
+        assert!(got
+            .iter()
+            .any(|(p, _, b)| p == "slack" && String::from_utf8_lossy(b).contains("blocks")));
 
         // Delete Slack channel and confirm DB persistence.
         assert!(engine.delete_db_channel(&slack_ch.id).await.unwrap());

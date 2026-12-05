@@ -57,7 +57,8 @@ impl IrcAnnounceLocator {
             return None;
         }
         let parsed = Url::parse(trimmed).ok()?;
-        if parsed.scheme() != "irc" || !parsed.username().is_empty() || parsed.password().is_some() {
+        if parsed.scheme() != "irc" || !parsed.username().is_empty() || parsed.password().is_some()
+        {
             return None;
         }
         for (k, _) in parsed.query_pairs() {
@@ -205,7 +206,10 @@ mod tests {
                 slug: Some("My.Release.2026".to_string()),
             }
         );
-        assert_eq!(slugged.to_uri(), "irc://bhd/torrent/12345?slug=My.Release.2026");
+        assert_eq!(
+            slugged.to_uri(),
+            "irc://bhd/torrent/12345?slug=My.Release.2026"
+        );
 
         let hashed = IrcAnnounceLocator::parse("irc://ptp/hash/AABBCCDD").unwrap();
         assert_eq!(hashed.to_uri(), "irc://ptp/hash/aabbccdd");

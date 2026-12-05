@@ -376,9 +376,10 @@ impl PolicySyncEngine {
         force_refresh: bool,
         github_token: Option<&str>,
     ) -> Result<TrashSyncReport> {
-        let _guard = self.sync_lock.try_lock().map_err(|_| {
-            MonarrError::Policy("conflict: policy sync already in progress".into())
-        })?;
+        let _guard = self
+            .sync_lock
+            .try_lock()
+            .map_err(|_| MonarrError::Policy("conflict: policy sync already in progress".into()))?;
 
         let cfg = self.current_cfg();
         let effective_dry_run = dry_run.unwrap_or(cfg.dry_run);
@@ -417,8 +418,7 @@ impl PolicySyncEngine {
         let existing_profiles =
             list_canonical_quality_profiles(&self.db, Some(config.kind)).await?;
         let existing_qdefs = self.db.list_quality_definitions(config.kind).await?;
-        let all_configs_same_kind =
-            list_policy_sync_configs(&self.db, Some(config.kind)).await?;
+        let all_configs_same_kind = list_policy_sync_configs(&self.db, Some(config.kind)).await?;
 
         let mut diff = TrashSyncDiff::default();
         let mut next_file_shas = prev_state
@@ -543,7 +543,8 @@ impl PolicySyncEngine {
                 for (path, val) in qp_fetched {
                     if let Some(tid) = val.get("trash_id").and_then(Value::as_str) {
                         if desired_profile_trash_ids.iter().any(|d| d == tid) {
-                            if let Some(fitems) = val.get("formatItems").and_then(Value::as_object) {
+                            if let Some(fitems) = val.get("formatItems").and_then(Value::as_object)
+                            {
                                 for v in fitems.values() {
                                     if let Some(cf_tid) = v.as_str() {
                                         if !desired_trash_ids.iter().any(|x| x == cf_tid) {
@@ -859,21 +860,19 @@ impl PolicySyncEngine {
                 ArrQualityProfile::preset(&qp_spec.name, config.kind)
             };
 
-            let target_qp_id = existing
-                .map(|e| e.id.clone())
-                .unwrap_or_else(|| {
-                    qp_spec
-                        .trash_id
-                        .as_ref()
-                        .map(|t| format!("trash:{}:{t}", config.kind.as_str()))
-                        .unwrap_or_else(|| {
-                            format!(
-                                "policy:{}:{}",
-                                config.kind.as_str(),
-                                slugify_id(&qp_spec.name)
-                            )
-                        })
-                });
+            let target_qp_id = existing.map(|e| e.id.clone()).unwrap_or_else(|| {
+                qp_spec
+                    .trash_id
+                    .as_ref()
+                    .map(|t| format!("trash:{}:{t}", config.kind.as_str()))
+                    .unwrap_or_else(|| {
+                        format!(
+                            "policy:{}:{}",
+                            config.kind.as_str(),
+                            slugify_id(&qp_spec.name)
+                        )
+                    })
+            });
             next_profile.id = target_qp_id.clone();
             next_profile.name = qp_spec.name.clone();
             next_profile.kind = config.kind;
@@ -928,7 +927,10 @@ impl PolicySyncEngine {
                     &mut settings_changes,
                 );
             }
-            if let Some(ref until_q) = qp_spec.upgrade.as_ref().and_then(|u| u.until_quality.clone())
+            if let Some(ref until_q) = qp_spec
+                .upgrade
+                .as_ref()
+                .and_then(|u| u.until_quality.clone())
             {
                 if let Some(found_id) = find_profile_item_id(&next_profile, until_q) {
                     if next_profile.cutoff_id != found_id {
@@ -1035,17 +1037,19 @@ impl PolicySyncEngine {
                     score_changes,
                     settings_changes,
                 });
-                batch.upsert_quality_profiles.push(CanonicalQualityProfileRow {
-                    id: target_qp_id,
-                    name: next_profile.name.clone(),
-                    kind: config.kind,
-                    source_app: Some("TRaSH-Guides".to_string()),
-                    profile: next_profile,
-                    trash_id: qp_spec.trash_id.clone(),
-                    score_set: qp_spec.score_set.clone(),
-                    managed_by: "trash".to_string(),
-                    updated_at: now,
-                });
+                batch
+                    .upsert_quality_profiles
+                    .push(CanonicalQualityProfileRow {
+                        id: target_qp_id,
+                        name: next_profile.name.clone(),
+                        kind: config.kind,
+                        source_app: Some("TRaSH-Guides".to_string()),
+                        profile: next_profile,
+                        trash_id: qp_spec.trash_id.clone(),
+                        score_set: qp_spec.score_set.clone(),
+                        managed_by: "trash".to_string(),
+                        updated_at: now,
+                    });
             }
         }
 
@@ -1274,9 +1278,10 @@ impl PolicySyncEngine {
         bundle_id: &str,
         dry_run: Option<bool>,
     ) -> Result<PolicySyncResult> {
-        let _guard = self.sync_lock.try_lock().map_err(|_| {
-            MonarrError::Policy("conflict: policy sync already in progress".into())
-        })?;
+        let _guard = self
+            .sync_lock
+            .try_lock()
+            .map_err(|_| MonarrError::Policy("conflict: policy sync already in progress".into()))?;
         let cfg = self.current_cfg();
         let effective_dry_run = dry_run.unwrap_or(cfg.dry_run);
         let (mut spec, mut profile) = Self::builtin_bundles()
@@ -2085,14 +2090,19 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(!reloaded.profile.format_scores.contains_key("trash:movie:cf1"));
+        assert!(!reloaded
+            .profile
+            .format_scores
+            .contains_key("trash:movie:cf1"));
 
         // Safe delete guard blocks deletion without reassign_to, succeeds with reassign_to
         let usage = check_quality_profile_in_use(&db, "Legacy Movies", MediaKind::Movie)
             .await
             .unwrap();
         assert_eq!(usage.in_use_items, 1);
-        assert!(delete_quality_profile_tx(&db, "radarr:7", None).await.is_err());
+        assert!(delete_quality_profile_tx(&db, "radarr:7", None)
+            .await
+            .is_err());
 
         let deleted = delete_quality_profile_tx(&db, "radarr:7", Some("Backup Movies"))
             .await
@@ -2126,7 +2136,11 @@ mod tests {
 
                     let (status, extra_hdr, body) = if path.starts_with("/git/trees/") {
                         if has_etag {
-                            ("304 Not Modified", "ETag: \"tree-etag-v1\"\r\n", String::new())
+                            (
+                                "304 Not Modified",
+                                "ETag: \"tree-etag-v1\"\r\n",
+                                String::new(),
+                            )
                         } else {
                             let tree = json!({
                                 "sha": "deadbeef1234",
@@ -2303,12 +2317,14 @@ radarr:
         assert!(!dry.diff.quality_profiles.is_empty());
         assert!(!dry.diff.quality_definitions.is_empty());
         assert!(!dry.diff.naming_changes.is_empty());
-        assert!(
-            find_custom_format_by_trash_id(&db, MediaKind::Movie, "496f355514737f7d83bf7aa4d24f8169")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(find_custom_format_by_trash_id(
+            &db,
+            MediaKind::Movie,
+            "496f355514737f7d83bf7aa4d24f8169"
+        )
+        .await
+        .unwrap()
+        .is_none());
 
         // 2. Live apply writes CFs, prunes ONLY obsolete TRaSH CF, sets QP scores, QDs, naming, and state
         let applied = engine
@@ -2372,4 +2388,3 @@ radarr:
         srv.abort();
     }
 }
-

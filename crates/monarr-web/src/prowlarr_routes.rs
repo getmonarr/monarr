@@ -1,9 +1,7 @@
 //! Prowlarr v1 REST compatibility routes, Torznab XML proxy routes, and
 //! native indexer telemetry/circuit/edit endpoints (Parity 03).
 
-use crate::{
-    check_auth, err_status, json_control_result, json_err, WebAppState,
-};
+use crate::{check_auth, err_status, json_control_result, json_err, WebAppState};
 use axum::extract::{Extension, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -56,7 +54,10 @@ pub fn prowlarr_router() -> Router<WebAppState> {
     let overlay = Arc::new(Mutex::new(ProwlarrCompatOverlay::default()));
     Router::new()
         .route("/prowlarr/api", get(prowlarr_api_versions))
-        .route("/prowlarr/api/v1/system/status", get(prowlarr_system_status))
+        .route(
+            "/prowlarr/api/v1/system/status",
+            get(prowlarr_system_status),
+        )
         .route("/prowlarr/api/v1/health", get(prowlarr_health))
         .route(
             "/prowlarr/api/v1/indexer",
@@ -68,12 +69,18 @@ pub fn prowlarr_router() -> Router<WebAppState> {
                 .put(prowlarr_indexer_update)
                 .delete(prowlarr_indexer_delete),
         )
-        .route("/prowlarr/api/v1/indexer/test", post(prowlarr_indexer_test_body))
+        .route(
+            "/prowlarr/api/v1/indexer/test",
+            post(prowlarr_indexer_test_body),
+        )
         .route(
             "/prowlarr/api/v1/indexer/{id}/test",
             post(prowlarr_indexer_test_id),
         )
-        .route("/prowlarr/api/v1/indexerstatus", get(prowlarr_indexer_status))
+        .route(
+            "/prowlarr/api/v1/indexerstatus",
+            get(prowlarr_indexer_status),
+        )
         .route("/prowlarr/api/v1/indexerstats", get(prowlarr_indexer_stats))
         .route("/prowlarr/api/v1/search", get(prowlarr_search))
         .route(
@@ -315,11 +322,7 @@ struct ProwlarrApiKeyQuery {
     apikey: Option<String>,
 }
 
-fn check_prowlarr_auth(
-    st: &WebAppState,
-    headers: &HeaderMap,
-    query_apikey: Option<&str>,
-) -> bool {
+fn check_prowlarr_auth(st: &WebAppState, headers: &HeaderMap, query_apikey: Option<&str>) -> bool {
     if check_auth(&st.cfg, headers) {
         return true;
     }
@@ -651,12 +654,18 @@ async fn prowlarr_indexer_update(
     let resolved = resolve_prowlarr_indexer_id(&st, &id)
         .await
         .unwrap_or_else(|| id.clone());
-    match st.control.patch_runtime_indexer(&resolved, body.clone()).await {
+    match st
+        .control
+        .patch_runtime_indexer(&resolved, body.clone())
+        .await
+    {
         Ok(v) => Json(map_indexer_to_prowlarr(&v)).into_response(),
         Err(monarr_core::MonarrError::ModuleUnavailable(_)) => {
             let req = prowlarr_body_to_native_req(&body, Some(&resolved));
             match st.control.upsert_native_indexer(req).await {
-                Ok(v) => Json(map_indexer_to_prowlarr(v.get("indexer").unwrap_or(&v))).into_response(),
+                Ok(v) => {
+                    Json(map_indexer_to_prowlarr(v.get("indexer").unwrap_or(&v))).into_response()
+                }
                 Err(e) => json_err(err_status(&e), e.to_string()),
             }
         }
@@ -673,9 +682,7 @@ async fn prowlarr_indexer_delete(
     if !check_prowlarr_auth(&st, &headers, q.apikey.as_deref()) {
         return prowlarr_unauth();
     }
-    let resolved = resolve_prowlarr_indexer_id(&st, &id)
-        .await
-        .unwrap_or(id);
+    let resolved = resolve_prowlarr_indexer_id(&st, &id).await.unwrap_or(id);
     json_control_result(st.control.delete_native_indexer(&resolved).await)
 }
 
@@ -692,8 +699,16 @@ async fn prowlarr_indexer_test_body(
         .get("monarrId")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
-        .or_else(|| body.get("id").and_then(Value::as_i64).map(|n| n.to_string()))
-        .or_else(|| body.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
+        .or_else(|| {
+            body.get("id")
+                .and_then(Value::as_i64)
+                .map(|n| n.to_string())
+        })
+        .or_else(|| {
+            body.get("id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
         .unwrap_or_default();
     let resolved = resolve_prowlarr_indexer_id(&st, &raw_id)
         .await
@@ -713,9 +728,7 @@ async fn prowlarr_indexer_test_id(
     if !check_prowlarr_auth(&st, &headers, q.apikey.as_deref()) {
         return prowlarr_unauth();
     }
-    let resolved = resolve_prowlarr_indexer_id(&st, &id)
-        .await
-        .unwrap_or(id);
+    let resolved = resolve_prowlarr_indexer_id(&st, &id).await.unwrap_or(id);
     match st.control.test_indexer(&resolved).await {
         Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
         Err(e) => json_err(err_status(&e), e.to_string()),
@@ -933,7 +946,9 @@ async fn prowlarr_tag_delete(
         return prowlarr_unauth();
     }
     let mut guard = overlay.lock().unwrap_or_else(|e| e.into_inner());
-    guard.tags.retain(|t| t.get("id").and_then(Value::as_i64) != Some(id));
+    guard
+        .tags
+        .retain(|t| t.get("id").and_then(Value::as_i64) != Some(id));
     Json(json!({ "deleted": true, "id": id })).into_response()
 }
 

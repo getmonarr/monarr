@@ -115,11 +115,7 @@ impl AvistazAdapter {
         let secrets = [username, password, pid];
         let resp = http
             .post(&auth_url)
-            .form(&[
-                ("username", username),
-                ("password", password),
-                ("pid", pid),
-            ])
+            .form(&[("username", username), ("password", password), ("pid", pid)])
             .send()
             .await
             .map_err(|e| MonarrError::Indexer {
@@ -323,16 +319,22 @@ impl AvistazAdapter {
 
     fn build_search_url(&self, query: &SearchQuery) -> Result<String> {
         let base = self.base_url();
-        let mut parsed = url::Url::parse(&format!("{base}/api/v1/jackett/torrents")).map_err(|e| {
-            MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: format!("invalid AvistaZ url: {e}"),
-            }
-        })?;
+        let mut parsed =
+            url::Url::parse(&format!("{base}/api/v1/jackett/torrents")).map_err(|e| {
+                MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: format!("invalid AvistaZ url: {e}"),
+                }
+            })?;
         {
             let mut qp = parsed.query_pairs_mut();
             qp.append_pair("in", "1");
-            if let Some(text) = query.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(text) = query
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 qp.append_pair("search", text);
             }
             if let Some(imdb) = query.imdb_id.as_deref().and_then(normalize_imdb) {
@@ -420,7 +422,11 @@ impl IndexerClient for AvistazAdapter {
             message: scrub_secrets(&format!("AvistaZ JSON parse failed: {e}"), &secrets),
         })?;
 
-        Ok(Self::parse_avistaz_json(&self.cfg.id, &self.cfg.name, &json))
+        Ok(Self::parse_avistaz_json(
+            &self.cfg.id,
+            &self.cfg.name,
+            &json,
+        ))
     }
 
     async fn test_connection(&self) -> Result<String> {
@@ -482,7 +488,10 @@ fn parse_val_string(v: &Value) -> Option<String> {
 fn normalize_imdb(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let digits = trimmed.strip_prefix("tt").unwrap_or(trimmed);
-    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) || digits.chars().all(|c| c == '0') {
+    if digits.is_empty()
+        || !digits.chars().all(|c| c.is_ascii_digit())
+        || digits.chars().all(|c| c == '0')
+    {
         return None;
     }
     Some(format!("tt{digits}"))

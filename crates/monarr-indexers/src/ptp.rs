@@ -39,8 +39,7 @@ impl PtpAdapter {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         if let (Some(ak), Some(pk)) = (auth_key, pass_key) {
-            *self.auth_cache.write().await =
-                Some((SecretString::new(ak), SecretString::new(pk)));
+            *self.auth_cache.write().await = Some((SecretString::new(ak), SecretString::new(pk)));
         }
     }
 
@@ -76,12 +75,14 @@ impl PtpAdapter {
             message: "PTP authkey refresh returned invalid JSON".to_string(),
         })?;
         self.cache_auth_keys_from_json(&json).await;
-        self.auth_cache.read().await.clone().ok_or_else(|| {
-            MonarrError::Indexer {
+        self.auth_cache
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
                 message: "PTP response missing AuthKey/PassKey".to_string(),
-            }
-        })
+            })
     }
 
     fn base_url(&self) -> &str {
@@ -189,7 +190,9 @@ impl PtpAdapter {
 
         let json: Value = serde_json::from_str(&body).map_err(|_| MonarrError::Indexer {
             indexer: "ptp".to_string(),
-            message: "PTP verification failed: expected JSON response (invalid credentials or blocked)".to_string(),
+            message:
+                "PTP verification failed: expected JSON response (invalid credentials or blocked)"
+                    .to_string(),
         })?;
 
         let has_auth_key = json
@@ -424,7 +427,11 @@ impl PtpAdapter {
 
             if let Some(imdb) = query.imdb_id.as_deref().and_then(normalize_imdb) {
                 qp.append_pair("searchstr", &imdb);
-            } else if let Some(text) = query.text.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            } else if let Some(text) = query
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
                 let (search_title, year_opt) = split_title_and_year(text);
                 qp.append_pair("searchstr", &search_title);
@@ -472,7 +479,10 @@ impl IndexerClient for PtpAdapter {
         let status = resp.status();
         let body = resp.text().await.map_err(|e| MonarrError::Indexer {
             indexer: self.cfg.id.clone(),
-            message: scrub_secrets(&format!("PTP response read failed: {e}"), &[api_user, api_key]),
+            message: scrub_secrets(
+                &format!("PTP response read failed: {e}"),
+                &[api_user, api_key],
+            ),
         })?;
         if !status.is_success() {
             let detail = sanitize_error_snippet(&body, &[api_user, api_key]);
@@ -505,13 +515,8 @@ impl IndexerClient for PtpAdapter {
 
     async fn test_connection(&self) -> Result<String> {
         let (api_user, api_key) = self.credentials()?;
-        let summary = Self::verify_credentials(
-            &self.http,
-            api_user,
-            api_key,
-            Some(self.base_url()),
-        )
-        .await?;
+        let summary =
+            Self::verify_credentials(&self.http, api_user, api_key, Some(self.base_url())).await?;
         let count = summary
             .get("movies_count")
             .and_then(|v| v.as_u64())
@@ -600,7 +605,10 @@ fn parse_bool_lenient(v: Option<&Value>) -> bool {
 fn normalize_imdb(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let digits = trimmed.strip_prefix("tt").unwrap_or(trimmed);
-    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) || digits.chars().all(|c| c == '0') {
+    if digits.is_empty()
+        || !digits.chars().all(|c| c.is_ascii_digit())
+        || digits.chars().all(|c| c == '0')
+    {
         return None;
     }
     Some(format!("tt{digits}"))
@@ -842,7 +850,10 @@ mod tests {
             Some("2160p")
         );
         assert_eq!(first.extra.get("codec").map(String::as_str), Some("H.265"));
-        assert_eq!(first.extra.get("container").map(String::as_str), Some("MKV"));
+        assert_eq!(
+            first.extra.get("container").map(String::as_str),
+            Some("MKV")
+        );
         assert_eq!(
             first.extra.get("source").map(String::as_str),
             Some("Blu-ray")
@@ -867,14 +878,33 @@ mod tests {
     async fn ptp_text_search_parses_year_and_verify_credentials_never_leaks_secrets() {
         let app = Router::new().route(
             "/torrents.php",
-            get(|headers: HeaderMap, Query(params): Query<HashMap<String, String>>| async move {
-                let api_user = headers.get("apiuser").and_then(|v| v.to_str().ok());
-                let api_key = headers.get("apikey").and_then(|v| v.to_str().ok());
-                if api_user != Some("good-user") || api_key != Some("good-key") {
-                    return (StatusCode::FORBIDDEN, "<html>Login required</html>".to_string());
-                }
-                if params.get("page").map(String::as_str) == Some("1") {
-                    return (
+            get(
+                |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| async move {
+                    let api_user = headers.get("apiuser").and_then(|v| v.to_str().ok());
+                    let api_key = headers.get("apikey").and_then(|v| v.to_str().ok());
+                    if api_user != Some("good-user") || api_key != Some("good-key") {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            "<html>Login required</html>".to_string(),
+                        );
+                    }
+                    if params.get("page").map(String::as_str) == Some("1") {
+                        return (
+                            StatusCode::OK,
+                            serde_json::json!({
+                                "AuthKey": "secret_auth_val",
+                                "PassKey": "secret_pass_val",
+                                "Movies": []
+                            })
+                            .to_string(),
+                        );
+                    }
+                    assert_eq!(
+                        params.get("searchstr").map(String::as_str),
+                        Some("The Matrix")
+                    );
+                    assert_eq!(params.get("year").map(String::as_str), Some("1999"));
+                    (
                         StatusCode::OK,
                         serde_json::json!({
                             "AuthKey": "secret_auth_val",
@@ -882,20 +912,9 @@ mod tests {
                             "Movies": []
                         })
                         .to_string(),
-                    );
-                }
-                assert_eq!(params.get("searchstr").map(String::as_str), Some("The Matrix"));
-                assert_eq!(params.get("year").map(String::as_str), Some("1999"));
-                (
-                    StatusCode::OK,
-                    serde_json::json!({
-                        "AuthKey": "secret_auth_val",
-                        "PassKey": "secret_pass_val",
-                        "Movies": []
-                    })
-                    .to_string(),
-                )
-            }),
+                    )
+                },
+            ),
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -917,10 +936,11 @@ mod tests {
         assert!(!ok_str.contains("good-user"));
         assert!(!ok_str.contains("good-key"));
 
-        let err = PtpAdapter::verify_credentials(&http, "bad_user_secret", "bad_key_secret", Some(&base))
-            .await
-            .unwrap_err()
-            .to_string();
+        let err =
+            PtpAdapter::verify_credentials(&http, "bad_user_secret", "bad_key_secret", Some(&base))
+                .await
+                .unwrap_err()
+                .to_string();
         assert!(!err.contains("bad_user_secret"));
         assert!(!err.contains("bad_key_secret"));
         assert!(!err.contains("secret_auth_val"));
@@ -946,26 +966,32 @@ mod tests {
     async fn ptp_rss_uses_order_by_time_and_4xx_errors_surface_sanitized_reason() {
         let app = Router::new().route(
             "/torrents.php",
-            get(|headers: HeaderMap, Query(params): Query<HashMap<String, String>>| async move {
-                let api_key = headers.get("apikey").and_then(|v| v.to_str().ok()).unwrap_or("");
-                if api_key == "bad-secret-key" {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        "{\"Status\":\"Error\",\"Message\":\"invalid key bad-secret-key\"}".to_string(),
-                    );
-                }
-                assert_eq!(params.get("order_by").map(String::as_str), Some("time"));
-                assert!(!params.contains_key("searchstr"));
-                (
-                    StatusCode::OK,
-                    serde_json::json!({
-                        "AuthKey": "a",
-                        "PassKey": "p",
-                        "Movies": []
-                    })
-                    .to_string(),
-                )
-            }),
+            get(
+                |headers: HeaderMap, Query(params): Query<HashMap<String, String>>| async move {
+                    let api_key = headers
+                        .get("apikey")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if api_key == "bad-secret-key" {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            "{\"Status\":\"Error\",\"Message\":\"invalid key bad-secret-key\"}"
+                                .to_string(),
+                        );
+                    }
+                    assert_eq!(params.get("order_by").map(String::as_str), Some("time"));
+                    assert!(!params.contains_key("searchstr"));
+                    (
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "AuthKey": "a",
+                            "PassKey": "p",
+                            "Movies": []
+                        })
+                        .to_string(),
+                    )
+                },
+            ),
         );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

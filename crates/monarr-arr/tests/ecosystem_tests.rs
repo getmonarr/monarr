@@ -3,9 +3,7 @@ use monarr_arr::domains::{
     chaptarr::ChaptarrDomain, feeds::FeedsDomain, kaizoku::KaizokuDomain, kapowarr::KapowarrDomain,
     lidarr::LidarrDomain, radarr::RadarrDomain, sonarr::SonarrDomain, whisparr::WhisparrDomain,
 };
-use monarr_arr::lifecycle::cleanuperr::{
-    CleanupActionKind, CleanuperrEngine, HygieneVerdict,
-};
+use monarr_arr::lifecycle::cleanuperr::{CleanupActionKind, CleanuperrEngine, HygieneVerdict};
 use monarr_arr::ops::dispatcharr::{parse_m3u_playlist, LiveTvEngine};
 use monarr_arr::ops::maintainerr::RetentionEngine;
 use monarr_arr::ops::notifiarr::NotificationsEngine;
@@ -578,7 +576,10 @@ async fn seerr_requests_quota_duplicate_delete_hot_reload_and_provisioner() {
             requested_by: "alice".into(),
         })
         .await;
-    assert!(matches!(over_quota, Err(monarr_core::MonarrError::Policy(_))));
+    assert!(matches!(
+        over_quota,
+        Err(monarr_core::MonarrError::Policy(_))
+    ));
 
     // Hot-reload quota increase unblocks alice cleanly
     eng.update_config(RequestsModuleConfig {
@@ -599,7 +600,10 @@ async fn seerr_requests_quota_duplicate_delete_hot_reload_and_provisioner() {
     // Approve r1 -> invokes RequestCatalogProvisioner
     let approved = eng.approve_request(&r1.id).await.unwrap();
     assert_eq!(approved.status, "approved");
-    assert_eq!(approved.catalog_item_id.as_deref(), Some(format!("prov:{}", r1.id).as_str()));
+    assert_eq!(
+        approved.catalog_item_id.as_deref(),
+        Some(format!("prov:{}", r1.id).as_str())
+    );
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     // Delete r2
@@ -621,7 +625,9 @@ async fn recyclarr_upstream_etag_304_diff_and_db_sync() {
             let mut buf = [0u8; 4096];
             let n = sock.read(&mut buf).await.unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]).to_string();
-            let has_etag = req.to_ascii_lowercase().contains("if-none-match: \"v1-trash\"");
+            let has_etag = req
+                .to_ascii_lowercase()
+                .contains("if-none-match: \"v1-trash\"");
             let resp = if has_etag {
                 "HTTP/1.1 304 Not Modified\r\nETag: \"v1-trash\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     .to_string()
@@ -656,13 +662,9 @@ async fn recyclarr_upstream_etag_304_diff_and_db_sync() {
     let db = Database::open(&dir.path().join("recyclarr_test.db")).unwrap();
     let events = EventBus::default();
     let no_proxy_client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let policy = PolicySyncEngine::new(
-        PolicySyncModuleConfig::default(),
-        db.clone(),
-        events,
-    )
-    .with_upstream_base_url(format!("http://{addr}"))
-    .with_http_client(no_proxy_client.clone());
+    let policy = PolicySyncEngine::new(PolicySyncModuleConfig::default(), db.clone(), events)
+        .with_upstream_base_url(format!("http://{addr}"))
+        .with_http_client(no_proxy_client.clone());
 
     // 1. Dry-run fetches 200 OK, stores ETag, computes diff, leaves custom_formats/quality_profiles empty.
     let dry = policy
@@ -674,7 +676,11 @@ async fn recyclarr_upstream_etag_304_diff_and_db_sync() {
     let diff = dry.diff.as_ref().unwrap();
     assert!(diff.added_custom_formats.iter().any(|n| n == "DV Boost"));
     assert_eq!(diff.upstream_etag.as_deref(), Some("\"v1-trash\""));
-    assert!(db.list_custom_formats(Some(MediaKind::Movie)).await.unwrap().is_empty());
+    assert!(db
+        .list_custom_formats(Some(MediaKind::Movie))
+        .await
+        .unwrap()
+        .is_empty());
     assert!(db
         .get_quality_profile_by_name(MediaKind::Movie, "uhd-remux")
         .await
@@ -688,10 +694,18 @@ async fn recyclarr_upstream_etag_304_diff_and_db_sync() {
         .unwrap();
     assert!(live.applied);
     assert!(live.diff.as_ref().unwrap().not_modified);
-    let state = db.get_policy_sync_state("trash-uhd-remux").await.unwrap().unwrap();
+    let state = db
+        .get_policy_sync_state("trash-uhd-remux")
+        .await
+        .unwrap()
+        .unwrap();
     assert!(state.last_applied_at.is_some());
     assert_eq!(state.etag.as_deref(), Some("\"v1-trash\""));
-    assert!(!db.list_custom_formats(Some(MediaKind::Movie)).await.unwrap().is_empty());
+    assert!(!db
+        .list_custom_formats(Some(MediaKind::Movie))
+        .await
+        .unwrap()
+        .is_empty());
     assert!(db
         .get_quality_profile_by_name(MediaKind::Movie, "uhd-remux")
         .await
@@ -713,7 +727,10 @@ async fn recyclarr_upstream_etag_304_diff_and_db_sync() {
         .unwrap();
     assert!(applied2.applied);
     assert!(!applied2.diff.as_ref().unwrap().not_modified);
-    let cfs2 = db2.list_custom_formats(Some(MediaKind::Movie)).await.unwrap();
+    let cfs2 = db2
+        .list_custom_formats(Some(MediaKind::Movie))
+        .await
+        .unwrap();
     assert!(cfs2.iter().any(|c| c.name == "DV Boost"));
     assert!(db2
         .get_quality_profile_by_name(MediaKind::Movie, "uhd-remux")
@@ -762,9 +779,7 @@ async fn tautulli_sql_summary_and_retain_days_prune() {
     .unwrap();
 
     let eng = TelemetryEngine::new(
-        TelemetryModuleConfig {
-            retain_days: 30,
-        },
+        TelemetryModuleConfig { retain_days: 30 },
         db.clone(),
         events,
     );
@@ -903,7 +918,11 @@ async fn bazarr_sidecar_ext_strip_embedded_mkv_mp4_probe_and_opensubtitles_mock(
     std::fs::create_dir_all(&mv_dir).unwrap();
     let mv_path = mv_dir.join("Movie.mkv");
     std::fs::write(&mv_path, b"not-mkv").unwrap();
-    std::fs::write(mv_dir.join("Movie.srt"), b"1\n00:00:01,000 --> 00:00:02,000\nhi").unwrap();
+    std::fs::write(
+        mv_dir.join("Movie.srt"),
+        b"1\n00:00:01,000 --> 00:00:02,000\nhi",
+    )
+    .unwrap();
     std::fs::write(
         mv_dir.join("Movie.forced.en.srt"),
         b"1\n00:00:01,000 --> 00:00:02,000\nhi",
@@ -983,7 +1002,10 @@ async fn bazarr_sidecar_ext_strip_embedded_mkv_mp4_probe_and_opensubtitles_mock(
                     serde_json::json!({ "link": "/dl/42.srt" }).to_string(),
                 )
             } else {
-                ("text/plain", "1\n00:00:01,000 --> 00:00:02,000\nBonjour\n".to_string())
+                (
+                    "text/plain",
+                    "1\n00:00:01,000 --> 00:00:02,000\nBonjour\n".to_string(),
+                )
             };
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1013,7 +1035,10 @@ async fn bazarr_sidecar_ext_strip_embedded_mkv_mp4_probe_and_opensubtitles_mock(
         std::fs::read_to_string(video_dir.join("Amelie.fr.srt")).unwrap(),
         "1\n00:00:01,000 --> 00:00:02,000\nBonjour\n"
     );
-    assert_eq!(std::fs::read(&video_file).unwrap(), b"untouched-video-bytes");
+    assert_eq!(
+        std::fs::read(&video_file).unwrap(),
+        b"untouched-video-bytes"
+    );
 
     server.abort();
 }
@@ -1121,11 +1146,7 @@ async fn tdarr_execute_transcode_cow_hardlink_safe_inplace_and_block() {
         .await
         .unwrap();
     assert_eq!(
-        db_jobs
-            .iter()
-            .find(|r| r.id == hl_job.id)
-            .unwrap()
-            .status,
+        db_jobs.iter().find(|r| r.id == hl_job.id).unwrap().status,
         "dry_run_copy_on_write"
     );
 
@@ -1239,7 +1260,10 @@ async fn checkrr_streaming_sha256_and_ffprobe_graceful_fallback() {
         .unwrap();
     assert_eq!(detailed.report.scanned, 1);
     assert_eq!(detailed.report.healthy, 1);
-    assert_eq!(detailed.entries[0].probe.probe_method, "magic_tail_fallback");
+    assert_eq!(
+        detailed.entries[0].probe.probe_method,
+        "magic_tail_fallback"
+    );
     assert!(!detailed.entries[0].probe.ffprobe_available);
     assert_eq!(
         detailed.entries[0].probe.sha256.as_deref(),
@@ -1331,7 +1355,9 @@ async fn kometa_mock_plex_collection_sync_honors_dry_run_and_token_header() {
     assert_eq!(req_count.load(Ordering::SeqCst), 3);
 
     let reqs = recorded_reqs.lock().unwrap();
-    assert!(reqs.iter().any(|r| r.starts_with("PUT /library/sections/1/all")));
+    assert!(reqs
+        .iter()
+        .any(|r| r.starts_with("PUT /library/sections/1/all")));
     for r in reqs.iter() {
         assert!(r
             .to_ascii_lowercase()

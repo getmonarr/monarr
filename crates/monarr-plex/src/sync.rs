@@ -75,7 +75,9 @@ impl MatchIndex {
             if !root_str.is_empty() {
                 let norm = normalize_fs_path(&root_str);
                 if !norm.is_empty() {
-                    by_path.entry(norm.clone()).or_insert_with(|| item.id.clone());
+                    by_path
+                        .entry(norm.clone())
+                        .or_insert_with(|| item.id.clone());
                 }
                 let mapped = normalize_fs_path(&mapper.map_to_plex(&item.root_path));
                 if !mapped.is_empty() {
@@ -297,10 +299,7 @@ pub async fn sync_library(
                     Some("fuzzy") => report.matched_fuzzy += 1,
                     _ => report.unmatched_in_plex += 1,
                 }
-                let mapped_file_path = it
-                    .file_paths
-                    .first()
-                    .map(|fp| mapper.map_to_monarr(fp));
+                let mapped_file_path = it.file_paths.first().map(|fp| mapper.map_to_monarr(fp));
                 db_rows.push(PlexItemRow {
                     rating_key: it.rating_key.clone(),
                     section_key: sec.key.clone(),

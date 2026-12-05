@@ -228,7 +228,9 @@ impl RetentionEngine {
             .await?
             .into_iter()
             .find(|r| r.id == rule_id)
-            .ok_or_else(|| MonarrError::NotFound(format!("retention rule '{rule_id}' not found")))?;
+            .ok_or_else(|| {
+                MonarrError::NotFound(format!("retention rule '{rule_id}' not found"))
+            })?;
         if !rule.enabled {
             return Ok(Vec::new());
         }
@@ -442,8 +444,8 @@ impl RetentionEngine {
             let hnr_locked = binding_hnr || guardian_hnr;
 
             let safety = compute_safety_verdict(max_nlink, hnr_locked);
-            let is_unsafe =
-                (respect_hnr && safety.hnr_locked) || (respect_hardlinks && safety.hardlink_count > 1);
+            let is_unsafe = (respect_hnr && safety.hnr_locked)
+                || (respect_hardlinks && safety.hardlink_count > 1);
             entry.verdict_json = json!(&safety);
             entry.updated_at = now;
 

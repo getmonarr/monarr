@@ -3,9 +3,7 @@ use chrono::{DateTime, Duration, Utc};
 #[cfg(feature = "movies")]
 use monarr_arr::domains::radarr::{MovieStatusType, RadarrDomain, RadarrMovieMeta};
 #[cfg(feature = "tv")]
-use monarr_arr::domains::sonarr::{
-    RenamePreviewItem, SeriesType, SonarrDomain, SonarrSeriesMeta,
-};
+use monarr_arr::domains::sonarr::{RenamePreviewItem, SeriesType, SonarrDomain, SonarrSeriesMeta};
 use monarr_core::config::ArrSourceConfig;
 use monarr_core::{
     CatalogItem, CatalogNode, CatalogNodeKind, ExternalIdRef, ExternalIdScheme, MediaKind,
@@ -111,7 +109,11 @@ impl MediaManager {
             Ok(Some(row)) => row.profile,
             _ => ArrQualityProfile::preset(profile_name, kind),
         };
-        let def_rows = self.db.list_quality_definitions(kind).await.unwrap_or_default();
+        let def_rows = self
+            .db
+            .list_quality_definitions(kind)
+            .await
+            .unwrap_or_default();
         if !def_rows.is_empty() {
             let defs: Vec<QualityDefinition> = def_rows
                 .into_iter()
@@ -760,7 +762,10 @@ impl MediaManager {
             {
                 row.name
             } else {
-                let profiles = self.db.list_quality_profiles(Some(MediaKind::Movie)).await?;
+                let profiles = self
+                    .db
+                    .list_quality_profiles(Some(MediaKind::Movie))
+                    .await?;
                 profiles
                     .iter()
                     .enumerate()
@@ -1085,7 +1090,9 @@ impl MediaManager {
                         )
                         .ok()
                     })
-                    .unwrap_or_else(|| ArrQualityProfile::preset(&m.quality_profile, MediaKind::Movie));
+                    .unwrap_or_else(|| {
+                        ArrQualityProfile::preset(&m.quality_profile, MediaKind::Movie)
+                    });
                 let parsed = parse_movie_title(&f.path.to_string_lossy());
                 let qm = row
                     .details
@@ -1323,7 +1330,11 @@ impl MediaManager {
         let nlinks: Vec<u64> = tokio::task::spawn_blocking(move || {
             file_paths
                 .into_iter()
-                .map(|p| StorageEngine::inspect_file(&p).map(|id| id.nlink).unwrap_or(1))
+                .map(|p| {
+                    StorageEngine::inspect_file(&p)
+                        .map(|id| id.nlink)
+                        .unwrap_or(1)
+                })
                 .collect()
         })
         .await
@@ -1648,10 +1659,7 @@ impl MediaManager {
                                 .and_then(Value::as_str)
                                 .unwrap_or("Default");
                             ArrQualityProfile::from_canonical_or_legacy_json(
-                                qp_val,
-                                &raw_id,
-                                raw_name,
-                                kind,
+                                qp_val, &raw_id, raw_name, kind,
                             )
                             .ok()
                         })
@@ -2611,9 +2619,7 @@ pub(crate) fn plan_sonarr_import_path_with_mediainfo(
     let episode_title = target_episodes
         .first()
         .map(|n| n.title.clone())
-        .unwrap_or_else(|| {
-            format!("Episode {}", episode_numbers.first().copied().unwrap_or(1))
-        });
+        .unwrap_or_else(|| format!("Episode {}", episode_numbers.first().copied().unwrap_or(1)));
     let air_date = target_episodes
         .first()
         .and_then(|n| n.air_or_release_at)
@@ -2686,7 +2692,10 @@ fn is_subtitle_sidecar_ext_for_path(path: &Path) -> bool {
         })
 }
 
-fn rename_sidecars_for_media_file_sync(old_video: &Path, new_video: &Path) -> Vec<(PathBuf, PathBuf)> {
+fn rename_sidecars_for_media_file_sync(
+    old_video: &Path,
+    new_video: &Path,
+) -> Vec<(PathBuf, PathBuf)> {
     let (Some(old_stem), Some(new_stem), Some(old_parent), Some(new_parent)) = (
         old_video.file_stem().and_then(|s| s.to_str()),
         new_video.file_stem().and_then(|s| s.to_str()),

@@ -521,7 +521,11 @@ mod tests {
             etag: Some("W/\"123\"".to_string()),
         };
         db.upsert_metadata_sync_state(&sync_row).await.unwrap();
-        let got_sync = db.get_metadata_sync_state("mov-meta-1").await.unwrap().unwrap();
+        let got_sync = db
+            .get_metadata_sync_state("mov-meta-1")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(got_sync.provider_used.as_deref(), Some("tmdb"));
 
         let cov = db.metadata_coverage_stats().await.unwrap();

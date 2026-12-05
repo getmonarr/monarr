@@ -88,7 +88,10 @@ pub fn validate_allowed_upstream_artwork_url(
     let parsed = url::Url::parse(raw_url.trim())
         .map_err(|e| MonarrError::Parse(format!("invalid artwork URL: {e}")))?;
 
-    if let Some(extra) = extra_allowed_origin.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(extra) = extra_allowed_origin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if let Ok(extra_u) = url::Url::parse(extra) {
             if parsed.scheme().eq_ignore_ascii_case(extra_u.scheme())
                 && parsed.host_str() == extra_u.host_str()
@@ -107,10 +110,7 @@ pub fn validate_allowed_upstream_artwork_url(
     let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
         return Err(MonarrError::Policy("artwork URL missing host".into()));
     };
-    if !ALLOWED_ARTWORK_HOSTS
-        .iter()
-        .any(|allowed| host == *allowed)
-    {
+    if !ALLOWED_ARTWORK_HOSTS.iter().any(|allowed| host == *allowed) {
         return Err(MonarrError::Policy(format!(
             "artwork host '{host}' is not in the allowlist"
         )));
@@ -274,7 +274,13 @@ impl ArtworkStore {
         self.sign_url_full_with_exp(item_id, kind, season, None, exp)
     }
 
-    pub fn sign_url_full(&self, item_id: &str, kind: &str, season: i32, source: Option<&str>) -> String {
+    pub fn sign_url_full(
+        &self,
+        item_id: &str,
+        kind: &str,
+        season: i32,
+        source: Option<&str>,
+    ) -> String {
         let now = Utc::now().timestamp();
         let exp = ((now + DEFAULT_TTL_SECS) / 3600 + 1) * 3600;
         self.sign_url_full_with_exp(item_id, kind, season, source, exp)
@@ -322,10 +328,8 @@ impl ArtworkStore {
             qs.push_str(&format!("&season={season}"));
         }
         if !src_str.is_empty() {
-            let enc_src = percent_encoding::utf8_percent_encode(
-                src_str,
-                percent_encoding::NON_ALPHANUMERIC,
-            );
+            let enc_src =
+                percent_encoding::utf8_percent_encode(src_str, percent_encoding::NON_ALPHANUMERIC);
             qs.push_str(&format!("&source={enc_src}"));
         }
         format!("/api/v1/artwork/{enc_id}?{qs}&exp={exp}&sig={sig}")
@@ -443,7 +447,8 @@ impl ArtworkStore {
         let prev_writes = self.writes_since_prune.fetch_add(1, Ordering::Relaxed);
         let prev_bytes = self.bytes_since_prune.fetch_add(written, Ordering::Relaxed);
         let byte_thresh = (self.max_bytes / 16).clamp(1, 8 * 1024 * 1024);
-        if prev_writes.saturating_add(1) >= 32 || prev_bytes.saturating_add(written) >= byte_thresh {
+        if prev_writes.saturating_add(1) >= 32 || prev_bytes.saturating_add(written) >= byte_thresh
+        {
             let _ = self.prune_if_over_quota();
         }
         Ok(())
@@ -527,7 +532,11 @@ impl ArtworkStore {
 
     /// Fetch from disk cache or upstream fetcher closure with single-flight coalescing,
     /// concurrency cap, magic-byte validation, and atomic cache write.
-    pub async fn get_or_fetch<F, Fut>(&self, cache_key: &str, fetcher: F) -> Result<(Vec<u8>, String)>
+    pub async fn get_or_fetch<F, Fut>(
+        &self,
+        cache_key: &str,
+        fetcher: F,
+    ) -> Result<(Vec<u8>, String)>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Vec<u8>, String)>>,
@@ -628,11 +637,11 @@ mod tests {
         let mut store = ArtworkStore::new(dir.path().to_path_buf(), 4, b"secret-key").unwrap();
         store.set_max_bytes_for_test(200);
 
-        store.write_cached("k1", &vec![1u8; 100], "image/jpeg").unwrap();
+        store.write_cached("k1", &[1u8; 100], "image/jpeg").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        store.write_cached("k2", &vec![2u8; 100], "image/jpeg").unwrap();
+        store.write_cached("k2", &[2u8; 100], "image/jpeg").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
-        store.write_cached("k3", &vec![3u8; 100], "image/jpeg").unwrap();
+        store.write_cached("k3", &[3u8; 100], "image/jpeg").unwrap();
 
         assert!(store.read_cached("k1").is_none());
         assert!(store.read_cached("k2").is_some());
@@ -676,8 +685,12 @@ mod tests {
             None
         )
         .is_ok());
-        assert!(validate_allowed_upstream_artwork_url("http://169.254.169.254/latest", None).is_err());
-        assert!(validate_allowed_upstream_artwork_url("https://evil.example/img.jpg", None).is_err());
+        assert!(
+            validate_allowed_upstream_artwork_url("http://169.254.169.254/latest", None).is_err()
+        );
+        assert!(
+            validate_allowed_upstream_artwork_url("https://evil.example/img.jpg", None).is_err()
+        );
         assert!(validate_allowed_upstream_artwork_url(
             "http://127.0.0.1:32400/library/metadata/1/thumb",
             Some("http://127.0.0.1:32400")
@@ -748,7 +761,11 @@ mod tests {
             .unwrap();
         assert_eq!(ct, "image/jpeg");
         assert_eq!(bytes, vec![0xFF, 0xD8, 0xFF, 0xE1]);
-        assert!(store.in_flight.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(store
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
     }
 
     #[test]
@@ -758,16 +775,18 @@ mod tests {
         store.set_max_bytes_for_test(1600);
         // Byte threshold is 1600 / 16 = 100 bytes.
         // Pre-seed k0 directly on disk so only throttled pruning can evict it.
-        store.write_cached("k0", &vec![1u8; 1550], "image/jpeg").unwrap();
+        store
+            .write_cached("k0", &[1u8; 1550], "image/jpeg")
+            .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
 
         // 40-byte write stays below both 32 writes and 100-byte threshold: prune should NOT run yet.
-        store.write_cached("k1", &vec![2u8; 40], "image/jpeg").unwrap();
+        store.write_cached("k1", &[2u8; 40], "image/jpeg").unwrap();
         assert!(store.read_cached("k0").is_some());
 
         // Another 70-byte write crosses 110 >= 100 bytes: prune triggers and evicts k0.
         std::thread::sleep(std::time::Duration::from_millis(20));
-        store.write_cached("k2", &vec![3u8; 70], "image/jpeg").unwrap();
+        store.write_cached("k2", &[3u8; 70], "image/jpeg").unwrap();
         assert!(store.read_cached("k0").is_none());
         assert!(store.read_cached("k1").is_some());
         assert!(store.read_cached("k2").is_some());
@@ -800,13 +819,18 @@ mod tests {
             .unwrap();
         assert_eq!(fetched.len(), big_ok.len());
         assert_eq!(ct, "image/jpeg");
-        assert_eq!(store.read_cached("big-2_5mib").unwrap().0.len(), big_ok.len());
+        assert_eq!(
+            store.read_cached("big-2_5mib").unwrap().0.len(),
+            big_ok.len()
+        );
 
         // > 10 MiB must be rejected across validation, sidecar, cache write, and get_or_fetch.
         let mut too_big = vec![0u8; MAX_ARTWORK_BYTES + 1];
         too_big[0..4].copy_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0]);
         assert_eq!(validate_image_magic(&too_big), None);
-        assert!(store.write_cached("too-big", &too_big, "image/jpeg").is_err());
+        assert!(store
+            .write_cached("too-big", &too_big, "image/jpeg")
+            .is_err());
 
         let big_sidecar = dir.path().join("fanart.jpg");
         std::fs::write(&big_sidecar, &too_big).unwrap();
@@ -827,8 +851,8 @@ mod tests {
         let mut store = ArtworkStore::new(dir.path().to_path_buf(), 4, b"secret-key").unwrap();
         store.set_max_bytes_for_test(200);
 
-        store.write_cached("k1", &vec![1u8; 100], "image/jpeg").unwrap();
-        store.write_cached("k2", &vec![2u8; 100], "image/jpeg").unwrap();
+        store.write_cached("k1", &[1u8; 100], "image/jpeg").unwrap();
+        store.write_cached("k2", &[2u8; 100], "image/jpeg").unwrap();
 
         // Age k1 > 1h and k2 by 30m so k1 starts older than k2.
         let now = SystemTime::now();
@@ -861,16 +885,21 @@ mod tests {
         assert!(store.read_cached("k1").is_some());
         let k1_mtime_after = std::fs::metadata(&k1_path).unwrap().modified().unwrap();
         assert!(
-            now.elapsed().unwrap_or_default() < Duration::from_secs(10)
-                && k1_mtime_after > old_k2,
+            now.elapsed().unwrap_or_default() < Duration::from_secs(10) && k1_mtime_after > old_k2,
             "stale entry mtime should be refreshed on hit"
         );
 
         // Inserting k3 triggers prune (300 > 200): k2 (now oldest) is evicted, k1 survives.
-        store.write_cached("k3", &vec![3u8; 100], "image/jpeg").unwrap();
+        store.write_cached("k3", &[3u8; 100], "image/jpeg").unwrap();
         store.prune_if_over_quota().unwrap();
-        assert!(store.read_cached("k1").is_some(), "hot k1 must survive LRU prune");
-        assert!(store.read_cached("k2").is_none(), "untouched k2 must be evicted");
+        assert!(
+            store.read_cached("k1").is_some(),
+            "hot k1 must survive LRU prune"
+        );
+        assert!(
+            store.read_cached("k2").is_none(),
+            "untouched k2 must be evicted"
+        );
         assert!(store.read_cached("k3").is_some());
     }
 }

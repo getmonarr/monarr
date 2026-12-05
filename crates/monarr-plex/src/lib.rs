@@ -121,10 +121,7 @@ impl PlexEngine {
     }
 
     pub fn current_config(&self) -> monarr_core::PlexConfig {
-        self.cfg
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn client_id(&self) -> &str {
@@ -252,13 +249,9 @@ impl PlexEngine {
             let mut g = self.live.write().unwrap_or_else(|e| e.into_inner());
             g.last_sync = Some(report.clone());
         }
-        let _ = history::sync_watch_history(
-            &client,
-            &self.db,
-            &self.events,
-            cfg.mask_usernames_in_ui,
-        )
-        .await;
+        let _ =
+            history::sync_watch_history(&client, &self.db, &self.events, cfg.mask_usernames_in_ui)
+                .await;
         self.events.publish(MonarrEvent::PlexLibrarySynced {
             sections_synced: report.sections_synced,
             items_synced: report.items_synced,
@@ -612,14 +605,15 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+
+    type RecordedRequest = (String, String, Option<String>);
     use tempfile::tempdir;
     use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn coalesces_burst_imports_keeps_token_out_of_urls_and_syncs_paginated_library() {
         let dir = tempdir().unwrap();
-        let refresh_hits: Arc<Mutex<Vec<(String, String, Option<String>)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let refresh_hits: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let refresh_hits_srv = refresh_hits.clone();
 
         // Build 500 synthetic items to exercise 200-item pagination across 3 pages.
@@ -909,7 +903,10 @@ mod tests {
                 saw_synced_ev = true;
             }
         }
-        assert!(saw_synced_ev, "sync_now must emit MonarrEvent::PlexLibrarySynced");
+        assert!(
+            saw_synced_ev,
+            "sync_now must emit MonarrEvent::PlexLibrarySynced"
+        );
 
         // Re-run history sync 3x -> zero duplicate watch_events
         let client = engine.build_client().unwrap();
@@ -1072,12 +1069,9 @@ mod tests {
 
     #[test]
     fn plex_client_rejects_non_http_schemes() {
-        assert!(PlexClient::new(
-            "file:///etc/passwd",
-            SecretString::new("tok"),
-            "cid".into()
-        )
-        .is_err());
+        assert!(
+            PlexClient::new("file:///etc/passwd", SecretString::new("tok"), "cid".into()).is_err()
+        );
         assert!(PlexClient::new(
             "ftp://plex.lan:32400",
             SecretString::new("tok"),

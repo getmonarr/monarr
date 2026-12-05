@@ -42,8 +42,8 @@ struct TokenRegistry {
 
 impl TokenRegistry {
     fn insert(&mut self, token: String, endpoint: String) {
-        if self.map.contains_key(&token) {
-            self.map.insert(token, endpoint);
+        if let Some(existing) = self.map.get_mut(&token) {
+            *existing = endpoint;
             return;
         }
         while self.map.len() >= MAX_TOKEN_CACHE {
@@ -117,7 +117,12 @@ impl GlobeService {
         let resolver = Arc::new(GeoResolver::new());
         let city_candidates: Vec<PathBuf> = [
             cfg.globe.geoip_city_mmdb.clone(),
-            Some(cfg.general.data_dir.join("geoip").join("dbip-city-lite.mmdb")),
+            Some(
+                cfg.general
+                    .data_dir
+                    .join("geoip")
+                    .join("dbip-city-lite.mmdb"),
+            ),
         ]
         .into_iter()
         .flatten()
@@ -139,7 +144,12 @@ impl GlobeService {
 
         let asn_candidates: Vec<PathBuf> = [
             cfg.globe.geoip_asn_mmdb.clone(),
-            Some(cfg.general.data_dir.join("geoip").join("dbip-asn-lite.mmdb")),
+            Some(
+                cfg.general
+                    .data_dir
+                    .join("geoip")
+                    .join("dbip-asn-lite.mmdb"),
+            ),
         ]
         .into_iter()
         .flatten()
@@ -370,11 +380,7 @@ impl GlobeService {
         }
 
         let mut next_live_counters: HashMap<(String, String), PrevCounter> = HashMap::new();
-        let prev_live = self
-            .prev_live
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let prev_live = self.prev_live.lock().map(|g| g.clone()).unwrap_or_default();
 
         for batch in batches {
             let bk_key = backend_key(batch.backend).to_string();
@@ -406,7 +412,10 @@ impl GlobeService {
                 batch_ul = batch_ul.saturating_add(p.upload_rate_bps);
                 if let Ok(ip) = p.ip.trim().parse::<IpAddr>() {
                     let loc = self.resolver.resolve(ip, p.country.as_deref());
-                    if matches!(loc.precision, GeoPrecision::City | GeoPrecision::CountryCentroid) {
+                    if matches!(
+                        loc.precision,
+                        GeoPrecision::City | GeoPrecision::CountryCentroid
+                    ) {
                         batch_mapped += 1;
                     }
                 }
@@ -667,20 +676,6 @@ impl GlobeService {
         }
 
         agg.into_values().collect()
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub async fn flush_history_tick(
-        &self,
-        batches: &[TorrentPeerBatch],
-        db: &Database,
-    ) -> Result<usize> {
-        let rows = self.collect_history_tick_rows(batches);
-        let count = rows.len();
-        if !rows.is_empty() {
-            db.record_globe_flow_deltas(rows).await?;
-        }
-        Ok(count)
     }
 
     pub fn flush_history_tick_to_telemetry(
@@ -944,16 +939,18 @@ impl GlobeService {
 
         let mut out = Vec::with_capacity(items.len());
         for item in items {
-            let Some(lat) = item
-                .get("lat")
-                .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()))
-            else {
+            let Some(lat) = item.get("lat").and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .or_else(|| v.as_f64())
+            }) else {
                 continue;
             };
-            let Some(lon) = item
-                .get("lon")
-                .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()))
-            else {
+            let Some(lon) = item.get("lon").and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .or_else(|| v.as_f64())
+            }) else {
                 continue;
             };
             if !lat.is_finite() || !lon.is_finite() {
@@ -978,7 +975,9 @@ impl GlobeService {
             let country = addr.and_then(|a| a.get("country").and_then(|v| v.as_str()));
 
             let label = match (city, state, cc.as_deref(), country) {
-                (Some(c), Some(s), Some(code), _) if code == "US" || code == "CA" || code == "AU" => {
+                (Some(c), Some(s), Some(code), _)
+                    if code == "US" || code == "CA" || code == "AU" =>
+                {
                     format!("{c}, {s}, {code}")
                 }
                 (Some(c), _, Some(code), _) => format!("{c}, {code}"),
@@ -1018,11 +1017,7 @@ impl GlobeService {
     }
 }
 
-fn decompress_gz_file_bounded(
-    gz_path: &Path,
-    out_path: &Path,
-    max_raw_bytes: usize,
-) -> Result<()> {
+fn decompress_gz_file_bounded(gz_path: &Path, out_path: &Path, max_raw_bytes: usize) -> Result<()> {
     let result = (|| -> Result<()> {
         let gz_file = std::fs::File::open(gz_path)?;
         let reader = BufReader::with_capacity(64 * 1024, gz_file);
@@ -1106,7 +1101,8 @@ fn parse_wan_geo_json(val: &serde_json::Value) -> Option<GlobeHomeAnchor> {
     }
     let parse_coord = |key: &str| -> Option<f64> {
         let v = val.get(key)?;
-        v.as_f64().or_else(|| v.as_str()?.trim().parse::<f64>().ok())
+        v.as_f64()
+            .or_else(|| v.as_str()?.trim().parse::<f64>().ok())
     };
     let lat = parse_coord("latitude")?;
     let lon = parse_coord("longitude")?;
@@ -1174,14 +1170,17 @@ mod tests {
         }
         decompress_gz_file_bounded(&gz_path, &out_path, 1024).unwrap();
         assert!(!gz_path.exists());
-        assert_eq!(std::fs::read(&out_path).unwrap(), b"hello-mmdb-stream-payload");
+        assert_eq!(
+            std::fs::read(&out_path).unwrap(),
+            b"hello-mmdb-stream-payload"
+        );
 
         // Oversize stream fails and removes both temp files.
         let gz_over = base.join("over.mmdb.gz.part");
         let out_over = base.join("over.mmdb.tmp");
         {
             let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-            enc.write_all(&vec![0x42u8; 64]).unwrap();
+            enc.write_all(&[0x42u8; 64]).unwrap();
             std::fs::write(&gz_over, enc.finish().unwrap()).unwrap();
         }
         let err = decompress_gz_file_bounded(&gz_over, &out_over, 32).unwrap_err();

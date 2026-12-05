@@ -57,7 +57,7 @@
   .cmd-trigger-text, .cmd-trigger kbd {
     display: none;
   }
-  .rail-item, .btn, .subnav-tab, .seg-btn, .chip {
+  .rail-item, .btn, .subnav-tab, .seg-btn, .globe-seg-btn, .chip {
     min-height: 44px;
   }
   .btn.sm, .btn.xs {

@@ -33,9 +33,7 @@ pub fn toolset_for_tool(name: &str) -> &'static str {
         || name.starts_with("monarr_cleanuperr_")
         || matches!(
             name,
-            "monarr_btn_intel"
-                | "monarr_retention_evaluate"
-                | "monarr_racer_status"
+            "monarr_btn_intel" | "monarr_retention_evaluate" | "monarr_racer_status"
         )
     {
         return "guardian";

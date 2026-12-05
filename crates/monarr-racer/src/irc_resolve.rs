@@ -165,9 +165,7 @@ impl TrackerSecretProvider for VaultSecretProvider {
         let Some(blob) = self.db.get_vault_secret_blob(key).await? else {
             return Ok(None);
         };
-        let plain = self
-            .vault
-            .open(key, &blob.ciphertext, &blob.nonce)?;
+        let plain = self.vault.open(key, &blob.ciphertext, &blob.nonce)?;
         Ok(Some(plain))
     }
 }
@@ -370,12 +368,8 @@ impl RacerAnnounceResolver {
                 self.resolve_btn_via_json_rpc(torrent_id).await
             }
             "ptp" => {
-                let authkey = self
-                    .require_secret(&["ptp.authkey"], "PTP AuthKey")
-                    .await?;
-                let passkey = self
-                    .require_secret(&["ptp.passkey"], "PTP PassKey")
-                    .await?;
+                let authkey = self.require_secret(&["ptp.authkey"], "PTP AuthKey").await?;
+                let passkey = self.require_secret(&["ptp.passkey"], "PTP PassKey").await?;
                 let url = format!(
                     "https://passthepopcorn.me/torrents.php?action=download&id={torrent_id}&authkey={}&torrent_pass={}",
                     authkey.expose_secret().trim(),
@@ -477,7 +471,10 @@ impl RacerAnnounceResolver {
             }
             "hdt" => {
                 let passkey = self
-                    .require_secret(&["hdt.passkey", "hd-torrents.passkey"], "HD-Torrents Passkey")
+                    .require_secret(
+                        &["hdt.passkey", "hd-torrents.passkey"],
+                        "HD-Torrents Passkey",
+                    )
                     .await?;
                 let url = format!(
                     "https://hd-torrents.org/download.php?id={torrent_id}&passkey={}",
@@ -629,16 +626,16 @@ impl RacerAnnounceResolver {
     ) -> Result<String> {
         let mut out = template.to_string();
         if out.contains("{id}") {
-            let tid = torrent_id
-                .ok_or_else(|| MonarrError::Parse("template requires {id}".into()))?;
+            let tid =
+                torrent_id.ok_or_else(|| MonarrError::Parse("template requires {id}".into()))?;
             out = out.replace("{id}", tid);
         }
         if out.contains("{slug}") {
             out = out.replace("{slug}", slug.unwrap_or("release"));
         }
         if out.contains("{hash}") {
-            let ih = info_hash
-                .ok_or_else(|| MonarrError::Parse("template requires {hash}".into()))?;
+            let ih =
+                info_hash.ok_or_else(|| MonarrError::Parse("template requires {hash}".into()))?;
             out = out.replace("{hash}", ih);
         }
         for (placeholder, suffix) in [
@@ -702,7 +699,10 @@ impl AnnounceDownloadResolver for RacerAnnounceResolver {
         }
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             let parsed = validate_http_url(trimmed, self.allow_private_urls)?;
-            if parsed.host_str().is_some_and(|h| h.contains("broadcasthe.net")) {
+            if parsed
+                .host_str()
+                .is_some_and(|h| h.contains("broadcasthe.net"))
+            {
                 assert_safe_btn_download_url(trimmed)?;
             }
             return Ok(ResolvedDownloadSpec {
@@ -726,7 +726,8 @@ impl AnnounceDownloadResolver for RacerAnnounceResolver {
     ) -> Result<ResolvedTorrentBytes> {
         const MAX_REDIRECT_HOPS: usize = 3;
         let spec = self.resolve_announced_download_url(announce_url).await?;
-        let initial_url = validate_http_url(spec.download_url.expose_secret(), self.allow_private_urls)?;
+        let initial_url =
+            validate_http_url(spec.download_url.expose_secret(), self.allow_private_urls)?;
         if spec.tracker_key == "btn"
             || initial_url
                 .host_str()
@@ -738,7 +739,10 @@ impl AnnounceDownloadResolver for RacerAnnounceResolver {
         let client = self.http.no_redirect();
         let initial_origin = (
             initial_url.scheme().to_ascii_lowercase(),
-            initial_url.host_str().unwrap_or_default().to_ascii_lowercase(),
+            initial_url
+                .host_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase(),
             initial_url.port_or_known_default().unwrap_or(0),
         );
         let mut current_url = initial_url;
@@ -746,10 +750,15 @@ impl AnnounceDownloadResolver for RacerAnnounceResolver {
         for hop in 0..=MAX_REDIRECT_HOPS {
             let same_origin = (
                 current_url.scheme().to_ascii_lowercase(),
-                current_url.host_str().unwrap_or_default().to_ascii_lowercase(),
+                current_url
+                    .host_str()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase(),
                 current_url.port_or_known_default().unwrap_or(0),
             ) == initial_origin;
-            let mut req = client.get(current_url.clone()).timeout(Duration::from_secs(15));
+            let mut req = client
+                .get(current_url.clone())
+                .timeout(Duration::from_secs(15));
             if same_origin {
                 for (k, v) in &spec.extra_headers {
                     req = req.header(k.as_str(), v.expose_secret());
@@ -780,8 +789,7 @@ impl AnnounceDownloadResolver for RacerAnnounceResolver {
                 let joined = current_url.join(loc.trim()).map_err(|e| {
                     MonarrError::Policy(format!("invalid tracker redirect location: {e}"))
                 })?;
-                let validated_next =
-                    validate_http_url(joined.as_str(), self.allow_private_urls)?;
+                let validated_next = validate_http_url(joined.as_str(), self.allow_private_urls)?;
                 if spec.tracker_key == "btn"
                     || validated_next
                         .host_str()

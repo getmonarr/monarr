@@ -224,9 +224,11 @@ impl Database {
                 .next()
                 .map_err(|e| MonarrError::Database(e.to_string()))?
             {
-                let bucket_ts: String = r.get(0).map_err(|e| MonarrError::Database(e.to_string()))?;
+                let bucket_ts: String =
+                    r.get(0).map_err(|e| MonarrError::Database(e.to_string()))?;
                 let geo_key: String = r.get(1).map_err(|e| MonarrError::Database(e.to_string()))?;
-                let area_label: String = r.get(2).map_err(|e| MonarrError::Database(e.to_string()))?;
+                let area_label: String =
+                    r.get(2).map_err(|e| MonarrError::Database(e.to_string()))?;
                 let country_code: Option<String> =
                     r.get(3).map_err(|e| MonarrError::Database(e.to_string()))?;
                 let lat: f64 = r.get(4).map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -235,19 +237,22 @@ impl Database {
                 let bytes_out: i64 = r.get(7).map_err(|e| MonarrError::Database(e.to_string()))?;
                 let peak_dl: i64 = r.get(8).map_err(|e| MonarrError::Database(e.to_string()))?;
                 let peak_ul: i64 = r.get(9).map_err(|e| MonarrError::Database(e.to_string()))?;
-                let haves: i64 = r.get(10).map_err(|e| MonarrError::Database(e.to_string()))?;
+                let haves: i64 = r
+                    .get(10)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
 
                 let bin_u = bytes_in.max(0) as u64;
                 let bout_u = bytes_out.max(0) as u64;
 
-                let entry = buckets_map
-                    .entry(bucket_ts.clone())
-                    .or_insert_with(|| GlobeHistoryBucket {
-                        bucket_ts,
-                        total_in: 0,
-                        total_out: 0,
-                        flows: Vec::new(),
-                    });
+                let entry =
+                    buckets_map
+                        .entry(bucket_ts.clone())
+                        .or_insert_with(|| GlobeHistoryBucket {
+                            bucket_ts,
+                            total_in: 0,
+                            total_out: 0,
+                            flows: Vec::new(),
+                        });
                 entry.total_in = entry.total_in.saturating_add(bin_u);
                 entry.total_out = entry.total_out.saturating_add(bout_u);
                 if entry.flows.len() < 300 {
@@ -351,7 +356,8 @@ impl Database {
                 .map_err(|e| MonarrError::Database(e.to_string()))?
             {
                 let geo_key: String = r.get(0).map_err(|e| MonarrError::Database(e.to_string()))?;
-                let area_label: String = r.get(1).map_err(|e| MonarrError::Database(e.to_string()))?;
+                let area_label: String =
+                    r.get(1).map_err(|e| MonarrError::Database(e.to_string()))?;
                 let country_code: Option<String> =
                     r.get(2).map_err(|e| MonarrError::Database(e.to_string()))?;
                 let lat: f64 = r.get(3).map_err(|e| MonarrError::Database(e.to_string()))?;

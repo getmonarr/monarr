@@ -107,7 +107,9 @@ impl McpServer {
             return Some(Self::jsonrpc_error_response(
                 id.unwrap_or(Value::Null),
                 -32600,
-                &format!("invalid request: JSON nesting depth exceeds maximum of {MAX_MCP_JSON_DEPTH}"),
+                &format!(
+                    "invalid request: JSON nesting depth exceeds maximum of {MAX_MCP_JSON_DEPTH}"
+                ),
             ));
         }
         if msg.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
@@ -171,10 +173,15 @@ impl McpServer {
                         let args = match params.get("arguments") {
                             None | Some(Value::Null) => Ok(json!({})),
                             Some(v) if v.is_object() => Ok(v.clone()),
-                            Some(_) => Err((-32602, "invalid params: 'arguments' must be an object".to_string())),
+                            Some(_) => Err((
+                                -32602,
+                                "invalid params: 'arguments' must be an object".to_string(),
+                            )),
                         };
                         match args {
-                            Ok(a) => prompts::get_prompt(name, &a).map_err(map_monarr_err_to_jsonrpc),
+                            Ok(a) => {
+                                prompts::get_prompt(name, &a).map_err(map_monarr_err_to_jsonrpc)
+                            }
                             Err(e) => Err(e),
                         }
                     }
@@ -189,7 +196,10 @@ impl McpServer {
                 let args_res = match params.get("arguments") {
                     None | Some(Value::Null) => Ok(json!({})),
                     Some(v) if v.is_object() => Ok(v.clone()),
-                    Some(_) => Err((-32602, "invalid params: 'arguments' must be an object".to_string())),
+                    Some(_) => Err((
+                        -32602,
+                        "invalid params: 'arguments' must be an object".to_string(),
+                    )),
                 };
                 match (name_opt, args_res) {
                     (None, _) => Err((-32602, "invalid params: missing tool 'name'".to_string())),
@@ -217,8 +227,8 @@ impl McpServer {
                             match self.dispatch_tool(name, args).await {
                                 Ok(mut result_val) => {
                                     redact_tool_output(name, &mut result_val);
-                                    let pretty =
-                                        serde_json::to_string_pretty(&result_val).unwrap_or_default();
+                                    let pretty = serde_json::to_string_pretty(&result_val)
+                                        .unwrap_or_default();
                                     let text = if result_val
                                         .get("untrusted_external_data")
                                         .and_then(|v| v.as_bool())
@@ -636,15 +646,12 @@ fn redact_tool_output(tool_name: &str, val: &mut Value) {
         // These tools expose only key names / safe vault hints, never raw secret material.
         return;
     }
-    let preserved_confirm = if val
-        .get("confirmation_required")
-        .and_then(|v| v.as_bool())
-        == Some(true)
-    {
-        val.get("confirm_token").cloned()
-    } else {
-        None
-    };
+    let preserved_confirm =
+        if val.get("confirmation_required").and_then(|v| v.as_bool()) == Some(true) {
+            val.get("confirm_token").cloned()
+        } else {
+            None
+        };
     monarr_core::secret::redact_json_secrets(val);
     if let (Some(tok), Some(obj)) = (preserved_confirm, val.as_object_mut()) {
         obj.insert("confirm_token".into(), tok);
@@ -952,7 +959,9 @@ mod tests {
         }
         async fn horizon_resolve_conflict(&self, conflict_id: &str, req: Value) -> Result<Value> {
             self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(json!({ "resolved": true, "conflict_id": conflict_id, "decision": req.get("decision").cloned().unwrap_or(Value::Null) }))
+            Ok(
+                json!({ "resolved": true, "conflict_id": conflict_id, "decision": req.get("decision").cloned().unwrap_or(Value::Null) }),
+            )
         }
         async fn secrets_list(&self) -> Result<Value> {
             Ok(json!({
@@ -2189,7 +2198,10 @@ mod tests {
             .await
             .unwrap();
         let instr = init["result"]["instructions"].as_str().unwrap_or("");
-        assert!(instr.contains("monarr://agent-guide"), "instructions: {instr}");
+        assert!(
+            instr.contains("monarr://agent-guide"),
+            "instructions: {instr}"
+        );
         assert!(instr.contains("untrusted_external_data"));
 
         let res_list = mcp
@@ -2211,7 +2223,9 @@ mod tests {
             }))
             .await
             .unwrap();
-        let guide_text = guide["result"]["contents"][0]["text"].as_str().unwrap_or("");
+        let guide_text = guide["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap_or("");
         assert!(guide_text.contains("Agent Security Constitution"));
         assert_eq!(guide["result"]["contents"][0]["mimeType"], "text/markdown");
 
@@ -2364,7 +2378,10 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(bind_ok["result"]["isError"], true);
-        assert_eq!(bind_ok["result"]["structuredContent"]["info_hash"], "deadbeef");
+        assert_eq!(
+            bind_ok["result"]["structuredContent"]["info_hash"],
+            "deadbeef"
+        );
 
         let prio_str = rw_mcp
             .handle_jsonrpc(json!({

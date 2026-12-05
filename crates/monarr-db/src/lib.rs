@@ -1468,7 +1468,10 @@ impl Database {
                         "queue_position",
                         "ALTER TABLE transfers ADD COLUMN queue_position INTEGER",
                     ),
-                    ("ratio_limit", "ALTER TABLE transfers ADD COLUMN ratio_limit REAL"),
+                    (
+                        "ratio_limit",
+                        "ALTER TABLE transfers ADD COLUMN ratio_limit REAL",
+                    ),
                     (
                         "seeding_time_limit_mins",
                         "ALTER TABLE transfers ADD COLUMN seeding_time_limit_mins INTEGER",
@@ -2664,7 +2667,10 @@ impl Database {
         .await
     }
 
-    pub async fn list_guardian_audit_log(&self, limit: usize) -> Result<Vec<GuardianAuditLogEntry>> {
+    pub async fn list_guardian_audit_log(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<GuardianAuditLogEntry>> {
         let clamped = i64::try_from(limit.clamp(1, 500)).unwrap_or(500);
         self.with_conn(move |conn| {
             let mut stmt = conn
@@ -3646,11 +3652,7 @@ impl Database {
         .await
     }
 
-    pub async fn find_sibling_hashes_by_inode(
-        &self,
-        dev: u64,
-        ino: u64,
-    ) -> Result<Vec<String>> {
+    pub async fn find_sibling_hashes_by_inode(&self, dev: u64, ino: u64) -> Result<Vec<String>> {
         if dev == 0 && ino == 0 {
             return Ok(Vec::new());
         }
@@ -4017,8 +4019,11 @@ impl Database {
         if jobs.is_empty() {
             return Ok(0);
         }
-        let v2_batch: Vec<PostprocessJobV2Row> =
-            jobs.iter().cloned().map(PostprocessJobV2Row::from).collect();
+        let v2_batch: Vec<PostprocessJobV2Row> = jobs
+            .iter()
+            .cloned()
+            .map(PostprocessJobV2Row::from)
+            .collect();
         self.insert_postprocess_jobs_v2_batch(&v2_batch).await
     }
 
@@ -8029,6 +8034,48 @@ fn map_transition_snapshot_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Tran
     })
 }
 
+fn query_transfer_file_bindings<P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+) -> Result<Vec<TransferFileBinding>> {
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    let rows = stmt
+        .query_map(params, |r| {
+            let src: String = r.get(9)?;
+            let imp_str: Option<String> = r.get(11)?;
+            let upd_str: String = r.get(12)?;
+            Ok(TransferFileBinding {
+                info_hash: r.get(0)?,
+                file_index: r.get::<_, i64>(1)?.max(0) as usize,
+                relative_path: r.get(2)?,
+                size_bytes: r.get::<_, i64>(3)?.max(0) as u64,
+                catalog_item_id: r.get(4)?,
+                catalog_node_id: r.get(5)?,
+                media_file_id: r.get(6)?,
+                dev: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+                ino: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
+                match_source: BindingMatchSource::from_str_lossy(&src),
+                confidence: r.get::<_, f64>(10)? as f32,
+                imported_at: imp_str
+                    .as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.with_timezone(&Utc)),
+                updated_at: DateTime::parse_from_rfc3339(&upd_str)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9714,7 +9761,10 @@ mod tests {
         .await
         .unwrap();
 
-        let by_hash = db.list_transfer_file_bindings_by_hash("AA11").await.unwrap();
+        let by_hash = db
+            .list_transfer_file_bindings_by_hash("AA11")
+            .await
+            .unwrap();
         assert_eq!(by_hash.len(), 1);
         assert_eq!(by_hash[0].catalog_node_id.as_deref(), Some("ep-3-override"));
         assert_eq!(by_hash[0].match_source, BindingMatchSource::ManualOverride);
@@ -9990,8 +10040,14 @@ mod tests {
                 "v18_setup",
                 "media_requests",
                 &[
-                    ("tmdb_id", "ALTER TABLE media_requests ADD COLUMN tmdb_id INTEGER"),
-                    ("tvdb_id", "ALTER TABLE media_requests ADD COLUMN tvdb_id INTEGER"),
+                    (
+                        "tmdb_id",
+                        "ALTER TABLE media_requests ADD COLUMN tmdb_id INTEGER",
+                    ),
+                    (
+                        "tvdb_id",
+                        "ALTER TABLE media_requests ADD COLUMN tvdb_id INTEGER",
+                    ),
                     (
                         "season_numbers_json",
                         "ALTER TABLE media_requests ADD COLUMN season_numbers_json TEXT",
@@ -10000,7 +10056,10 @@ mod tests {
                         "quality_profile",
                         "ALTER TABLE media_requests ADD COLUMN quality_profile TEXT",
                     ),
-                    ("root_path", "ALTER TABLE media_requests ADD COLUMN root_path TEXT"),
+                    (
+                        "root_path",
+                        "ALTER TABLE media_requests ADD COLUMN root_path TEXT",
+                    ),
                     ("note", "ALTER TABLE media_requests ADD COLUMN note TEXT"),
                 ],
             )
@@ -10128,46 +10187,4 @@ mod tests {
 
         db.run_migrations().unwrap();
     }
-}
-
-fn query_transfer_file_bindings<P: rusqlite::Params>(
-    conn: &Connection,
-    sql: &str,
-    params: P,
-) -> Result<Vec<TransferFileBinding>> {
-    let mut stmt = conn
-        .prepare(sql)
-        .map_err(|e| MonarrError::Database(e.to_string()))?;
-    let rows = stmt
-        .query_map(params, |r| {
-            let src: String = r.get(9)?;
-            let imp_str: Option<String> = r.get(11)?;
-            let upd_str: String = r.get(12)?;
-            Ok(TransferFileBinding {
-                info_hash: r.get(0)?,
-                file_index: r.get::<_, i64>(1)?.max(0) as usize,
-                relative_path: r.get(2)?,
-                size_bytes: r.get::<_, i64>(3)?.max(0) as u64,
-                catalog_item_id: r.get(4)?,
-                catalog_node_id: r.get(5)?,
-                media_file_id: r.get(6)?,
-                dev: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
-                ino: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
-                match_source: BindingMatchSource::from_str_lossy(&src),
-                confidence: r.get::<_, f64>(10)? as f32,
-                imported_at: imp_str
-                    .as_deref()
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|d| d.with_timezone(&Utc)),
-                updated_at: DateTime::parse_from_rfc3339(&upd_str)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
-            })
-        })
-        .map_err(|e| MonarrError::Database(e.to_string()))?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-    }
-    Ok(out)
 }
