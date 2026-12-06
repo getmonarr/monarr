@@ -4281,6 +4281,51 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(feature = "bt-native")]
+    async fn bt_native_diagnose_torrent(&self, info_hash: &str) -> Result<Value> {
+        // Note for @integrator: once w2-scale-decomp merges, native_bt entries can
+        // optionally delegate directly to `self.bt_native.diagnose_torrent(info_hash)`.
+        self.gate_any(&[ModuleId::BtNative, ModuleId::BtExternal, ModuleId::Usenet])?;
+        let needle = info_hash.trim();
+        if needle.is_empty() {
+            return Err(MonarrError::Parse("missing 'info_hash'".into()));
+        }
+        let transfers = self.list_transfers().await?;
+        let info = transfers
+            .into_iter()
+            .find(|t| t.info_hash.eq_ignore_ascii_case(needle))
+            .ok_or_else(|| MonarrError::NotFound(format!("transfer '{needle}' not found")))?;
+        let detail = self.inspect_transfer(&info.info_hash).await.ok();
+        let telem = self.bt_native_telemetry().await.ok();
+        Ok(classify_torrent_stall(
+            &info,
+            detail.as_ref(),
+            telem.as_ref(),
+        ))
+    }
+
+    #[cfg(feature = "bt-native")]
+    async fn bt_banned_ips(&self) -> Result<Value> {
+        self.gate(ModuleId::BtNative)?;
+        let snap = self.bt_native.telemetry_snapshot().await;
+        let recent_ban_events: Vec<Value> = snap
+            .recent_security_events
+            .iter()
+            .filter(|ev| {
+                let event = ev.event.to_ascii_lowercase();
+                let reason = ev.reason.to_ascii_lowercase();
+                event.contains("ban") || reason.contains("ban")
+            })
+            .filter_map(|ev| serde_json::to_value(ev).ok())
+            .collect();
+        Ok(json!({
+            "banned_ips_count": snap.banned_ips_count,
+            "inbound_connections_rejected_banned": snap.counters.inbound_connections_rejected_banned,
+            "corrupt_auto_bans": snap.counters.corrupt_auto_bans,
+            "recent_ban_events": recent_ban_events,
+        }))
+    }
+
+    #[cfg(feature = "bt-native")]
     async fn bt_native_rl_control(&self, req: Value) -> Result<Value> {
         self.gate(ModuleId::BtNative)?;
         let action = req
@@ -18529,6 +18574,253 @@ fn format_verify_ok(default_msg: &str, details: Value) -> Value {
     })
 }
 
+#[cfg(feature = "bt-native")]
+fn classify_torrent_stall(
+    info: &TransferInfo,
+    detail: Option<&Value>,
+    telem: Option<&Value>,
+) -> Value {
+    use monarr_core::TransferState;
+    let client_state_lc = info
+        .client_state
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let tracker_status_lc = info
+        .tracker_status
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let counters = telem.and_then(|t| t.get("counters"));
+    let vpn_kill_switch_blocks = counters
+        .and_then(|c| c.get("vpn_kill_switch_blocks"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let iface_down = telem
+        .and_then(|t| t.get("network_guard"))
+        .and_then(|n| n.get("interface_up"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    let disk_fault_stops = counters
+        .and_then(|c| c.get("disk_fault_stops"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let write_budget_wait_count = counters
+        .and_then(|c| c.get("write_budget_wait_count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let write_queue_pending_bytes = counters
+        .and_then(|c| c.get("write_queue_pending_bytes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let bt_entry = telem
+        .and_then(|t| t.get("torrents"))
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find(|entry| {
+                entry
+                    .get("info_hash")
+                    .and_then(Value::as_str)
+                    .is_some_and(|h| h.eq_ignore_ascii_case(&info.info_hash))
+            })
+        });
+    let bt_connected_peers = bt_entry
+        .and_then(|e| e.get("connected_peers"))
+        .and_then(Value::as_u64);
+    let bt_recent_announce_err = bt_entry
+        .and_then(|e| e.get("recent_announces"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.last())
+        .is_some_and(|a| {
+            a.get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+                || a.get("ok").and_then(Value::as_bool) == Some(false)
+        });
+
+    let peers = detail.and_then(|d| d.get("peers")).and_then(Value::as_array);
+    let peer_count = peers
+        .map(|p| p.len() as u64)
+        .or(bt_connected_peers)
+        .unwrap_or(0);
+    let dl_limit = detail
+        .and_then(|d| d.get("download_limit_bps"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let ul_limit = detail
+        .and_then(|d| d.get("upload_limit_bps"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let tracker_err_in_detail = detail
+        .and_then(|d| d.get("trackers"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|tr| {
+                let st = tr
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let msg = tr
+                    .get("msg")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                st == "error"
+                    || msg.contains("unregistered")
+                    || msg.contains("rejected")
+                    || msg.contains("forbidden")
+                    || msg.contains("banned")
+                    || msg.contains("dormant")
+            })
+        });
+
+    let any_unchoking = peers.is_some_and(|arr| {
+        arr.iter().any(|p| {
+            p.get("flags")
+                .and_then(Value::as_str)
+                .is_some_and(|f| f.contains('D'))
+        })
+    });
+    let any_interested = peers.is_some_and(|arr| {
+        arr.iter().any(|p| {
+            p.get("flags")
+                .and_then(Value::as_str)
+                .is_some_and(|f| f.contains('I') || f.contains('d'))
+        })
+    });
+
+    let (cause, summary) = if client_state_lc.contains("disk_full")
+        || client_state_lc.contains("diskfull")
+        || tracker_status_lc.contains("no space")
+        || tracker_status_lc.contains("enospc")
+        || tracker_status_lc.contains("disk full")
+        || (disk_fault_stops > 0 && matches!(info.state, TransferState::Paused | TransferState::Error))
+    {
+        (
+            "disk_full_auto_paused",
+            "Transfer auto-paused or stopped due to low free disk space or disk write fault.",
+        )
+    } else if info.state == TransferState::Paused
+        || matches!(
+            client_state_lc.as_str(),
+            "pauseddl" | "pausedup" | "stoppeddl" | "stoppedup"
+        )
+    {
+        ("paused", "Transfer is paused.")
+    } else if info.state == TransferState::Queued
+        || matches!(client_state_lc.as_str(), "queueddl" | "queuedup")
+    {
+        ("queued", "Transfer is queued waiting for an active slot.")
+    } else if (vpn_kill_switch_blocks > 0 || iface_down)
+        && peer_count == 0
+        && info.download_rate_bps == 0
+        && info.upload_rate_bps == 0
+    {
+        (
+            "vpn_kill_switch_blocked",
+            "Outbound/inbound peer traffic is blocked by the VPN interface kill switch.",
+        )
+    } else if (info.state == TransferState::Error
+        || tracker_status_lc.contains("unregistered")
+        || tracker_status_lc.contains("rejected")
+        || tracker_status_lc.contains("error")
+        || tracker_status_lc.contains("forbidden")
+        || tracker_status_lc.contains("banned")
+        || tracker_status_lc.contains("dormant")
+        || tracker_err_in_detail
+        || bt_recent_announce_err)
+        && info.download_rate_bps == 0
+    {
+        (
+            "tracker_rejected",
+            "Tracker returned an error, rejection, unregistered status, or dormant announce state.",
+        )
+    } else if matches!(
+        info.state,
+        TransferState::Downloading | TransferState::FetchingMetadata
+    ) && (write_budget_wait_count > 0 || write_queue_pending_bytes >= 32 * 1024 * 1024)
+        && info.download_rate_bps < 256 * 1024
+    {
+        (
+            "disk_write_backpressure",
+            "Disk write queue is saturated and applying backpressure to piece downloads.",
+        )
+    } else if (dl_limit > 0
+        && info.state == TransferState::Downloading
+        && info.download_rate_bps as i64 >= (dl_limit * 85 / 100))
+        || (ul_limit > 0
+            && info.state == TransferState::Seeding
+            && info.upload_rate_bps as i64 >= (ul_limit * 85 / 100))
+    {
+        (
+            "rate_limited",
+            "Transfer throughput is capped by configured bandwidth rate limits.",
+        )
+    } else if matches!(
+        info.state,
+        TransferState::Downloading | TransferState::FetchingMetadata
+    ) && peer_count == 0
+        && info.download_rate_bps == 0
+    {
+        (
+            "zero_peers",
+            "Transfer has zero connected peers while attempting to download.",
+        )
+    } else if info.state == TransferState::Downloading
+        && peer_count > 0
+        && info.download_rate_bps == 0
+        && peers.is_some()
+        && !any_unchoking
+        && any_interested
+    {
+        (
+            "all_peers_choked",
+            "Connected peers have needed pieces, but every peer is currently choking us.",
+        )
+    } else if info.state == TransferState::Downloading
+        && peer_count > 0
+        && info.download_rate_bps == 0
+        && peers.is_some()
+        && !any_unchoking
+        && !any_interested
+    {
+        (
+            "no_needed_pieces_available",
+            "Connected peers do not advertise any pieces needed by this transfer.",
+        )
+    } else {
+        ("healthy", "No active stall or fault detected.")
+    };
+
+    json!({
+        "info_hash": info.info_hash,
+        "name": info.name,
+        "backend": info.backend,
+        "state": info.state,
+        "client_state": info.client_state,
+        "cause": cause,
+        "summary": summary,
+        "evidence": {
+            "download_rate_bps": info.download_rate_bps,
+            "upload_rate_bps": info.upload_rate_bps,
+            "progress": info.progress,
+            "connected_peers": peer_count,
+            "any_peer_unchoking": any_unchoking,
+            "any_peer_interested": any_interested,
+            "tracker_status": info.tracker_status,
+            "download_limit_bps": dl_limit,
+            "upload_limit_bps": ul_limit,
+            "vpn_kill_switch_blocks": vpn_kill_switch_blocks,
+            "disk_fault_stops": disk_fault_stops,
+            "write_budget_wait_count": write_budget_wait_count,
+            "write_queue_pending_bytes": write_queue_pending_bytes,
+        }
+    })
+}
+
 #[cfg(all(test, feature = "indexers"))]
 mod tests {
     use super::*;
@@ -21555,5 +21847,116 @@ mod tests {
         assert!(resolved.starts_with(&canon_root));
 
         let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
+    }
+
+    #[cfg(feature = "bt-native")]
+    #[test]
+    fn classify_torrent_stall_deterministically_attributes_all_causes() {
+        use monarr_core::TransferState;
+        let base_transfer = |state: TransferState| TransferInfo {
+            id: "t-1".into(),
+            info_hash: "0123456789abcdef0123456789abcdef01234567".into(),
+            name: "Test.Torrent".into(),
+            backend: TransferBackendKind::NativeBt,
+            state,
+            is_private: true,
+            tracker_domain: Some("tracker.example".into()),
+            tracker_status: Some("ok".into()),
+            category: Some("tv".into()),
+            tags: vec![],
+            save_path: std::path::PathBuf::from("/downloads"),
+            total_bytes: 1_000_000,
+            downloaded_bytes: 500_000,
+            uploaded_bytes: 0,
+            download_rate_bps: 0,
+            upload_rate_bps: 0,
+            progress: 0.5,
+            ratio: 0.0,
+            seed_time_secs: 0,
+            added_at: chrono::Utc::now(),
+            completed_at: None,
+            files: vec![],
+            last_activity_at: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+            inactive_seeding_time_limit_mins: None,
+            client_state: None,
+        };
+
+        // 1. disk_full_auto_paused
+        let mut t = base_transfer(TransferState::Paused);
+        t.tracker_status = Some("ENOSPC: no space left on device".into());
+        assert_eq!(classify_torrent_stall(&t, None, None)["cause"], "disk_full_auto_paused");
+
+        // 2. paused
+        let t = base_transfer(TransferState::Paused);
+        assert_eq!(classify_torrent_stall(&t, None, None)["cause"], "paused");
+
+        // 3. queued
+        let t = base_transfer(TransferState::Queued);
+        assert_eq!(classify_torrent_stall(&t, None, None)["cause"], "queued");
+
+        // 4. vpn_kill_switch_blocked
+        let t = base_transfer(TransferState::Downloading);
+        let vpn_telem = json!({ "counters": { "vpn_kill_switch_blocks": 3 } });
+        assert_eq!(
+            classify_torrent_stall(&t, None, Some(&vpn_telem))["cause"],
+            "vpn_kill_switch_blocked"
+        );
+
+        // 5. tracker_rejected
+        let mut t = base_transfer(TransferState::Downloading);
+        t.tracker_status = Some("unregistered torrent".into());
+        assert_eq!(classify_torrent_stall(&t, None, None)["cause"], "tracker_rejected");
+
+        // 6. disk_write_backpressure
+        let t = base_transfer(TransferState::Downloading);
+        let bp_telem = json!({ "counters": { "write_budget_wait_count": 12 } });
+        assert_eq!(
+            classify_torrent_stall(&t, None, Some(&bp_telem))["cause"],
+            "disk_write_backpressure"
+        );
+
+        // 7. rate_limited
+        let mut t = base_transfer(TransferState::Downloading);
+        t.download_rate_bps = 950_000;
+        let rl_detail = json!({ "download_limit_bps": 1_000_000, "peers": [{ "flags": "ID" }] });
+        assert_eq!(
+            classify_torrent_stall(&t, Some(&rl_detail), None)["cause"],
+            "rate_limited"
+        );
+
+        // 8. zero_peers
+        let t = base_transfer(TransferState::Downloading);
+        let zp_detail = json!({ "peers": [] });
+        assert_eq!(
+            classify_torrent_stall(&t, Some(&zp_detail), None)["cause"],
+            "zero_peers"
+        );
+
+        // 9. all_peers_choked
+        let t = base_transfer(TransferState::Downloading);
+        let choked_detail = json!({ "peers": [{ "flags": "I" }, { "flags": "I" }] });
+        assert_eq!(
+            classify_torrent_stall(&t, Some(&choked_detail), None)["cause"],
+            "all_peers_choked"
+        );
+
+        // 10. no_needed_pieces_available
+        let t = base_transfer(TransferState::Downloading);
+        let no_need_detail = json!({ "peers": [{ "flags": "" }, { "flags": "U" }] });
+        assert_eq!(
+            classify_torrent_stall(&t, Some(&no_need_detail), None)["cause"],
+            "no_needed_pieces_available"
+        );
+
+        // 11. healthy
+        let mut t = base_transfer(TransferState::Downloading);
+        t.download_rate_bps = 10_000_000;
+        let ok_detail = json!({ "download_limit_bps": 0, "peers": [{ "flags": "ID" }] });
+        assert_eq!(
+            classify_torrent_stall(&t, Some(&ok_detail), None)["cause"],
+            "healthy"
+        );
     }
 }

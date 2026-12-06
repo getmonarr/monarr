@@ -108,7 +108,100 @@ impl McpServer {
             }
             "monarr_transfers_list" => {
                 let list = self.control.list_transfers().await?;
-                Ok(self.fence_payload(json!({ "count": list.len(), "transfers": list })))
+                let q = opt_str(&args, "q").map(str::to_ascii_lowercase);
+                let state_filter = opt_str(&args, "state").map(str::to_ascii_lowercase);
+                let category_filter = opt_str(&args, "category").map(str::to_ascii_lowercase);
+                let tag_filter = opt_str(&args, "tag").map(str::to_ascii_lowercase);
+                let backend_filter = opt_str(&args, "backend").map(str::to_ascii_lowercase);
+                let limit = opt_usize(&args, "limit", 50).min(250);
+                let offset = opt_usize(&args, "offset", 0);
+                let include_files = opt_bool(&args, "include_files", false);
+
+                let filtered: Vec<_> = list
+                    .into_iter()
+                    .filter(|t| {
+                        if let Some(ref needle) = q {
+                            let hit = t.name.to_ascii_lowercase().contains(needle)
+                                || t.info_hash.to_ascii_lowercase().contains(needle)
+                                || t.tracker_domain
+                                    .as_deref()
+                                    .is_some_and(|d| d.to_ascii_lowercase().contains(needle))
+                                || t.category
+                                    .as_deref()
+                                    .is_some_and(|c| c.to_ascii_lowercase().contains(needle));
+                            if !hit {
+                                return false;
+                            }
+                        }
+                        if let Some(ref st) = state_filter {
+                            let state_s = serde_json::to_value(t.state)
+                                .ok()
+                                .and_then(|v| v.as_str().map(str::to_ascii_lowercase))
+                                .unwrap_or_default();
+                            let client_s = t
+                                .client_state
+                                .as_deref()
+                                .map(str::to_ascii_lowercase)
+                                .unwrap_or_default();
+                            if state_s != *st && client_s != *st {
+                                return false;
+                            }
+                        }
+                        if let Some(ref cat) = category_filter {
+                            if t.category
+                                .as_deref()
+                                .map(str::to_ascii_lowercase)
+                                .as_deref()
+                                != Some(cat.as_str())
+                            {
+                                return false;
+                            }
+                        }
+                        if let Some(ref tag) = tag_filter {
+                            if !t.tags.iter().any(|x| x.eq_ignore_ascii_case(tag)) {
+                                return false;
+                            }
+                        }
+                        if let Some(ref be) = backend_filter {
+                            let be_s = serde_json::to_value(t.backend)
+                                .ok()
+                                .and_then(|v| v.as_str().map(str::to_ascii_lowercase))
+                                .unwrap_or_default();
+                            if be_s != *be {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .collect();
+
+                let total = filtered.len();
+                let page: Vec<Value> = filtered
+                    .into_iter()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|t| {
+                        let files_count = t.files.len();
+                        let mut v = serde_json::to_value(t).unwrap_or(Value::Null);
+                        if !include_files {
+                            if let Some(obj) = v.as_object_mut() {
+                                obj.remove("files");
+                                obj.insert("files_count".into(), json!(files_count));
+                            }
+                        }
+                        v
+                    })
+                    .collect();
+                let returned = page.len();
+                Ok(self.fence_payload(json!({
+                    "total": total,
+                    "count": returned,
+                    "limit": limit,
+                    "offset": offset,
+                    "returned": returned,
+                    "include_files": include_files,
+                    "transfers": page
+                })))
             }
             "monarr_transfer_add" => {
                 self.check_read_only(name, "transfer_add").await?;
@@ -231,7 +324,11 @@ impl McpServer {
                     .get("info_hash")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| MonarrError::Parse("missing 'info_hash'".into()))?;
-                let detail = self.control.inspect_transfer(hash).await?;
+                let files_limit = opt_usize(&args, "files_limit", 50).min(500);
+                let files_offset = opt_usize(&args, "files_offset", 0);
+                let peers_limit = opt_usize(&args, "peers_limit", 50).min(250);
+                let mut detail = self.control.inspect_transfer(hash).await?;
+                project_transfer_inspect(&mut detail, files_limit, files_offset, peers_limit);
                 Ok(self.fence_payload(detail))
             }
             "monarr_transfer_bind" => {
@@ -416,7 +513,25 @@ impl McpServer {
                     .await
             }
             "monarr_bt_telemetry" => {
-                let res = self.control.bt_native_telemetry().await?;
+                let mut res = self.control.bt_native_telemetry().await?;
+                let hash_filter = opt_str(&args, "hash").map(str::to_ascii_lowercase);
+                let state_filter = opt_str(&args, "state").map(str::to_ascii_lowercase);
+                let include_torrents = args
+                    .get("include_torrents")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(hash_filter.is_some());
+                let limit = opt_usize(&args, "limit", 50).min(250);
+                let offset = opt_usize(&args, "offset", 0);
+                let include_security_events = opt_bool(&args, "include_security_events", false);
+                project_bt_telemetry(
+                    &mut res,
+                    include_torrents,
+                    hash_filter.as_deref(),
+                    state_filter.as_deref(),
+                    limit,
+                    offset,
+                    include_security_events,
+                );
                 Ok(self.fence_payload(res))
             }
             "monarr_bt_telemetry_windows" => {
@@ -427,7 +542,22 @@ impl McpServer {
                 let res = self.control.bt_native_diagnose().await?;
                 Ok(self.fence_payload(res))
             }
-            "monarr_bt_dials_get" => self.control.bt_native_dials_get().await,
+            "monarr_bt_dials_get" => {
+                let include_specs = opt_bool(&args, "include_specs", false);
+                let mut res = self.control.bt_native_dials_get().await?;
+                if let Some(obj) = res.as_object_mut() {
+                    let specs_count = obj
+                        .get("specs")
+                        .and_then(|v| v.as_array())
+                        .map_or(0, Vec::len);
+                    obj.insert("specs_included".into(), json!(include_specs));
+                    obj.insert("specs_count".into(), json!(specs_count));
+                    if !include_specs {
+                        obj.remove("specs");
+                    }
+                }
+                Ok(res)
+            }
             "monarr_bt_dials_tune" => {
                 self.check_read_only(name, "bt_dials_tune").await?;
                 let res = self.control.bt_native_dials_patch(args.clone()).await?;
@@ -516,6 +646,122 @@ impl McpServer {
                 )
                 .await;
                 Ok(res)
+            }
+            "monarr_transfer_reannounce" => {
+                let hash = req_str(&args, "info_hash")?;
+                let action_desc = format!("reannounce:{hash}");
+                self.check_read_only(name, &action_desc).await?;
+                match self.control.bt_reannounce(hash).await {
+                    Ok(res) => {
+                        self.audit(name, &action_desc, false, true, "ok", hash)
+                            .await;
+                        Ok(res)
+                    }
+                    Err(e) => {
+                        self.audit(name, &action_desc, false, true, "error", &e.to_string())
+                            .await;
+                        Err(e)
+                    }
+                }
+            }
+            "monarr_transfer_pieces" => {
+                let hash = req_str(&args, "info_hash")?;
+                let raw = self.control.bt_piece_states(hash).await?;
+                let pieces: Vec<u8> = raw
+                    .get("pieces")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_u64().and_then(|n| u8::try_from(n).ok()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(rle_encode_piece_states(hash, &pieces))
+            }
+            "monarr_bt_peers_ban" => {
+                let peers: Vec<String> = args
+                    .get("peers")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let cleaned: Vec<String> = peers
+                    .into_iter()
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                if cleaned.is_empty() {
+                    return Err(MonarrError::Parse(
+                        "monarr_bt_peers_ban requires non-empty 'peers' string array".into(),
+                    ));
+                }
+                let action_desc = format!("bt_peers_ban:{}", cleaned.join(","));
+                self.check_read_only(name, &action_desc).await?;
+                if let Some(mut preview) = self
+                    .enforce_confirm_or_preview(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to ban the specified peer IPs/endpoints.",
+                    )
+                    .await?
+                {
+                    if let Some(obj) = preview.as_object_mut() {
+                        obj.insert("peers".into(), json!(cleaned));
+                        obj.insert("peer_count".into(), json!(cleaned.len()));
+                    }
+                    return Ok(preview);
+                }
+                match self.control.ban_transfer_peers(cleaned.clone()).await {
+                    Ok(res) => {
+                        self.audit(
+                            name,
+                            &action_desc,
+                            false,
+                            true,
+                            "ok",
+                            &format!("banned {} peer(s)", cleaned.len()),
+                        )
+                        .await;
+                        Ok(res)
+                    }
+                    Err(e) => {
+                        self.audit(name, &action_desc, false, true, "error", &e.to_string())
+                            .await;
+                        Err(e)
+                    }
+                }
+            }
+            "monarr_bt_banned_ips" => {
+                let res = self.control.bt_banned_ips().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_transfer_queue_priority" => {
+                let hash = req_str(&args, "info_hash")?;
+                let action = req_str(&args, "action")?;
+                let normalized = match action.trim().to_ascii_lowercase().as_str() {
+                    "top" => "top",
+                    "bottom" => "bottom",
+                    "up" | "increase" => "up",
+                    "down" | "decrease" => "down",
+                    other => {
+                        return Err(MonarrError::Parse(format!(
+                            "invalid queue priority action '{other}'; expected 'top', 'bottom', 'up', or 'down'"
+                        )));
+                    }
+                };
+                let action_desc = format!("queue_priority:{hash}:{normalized}");
+                self.check_read_only(name, &action_desc).await?;
+                match self.control.bt_set_queue_priority(hash, normalized).await {
+                    Ok(res) => {
+                        self.audit(name, &action_desc, false, true, "ok", normalized)
+                            .await;
+                        Ok(res)
+                    }
+                    Err(e) => {
+                        self.audit(name, &action_desc, false, true, "error", &e.to_string())
+                            .await;
+                        Err(e)
+                    }
+                }
             }
             "monarr_library_list" => {
                 let kind = args
@@ -615,7 +861,7 @@ impl McpServer {
                     .and_then(|v| v.get("entries"))
                     .and_then(|v| v.as_array());
 
-                let diagnostics: Vec<Value> = transfers
+                let matched: Vec<_> = transfers
                     .into_iter()
                     .filter(|t| {
                         t.info_hash.to_ascii_lowercase() == q
@@ -623,57 +869,72 @@ impl McpServer {
                             || t.name.to_ascii_lowercase().contains(&q)
                     })
                     .take(10)
-                    .map(|t| {
-                        let entry = audit_entries.and_then(|entries| {
-                            entries.iter().find(|e| {
-                                e.get("info_hash")
-                                    .and_then(|h| h.as_str())
-                                    .map(|h| h.eq_ignore_ascii_case(&t.info_hash))
-                                    .unwrap_or(false)
-                            })
-                        });
-                        let mut findings = Vec::new();
-                        if t.state == TransferState::Error {
-                            findings.push("Transfer is in Error state".to_string());
-                        } else if t.state == TransferState::Paused {
-                            findings.push("Transfer is Paused".to_string());
-                        }
-                        if let Some(ref st) = t.tracker_status {
-                            if !st.trim().is_empty() {
-                                findings.push(format!("Tracker status: {st}"));
-                            }
-                        }
-                        if let Some(e) = entry {
-                            if let Some(cls) = e.get("classification").and_then(|v| v.as_str()) {
-                                findings.push(format!("Guardian classification: {cls}"));
-                            }
-                            if let Some(missing) = e.get("missing_files").and_then(|v| v.as_u64()) {
-                                if missing > 0 {
-                                    findings.push(format!(
-                                        "{missing} file(s) missing on disk"
-                                    ));
-                                }
-                            }
-                            if let Some(links) =
-                                e.get("shared_hardlinks").and_then(|v| v.as_u64())
-                            {
-                                if links > 0 {
-                                    findings.push(format!(
-                                        "{links} file(s) share hardlinks with media library or cross-seeds"
-                                    ));
-                                }
-                            }
-                        }
-                        if findings.is_empty() {
-                            findings.push("Healthy: no issues detected".to_string());
-                        }
-                        json!({
-                            "transfer": t,
-                            "guardian_entry": entry,
-                            "findings": findings,
-                        })
-                    })
                     .collect();
+
+                let mut diagnostics: Vec<Value> = Vec::with_capacity(matched.len());
+                for t in matched {
+                    let entry = audit_entries.and_then(|entries| {
+                        entries.iter().find(|e| {
+                            e.get("info_hash")
+                                .and_then(|h| h.as_str())
+                                .map(|h| h.eq_ignore_ascii_case(&t.info_hash))
+                                .unwrap_or(false)
+                        })
+                    });
+                    let bt_diag = self.control.bt_native_diagnose_torrent(&t.info_hash).await.ok();
+                    let mut findings = Vec::new();
+                    if t.state == TransferState::Error {
+                        findings.push("Transfer is in Error state".to_string());
+                    } else if t.state == TransferState::Paused {
+                        findings.push("Transfer is Paused".to_string());
+                    }
+                    if let Some(ref st) = t.tracker_status {
+                        if !st.trim().is_empty() {
+                            findings.push(format!("Tracker status: {st}"));
+                        }
+                    }
+                    if let Some(ref bd) = bt_diag {
+                        if let Some(cause) = bd.get("cause").and_then(|v| v.as_str()) {
+                            if cause != "healthy" {
+                                let summary = bd
+                                    .get("summary")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(cause);
+                                findings.push(format!("BT diagnosis ({cause}): {summary}"));
+                            }
+                        }
+                    }
+                    if let Some(e) = entry {
+                        if let Some(cls) = e.get("classification").and_then(|v| v.as_str()) {
+                            findings.push(format!("Guardian classification: {cls}"));
+                        }
+                        if let Some(missing) = e.get("missing_files").and_then(|v| v.as_u64()) {
+                            if missing > 0 {
+                                findings.push(format!(
+                                    "{missing} file(s) missing on disk"
+                                ));
+                            }
+                        }
+                        if let Some(links) =
+                            e.get("shared_hardlinks").and_then(|v| v.as_u64())
+                        {
+                            if links > 0 {
+                                findings.push(format!(
+                                    "{links} file(s) share hardlinks with media library or cross-seeds"
+                                ));
+                            }
+                        }
+                    }
+                    if findings.is_empty() {
+                        findings.push("Healthy: no issues detected".to_string());
+                    }
+                    diagnostics.push(json!({
+                        "transfer": t,
+                        "guardian_entry": entry,
+                        "bt_diagnosis": bt_diag,
+                        "findings": findings,
+                    }));
+                }
 
                 Ok(self.fence_payload(json!({
                     "query": query_orig,
@@ -2875,6 +3136,191 @@ fn fnv1a64_hex(bytes: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
+fn project_bt_telemetry(
+    val: &mut Value,
+    include_torrents: bool,
+    hash_filter: Option<&str>,
+    state_filter: Option<&str>,
+    limit: usize,
+    offset: usize,
+    include_security_events: bool,
+) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+
+    if let Some(Value::Array(torrents)) = obj.remove("torrents") {
+        let raw_total = torrents.len();
+        if include_torrents {
+            let filtered: Vec<Value> = torrents
+                .into_iter()
+                .filter(|t| {
+                    if let Some(h) = hash_filter {
+                        let matched = t
+                            .get("info_hash")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| s.to_ascii_lowercase().contains(h));
+                        if !matched {
+                            return false;
+                        }
+                    }
+                    if let Some(st) = state_filter {
+                        let matched = t
+                            .get("state")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| s.eq_ignore_ascii_case(st));
+                        if !matched {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .collect();
+            let filtered_total = filtered.len();
+            let page: Vec<Value> = filtered.into_iter().skip(offset).take(limit).collect();
+            let returned = page.len();
+            obj.insert("torrents_total".into(), json!(filtered_total));
+            obj.insert("torrents_unfiltered_total".into(), json!(raw_total));
+            obj.insert("torrents_returned".into(), json!(returned));
+            obj.insert("torrents_included".into(), json!(true));
+            obj.insert("limit".into(), json!(limit));
+            obj.insert("offset".into(), json!(offset));
+            obj.insert("torrents".into(), Value::Array(page));
+        } else {
+            obj.insert("torrents_total".into(), json!(raw_total));
+            obj.insert("torrents_returned".into(), json!(0));
+            obj.insert("torrents_included".into(), json!(false));
+        }
+    } else {
+        obj.insert("torrents_included".into(), json!(include_torrents));
+    }
+
+    if let Some(Value::Array(events)) = obj.remove("recent_security_events") {
+        let total = events.len();
+        obj.insert("security_events_total".into(), json!(total));
+        obj.insert(
+            "security_events_included".into(),
+            json!(include_security_events),
+        );
+        if include_security_events {
+            let cap = limit.clamp(1, 200);
+            let capped: Vec<Value> = events.into_iter().take(cap).collect();
+            obj.insert("security_events_returned".into(), json!(capped.len()));
+            obj.insert("recent_security_events".into(), Value::Array(capped));
+        } else {
+            obj.insert("security_events_returned".into(), json!(0));
+        }
+    }
+}
+
+fn project_transfer_inspect(
+    val: &mut Value,
+    files_limit: usize,
+    files_offset: usize,
+    peers_limit: usize,
+) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+
+    let mut files_total = 0usize;
+    let mut files_returned = 0usize;
+    if let Some(Value::Array(files)) = obj.get_mut("files") {
+        files_total = files.len();
+        let sliced: Vec<Value> = files
+            .iter()
+            .skip(files_offset)
+            .take(files_limit)
+            .cloned()
+            .collect();
+        files_returned = sliced.len();
+        *files = sliced;
+    }
+    if let Some(info_obj) = obj.get_mut("info").and_then(Value::as_object_mut) {
+        if let Some(Value::Array(info_files)) = info_obj.get_mut("files") {
+            let info_total = info_files.len();
+            if files_total == 0 {
+                files_total = info_total;
+            }
+            let sliced: Vec<Value> = info_files
+                .iter()
+                .skip(files_offset)
+                .take(files_limit)
+                .cloned()
+                .collect();
+            if files_returned == 0 {
+                files_returned = sliced.len();
+            }
+            *info_files = sliced;
+        }
+    }
+    obj.insert("files_total".into(), json!(files_total));
+    obj.insert("files_offset".into(), json!(files_offset));
+    obj.insert("files_limit".into(), json!(files_limit));
+    obj.insert("files_returned".into(), json!(files_returned));
+
+    let mut peers_total = 0usize;
+    let mut peers_returned = 0usize;
+    if let Some(Value::Array(peers)) = obj.get_mut("peers") {
+        peers_total = peers.len();
+        peers.truncate(peers_limit);
+        peers_returned = peers.len();
+    }
+    obj.insert("peers_total".into(), json!(peers_total));
+    obj.insert("peers_limit".into(), json!(peers_limit));
+    obj.insert("peers_returned".into(), json!(peers_returned));
+}
+
+fn rle_encode_piece_states(info_hash: &str, pieces: &[u8]) -> Value {
+    const MAX_RLE_RUNS: usize = 512;
+    let mut have = 0usize;
+    let mut downloading = 0usize;
+    let mut missing = 0usize;
+    let mut runs: Vec<[u64; 2]> = Vec::new();
+    let mut runs_truncated = false;
+
+    for &state in pieces {
+        match state {
+            2 => have += 1,
+            1 => downloading += 1,
+            _ => missing += 1,
+        }
+        let code = u64::from(state.min(2));
+        if let Some(last) = runs.last_mut() {
+            if last[0] == code {
+                last[1] += 1;
+                continue;
+            }
+        }
+        if runs.len() < MAX_RLE_RUNS {
+            runs.push([code, 1]);
+        } else {
+            runs_truncated = true;
+        }
+    }
+
+    let total = pieces.len();
+    let completion_pct = if total == 0 {
+        0.0
+    } else {
+        ((have as f64 / total as f64) * 10_000.0).round() / 100.0
+    };
+
+    json!({
+        "info_hash": info_hash,
+        "total": total,
+        "have": have,
+        "downloading": downloading,
+        "missing": missing,
+        "completion_pct": completion_pct,
+        "encoding": "rle",
+        "state_legend": { "0": "missing", "1": "downloading", "2": "have" },
+        "runs_count": runs.len(),
+        "runs_truncated": runs_truncated,
+        "runs": runs,
+    })
+}
+
 #[cfg(test)]
 mod parity_tests {
     use super::*;
@@ -3115,7 +3561,7 @@ mod parity_tests {
     fn parity_tool_schemas_annotations_and_toolsets_are_valid() {
         let defs = McpServer::tool_definitions();
         let arr = defs.as_array().expect("tool_definitions must be array");
-        assert_eq!(arr.len(), 147);
+        assert_eq!(arr.len(), 152);
 
         let mut seen = HashSet::new();
         for t in arr {
@@ -3682,13 +4128,13 @@ mod parity_tests {
     async fn mcp_tool_definitions_and_dispatch_have_exact_1_to_1_parity() {
         let defs = McpServer::tool_definitions();
         let arr = defs.as_array().expect("tool_definitions must be array");
-        assert_eq!(arr.len(), 147);
+        assert_eq!(arr.len(), 152);
 
         let defined_names: HashSet<String> = arr
             .iter()
             .map(|t| t["name"].as_str().expect("tool name").to_string())
             .collect();
-        assert_eq!(defined_names.len(), 147);
+        assert_eq!(defined_names.len(), 152);
         assert!(!defined_names.contains("monarr_hunt_run"));
 
         // Verify zero orphan handlers by extracting match-arm tool names from dispatch_tool().

@@ -506,6 +506,12 @@ pub trait ControlPlane: Send + Sync {
     async fn bt_native_diagnose(&self) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }
+    async fn bt_native_diagnose_torrent(&self, _info_hash: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
+    }
+    async fn bt_banned_ips(&self) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
+    }
     async fn bt_native_rl_control(&self, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::BtNative))
     }

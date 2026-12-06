@@ -240,28 +240,28 @@ impl McpServer {
                                 &format!("toolset '{ts}' not enabled"),
                             )
                             .await;
+                            let msg = format!(
+                                "tool '{name}' belongs to toolset '{ts}', which is disabled by [mcp].toolsets"
+                            );
                             Ok(json!({
                                 "content": [{
                                     "type": "text",
-                                    "text": format!("error: tool '{name}' belongs to toolset '{ts}', which is disabled by [mcp].toolsets")
+                                    "text": format!("error: {msg}")
                                 }],
+                                "structuredContent": {
+                                    "code": "TOOLSET_DISABLED",
+                                    "category": "policy",
+                                    "retryable": false,
+                                    "message": msg,
+                                    "suggested_action": format!("Enable toolset '{ts}' in [mcp].toolsets or use an allowed tool.")
+                                },
                                 "isError": true
                             }))
                         } else {
                             match self.dispatch_tool(name, args).await {
                                 Ok(mut result_val) => {
                                     redact_tool_output(name, &mut result_val);
-                                    let pretty = serde_json::to_string_pretty(&result_val)
-                                        .unwrap_or_default();
-                                    let text = if result_val
-                                        .get("untrusted_external_data")
-                                        .and_then(|v| v.as_bool())
-                                        == Some(true)
-                                    {
-                                        format!("{UNTRUSTED_TEXT_BANNER}{pretty}")
-                                    } else {
-                                        pretty
-                                    };
+                                    let text = format_tool_text_content(name, &result_val);
                                     Ok(json!({
                                         "content": [{
                                             "type": "text",
@@ -274,38 +274,15 @@ impl McpServer {
                                 Err(e) => {
                                     let safe_err =
                                         monarr_core::secret::redact_embedded_urls(&e.to_string());
-                                    if let Some((module_opt, reason)) = e.module_unavailable_info()
-                                    {
-                                        let module_str = module_opt
-                                            .map(|m| m.as_str().to_string())
-                                            .or_else(|| match &e {
-                                                MonarrError::ModuleUnavailable(raw) => {
-                                                    Some(raw.clone())
-                                                }
-                                                _ => None,
-                                            });
-                                        Ok(json!({
-                                            "content": [{
-                                                "type": "text",
-                                                "text": format!("error: {safe_err}")
-                                            }],
-                                            "structuredContent": {
-                                                "code": reason.error_code(),
-                                                "module": module_str,
-                                                "state": reason.as_str(),
-                                                "error": safe_err
-                                            },
-                                            "isError": true
-                                        }))
-                                    } else {
-                                        Ok(json!({
-                                            "content": [{
-                                                "type": "text",
-                                                "text": format!("error: {safe_err}")
-                                            }],
-                                            "isError": true
-                                        }))
-                                    }
+                                    let structured_err = structured_error_taxonomy(&e, &safe_err);
+                                    Ok(json!({
+                                        "content": [{
+                                            "type": "text",
+                                            "text": format!("error: {safe_err}")
+                                        }],
+                                        "structuredContent": structured_err,
+                                        "isError": true
+                                    }))
                                 }
                             }
                         }
@@ -696,6 +673,211 @@ fn json_exceeds_depth(val: &Value, max_depth: usize) -> bool {
         }
     }
     false
+}
+
+const COMPACT_TEXT_INLINE_MAX_BYTES: usize = 2048;
+
+fn format_tool_text_content(tool_name: &str, result_val: &Value) -> String {
+    let is_untrusted = result_val
+        .get("untrusted_external_data")
+        .and_then(|v| v.as_bool())
+        == Some(true);
+    let compact = serde_json::to_string(result_val).unwrap_or_default();
+    let body = if compact.len() <= COMPACT_TEXT_INLINE_MAX_BYTES {
+        compact
+    } else {
+        let mut summary = serde_json::Map::new();
+        summary.insert("tool".into(), json!(tool_name));
+        summary.insert("payload_bytes".into(), json!(compact.len()));
+        if compact.contains("[REDACTED]") {
+            summary.insert("redacted".into(), json!("[REDACTED]"));
+        }
+        if let Some(obj) = result_val.as_object() {
+            for key in [
+                "ok",
+                "status",
+                "total",
+                "count",
+                "returned",
+                "limit",
+                "offset",
+                "matched_count",
+                "active_torrents",
+                "downloading_torrents",
+                "seeding_torrents",
+                "torrents_total",
+                "torrents_returned",
+                "files_total",
+                "peers_total",
+                "tuning_epoch",
+                "specs_included",
+                "specs_count",
+                "untrusted_external_data",
+            ] {
+                if let Some(v) = obj.get(key) {
+                    if v.is_boolean() || v.is_number() || v.is_string() {
+                        summary.insert(key.into(), v.clone());
+                    }
+                }
+            }
+            if let Some(s) = obj.get("summary").and_then(Value::as_str) {
+                summary.insert("summary".into(), json!(s));
+            }
+        }
+        summary.insert(
+            "note".into(),
+            json!("Compact summary; full lossless payload is in structuredContent."),
+        );
+        serde_json::to_string(&Value::Object(summary)).unwrap_or_default()
+    };
+    if is_untrusted {
+        format!("{UNTRUSTED_TEXT_BANNER}{body}")
+    } else {
+        body
+    }
+}
+
+fn structured_error_taxonomy(err: &MonarrError, safe_message: &str) -> Value {
+    if let Some((module_opt, reason)) = err.module_unavailable_info() {
+        let module_str = module_opt
+            .map(|m| m.as_str().to_string())
+            .or_else(|| match err {
+                MonarrError::ModuleUnavailable(raw) => Some(raw.clone()),
+                _ => None,
+            });
+        let (retryable, suggested_action) = match reason {
+            monarr_core::ModuleUnavailableReason::Disabled => (
+                true,
+                "Enable the module via monarr_module_toggle or configuration, then retry.",
+            ),
+            monarr_core::ModuleUnavailableReason::NotCompiled => (
+                false,
+                "This module is not compiled into the current Monarr binary.",
+            ),
+        };
+        return json!({
+            "code": reason.error_code(),
+            "category": "module_unavailable",
+            "retryable": retryable,
+            "message": safe_message,
+            "suggested_action": suggested_action,
+            "module": module_str,
+            "state": reason.as_str(),
+            "error": safe_message,
+        });
+    }
+
+    match err {
+        MonarrError::Policy(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            let (code, category, suggested_action) = if lower.contains("unauthorized")
+                || lower.contains("invalid auth")
+                || lower.contains("auth required")
+            {
+                (
+                    "UNAUTHORIZED",
+                    "auth",
+                    "Provide valid authentication credentials and retry.",
+                )
+            } else if lower.contains("read_only") {
+                (
+                    "POLICY_BLOCKED",
+                    "policy",
+                    "Server is in read_only mode; use read-only tools or disable read_only in config.",
+                )
+            } else if lower.contains("confirm_token") {
+                (
+                    "POLICY_BLOCKED",
+                    "policy",
+                    "Run the tool without confirm_token first to inspect the dry-run preview and obtain a valid single-use confirm_token.",
+                )
+            } else if lower.contains("broadcasthe.net")
+                || lower.contains("landof.tv")
+                || lower.contains("whitelist")
+            {
+                (
+                    "POLICY_BLOCKED",
+                    "policy",
+                    "Respect private-tracker strict whitelist rules; route restricted trackers through approved external clients.",
+                )
+            } else {
+                (
+                    "POLICY_BLOCKED",
+                    "policy",
+                    "Operation blocked by safety or compliance policy; review the error message before retrying.",
+                )
+            };
+            json!({
+                "code": code,
+                "category": category,
+                "retryable": false,
+                "message": safe_message,
+                "suggested_action": suggested_action,
+            })
+        }
+        MonarrError::NotFound(_) => json!({
+            "code": "NOT_FOUND",
+            "category": "not_found",
+            "retryable": false,
+            "message": safe_message,
+            "suggested_action": "Verify the target identifier/info_hash exists via a list tool before retrying.",
+        }),
+        MonarrError::Parse(_) | MonarrError::Config(_) => json!({
+            "code": "INVALID_ARGUMENT",
+            "category": "validation",
+            "retryable": false,
+            "message": safe_message,
+            "suggested_action": "Check the tool inputSchema and fix invalid or missing argument values.",
+        }),
+        MonarrError::RateLimited { retry_after_ms } => json!({
+            "code": "RATE_LIMITED",
+            "category": "rate_limit",
+            "retryable": true,
+            "retry_after_ms": retry_after_ms,
+            "message": safe_message,
+            "suggested_action": format!("Wait at least {retry_after_ms}ms before retrying."),
+        }),
+        MonarrError::Io(_) | MonarrError::Storage(_) | MonarrError::Database(_) => json!({
+            "code": "STORAGE_ERROR",
+            "category": "storage",
+            "retryable": true,
+            "message": safe_message,
+            "suggested_action": "Check disk space, filesystem permissions, and database health before retrying.",
+        }),
+        MonarrError::Network(_) => json!({
+            "code": "NETWORK_ERROR",
+            "category": "network",
+            "retryable": true,
+            "message": safe_message,
+            "suggested_action": "Verify network/VPN connectivity and remote endpoint availability, then retry.",
+        }),
+        MonarrError::Indexer { indexer, .. } => json!({
+            "code": "INDEXER_ERROR",
+            "category": "upstream",
+            "retryable": true,
+            "indexer": indexer,
+            "message": safe_message,
+            "suggested_action": "Inspect indexer health and circuit-breaker status via monarr_indexer_list before retrying.",
+        }),
+        MonarrError::Transfer { backend, .. } => json!({
+            "code": "TRANSFER_BACKEND_ERROR",
+            "category": "backend",
+            "retryable": true,
+            "backend": backend,
+            "message": safe_message,
+            "suggested_action": "Check transfer backend reachability and telemetry via monarr_bt_telemetry or monarr_status.",
+        }),
+        MonarrError::Internal(_) => json!({
+            "code": "INTERNAL_ERROR",
+            "category": "internal",
+            "retryable": true,
+            "message": safe_message,
+            "suggested_action": "Inspect server logs and retry if the failure is transient.",
+        }),
+        MonarrError::ModuleDisabled(_)
+        | MonarrError::ModuleNotCompiled(_)
+        | MonarrError::ModuleUnavailable(_) => unreachable!("handled above"),
+    }
 }
 
 fn redact_tool_output(tool_name: &str, val: &mut Value) {
@@ -1687,7 +1869,7 @@ mod tests {
     async fn lists_all_ecosystem_mcp_tools_and_enforces_readonly_on_mutations() {
         let defs = McpServer::tool_definitions();
         let arr = defs.as_array().unwrap();
-        assert_eq!(arr.len(), 147);
+        assert_eq!(arr.len(), 152);
         for t in arr {
             assert!(
                 t.get("annotations").is_some_and(Value::is_object),
@@ -2046,7 +2228,7 @@ mod tests {
             .unwrap();
         assert_eq!(pk_ext["result"]["isError"], false);
         let pk_ext_txt = pk_ext["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(pk_ext_txt.contains("\"vault_slot\": \"btn.passkey\""));
+        assert!(pk_ext_txt.contains("\"vault_slot\":\"btn.passkey\""));
         assert!(pk_ext_txt.contains("••••1122"));
         assert!(!pk_ext_txt.contains("0123456789abcdef0123456789ab1122"));
     }
@@ -2919,11 +3101,11 @@ mod tests {
             },
         );
 
-        // 1. monarr_bt_dials_get and monarr://bt/dials preserve DialSpec.key
+        // 1. monarr_bt_dials_get(include_specs=true) and monarr://bt/dials preserve DialSpec.key
         let dials_tool = mcp
             .handle_jsonrpc(json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": { "name": "monarr_bt_dials_get", "arguments": {} }
+                "params": { "name": "monarr_bt_dials_get", "arguments": { "include_specs": true } }
             }))
             .await
             .unwrap();
@@ -2945,7 +3127,10 @@ mod tests {
         let telem = mcp
             .handle_jsonrpc(json!({
                 "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                "params": { "name": "monarr_bt_telemetry", "arguments": {} }
+                "params": {
+                    "name": "monarr_bt_telemetry",
+                    "arguments": { "include_torrents": true, "include_security_events": true }
+                }
             }))
             .await
             .unwrap();
@@ -3203,5 +3388,584 @@ mod tests {
         assert_eq!(sc["target"]["backend"], "native_bt");
         assert_eq!(sc["target"]["hnr_classification"], "protected_hn_r");
         assert_eq!(sc["target"]["shared_hardlinks"], 2);
+    }
+
+    struct ScaleAndObsControl {
+        transfers: Vec<TransferInfo>,
+        telemetry: Value,
+        dials: Value,
+        pieces: Vec<u8>,
+        ban_calls: AtomicUsize,
+        reannounce_calls: AtomicUsize,
+        queue_prio_calls: AtomicUsize,
+        forced_error: Mutex<Option<MonarrError>>,
+    }
+
+    impl ScaleAndObsControl {
+        fn with_1000_torrents() -> Self {
+            let mut transfers = Vec::with_capacity(1000);
+            let mut bt_torrents = Vec::with_capacity(1000);
+            for i in 0..1000usize {
+                let hash = format!("{i:040x}");
+                let state = if i % 4 == 0 {
+                    TransferState::Downloading
+                } else {
+                    TransferState::Seeding
+                };
+                let cat = if i % 2 == 0 { "tv" } else { "movies" };
+                let files: Vec<monarr_core::TransferFile> = (0..12)
+                    .map(|f| monarr_core::TransferFile {
+                        index: f,
+                        path: PathBuf::from(format!(
+                            "Release.{i:04}/Episode.S01E{f:02}.1080p.WEB-DL.mkv"
+                        )),
+                        size_bytes: 1_500_000_000,
+                        verified_bytes: 1_500_000_000,
+                        progress: 1.0,
+                        priority: monarr_core::TransferFilePriority::Normal,
+                    })
+                    .collect();
+                transfers.push(TransferInfo {
+                    id: format!("t-{i}"),
+                    info_hash: hash.clone(),
+                    name: format!("Scale.Test.Release.{i:04}.1080p.WEB-DL"),
+                    backend: if i % 10 == 0 {
+                        TransferBackendKind::Qbittorrent
+                    } else {
+                        TransferBackendKind::NativeBt
+                    },
+                    state,
+                    is_private: true,
+                    tracker_domain: Some("tracker.example".into()),
+                    tracker_status: Some("working".into()),
+                    category: Some(cat.into()),
+                    tags: vec![if i % 3 == 0 { "hd" } else { "sd" }.into()],
+                    save_path: PathBuf::from("/downloads"),
+                    total_bytes: 18_000_000_000,
+                    downloaded_bytes: 18_000_000_000,
+                    uploaded_bytes: 36_000_000_000,
+                    download_rate_bps: 0,
+                    upload_rate_bps: 128_000,
+                    progress: 1.0,
+                    ratio: 2.0,
+                    seed_time_secs: 7200,
+                    added_at: Utc::now(),
+                    completed_at: Some(Utc::now()),
+                    files,
+                    last_activity_at: None,
+                    ratio_limit: None,
+                    seeding_time_limit_mins: None,
+                    inactive_seeding_time_limit_mins: None,
+                    client_state: None,
+                });
+                bt_torrents.push(json!({
+                    "info_hash": hash,
+                    "name": format!("Scale.Test.Release.{i:04}.1080p.WEB-DL"),
+                    "state": if i % 4 == 0 { "downloading" } else { "seeding" },
+                    "connected_peers": 8,
+                    "session_key": format!("sess_{i:04}"),
+                    "recent_announces": (0..10).map(|a| json!({
+                        "event": "periodic",
+                        "ok": true,
+                        "interval_secs": 1800,
+                        "peers": 25,
+                        "seq": a
+                    })).collect::<Vec<_>>()
+                }));
+            }
+            let security_events: Vec<Value> = (0..150)
+                .map(|i| json!({ "kind": "bep27_guard", "reason": format!("blocked event {i}") }))
+                .collect();
+            let specs: Vec<Value> = (0..54)
+                .map(|i| {
+                    json!({
+                        "key": if i == 0 { "connection_speed_per_sec".to_string() } else { format!("dial_key_{i:02}") },
+                        "subsystem": "pipeline",
+                        "unit": "count",
+                        "default": 32,
+                        "hard_min": 1,
+                        "hard_max": 1024,
+                        "regime": "all",
+                        "tier": if i < 18 { "macro" } else { "advanced" },
+                        "paired_sensors": ["write_queue_pending_bytes", "in_flight_cap_hits", "picker_scan_iters_total"],
+                        "description": format!("Detailed self-describing operational documentation for native_bt dial #{i:02} explaining tradeoffs, safety envelope, and sensor correlation across NAS and seedbox workloads.")
+                    })
+                })
+                .collect();
+            let mut pieces = Vec::with_capacity(10_000);
+            pieces.extend(std::iter::repeat_n(2u8, 6000));
+            pieces.extend(std::iter::repeat_n(1u8, 250));
+            pieces.extend(std::iter::repeat_n(0u8, 3750));
+
+            Self {
+                transfers,
+                telemetry: json!({
+                    "uptime_secs": 3600,
+                    "active_torrents": 1000,
+                    "downloading_torrents": 250,
+                    "seeding_torrents": 750,
+                    "connected_peers_total": 8000,
+                    "banned_ips_count": 3,
+                    "compliance_audit": { "overall_compliant": true },
+                    "recent_security_events": security_events,
+                    "torrents": bt_torrents,
+                }),
+                dials: json!({
+                    "tuning_epoch": 12,
+                    "auto_tune_enabled": true,
+                    "reward_ema": 0.42,
+                    "values": { "connection_speed_per_sec": 40, "max_pipeline_depth": 256 },
+                    "specs": specs,
+                    "rl_bandit": { "active_context": "seeding", "rl_tunable_dials_count": 48 }
+                }),
+                pieces,
+                ban_calls: AtomicUsize::new(0),
+                reannounce_calls: AtomicUsize::new(0),
+                queue_prio_calls: AtomicUsize::new(0),
+                forced_error: Mutex::new(None),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ControlPlane for ScaleAndObsControl {
+        async fn status_json(&self) -> Result<Value> {
+            if let Some(err) = self.forced_error.lock().unwrap().take() {
+                return Err(err);
+            }
+            Ok(json!({ "status": "ok" }))
+        }
+        async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+            Vec::new()
+        }
+        async fn toggle_module(
+            &self,
+            id: ModuleId,
+            enabled: bool,
+        ) -> Result<monarr_core::ModuleDescriptor> {
+            Ok(monarr_core::ModuleDescriptor {
+                id,
+                display_name: id.as_str().into(),
+                description: String::new(),
+                compiled: true,
+                enabled,
+                state: monarr_core::ModuleState::Running,
+                last_error: None,
+            })
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+            Ok(self.transfers.clone())
+        }
+        async fn inspect_transfer(&self, info_hash: &str) -> Result<Value> {
+            let files: Vec<Value> = (0..120)
+                .map(|i| json!({ "index": i, "path": format!("file_{i:03}.mkv"), "size_bytes": 1024 }))
+                .collect();
+            let peers: Vec<Value> = (0..80)
+                .map(|i| json!({ "ip": format!("198.51.100.{}", (i % 250) + 1), "port": 51413, "flags": "I" }))
+                .collect();
+            Ok(json!({
+                "info": { "info_hash": info_hash, "name": "BigPack", "files": files },
+                "files": files,
+                "peers": peers,
+                "trackers": []
+            }))
+        }
+        async fn bt_native_telemetry(&self) -> Result<Value> {
+            Ok(self.telemetry.clone())
+        }
+        async fn bt_native_dials_get(&self) -> Result<Value> {
+            Ok(self.dials.clone())
+        }
+        async fn bt_piece_states(&self, info_hash: &str) -> Result<Value> {
+            Ok(json!({ "info_hash": info_hash, "pieces": self.pieces }))
+        }
+        async fn bt_reannounce(&self, info_hash: &str) -> Result<Value> {
+            self.reannounce_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "ok": true, "info_hash": info_hash }))
+        }
+        async fn ban_transfer_peers(&self, peers: Vec<String>) -> Result<Value> {
+            self.ban_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "ok": true, "banned_count": peers.len() }))
+        }
+        async fn bt_banned_ips(&self) -> Result<Value> {
+            Ok(json!({
+                "banned_ips_count": 2,
+                "recent_ban_events": [{ "reason": "corrupt\u{202E}peer" }]
+            }))
+        }
+        async fn bt_set_queue_priority(&self, info_hash: &str, op: &str) -> Result<Value> {
+            self.queue_prio_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({ "ok": true, "info_hash": info_hash, "op": op }))
+        }
+        async fn bt_native_diagnose_torrent(&self, info_hash: &str) -> Result<Value> {
+            Ok(json!({
+                "info_hash": info_hash,
+                "cause": "all_peers_choked",
+                "summary": "Connected peers have needed pieces, but every peer is currently choking us.\u{202E}",
+                "evidence": { "connected_peers": 8, "any_peer_unchoking": false }
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_wave2_pagination_projection_compact_encoding_and_dials_specs() {
+        let ctrl = Arc::new(ScaleAndObsControl::with_1000_torrents());
+        let mcp = McpServer::with_config(
+            ctrl,
+            McpConfig {
+                fence_untrusted_data: true,
+                ..Default::default()
+            },
+        );
+
+        // (a) monarr_transfers_list default with 1,000 torrents <= 64 KiB + filters work
+        let list_resp = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "monarr_transfers_list", "arguments": {} }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(list_resp["result"]["isError"], false);
+        let list_wire = serde_json::to_vec(&list_resp).unwrap();
+        assert!(
+            list_wire.len() <= 64 * 1024,
+            "monarr_transfers_list default wire bytes {} exceeded 64 KiB",
+            list_wire.len()
+        );
+        let sc = &list_resp["result"]["structuredContent"];
+        assert_eq!(sc["total"], 1000);
+        assert_eq!(sc["limit"], 50);
+        assert_eq!(sc["offset"], 0);
+        assert_eq!(sc["returned"], 50);
+        assert!(sc["transfers"][0].get("files").is_none());
+        assert_eq!(sc["transfers"][0]["files_count"], 12);
+
+        // Filtering + offset + include_files=true
+        let filtered = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "monarr_transfers_list",
+                    "arguments": {
+                        "state": "downloading",
+                        "category": "tv",
+                        "tag": "hd",
+                        "backend": "native_bt",
+                        "limit": 10,
+                        "offset": 5,
+                        "include_files": true
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        let fsc = &filtered["result"]["structuredContent"];
+        assert!(fsc["total"].as_u64().unwrap() > 10);
+        assert_eq!(fsc["returned"], 10);
+        assert_eq!(fsc["offset"], 5);
+        assert_eq!(fsc["transfers"][0]["files"].as_array().unwrap().len(), 12);
+
+        // (a2) monarr_bt_telemetry default with 1,000 torrents <= 32 KiB
+        let telem_resp = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "monarr_bt_telemetry", "arguments": {} }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(telem_resp["result"]["isError"], false);
+        let telem_wire = serde_json::to_vec(&telem_resp).unwrap();
+        assert!(
+            telem_wire.len() <= 32 * 1024,
+            "monarr_bt_telemetry default wire bytes {} exceeded 32 KiB",
+            telem_wire.len()
+        );
+        let tsc = &telem_resp["result"]["structuredContent"];
+        assert_eq!(tsc["torrents_total"], 1000);
+        assert_eq!(tsc["torrents_included"], false);
+        assert!(tsc.get("torrents").is_none());
+        assert_eq!(tsc["security_events_total"], 150);
+        assert_eq!(tsc["security_events_included"], false);
+
+        // (a3) monarr_transfer_inspect caps files & peers with totals
+        let insp = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "monarr_transfer_inspect",
+                    "arguments": { "info_hash": "0000000000000000000000000000000000000000", "files_limit": 10, "files_offset": 5, "peers_limit": 7 }
+                }
+            }))
+            .await
+            .unwrap();
+        let isc = &insp["result"]["structuredContent"];
+        assert_eq!(isc["files_total"], 120);
+        assert_eq!(isc["files_returned"], 10);
+        assert_eq!(isc["files_offset"], 5);
+        assert_eq!(isc["files"].as_array().unwrap().len(), 10);
+        assert_eq!(isc["peers_total"], 80);
+        assert_eq!(isc["peers_returned"], 7);
+        assert_eq!(isc["peers"].as_array().unwrap().len(), 7);
+
+        // (b) monarr_bt_dials_get(include_specs=false) reduces bytes > 60% vs include_specs=true
+        let dials_compact = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "monarr_bt_dials_get", "arguments": {} }
+            }))
+            .await
+            .unwrap();
+        let dials_full = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "monarr_bt_dials_get", "arguments": { "include_specs": true } }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(dials_compact["result"]["structuredContent"]["specs_included"], false);
+        assert_eq!(dials_compact["result"]["structuredContent"]["specs_count"], 54);
+        assert!(dials_compact["result"]["structuredContent"].get("specs").is_none());
+        assert_eq!(
+            dials_full["result"]["structuredContent"]["specs"].as_array().unwrap().len(),
+            54
+        );
+        assert_eq!(
+            dials_full["result"]["structuredContent"]["specs"][0]["key"],
+            "connection_speed_per_sec"
+        );
+        let compact_bytes = serde_json::to_vec(&dials_compact).unwrap().len();
+        let full_bytes = serde_json::to_vec(&dials_full).unwrap().len();
+        assert!(
+            compact_bytes * 100 < full_bytes * 40,
+            "expected >60% reduction from include_specs=false: compact={compact_bytes} vs full={full_bytes}"
+        );
+
+        // (b2) Compact encoding drops wire bytes >= 40% vs legacy pretty-printed duplicate
+        let legacy_pretty = serde_json::to_string_pretty(&dials_full["result"]["structuredContent"]).unwrap();
+        let legacy_envelope = json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "result": {
+                "content": [{ "type": "text", "text": legacy_pretty }],
+                "structuredContent": dials_full["result"]["structuredContent"],
+                "isError": false
+            }
+        });
+        let legacy_wire = serde_json::to_vec(&legacy_envelope).unwrap().len();
+        assert!(
+            full_bytes * 100 <= legacy_wire * 60,
+            "expected >=40% wire byte reduction from compact encoding: new={full_bytes} vs legacy={legacy_wire}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_wave2_structured_error_taxonomy_covers_all_variants() {
+        let ctrl = Arc::new(ScaleAndObsControl::with_1000_torrents());
+        let mcp = McpServer::with_config(
+            ctrl.clone(),
+            McpConfig {
+                toolsets: vec!["core".into()],
+                ..Default::default()
+            },
+        );
+
+        // Toolset denied produces structured error taxonomy
+        let denied = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "monarr_transfers_list", "arguments": {} }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(denied["result"]["isError"], true);
+        assert_eq!(denied["result"]["structuredContent"]["code"], "TOOLSET_DISABLED");
+        assert_eq!(denied["result"]["structuredContent"]["category"], "policy");
+        assert_eq!(denied["result"]["structuredContent"]["retryable"], false);
+        assert!(denied["result"]["structuredContent"]["suggested_action"].is_string());
+
+        let cases: Vec<(MonarrError, &str, &str, bool)> = vec![
+            (MonarrError::Policy("BTN blocked".into()), "POLICY_BLOCKED", "policy", false),
+            (MonarrError::Policy("unauthorized token".into()), "UNAUTHORIZED", "auth", false),
+            (MonarrError::NotFound("torrent missing".into()), "NOT_FOUND", "not_found", false),
+            (MonarrError::Parse("bad json".into()), "INVALID_ARGUMENT", "validation", false),
+            (MonarrError::Config("bad value".into()), "INVALID_ARGUMENT", "validation", false),
+            (MonarrError::RateLimited { retry_after_ms: 2500 }, "RATE_LIMITED", "rate_limit", true),
+            (MonarrError::Storage("ENOSPC".into()), "STORAGE_ERROR", "storage", true),
+            (MonarrError::Database("busy".into()), "STORAGE_ERROR", "storage", true),
+            (MonarrError::Io(std::io::Error::other("disk io")), "STORAGE_ERROR", "storage", true),
+            (MonarrError::Network("timeout".into()), "NETWORK_ERROR", "network", true),
+            (MonarrError::Indexer { indexer: "btn".into(), message: "503".into() }, "INDEXER_ERROR", "upstream", true),
+            (MonarrError::Transfer { backend: "native_bt".into(), message: "down".into() }, "TRANSFER_BACKEND_ERROR", "backend", true),
+            (MonarrError::Internal("boom".into()), "INTERNAL_ERROR", "internal", true),
+            (MonarrError::ModuleDisabled(ModuleId::BtNative), "module_disabled", "module_unavailable", true),
+            (MonarrError::ModuleNotCompiled(ModuleId::BtNative), "module_not_compiled", "module_unavailable", false),
+        ];
+
+        for (idx, (err, exp_code, exp_cat, exp_retry)) in cases.into_iter().enumerate() {
+            *ctrl.forced_error.lock().unwrap() = Some(err);
+            let resp = mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0", "id": 100 + idx, "method": "tools/call",
+                    "params": { "name": "monarr_status", "arguments": {} }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(resp["result"]["isError"], true);
+            let sc = &resp["result"]["structuredContent"];
+            assert_eq!(sc["code"], exp_code, "case {idx}");
+            assert_eq!(sc["category"], exp_cat, "case {idx}");
+            assert_eq!(sc["retryable"], exp_retry, "case {idx}");
+            assert!(sc["message"].as_str().is_some_and(|s| !s.is_empty()), "case {idx}");
+            assert!(
+                sc["suggested_action"].as_str().is_some_and(|s| !s.is_empty()),
+                "case {idx}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_wave2_new_bt_tools_rle_pieces_and_diagnose_correlation() {
+        let ctrl = Arc::new(ScaleAndObsControl::with_1000_torrents());
+        let ro_mcp = McpServer::with_config(
+            ctrl.clone(),
+            McpConfig {
+                read_only: true,
+                require_explicit_confirm_for_destructive: true,
+                fence_untrusted_data: true,
+                ..Default::default()
+            },
+        );
+        let rw_mcp = McpServer::with_config(
+            ctrl.clone(),
+            McpConfig {
+                read_only: false,
+                require_explicit_confirm_for_destructive: true,
+                fence_untrusted_data: true,
+                ..Default::default()
+            },
+        );
+
+        // 1. monarr_transfer_pieces returns tiny RLE payload for 10,000 pieces (allowed in read_only)
+        let pieces_resp = ro_mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "monarr_transfer_pieces",
+                    "arguments": { "info_hash": "0000000000000000000000000000000000000000" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(pieces_resp["result"]["isError"], false);
+        let psc = &pieces_resp["result"]["structuredContent"];
+        assert_eq!(psc["total"], 10_000);
+        assert_eq!(psc["have"], 6000);
+        assert_eq!(psc["downloading"], 250);
+        assert_eq!(psc["missing"], 3750);
+        assert_eq!(psc["runs"], json!([[2, 6000], [1, 250], [0, 3750]]));
+        assert!(serde_json::to_vec(&pieces_resp).unwrap().len() < 2048);
+
+        // 2. monarr_bt_banned_ips is read-only & fenced
+        let banned_resp = ro_mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "monarr_bt_banned_ips", "arguments": {} }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(banned_resp["result"]["isError"], false);
+        assert_eq!(banned_resp["result"]["structuredContent"]["banned_ips_count"], 2);
+        assert_eq!(banned_resp["result"]["structuredContent"]["untrusted_external_data"], true);
+        assert!(!banned_resp.to_string().contains('\u{202E}'));
+
+        // 3. Mutating new BT tools refused in read_only
+        for (id, tool, args) in [
+            (3, "monarr_transfer_reannounce", json!({ "info_hash": "0000000000000000000000000000000000000000" })),
+            (4, "monarr_bt_peers_ban", json!({ "peers": ["203.0.113.5:51413"] })),
+            (5, "monarr_transfer_queue_priority", json!({ "info_hash": "0000000000000000000000000000000000000000", "action": "top" })),
+        ] {
+            let deny = ro_mcp
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(deny["result"]["isError"], true, "{tool} must fail in read_only");
+            assert_eq!(deny["result"]["structuredContent"]["code"], "POLICY_BLOCKED");
+        }
+
+        // 4. monarr_bt_peers_ban requires 2-phase confirm_token in read-write mode
+        let ban_prev = rw_mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": { "name": "monarr_bt_peers_ban", "arguments": { "peers": ["203.0.113.5:51413"] } }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(ban_prev["result"]["isError"], false);
+        assert_eq!(ban_prev["result"]["structuredContent"]["confirmation_required"], true);
+        assert_eq!(ctrl.ban_calls.load(Ordering::SeqCst), 0);
+        let tok = ban_prev["result"]["structuredContent"]["confirm_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let ban_ok = rw_mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "monarr_bt_peers_ban", "arguments": { "peers": ["203.0.113.5:51413"], "confirm_token": tok } }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(ban_ok["result"]["isError"], false);
+        assert_eq!(ctrl.ban_calls.load(Ordering::SeqCst), 1);
+
+        // 5. monarr_transfer_reannounce and monarr_transfer_queue_priority execute in rw mode
+        let reann = rw_mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": { "name": "monarr_transfer_reannounce", "arguments": { "info_hash": "0000000000000000000000000000000000000000" } }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(reann["result"]["isError"], false);
+        assert_eq!(ctrl.reannounce_calls.load(Ordering::SeqCst), 1);
+
+        let qp = rw_mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": { "name": "monarr_transfer_queue_priority", "arguments": { "info_hash": "0000000000000000000000000000000000000000", "action": "up" } }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(qp["result"]["isError"], false);
+        assert_eq!(ctrl.queue_prio_calls.load(Ordering::SeqCst), 1);
+
+        // 6. monarr_diagnose_transfer enriches output with bt_diagnosis (fenced + bidi-stripped)
+        let diag = rw_mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": { "name": "monarr_diagnose_transfer", "arguments": { "query": "0000000000000000000000000000000000000000" } }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(diag["result"]["isError"], false);
+        let dsc = &diag["result"]["structuredContent"];
+        assert_eq!(dsc["untrusted_external_data"], true);
+        assert_eq!(dsc["diagnostics"][0]["bt_diagnosis"]["cause"], "all_peers_choked");
+        assert!(!diag.to_string().contains('\u{202E}'));
+        assert!(dsc["diagnostics"][0]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f.as_str().is_some_and(|s| s.contains("all_peers_choked"))));
     }
 }

@@ -10,6 +10,9 @@ pub fn toolset_for_tool(name: &str) -> &'static str {
                 | "monarr_transfer_route"
                 | "monarr_transfer_migrate"
                 | "monarr_transfer_bind"
+                | "monarr_transfer_reannounce"
+                | "monarr_transfer_pieces"
+                | "monarr_transfer_queue_priority"
         )
     {
         return "bt";
@@ -137,10 +140,12 @@ fn annotations_for_tool(name: &str) -> Value {
             | "monarr_metadata_lookup"
             | "monarr_artwork_candidates"
             | "monarr_transfer_inspect"
+            | "monarr_transfer_pieces"
             | "monarr_bt_telemetry"
             | "monarr_bt_telemetry_windows"
             | "monarr_bt_diagnose"
             | "monarr_bt_dials_get"
+            | "monarr_bt_banned_ips"
             | "monarr_bt_categories_tags"
             | "monarr_ecosystem_overview"
             | "monarr_item_provenance"
@@ -189,6 +194,7 @@ fn annotations_for_tool(name: &str) -> Value {
             | "monarr_guardian_prune"
             | "monarr_retention_evaluate"
             | "monarr_transfer_blocklist"
+            | "monarr_bt_peers_ban"
             | "monarr_delete_catalog_item"
             | "monarr_cleanuperr_execute"
             | "monarr_collections_overlay_reset"
@@ -206,6 +212,8 @@ fn annotations_for_tool(name: &str) -> Value {
                 | "monarr_bt_dials_tune"
                 | "monarr_bt_rl_control"
                 | "monarr_bt_strict_mode"
+                | "monarr_bt_peers_ban"
+                | "monarr_transfer_reannounce"
                 | "monarr_artwork_pin"
                 | "monarr_tv_monitor"
                 | "monarr_email_configure"
@@ -225,6 +233,7 @@ fn annotations_for_tool(name: &str) -> Value {
         "monarr_indexer_test"
             | "monarr_search"
             | "monarr_transfer_add"
+            | "monarr_transfer_reannounce"
             | "monarr_btn_intel"
             | "monarr_crossseed_btn_hashes"
             | "monarr_crossseed_search"
@@ -366,8 +375,20 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_transfers_list",
-            "description": "List active transfers unified across native BitTorrent, qBittorrent, Transmission, and Usenet.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "List active transfers unified across native BitTorrent, qBittorrent, Transmission, and Usenet with pagination, filtering, and compact projection.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "q": { "type": "string", "description": "Case-insensitive substring filter on name, info_hash, tracker_domain, or category" },
+                    "state": { "type": "string", "description": "Filter by transfer state (e.g. downloading, seeding, paused, queued, checking, fetching_metadata, error) or client_state" },
+                    "category": { "type": "string", "description": "Case-insensitive exact category filter" },
+                    "tag": { "type": "string", "description": "Case-insensitive tag membership filter" },
+                    "backend": { "type": "string", "enum": ["native_bt", "qbittorrent", "transmission", "usenet"] },
+                    "limit": { "type": "integer", "minimum": 0, "maximum": 250, "default": 50 },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0 },
+                    "include_files": { "type": "boolean", "default": false, "description": "Include per-transfer files[] array (default false for compact responses)" }
+                }
+            }
         },
         {
             "name": "monarr_transfer_add",
@@ -462,7 +483,7 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_diagnose_transfer",
-            "description": "Composite read-only diagnostic correlating live transfer state, Guardian HnR/hardlink classification, missing files, and actionable findings.",
+            "description": "Composite read-only diagnostic correlating live transfer state, native_bt per-torrent stall attribution, Guardian HnR/hardlink classification, missing files, and actionable findings.",
             "inputSchema": {
                 "type": "object",
                 "required": ["query"],
@@ -654,12 +675,15 @@ pub fn all_tool_definitions() -> Value {
     if let Value::Array(bt_ops) = json!([
         {
             "name": "monarr_transfer_inspect",
-            "description": "Inspect live details and bidirectional provenance (bound library items, per-file episode slots, (dev, ino) cross-seed siblings, HnR safety) for a transfer.",
+            "description": "Inspect live details and bidirectional provenance (bound library items, per-file episode slots, (dev, ino) cross-seed siblings, HnR safety) for a transfer with optional file/peer pagination.",
             "inputSchema": {
                 "type": "object",
                 "required": ["info_hash"],
                 "properties": {
-                    "info_hash": { "type": "string" }
+                    "info_hash": { "type": "string" },
+                    "files_limit": { "type": "integer", "minimum": 0, "maximum": 500, "default": 50 },
+                    "files_offset": { "type": "integer", "minimum": 0, "default": 0 },
+                    "peers_limit": { "type": "integer", "minimum": 0, "maximum": 250, "default": 50 }
                 }
             }
         },
@@ -775,8 +799,18 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_bt_telemetry",
-            "description": "Inspect live telemetry, piece/tracker/wire counters, RSS/disk cache metrics, and runtime BTN/BEP-27 compliance audit for native_bt.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Inspect live telemetry, piece/tracker/wire counters, RSS/disk cache metrics, and runtime BTN/BEP-27 compliance audit for native_bt (paginated/compact by default).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_torrents": { "type": "boolean", "default": false, "description": "Include per-torrent telemetry entries (default false to keep responses compact)" },
+                    "hash": { "type": "string", "description": "Filter per-torrent telemetry by info_hash substring (auto-enables include_torrents when set)" },
+                    "state": { "type": "string", "description": "Filter per-torrent telemetry by state" },
+                    "limit": { "type": "integer", "minimum": 0, "maximum": 250, "default": 50 },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0 },
+                    "include_security_events": { "type": "boolean", "default": false, "description": "Include recent_security_events ring buffer (default false)" }
+                }
+            }
         },
         {
             "name": "monarr_bt_telemetry_windows",
@@ -790,8 +824,13 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_bt_dials_get",
-            "description": "Inspect all 54 live atomic native_bt tuning dials (48 RL-tunable + 6 config-leashed operational caps), metadata bounds, active LeashEnvelope, Discounted UCB1 contextual bandit RL Q-tables across 4 contexts (large_fast, small_swarm, slow_rare, seeding), reward EMA, and recent decisions.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Inspect all 54 live atomic native_bt tuning dials (48 RL-tunable + 6 config-leashed operational caps), active LeashEnvelope, Discounted UCB1 contextual bandit RL Q-tables across 4 contexts (large_fast, small_swarm, slow_rare, seeding), reward EMA, and recent decisions. Pass include_specs=true for all 54 DialSpec metadata entries.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_specs": { "type": "boolean", "default": false, "description": "Include all 54 verbose DialSpec metadata descriptors (default false for compact responses)" }
+                }
+            }
         },
         {
             "name": "monarr_bt_dials_tune",
@@ -842,6 +881,57 @@ pub fn all_tool_definitions() -> Value {
                 "required": ["enabled"],
                 "properties": {
                     "enabled": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "monarr_transfer_reannounce",
+            "description": "Trigger an immediate tracker reannounce for a transfer (subject to tracker min_interval safety).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["info_hash"],
+                "properties": {
+                    "info_hash": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "monarr_transfer_pieces",
+            "description": "Inspect run-length-encoded (RLE) piece state runs and summary counts (have, downloading, missing, total) for a native_bt transfer.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["info_hash"],
+                "properties": {
+                    "info_hash": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "monarr_bt_peers_ban",
+            "description": "Ban one or more peer IP addresses or IP:port endpoints across BitTorrent backends. Requires confirm_token when explicit confirmation is enabled.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["peers"],
+                "properties": {
+                    "peers": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "List of IP addresses or IP:port peer endpoints to ban" },
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by a preview call" }
+                }
+            }
+        },
+        {
+            "name": "monarr_bt_banned_ips",
+            "description": "Read-only view of currently banned peer IP count, operator-banned IPs, and recent ban security events in native_bt.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "monarr_transfer_queue_priority",
+            "description": "Adjust a native_bt transfer's queue priority position (top, bottom, up, or down).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["info_hash", "action"],
+                "properties": {
+                    "info_hash": { "type": "string" },
+                    "action": { "type": "string", "enum": ["top", "bottom", "up", "down"] }
                 }
             }
         }

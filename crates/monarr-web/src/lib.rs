@@ -2745,6 +2745,8 @@ fn build_router_with_telemetry_live_config_and_livetv(
             "/api/v1/transfers/bt-telemetry/windows",
             get(api_bt_telemetry_windows),
         )
+        .route("/api/v1/transfers/bt-diagnose", get(api_bt_diagnose))
+        .route("/api/v1/transfers/bt-rl", post(api_bt_rl_control))
         .route(
             "/api/v1/transfers/bt-dials",
             get(api_bt_dials_get).post(api_bt_dials_patch),
@@ -2764,6 +2766,11 @@ fn build_router_with_telemetry_live_config_and_livetv(
         .route("/api/v1/transfers/migrate", post(api_transfer_migrate))
         .route("/api/v1/transfers/ban-peers", post(api_transfer_ban_peers))
         .route("/api/v1/transfers/{hash}", get(api_transfer_inspect))
+        .route(
+            "/api/v1/transfers/{hash}/diagnose",
+            get(api_transfer_diagnose),
+        )
+        .route("/api/v1/metrics", get(api_metrics))
         .route(
             "/api/v1/transfers/{hash}/control",
             post(api_transfer_control),
@@ -3311,8 +3318,10 @@ fn build_router_with_telemetry_live_config_and_livetv(
     }
 
     let read_cache = Arc::new(WebReadCache::new());
+    let bt_telemetry_cache = Arc::new(BtTelemetryCache::new());
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let reaper_cache = Arc::clone(&read_cache);
+        let reaper_bt = Arc::clone(&bt_telemetry_cache);
         handle.spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -3322,6 +3331,7 @@ fn build_router_with_telemetry_live_config_and_livetv(
                         _ = tok.cancelled() => break,
                         _ = interval.tick() => {
                             reaper_cache.prune_expired().await;
+                            reaper_bt.prune_expired().await;
                         }
                     }
                 }
@@ -3329,6 +3339,7 @@ fn build_router_with_telemetry_live_config_and_livetv(
                 loop {
                     interval.tick().await;
                     reaper_cache.prune_expired().await;
+                    reaper_bt.prune_expired().await;
                 }
             }
         });
@@ -3343,6 +3354,7 @@ fn build_router_with_telemetry_live_config_and_livetv(
         live_web_cfg.clone(),
     );
     app.layer(Extension(read_cache))
+        .layer(Extension(bt_telemetry_cache))
         .layer(Extension(Arc::clone(&web_tel)))
         .layer(middleware::from_fn_with_state(
             layer_state.clone(),
@@ -4237,14 +4249,77 @@ async fn api_transfer_routing_get(State(st): State<WebAppState>, headers: Header
     }
 }
 
-async fn api_bt_telemetry(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+/// Short-TTL single-flight cache for `GET /api/v1/transfers/bt-telemetry` and `/api/v1/metrics`.
+pub(crate) struct BtTelemetryCache {
+    slot: SingleFlightCache<Value>,
+}
+
+impl BtTelemetryCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            slot: SingleFlightCache::new(Duration::from_secs(2)),
+        }
+    }
+
+    pub(crate) async fn get_or_fetch(&self, st: &WebAppState) -> Result<Arc<Value>> {
+        self.slot
+            .get_or_fetch(|| async { st.control.bt_native_telemetry().await })
+            .await
+    }
+
+    pub(crate) async fn invalidate(&self) {
+        self.slot.invalidate().await;
+    }
+
+    pub(crate) async fn prune_expired(&self) {
+        let _ = self.slot.prune_if_expired(Duration::from_secs(10)).await;
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BtTelemetryQuery {
+    include_torrents: Option<bool>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn api_bt_telemetry(
+    State(st): State<WebAppState>,
+    Extension(bt_cache): Extension<Arc<BtTelemetryCache>>,
+    Query(q): Query<BtTelemetryQuery>,
+    headers: HeaderMap,
+) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st.control.bt_native_telemetry().await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => monarr_err_response(&e),
+    let cached = match bt_cache.get_or_fetch(&st).await {
+        Ok(v) => v,
+        Err(e) => return monarr_err_response(&e),
+    };
+    if q.include_torrents.is_none() && q.limit.is_none() && q.offset.is_none() {
+        return Json(cached.as_ref().clone()).into_response();
     }
+    let mut out = cached.as_ref().clone();
+    if let Some(obj) = out.as_object_mut() {
+        let include_torrents = q.include_torrents.unwrap_or(true);
+        if let Some(Value::Array(torrents)) = obj.remove("torrents") {
+            let total = torrents.len();
+            obj.insert("torrents_total".into(), json!(total));
+            obj.insert("torrents_included".into(), json!(include_torrents));
+            if include_torrents {
+                let offset = q.offset.unwrap_or(0);
+                let limit = q.limit.map(|l| l.min(250)).unwrap_or(total);
+                let page: Vec<Value> = torrents.into_iter().skip(offset).take(limit).collect();
+                obj.insert("torrents_returned".into(), json!(page.len()));
+                obj.insert("limit".into(), json!(limit));
+                obj.insert("offset".into(), json!(offset));
+                obj.insert("torrents".into(), Value::Array(page));
+            } else {
+                obj.insert("torrents_returned".into(), json!(0));
+            }
+        }
+    }
+    Json(out).into_response()
 }
 
 async fn api_bt_telemetry_windows(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -4255,6 +4330,303 @@ async fn api_bt_telemetry_windows(State(st): State<WebAppState>, headers: Header
         Ok(v) => Json(v).into_response(),
         Err(e) => monarr_err_response(&e),
     }
+}
+
+async fn api_bt_diagnose(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bt_native_diagnose().await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => monarr_err_response(&e),
+    }
+}
+
+async fn api_bt_rl_control(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bt_native_rl_control(body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => monarr_err_response(&e),
+    }
+}
+
+async fn api_transfer_diagnose(
+    State(st): State<WebAppState>,
+    AxumPath(hash): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bt_native_diagnose_torrent(&hash).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => monarr_err_response(&e),
+    }
+}
+
+async fn api_metrics(
+    State(st): State<WebAppState>,
+    Extension(read_cache): Extension<Arc<WebReadCache>>,
+    Extension(bt_cache): Extension<Arc<BtTelemetryCache>>,
+    Extension(web_tel): Extension<Arc<WebTelemetryState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let transfers = read_cache.get_transfers(&st).await.ok();
+    let bt_telem = bt_cache.get_or_fetch(&st).await.ok();
+    let body = render_openmetrics(
+        transfers.as_deref().map(|v| v.as_slice()),
+        bt_telem.as_deref(),
+        &web_tel,
+    );
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        body,
+    )
+        .into_response()
+}
+
+fn render_openmetrics(
+    transfers: Option<&[TransferInfo]>,
+    bt_telem: Option<&Value>,
+    web_tel: &WebTelemetryState,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(4096);
+
+    let _ = writeln!(out, "# HELP monarr_runtime_up Monarr daemon health status (1=up).");
+    let _ = writeln!(out, "# TYPE monarr_runtime_up gauge");
+    let _ = writeln!(out, "monarr_runtime_up 1");
+
+    let _ = writeln!(
+        out,
+        "# HELP monarr_web_requests_total Total HTTP requests handled by Monarr web server."
+    );
+    let _ = writeln!(out, "# TYPE monarr_web_requests_total counter");
+    let _ = writeln!(
+        out,
+        "monarr_web_requests_total {}",
+        web_tel.total_requests.load(Ordering::Relaxed)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP monarr_web_in_flight_requests Current in-flight HTTP requests."
+    );
+    let _ = writeln!(out, "# TYPE monarr_web_in_flight_requests gauge");
+    let _ = writeln!(
+        out,
+        "monarr_web_in_flight_requests {}",
+        web_tel.in_flight.load(Ordering::Relaxed)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP monarr_web_responses_total HTTP responses grouped by status class."
+    );
+    let _ = writeln!(out, "# TYPE monarr_web_responses_total counter");
+    let _ = writeln!(
+        out,
+        "monarr_web_responses_total{{class=\"2xx\"}} {}",
+        web_tel.status_2xx.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "monarr_web_responses_total{{class=\"4xx\"}} {}",
+        web_tel.status_4xx.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "monarr_web_responses_total{{class=\"5xx\"}} {}",
+        web_tel.status_5xx.load(Ordering::Relaxed)
+    );
+
+    let mut state_counts = [0u64; 8];
+    let mut dl_rate_sum = 0u64;
+    let mut ul_rate_sum = 0u64;
+    if let Some(list) = transfers {
+        for t in list {
+            let idx = match t.state {
+                TransferState::Downloading => 0,
+                TransferState::Seeding => 1,
+                TransferState::Completed => 2,
+                TransferState::Paused => 3,
+                TransferState::Queued => 4,
+                TransferState::Checking => 5,
+                TransferState::FetchingMetadata => 6,
+                TransferState::Error => 7,
+            };
+            state_counts[idx] += 1;
+            dl_rate_sum = dl_rate_sum.saturating_add(t.download_rate_bps);
+            ul_rate_sum = ul_rate_sum.saturating_add(t.upload_rate_bps);
+        }
+    }
+    const STATE_LABELS: [&str; 8] = [
+        "downloading",
+        "seeding",
+        "completed",
+        "paused",
+        "queued",
+        "checking",
+        "fetching_metadata",
+        "error",
+    ];
+    let _ = writeln!(
+        out,
+        "# HELP monarr_transfers_count Unified transfers grouped by bounded state."
+    );
+    let _ = writeln!(out, "# TYPE monarr_transfers_count gauge");
+    for (label, count) in STATE_LABELS.iter().zip(state_counts.iter()) {
+        let _ = writeln!(out, "monarr_transfers_count{{state=\"{label}\"}} {count}");
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP monarr_transfers_download_rate_bytes_per_sec Aggregate transfer download rate in bytes/sec."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE monarr_transfers_download_rate_bytes_per_sec gauge"
+    );
+    let _ = writeln!(
+        out,
+        "monarr_transfers_download_rate_bytes_per_sec {dl_rate_sum}"
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP monarr_transfers_upload_rate_bytes_per_sec Aggregate transfer upload rate in bytes/sec."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE monarr_transfers_upload_rate_bytes_per_sec gauge"
+    );
+    let _ = writeln!(
+        out,
+        "monarr_transfers_upload_rate_bytes_per_sec {ul_rate_sum}"
+    );
+
+    if let Some(bt) = bt_telem {
+        let u64_at = |obj: Option<&Value>, key: &str| -> u64 {
+            obj.and_then(|v| v.get(key))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
+        let bool_at = |obj: Option<&Value>, key: &str| -> u64 {
+            u64::from(
+                obj.and_then(|v| v.get(key))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            )
+        };
+        let root = Some(bt);
+        let counters = bt.get("counters");
+        let disk_cache = bt.get("disk_cache");
+        let compliance = bt.get("compliance_audit");
+        let host_mem = bt.get("host_memory");
+
+        let gauges: [(&str, &str, u64); 17] = [
+            ("monarr_bt_uptime_seconds", "Native BitTorrent engine uptime in seconds.", u64_at(root, "uptime_secs")),
+            ("monarr_bt_tuning_epoch", "Current native BitTorrent dial tuning epoch.", u64_at(root, "tuning_epoch")),
+            ("monarr_bt_listener_running", "Whether the native BitTorrent TCP/uTP listener is active (1=yes, 0=no).", bool_at(root, "listener_running")),
+            ("monarr_bt_strict_private_mode_active", "Whether strict private-tracker kill-switch mode is active (1=yes, 0=no).", bool_at(root, "strict_private_mode_active")),
+            ("monarr_bt_dht_socket_running", "Whether the public DHT UDP socket is running (1=yes, 0=no).", bool_at(root, "dht_socket_running")),
+            ("monarr_bt_active_torrents", "Total active torrents tracked by native_bt.", u64_at(root, "active_torrents")),
+            ("monarr_bt_downloading_torrents", "Active downloading torrents in native_bt.", u64_at(root, "downloading_torrents")),
+            ("monarr_bt_seeding_torrents", "Active seeding torrents in native_bt.", u64_at(root, "seeding_torrents")),
+            ("monarr_bt_connected_peers", "Total connected peers across all native_bt torrents.", u64_at(root, "connected_peers_total")),
+            ("monarr_bt_global_active_peers", "Global active peer slots in native_bt.", u64_at(root, "global_active_peers")),
+            ("monarr_bt_banned_ips", "Currently banned peer IPs in native_bt.", u64_at(root, "banned_ips_count")),
+            ("monarr_bt_process_rss_bytes", "Resident set size (RSS) of the Monarr process in bytes.", u64_at(root, "process_rss_bytes")),
+            ("monarr_bt_disk_cache_used_bytes", "Current native_bt disk cache bytes in use.", u64_at(disk_cache, "used_bytes")),
+            ("monarr_bt_disk_cache_max_bytes", "Maximum native_bt disk cache capacity in bytes.", u64_at(disk_cache, "max_bytes")),
+            ("monarr_bt_disk_cache_entries", "Cached piece entries in native_bt disk cache.", u64_at(disk_cache, "entry_count")),
+            ("monarr_bt_write_queue_pending_bytes", "Pending disk write queue bytes in native_bt.", u64_at(counters, "write_queue_pending_bytes")),
+            ("monarr_bt_compliance_overall", "Overall BEP-27/private-tracker compliance audit state (1=compliant, 0=violation).", bool_at(compliance, "overall_compliant")),
+        ];
+        for (name, help, val) in gauges {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} gauge");
+            let _ = writeln!(out, "{name} {val}");
+        }
+
+        let pressure = host_mem
+            .and_then(|h| h.get("pressure_level"))
+            .and_then(Value::as_str)
+            .unwrap_or("normal")
+            .to_ascii_lowercase();
+        let _ = writeln!(
+            out,
+            "# HELP monarr_bt_memory_pressure_level Active host memory pressure level indicator (1=active)."
+        );
+        let _ = writeln!(out, "# TYPE monarr_bt_memory_pressure_level gauge");
+        for lvl in ["normal", "elevated", "high", "critical"] {
+            let active = u64::from(pressure == lvl);
+            let _ = writeln!(out, "monarr_bt_memory_pressure_level{{level=\"{lvl}\"}} {active}");
+        }
+
+        let bt_counters: [(&str, &str, u64); 38] = [
+            ("monarr_bt_verified_downloaded_bytes_total", "Total hash-verified bytes downloaded.", u64_at(counters, "total_verified_downloaded_bytes")),
+            ("monarr_bt_flushed_uploaded_bytes_total", "Total uploaded bytes flushed to peers.", u64_at(counters, "total_flushed_uploaded_bytes")),
+            ("monarr_bt_wire_rx_bytes_total", "Total wire bytes received.", u64_at(counters, "total_wire_rx_bytes")),
+            ("monarr_bt_wire_tx_bytes_total", "Total wire bytes transmitted.", u64_at(counters, "total_wire_tx_bytes")),
+            ("monarr_bt_duplicate_block_bytes_total", "Duplicate block bytes discarded.", u64_at(counters, "total_duplicate_block_bytes")),
+            ("monarr_bt_corrupt_pieces_total", "Pieces failing SHA-1/SHA-256 verification.", u64_at(counters, "total_corrupt_pieces")),
+            ("monarr_bt_corrupt_bytes_total", "Bytes discarded due to corrupt pieces.", u64_at(counters, "total_corrupt_bytes")),
+            ("monarr_bt_pieces_verified_total", "Total pieces verified successfully.", u64_at(counters, "total_pieces_verified")),
+            ("monarr_bt_pieces_served_total", "Total pieces served to peers.", u64_at(counters, "total_pieces_served")),
+            ("monarr_bt_disk_cache_hits_total", "Disk cache read hits.", u64_at(disk_cache, "hits")),
+            ("monarr_bt_disk_cache_misses_total", "Disk cache read misses.", u64_at(disk_cache, "misses")),
+            ("monarr_bt_disk_read_errors_total", "Disk read I/O errors.", u64_at(counters, "total_disk_read_errors")),
+            ("monarr_bt_disk_write_errors_total", "Disk write I/O errors.", u64_at(counters, "total_disk_write_errors")),
+            ("monarr_bt_disk_fault_stops_total", "Torrents auto-stopped due to disk faults.", u64_at(counters, "disk_fault_stops")),
+            ("monarr_bt_disk_fault_recoveries_total", "Torrents recovered from disk faults.", u64_at(counters, "disk_fault_recoveries")),
+            ("monarr_bt_inbound_connections_accepted_total", "Inbound peer connections accepted.", u64_at(counters, "inbound_connections_accepted")),
+            ("monarr_bt_inbound_connections_rejected_banned_total", "Inbound peer connections rejected due to IP ban.", u64_at(counters, "inbound_connections_rejected_banned")),
+            ("monarr_bt_inbound_connections_rejected_cap_total", "Inbound peer connections rejected due to peer cap.", u64_at(counters, "inbound_connections_rejected_cap")),
+            ("monarr_bt_outbound_dials_attempted_total", "Outbound peer dial attempts.", u64_at(counters, "outbound_dials_attempted")),
+            ("monarr_bt_outbound_dials_succeeded_total", "Outbound peer dial successes.", u64_at(counters, "outbound_dials_succeeded")),
+            ("monarr_bt_outbound_dials_failed_total", "Outbound peer dial failures.", u64_at(counters, "outbound_dials_failed")),
+            ("monarr_bt_handshake_failures_total", "Peer handshake failures.", u64_at(counters, "handshake_failures")),
+            ("monarr_bt_protocol_errors_total", "Peer wire protocol errors.", u64_at(counters, "protocol_errors")),
+            ("monarr_bt_corrupt_auto_bans_total", "Peers auto-banned for corrupt data.", u64_at(counters, "corrupt_auto_bans")),
+            ("monarr_bt_announces_total", "Total tracker announces executed.", u64_at(counters, "announces_total")),
+            ("monarr_bt_announces_ok_total", "Successful tracker announces.", u64_at(counters, "announces_ok")),
+            ("monarr_bt_announces_failed_total", "Failed tracker announces.", u64_at(counters, "announces_failed")),
+            ("monarr_bt_announces_dormant_total", "Tracker announces entering dormant state.", u64_at(counters, "announces_dormant")),
+            ("monarr_bt_announces_suppressed_permanent_total", "Tracker announces permanently suppressed.", u64_at(counters, "announces_suppressed_permanent")),
+            ("monarr_bt_bep27_private_guards_enforced_total", "BEP-27 private-torrent isolation guards enforced.", u64_at(counters, "bep27_private_guards_enforced")),
+            ("monarr_bt_strict_whitelist_blocks_total", "Strict tracker whitelist blocks enforced.", u64_at(counters, "strict_whitelist_blocks")),
+            ("monarr_bt_ssrf_blocks_total", "SSRF guard blocks enforced.", u64_at(counters, "ssrf_blocks")),
+            ("monarr_bt_vpn_kill_switch_blocks_total", "VPN kill-switch blocks enforced.", u64_at(counters, "vpn_kill_switch_blocks")),
+            ("monarr_bt_mse_handshakes_succeeded_total", "MSE/PE encrypted handshakes succeeded.", u64_at(counters, "mse_handshakes_succeeded")),
+            ("monarr_bt_mse_rc4_sessions_total", "MSE RC4 encrypted peer sessions.", u64_at(counters, "mse_rc4_sessions")),
+            ("monarr_bt_utp_connections_accepted_total", "Inbound uTP connections accepted.", u64_at(counters, "utp_connections_accepted")),
+            ("monarr_bt_utp_dials_succeeded_total", "Outbound uTP dials succeeded.", u64_at(counters, "utp_dials_succeeded")),
+            ("monarr_bt_write_budget_wait_total", "Disk write budget backpressure waits.", u64_at(counters, "write_budget_wait_count")),
+        ];
+        for (name, help, val) in bt_counters {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} counter");
+            let _ = writeln!(out, "{name} {val}");
+        }
+    }
+
+    let _ = writeln!(out, "# EOF");
+    out
 }
 
 async fn api_bt_dials_get(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
@@ -4269,6 +4641,7 @@ async fn api_bt_dials_get(State(st): State<WebAppState>, headers: HeaderMap) -> 
 
 async fn api_bt_dials_patch(
     State(st): State<WebAppState>,
+    Extension(bt_cache): Extension<Arc<BtTelemetryCache>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
@@ -4276,7 +4649,10 @@ async fn api_bt_dials_patch(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match st.control.bt_native_dials_patch(body).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            bt_cache.invalidate().await;
+            Json(v).into_response()
+        }
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -4303,6 +4679,7 @@ async fn api_bt_dials_rollback(State(st): State<WebAppState>, headers: HeaderMap
 
 async fn api_bt_strict_mode_set(
     State(st): State<WebAppState>,
+    Extension(bt_cache): Extension<Arc<BtTelemetryCache>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
@@ -4316,7 +4693,10 @@ async fn api_bt_strict_mode_set(
         );
     };
     match st.control.bt_native_set_strict_mode(enabled).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            bt_cache.invalidate().await;
+            Json(v).into_response()
+        }
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -20041,6 +20421,397 @@ mod tests {
             .unwrap();
         assert_eq!(ep_after.status(), StatusCode::OK);
         assert_eq!(control.episode_calls.load(Ordering::Relaxed), 5);
+    }
+
+    struct BtObsTestControl {
+        telem_calls: AtomicU64,
+        rl_calls: AtomicU64,
+        torrent_count: usize,
+    }
+
+    impl BtObsTestControl {
+        fn new(torrent_count: usize) -> Self {
+            Self {
+                telem_calls: AtomicU64::new(0),
+                rl_calls: AtomicU64::new(0),
+                torrent_count,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ControlPlane for BtObsTestControl {
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({ "status": "ok" }))
+        }
+        async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+            Vec::new()
+        }
+        async fn toggle_module(
+            &self,
+            id: ModuleId,
+            enabled: bool,
+        ) -> Result<monarr_core::ModuleDescriptor> {
+            Ok(monarr_core::ModuleDescriptor {
+                id,
+                display_name: id.as_str().into(),
+                description: String::new(),
+                compiled: true,
+                enabled,
+                state: monarr_core::ModuleState::Running,
+                last_error: None,
+            })
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+            let mut out = Vec::with_capacity(self.torrent_count);
+            for i in 0..self.torrent_count {
+                out.push(make_transfer(
+                    &format!("{i:040x}"),
+                    &format!("Torrent.{i:04}"),
+                    Some("tv"),
+                    &[],
+                    if i % 3 == 0 { "downloading" } else { "seeding" },
+                    Some("tracker.example"),
+                ));
+            }
+            Ok(out)
+        }
+        async fn bt_native_telemetry(&self) -> Result<Value> {
+            self.telem_calls.fetch_add(1, Ordering::SeqCst);
+            let torrents: Vec<Value> = (0..self.torrent_count)
+                .map(|i| {
+                    json!({
+                        "info_hash": format!("{i:040x}"),
+                        "name": format!("Torrent.{i:04}"),
+                        "state": if i % 3 == 0 { "downloading" } else { "seeding" },
+                        "connected_peers": 4
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "uptime_secs": 420,
+                "tuning_epoch": 7,
+                "listener_running": true,
+                "strict_private_mode_active": true,
+                "dht_socket_running": false,
+                "active_torrents": self.torrent_count,
+                "downloading_torrents": self.torrent_count / 3,
+                "seeding_torrents": self.torrent_count - (self.torrent_count / 3),
+                "connected_peers_total": self.torrent_count * 4,
+                "global_active_peers": 64,
+                "banned_ips_count": 2,
+                "process_rss_bytes": 96 * 1024 * 1024,
+                "host_memory": { "pressure_level": "normal" },
+                "disk_cache": { "max_bytes": 33554432, "used_bytes": 1048576, "entry_count": 12, "hits": 500, "misses": 25 },
+                "compliance_audit": { "overall_compliant": true },
+                "counters": {
+                    "total_verified_downloaded_bytes": 10_000_000,
+                    "total_flushed_uploaded_bytes": 20_000_000,
+                    "write_queue_pending_bytes": 65536,
+                    "announces_total": 100,
+                    "announces_ok": 99,
+                    "announces_failed": 1,
+                    "vpn_kill_switch_blocks": 0,
+                    "strict_whitelist_blocks": 2
+                },
+                "torrents": torrents
+            }))
+        }
+        async fn bt_native_diagnose(&self) -> Result<Value> {
+            Ok(json!({
+                "summary": "healthy",
+                "compliance_ok": true,
+                "bottlenecks": []
+            }))
+        }
+        async fn bt_native_rl_control(&self, req: Value) -> Result<Value> {
+            self.rl_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "ok": true,
+                "action": req.get("action").cloned().unwrap_or(json!("status")),
+                "enabled": true
+            }))
+        }
+        async fn bt_native_diagnose_torrent(&self, info_hash: &str) -> Result<Value> {
+            Ok(json!({
+                "info_hash": info_hash,
+                "cause": "zero_peers",
+                "summary": "Transfer has zero connected peers while attempting to download."
+            }))
+        }
+    }
+
+    fn parse_and_validate_openmetrics(body: &str) -> usize {
+        let mut series_count = 0usize;
+        let mut saw_help = std::collections::HashSet::new();
+        let mut saw_type = std::collections::HashSet::new();
+        let mut saw_eof = false;
+
+        for raw_line in body.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line == "# EOF" {
+                saw_eof = true;
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("# HELP ") {
+                let name = rest.split_whitespace().next().unwrap_or("");
+                assert!(!name.is_empty(), "empty HELP metric name");
+                saw_help.insert(name.to_string());
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("# TYPE ") {
+                let mut parts = rest.split_whitespace();
+                let name = parts.next().unwrap_or("");
+                let kind = parts.next().unwrap_or("");
+                assert!(
+                    matches!(kind, "gauge" | "counter"),
+                    "invalid TYPE '{kind}' for {name}"
+                );
+                saw_type.insert(name.to_string());
+                continue;
+            }
+            assert!(!line.starts_with('#'), "unexpected comment line: {line}");
+            let mut parts = line.split_whitespace();
+            let sample_id = parts.next().expect("metric sample name");
+            let val_str = parts.next().expect("metric sample value");
+            assert!(parts.next().is_none(), "unexpected trailing token: {line}");
+            assert!(
+                val_str.parse::<f64>().is_ok_and(|v| v.is_finite()),
+                "non-finite metric value '{val_str}' in {line}"
+            );
+            let metric_name = sample_id.split('{').next().unwrap_or(sample_id);
+            assert!(
+                saw_help.contains(metric_name) && saw_type.contains(metric_name),
+                "metric '{metric_name}' missing # HELP or # TYPE"
+            );
+            assert!(
+                metric_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':'),
+                "invalid metric name '{metric_name}'"
+            );
+            assert!(
+                !sample_id.contains("info_hash=") && !sample_id.contains("peer_ip="),
+                "high-cardinality label leaked into OpenMetrics: {sample_id}"
+            );
+            series_count += 1;
+        }
+        assert!(saw_eof, "OpenMetrics output must end with # EOF");
+        series_count
+    }
+
+    #[tokio::test]
+    async fn api_wave2_bt_diagnose_rl_cached_telemetry_and_bounded_openmetrics() {
+        let ctrl_small = Arc::new(BtObsTestControl::new(5));
+        let cfg = WebConfig {
+            auth_token: Some(SecretString::new("metrics-secret")),
+            ..Default::default()
+        };
+        let app_small = build_router(
+            WebAppState {
+                cfg: cfg.clone(),
+                control: ctrl_small.clone(),
+                mcp: None,
+                events: EventBus::new(16),
+            },
+            None,
+        );
+
+        // 1. GET /api/v1/transfers/bt-diagnose
+        let diag_resp = app_small
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/transfers/bt-diagnose")
+                    .header(header::AUTHORIZATION, "Bearer metrics-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(diag_resp.status(), StatusCode::OK);
+        let diag_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(diag_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(diag_body["summary"], "healthy");
+
+        // 2. POST /api/v1/transfers/bt-rl
+        let rl_resp = app_small
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/transfers/bt-rl")
+                    .header(header::AUTHORIZATION, "Bearer metrics-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"action":"status"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rl_resp.status(), StatusCode::OK);
+        assert_eq!(ctrl_small.rl_calls.load(Ordering::SeqCst), 1);
+
+        // 3. GET /api/v1/transfers/{hash}/diagnose
+        let tdiag_resp = app_small
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/transfers/0000000000000000000000000000000000000000/diagnose")
+                    .header(header::AUTHORIZATION, "Bearer metrics-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tdiag_resp.status(), StatusCode::OK);
+        let tdiag_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(tdiag_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tdiag_body["cause"], "zero_peers");
+
+        // 4. GET /api/v1/transfers/bt-telemetry uses 2s single-flight cache & additive query params
+        let t1 = app_small
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/transfers/bt-telemetry?include_torrents=false")
+                    .header(header::AUTHORIZATION, "Bearer metrics-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(t1.status(), StatusCode::OK);
+        let t1_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(t1.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(t1_body["torrents_included"], false);
+        assert_eq!(t1_body["torrents_total"], 5);
+        assert!(t1_body.get("torrents").is_none());
+
+        let t2 = app_small
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/transfers/bt-telemetry?include_torrents=true&limit=2&offset=1")
+                    .header(header::AUTHORIZATION, "Bearer metrics-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(t2.status(), StatusCode::OK);
+        let t2_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(t2.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(t2_body["torrents_returned"], 2);
+        assert_eq!(t2_body["torrents"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            ctrl_small.telem_calls.load(Ordering::SeqCst),
+            1,
+            "second bt-telemetry request within TTL must hit single-flight cache"
+        );
+
+        // 5. GET /api/v1/metrics requires auth
+        let unauth = app_small
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 6. GET /api/v1/metrics returns valid OpenMetrics & bounded series (<= 120) regardless of torrent count
+        let m_small = app_small
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/metrics")
+                    .header(header::AUTHORIZATION, "Bearer metrics-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(m_small.status(), StatusCode::OK);
+        assert_eq!(
+            m_small
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; version=0.0.4; charset=utf-8")
+        );
+        let small_text = String::from_utf8(
+            axum::body::to_bytes(m_small.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let small_series = parse_and_validate_openmetrics(&small_text);
+        assert!(small_series > 30 && small_series <= 120, "series={small_series}");
+
+        // Now repeat with 1,000 torrents and verify exact same bounded series count (<= 120)!
+        let ctrl_big = Arc::new(BtObsTestControl::new(1000));
+        let app_big = build_router(
+            WebAppState {
+                cfg,
+                control: ctrl_big,
+                mcp: None,
+                events: EventBus::new(16),
+            },
+            None,
+        );
+        let m_big = app_big
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/metrics")
+                    .header(header::AUTHORIZATION, "Bearer metrics-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(m_big.status(), StatusCode::OK);
+        let big_text = String::from_utf8(
+            axum::body::to_bytes(m_big.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let big_series = parse_and_validate_openmetrics(&big_text);
+        assert_eq!(
+            small_series, big_series,
+            "OpenMetrics cardinality must remain invariant across 5 vs 1,000 torrents"
+        );
+        assert!(big_series <= 120);
+        assert!(big_text.contains("monarr_bt_active_torrents 1000"));
     }
 }
 
