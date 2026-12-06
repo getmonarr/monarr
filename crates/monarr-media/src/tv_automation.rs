@@ -13,7 +13,7 @@ use monarr_core::{
     SearchQuery, TransferBackend, TransferBinding, TransferBindingState,
 };
 use monarr_db::{
-    rusqlite::{params, OptionalExtension},
+    rusqlite::{params, CachedStatement, OptionalExtension, Params},
     BlocklistEntryRow, DelayProfileRow, ImportExclusionRow, MediaFileDetailsRow, MediaFileEntry,
     ReleaseProfileRow,
 };
@@ -3439,7 +3439,14 @@ impl MediaManager {
             return Ok(Vec::new());
         }
 
-        let all_files = self.db.list_media_files(None).await.unwrap_or_default();
+        let all_files = if series_id.is_some() {
+            self.db
+                .list_media_files(Some(target_items[0].id.clone()))
+                .await
+                .unwrap_or_default()
+        } else {
+            self.db.list_media_files(None).await.unwrap_or_default()
+        };
         let files_by_id: HashMap<String, MediaFileEntry> =
             all_files.into_iter().map(|f| (f.id.clone(), f)).collect();
         let compat_entries: Vec<(String, Option<u64>)> = target_items
@@ -3471,6 +3478,11 @@ impl MediaManager {
                 .unwrap_or_default();
             (n_map, d_map)
         };
+        let all_mediainfo = if include_episode_file && series_id.is_none() {
+            self.load_all_mediainfo_map().await.unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
 
         let mut out = Vec::new();
         for it in target_items {
@@ -3492,13 +3504,25 @@ impl MediaManager {
                     details_by_item.remove(&it.id).unwrap_or_default(),
                 )
             };
-            let mediainfo_map = if include_episode_file {
-                self.load_mediainfo_map_for_item(&it.id)
-                    .await
-                    .unwrap_or_default()
+            let item_mediainfo = if include_episode_file && series_id.is_some() {
+                Some(
+                    self.load_mediainfo_map_for_item(&it.id)
+                        .await
+                        .unwrap_or_default(),
+                )
             } else {
-                HashMap::new()
+                None
             };
+            let mediainfo_map = item_mediainfo.as_ref().unwrap_or(&all_mediainfo);
+            let details_by_file_id = index_details_by_file_id(&details);
+            let mut file_id_by_node_id: HashMap<&str, &str> = HashMap::with_capacity(details.len());
+            for d in &details {
+                for nid in &d.node_ids {
+                    file_id_by_node_id
+                        .entry(nid.as_str())
+                        .or_insert(d.media_file_id.as_str());
+                }
+            }
 
             for n in nodes {
                 if n.node_kind != CatalogNodeKind::Episode {
@@ -3514,14 +3538,8 @@ impl MediaManager {
                     .domain_meta
                     .get("episode_file_id")
                     .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .or_else(|| {
-                        details
-                            .iter()
-                            .find(|d| d.node_ids.contains(&n.id))
-                            .map(|d| d.media_file_id.clone())
-                    });
-                let mf_row = mf_id_str.as_ref().and_then(|id| files_by_id.get(id));
+                    .or_else(|| file_id_by_node_id.get(n.id.as_str()).copied());
+                let mf_row = mf_id_str.and_then(|id| files_by_id.get(id));
                 let ef_compat_id = mf_row.map(sonarr_compat_episode_file_id).unwrap_or(0);
                 if let Some(wanted_ef) = episode_file_id {
                     if ef_compat_id != wanted_ef {
@@ -3549,7 +3567,7 @@ impl MediaManager {
                 });
                 if include_episode_file {
                     if let Some(mf) = mf_row {
-                        let det = details.iter().find(|d| d.media_file_id == mf.id);
+                        let det = details_by_file_id.get(mf.id.as_str()).copied();
                         ep_json["episodeFile"] = episode_file_to_sonarr_json(
                             &it,
                             sid,
@@ -3649,6 +3667,12 @@ impl MediaManager {
             (f_map, d_map, n_map)
         };
 
+        let all_mediainfo = if series_id.is_none() {
+            self.load_all_mediainfo_map().await.unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+
         let mut out = Vec::new();
         for it in target_items {
             let sid = compat_ids
@@ -3681,10 +3705,25 @@ impl MediaManager {
                 )
             };
 
-            let mediainfo_map = self
-                .load_mediainfo_map_for_item(&it.id)
-                .await
-                .unwrap_or_default();
+            let item_mediainfo = if series_id.is_some() {
+                Some(
+                    self.load_mediainfo_map_for_item(&it.id)
+                        .await
+                        .unwrap_or_default(),
+                )
+            } else {
+                None
+            };
+            let mediainfo_map = item_mediainfo.as_ref().unwrap_or(&all_mediainfo);
+            let details_by_file_id = index_details_by_file_id(&details);
+            let mut nodes_by_id: HashMap<&str, &CatalogNode> = HashMap::with_capacity(nodes.len());
+            let mut nodes_by_episode_file_id: HashMap<&str, &CatalogNode> = HashMap::new();
+            for n in &nodes {
+                nodes_by_id.entry(n.id.as_str()).or_insert(n);
+                if let Some(ef_id) = n.domain_meta.get("episode_file_id").and_then(Value::as_str) {
+                    nodes_by_episode_file_id.entry(ef_id).or_insert(n);
+                }
+            }
 
             for mf in files {
                 let fid = sonarr_compat_episode_file_id(&mf);
@@ -3693,16 +3732,11 @@ impl MediaManager {
                         continue;
                     }
                 }
-                let det = details.iter().find(|d| d.media_file_id == mf.id);
+                let det = details_by_file_id.get(mf.id.as_str()).copied();
                 let matched_node = det
                     .and_then(|d| d.node_ids.first())
-                    .and_then(|nid| nodes.iter().find(|n| &n.id == nid))
-                    .or_else(|| {
-                        nodes.iter().find(|n| {
-                            n.domain_meta.get("episode_file_id").and_then(Value::as_str)
-                                == Some(mf.id.as_str())
-                        })
-                    });
+                    .and_then(|nid| nodes_by_id.get(nid.as_str()).copied())
+                    .or_else(|| nodes_by_episode_file_id.get(mf.id.as_str()).copied());
                 let season_num = matched_node.and_then(|n| n.index_number);
                 let cutoff_met = matched_node.map(|n| n.cutoff_met).unwrap_or(true);
                 let mi = mediainfo_map.get(&mf.id);
@@ -4431,6 +4465,18 @@ fn mediainfo_summary_to_sonarr_json(mi: &MediaInfoSummary) -> Value {
         "scanType": "Progressive",
         "subtitles": mi.subtitle_languages.join("/"),
     })
+}
+
+/// Index `MediaFileDetailsRow` entries by `media_file_id`, preserving first-match order.
+#[cfg(feature = "tv")]
+fn index_details_by_file_id(
+    details: &[MediaFileDetailsRow],
+) -> HashMap<&str, &MediaFileDetailsRow> {
+    let mut by_file_id = HashMap::with_capacity(details.len());
+    for d in details {
+        by_file_id.entry(d.media_file_id.as_str()).or_insert(d);
+    }
+    by_file_id
 }
 
 #[cfg(feature = "tv")]
@@ -5988,6 +6034,32 @@ async fn read_bounded_http_bytes(resp: reqwest::Response, max_bytes: usize) -> R
     Ok(bytes.to_vec())
 }
 
+fn collect_mediainfo_raw_rows(
+    stmt: &mut CachedStatement<'_>,
+    params: impl Params,
+) -> Result<Vec<(String, String)>> {
+    let rows = stmt
+        .query_map(params, |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    let mut raw = Vec::new();
+    for r in rows {
+        raw.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+    }
+    Ok(raw)
+}
+
+fn decode_mediainfo_rows(raw: Vec<(String, String)>) -> Vec<(String, MediaInfoSummary)> {
+    let mut out = Vec::with_capacity(raw.len());
+    for (fid, json_s) in raw {
+        if let Ok(summary) = serde_json::from_str::<MediaInfoSummary>(&json_s) {
+            out.push((fid, summary));
+        }
+    }
+    out
+}
+
 impl MediaManager {
     // -------------------------------------------------------------------------
     // MediaInfo Probe Cache (Migration 0020)
@@ -6108,30 +6180,77 @@ impl MediaManager {
     ) -> Result<HashMap<String, MediaInfoSummary>> {
         let iid = item_id.to_string();
         self.db
-            .with_conn(move |conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT mfd.media_file_id, mfd.mediainfo_json
-                         FROM media_file_details mfd
-                         INNER JOIN media_files mf ON mf.id = mfd.media_file_id
-                         WHERE mf.catalog_item_id = ?1 AND mfd.mediainfo_json IS NOT NULL",
-                    )
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let rows = stmt
-                    .query_map(params![iid], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let mut map = HashMap::new();
-                for r in rows {
-                    let (fid, json_s) = r.map_err(|e| MonarrError::Database(e.to_string()))?;
-                    if let Ok(summary) = serde_json::from_str::<MediaInfoSummary>(&json_s) {
-                        map.insert(fid, summary);
-                    }
-                }
-                Ok(map)
-            })
+            .with_conn_map(
+                move |conn| {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT mfd.media_file_id, mfd.mediainfo_json
+                             FROM media_file_details mfd
+                             INNER JOIN media_files mf ON mf.id = mfd.media_file_id
+                             WHERE mf.catalog_item_id = ?1 AND mfd.mediainfo_json IS NOT NULL",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    collect_mediainfo_raw_rows(&mut stmt, params![iid])
+                },
+                |raw| Ok(decode_mediainfo_rows(raw).into_iter().collect()),
+            )
             .await
+    }
+
+    /// Load all cached `MediaInfoSummary` entries in bounded keyset chunks (`CHUNK = 500`),
+    /// decoding JSON payloads after releasing the SQLite connection mutex.
+    pub async fn load_all_mediainfo_map(&self) -> Result<HashMap<String, MediaInfoSummary>> {
+        const CHUNK: i64 = 500;
+        let mut map = HashMap::new();
+        let mut cursor: Option<String> = None;
+
+        loop {
+            let cur = cursor.clone();
+            let (batch_len, last_id, decoded) = self
+                .db
+                .with_conn_map(
+                    move |conn| {
+                        let mut stmt = if cur.is_some() {
+                            conn.prepare_cached(
+                                "SELECT mfd.media_file_id, mfd.mediainfo_json
+                                 FROM media_file_details mfd
+                                 WHERE mfd.media_file_id > ?1 AND mfd.mediainfo_json IS NOT NULL
+                                 ORDER BY mfd.media_file_id ASC
+                                 LIMIT ?2",
+                            )
+                        } else {
+                            conn.prepare_cached(
+                                "SELECT mfd.media_file_id, mfd.mediainfo_json
+                                 FROM media_file_details mfd
+                                 WHERE mfd.mediainfo_json IS NOT NULL
+                                 ORDER BY mfd.media_file_id ASC
+                                 LIMIT ?1",
+                            )
+                        }
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        if let Some(last_id) = cur {
+                            collect_mediainfo_raw_rows(&mut stmt, params![last_id, CHUNK])
+                        } else {
+                            collect_mediainfo_raw_rows(&mut stmt, params![CHUNK])
+                        }
+                    },
+                    |raw| {
+                        let batch_len = raw.len();
+                        let last_id = raw.last().map(|(fid, _)| fid.clone());
+                        let decoded = decode_mediainfo_rows(raw);
+                        Ok((batch_len, last_id, decoded))
+                    },
+                )
+                .await?;
+
+            map.extend(decoded);
+            if batch_len < CHUNK as usize {
+                break;
+            }
+            cursor = last_id;
+        }
+
+        Ok(map)
     }
 
     pub async fn probe_and_cache_mediainfo(
@@ -10046,5 +10165,565 @@ mod tests {
             .unwrap();
         assert!(!prov.created);
         assert_eq!(prov.monitored_seasons, vec![1, 2]);
+    }
+
+    fn build_test_tv_manager(tv_root: PathBuf) -> (Database, MediaManager) {
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let mgr = MediaManager::new(
+            MediaConfig {
+                tv_root,
+                ..Default::default()
+            },
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+        (db, mgr)
+    }
+
+    #[tokio::test]
+    async fn load_all_mediainfo_map_paginates_across_chunks_and_skips_null_or_corrupt_rows() {
+        let dir = tempdir().unwrap();
+        let tv_root = dir.path().join("tv");
+        std::fs::create_dir_all(&tv_root).unwrap();
+        let (db, mgr) = build_test_tv_manager(tv_root.clone());
+
+        assert!(mgr.load_all_mediainfo_map().await.unwrap().is_empty());
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339();
+        db.upsert_catalog_item(&CatalogItem {
+            id: "tv-mi-chunk".into(),
+            kind: MediaKind::Tv,
+            title: "ChunkShow".into(),
+            year: Some(2025),
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: tv_root.join("ChunkShow"),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let total_valid = 1050usize;
+        db.with_conn(move |conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            {
+                let mut mf_stmt = tx
+                    .prepare(
+                        "INSERT INTO media_files
+                            (id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, imported_at)
+                         VALUES (?1, 'tv-mi-chunk', ?2, 1024, 0, 0, 'WEBDL-1080p', 100, ?3)",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut mfd_stmt = tx
+                    .prepare(
+                        "INSERT INTO media_file_details
+                            (media_file_id, node_ids_json, quality_json, custom_formats_json,
+                             languages_json, updated_at, mediainfo_json, mediainfo_probed_at, mediainfo_fingerprint)
+                         VALUES (?1, '[]', '{}', '[]', '[]', ?2, ?3, ?4, ?5)",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+                for i in 0..total_valid {
+                    let fid = format!("mi-{i:04}");
+                    let path = format!("/tv/ChunkShow/ep-{i:04}.mkv");
+                    let summary = MediaInfoSummary {
+                        video_codec: Some(if i % 2 == 0 { "x265" } else { "x264" }.into()),
+                        video_width: Some(1920 + (i % 100) as u32),
+                        video_height: Some(1080),
+                        probe_source: "ffprobe".into(),
+                        ..Default::default()
+                    };
+                    let json_s = serde_json::to_string(&summary).unwrap();
+                    mf_stmt
+                        .execute(params![fid, path, now_s])
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    mfd_stmt
+                        .execute(params![fid, now_s, Some(json_s), Some(&now_s), Some("fp")])
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
+
+                // Corrupt JSON placed at sorted index 499 (500th row, exact chunk-1 boundary)
+                // and NULL mediainfo_json rows to verify cursor progression and filtering.
+                for (fid, json_opt, probed_opt) in [
+                    ("mi-0498-corrupt", Some("{not-valid-json"), Some(now_s.as_str())),
+                    ("mi-0500-null", None, None),
+                    ("mi-1049-null", None, None),
+                ] {
+                    let path = format!("/tv/ChunkShow/{fid}.mkv");
+                    mf_stmt
+                        .execute(params![fid, path, now_s])
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    mfd_stmt
+                        .execute(params![fid, now_s, json_opt, probed_opt, Some("fp")])
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
+            }
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let all = mgr.load_all_mediainfo_map().await.unwrap();
+        assert_eq!(all.len(), total_valid);
+        assert!(!all.contains_key("mi-0498-corrupt"));
+        assert!(!all.contains_key("mi-0500-null"));
+        assert!(!all.contains_key("mi-1049-null"));
+        assert_eq!(all["mi-0000"].video_codec.as_deref(), Some("x265"));
+        assert_eq!(all["mi-0498"].video_width, Some(1920 + 98));
+        assert_eq!(all["mi-0499"].video_codec.as_deref(), Some("x264"));
+        assert_eq!(all["mi-0500"].video_width, Some(1920));
+        assert_eq!(all["mi-1000"].video_width, Some(1920));
+        assert_eq!(all["mi-1049"].video_width, Some(1920 + 49));
+
+        let per_item = mgr
+            .load_mediainfo_map_for_item("tv-mi-chunk")
+            .await
+            .unwrap();
+        assert_eq!(per_item.len(), total_valid);
+        assert!(!per_item.contains_key("mi-0498-corrupt"));
+        assert_eq!(per_item["mi-0499"].video_width, all["mi-0499"].video_width);
+        assert_eq!(per_item["mi-1049"].video_codec, all["mi-1049"].video_codec);
+    }
+
+    #[tokio::test]
+    async fn sonarr_compat_episodes_and_episode_files_cover_series_scope_mediainfo_and_indexed_lookups(
+    ) {
+        let dir = tempdir().unwrap();
+        let tv_root = dir.path().join("tv");
+        let movie_root = dir.path().join("movies");
+        std::fs::create_dir_all(&tv_root).unwrap();
+        std::fs::create_dir_all(&movie_root).unwrap();
+        let (db, mgr) = build_test_tv_manager(tv_root.clone());
+
+        let now = Utc::now();
+        let s1_root = tv_root.join("Andor");
+        let s2_root = tv_root.join("Severance");
+        db.upsert_catalog_item(&CatalogItem {
+            id: "sonarr:1001".into(),
+            kind: MediaKind::Tv,
+            title: "Andor".into(),
+            year: Some(2022),
+            external_id: Some("tvdb:399999".into()),
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: s1_root.clone(),
+            status: "available".into(),
+            metadata_json: json!({ "sonarr_id": 1001, "tvdb_id": 399999 }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.upsert_catalog_item(&CatalogItem {
+            id: "sonarr:2002".into(),
+            kind: MediaKind::Tv,
+            title: "Severance".into(),
+            year: Some(2022),
+            external_id: Some("tvdb:371980".into()),
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: s2_root.clone(),
+            status: "available".into(),
+            metadata_json: json!({ "sonarr_id": 2002, "tvdb_id": 371980 }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.upsert_catalog_item(&CatalogItem {
+            id: "tmdb:550".into(),
+            kind: MediaKind::Movie,
+            title: "Fight Club".into(),
+            year: Some(1999),
+            external_id: Some("tmdb:550".into()),
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: movie_root.join("Fight Club (1999)"),
+            status: "available".into(),
+            metadata_json: json!({ "tmdb_id": 550 }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let s1_e1_node = CatalogNode {
+            id: "sonarr:1001:s01e01".into(),
+            catalog_item_id: "sonarr:1001".into(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(1),
+            title: "Kassa".into(),
+            monitored: true,
+            air_or_release_at: Some(now - Duration::days(30)),
+            status: NodeStatus::Available,
+            cutoff_met: true,
+            domain_meta: json!({ "episode_file_id": "mf-1001-e1", "tvdb_id": 9101 }),
+            created_at: now,
+            updated_at: now,
+        };
+        // Linked strictly via MediaFileDetailsRow.node_ids (no domain_meta.episode_file_id)
+        let s1_e2_node = CatalogNode {
+            id: "sonarr:1001:s01e02".into(),
+            catalog_item_id: "sonarr:1001".into(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(2),
+            title: "That Would Be Me".into(),
+            monitored: true,
+            air_or_release_at: Some(now - Duration::days(23)),
+            status: NodeStatus::Available,
+            cutoff_met: false,
+            domain_meta: json!({ "tvdb_id": 9102 }),
+            created_at: now,
+            updated_at: now,
+        };
+        let s2_e1_node = CatalogNode {
+            id: "sonarr:2002:s02e01".into(),
+            catalog_item_id: "sonarr:2002".into(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(2),
+            secondary_index: Some(1),
+            title: "Hello Ms Cobel".into(),
+            monitored: true,
+            air_or_release_at: Some(now - Duration::days(10)),
+            status: NodeStatus::Available,
+            cutoff_met: false,
+            domain_meta: json!({ "episode_file_id": "mf-2002-e1", "tvdb_id": 9201 }),
+            created_at: now,
+            updated_at: now,
+        };
+        let s2_e2_node = CatalogNode {
+            id: "sonarr:2002:s02e02".into(),
+            catalog_item_id: "sonarr:2002".into(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(2),
+            secondary_index: Some(2),
+            title: "Goodbye Mrs Selvig".into(),
+            monitored: true,
+            air_or_release_at: Some(now - Duration::days(3)),
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: json!({ "tvdb_id": 9202 }),
+            created_at: now,
+            updated_at: now,
+        };
+        for node in [&s1_e1_node, &s1_e2_node, &s2_e1_node, &s2_e2_node] {
+            db.upsert_catalog_node(node).await.unwrap();
+        }
+
+        let mf_1_1 = MediaFileEntry {
+            id: "mf-1001-e1".into(),
+            catalog_item_id: "sonarr:1001".into(),
+            path: s1_root.join("Season 01/Andor - S01E01.mkv"),
+            size_bytes: 1_100_000,
+            dev: 0,
+            ino: 0,
+            quality_label: "WEBDL-1080p".into(),
+            score: 120,
+            source_info_hash: None,
+            imported_at: now,
+        };
+        let mf_1_2 = MediaFileEntry {
+            id: "mf-1001-e2".into(),
+            catalog_item_id: "sonarr:1001".into(),
+            path: s1_root.join("Season 01/Andor - S01E02.mkv"),
+            size_bytes: 1_200_000,
+            dev: 0,
+            ino: 0,
+            quality_label: "WEBDL-720p".into(),
+            score: 80,
+            source_info_hash: None,
+            imported_at: now,
+        };
+        let mf_2_1 = MediaFileEntry {
+            id: "mf-2002-e1".into(),
+            catalog_item_id: "sonarr:2002".into(),
+            path: s2_root.join("Season 02/Severance - S02E01.mkv"),
+            size_bytes: 2_100_000,
+            dev: 0,
+            ino: 0,
+            quality_label: "WEBDL-2160p".into(),
+            score: 200,
+            source_info_hash: None,
+            imported_at: now,
+        };
+        let mf_movie = MediaFileEntry {
+            id: "mf-movie-550".into(),
+            catalog_item_id: "tmdb:550".into(),
+            path: movie_root.join("Fight Club (1999)/Fight Club (1999).mkv"),
+            size_bytes: 4_000_000,
+            dev: 0,
+            ino: 0,
+            quality_label: "Bluray-1080p".into(),
+            score: 150,
+            source_info_hash: None,
+            imported_at: now,
+        };
+        for mf in [&mf_1_1, &mf_1_2, &mf_2_1, &mf_movie] {
+            db.insert_media_file(mf).await.unwrap();
+        }
+
+        let qm_1080 =
+            serde_json::to_value(parse_episode_title("Andor.S01E01.1080p.WEB-DL-NTb").quality)
+                .unwrap();
+        let qm_720 =
+            serde_json::to_value(parse_episode_title("Andor.S01E02.720p.WEB-DL-FLUX").quality)
+                .unwrap();
+        db.upsert_media_file_details(&MediaFileDetailsRow {
+            media_file_id: "mf-1001-e1".into(),
+            node_ids: vec![s1_e1_node.id.clone()],
+            quality_json: qm_1080,
+            custom_formats_json: json!([{ "id": 1, "name": "x265" }]),
+            release_group: Some("NTb".into()),
+            scene_name: Some("Andor.S01E01.1080p.WEB-DL-NTb".into()),
+            edition: None,
+            languages_json: json!([{ "id": 1, "name": "English" }]),
+            original_file_path: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.upsert_media_file_details(&MediaFileDetailsRow {
+            media_file_id: "mf-1001-e2".into(),
+            node_ids: vec![s1_e2_node.id.clone()],
+            quality_json: qm_720,
+            custom_formats_json: json!([]),
+            release_group: Some("FLUX".into()),
+            scene_name: Some("Andor.S01E02.720p.WEB-DL-FLUX".into()),
+            edition: None,
+            languages_json: json!([{ "id": 1, "name": "English" }]),
+            original_file_path: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        // Write mediainfo rows AFTER details upserts; mf-2002-e1 gets an empty node_ids_json='[]'
+        // row so sonarr_compat_episode_files exercises the domain_meta["episode_file_id"] fallback.
+        mgr.update_media_file_mediainfo(
+            "mf-1001-e1",
+            &MediaInfoSummary {
+                video_codec: Some("x265".into()),
+                audio_codec: Some("EAC3".into()),
+                video_width: Some(1920),
+                video_height: Some(1080),
+                probe_source: "ffprobe".into(),
+                ..Default::default()
+            },
+            "fp-1-1",
+        )
+        .await
+        .unwrap();
+        mgr.update_media_file_mediainfo(
+            "mf-1001-e2",
+            &MediaInfoSummary {
+                video_codec: Some("x264".into()),
+                audio_codec: Some("AAC".into()),
+                video_width: Some(1280),
+                video_height: Some(720),
+                probe_source: "ffprobe".into(),
+                ..Default::default()
+            },
+            "fp-1-2",
+        )
+        .await
+        .unwrap();
+        mgr.update_media_file_mediainfo(
+            "mf-2002-e1",
+            &MediaInfoSummary {
+                video_codec: Some("av1".into()),
+                audio_codec: Some("TRUEHD".into()),
+                video_width: Some(3840),
+                video_height: Some(2160),
+                probe_source: "ffprobe".into(),
+                ..Default::default()
+            },
+            "fp-2-1",
+        )
+        .await
+        .unwrap();
+        mgr.update_media_file_mediainfo(
+            "mf-movie-550",
+            &MediaInfoSummary {
+                video_codec: Some("x265".into()),
+                probe_source: "ffprobe".into(),
+                ..Default::default()
+            },
+            "fp-mv-550",
+        )
+        .await
+        .unwrap();
+
+        let ef1_id = sonarr_compat_episode_file_id(&mf_1_1);
+        let ef2_id = sonarr_compat_episode_file_id(&mf_1_2);
+        let ef3_id = sonarr_compat_episode_file_id(&mf_2_1);
+        let ep2_id = sonarr_compat_episode_id(&s1_e2_node);
+
+        // 1. sonarr_compat_episodes(None, ..., include_episode_file = false)
+        let all_eps_no_file = mgr
+            .sonarr_compat_episodes(None, None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(all_eps_no_file.len(), 4);
+        assert!(all_eps_no_file
+            .iter()
+            .all(|ep| ep.get("episodeFile").is_none()));
+        let by_tvdb_no_file: HashMap<u64, &Value> = all_eps_no_file
+            .iter()
+            .map(|ep| (ep["tvdbId"].as_u64().unwrap(), ep))
+            .collect();
+        assert_eq!(by_tvdb_no_file[&9101]["hasFile"], true);
+        assert_eq!(by_tvdb_no_file[&9101]["episodeFileId"], ef1_id);
+        assert_eq!(by_tvdb_no_file[&9102]["hasFile"], true);
+        assert_eq!(by_tvdb_no_file[&9102]["episodeFileId"], ef2_id);
+        assert_eq!(by_tvdb_no_file[&9201]["hasFile"], true);
+        assert_eq!(by_tvdb_no_file[&9201]["episodeFileId"], ef3_id);
+        assert_eq!(by_tvdb_no_file[&9202]["hasFile"], false);
+        assert_eq!(by_tvdb_no_file[&9202]["episodeFileId"], 0);
+
+        // 2. sonarr_compat_episodes(None, ..., include_episode_file = true)
+        let all_eps_with_file = mgr
+            .sonarr_compat_episodes(None, None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(all_eps_with_file.len(), 4);
+        let by_tvdb_with_file: HashMap<u64, &Value> = all_eps_with_file
+            .iter()
+            .map(|ep| (ep["tvdbId"].as_u64().unwrap(), ep))
+            .collect();
+        assert_eq!(
+            by_tvdb_with_file[&9101]["episodeFile"]["mediaInfo"]["videoCodec"],
+            "x265"
+        );
+        assert_eq!(
+            by_tvdb_with_file[&9101]["episodeFile"]["mediaInfo"]["resolution"],
+            "1920x1080"
+        );
+        assert_eq!(
+            by_tvdb_with_file[&9101]["episodeFile"]["releaseGroup"],
+            "NTb"
+        );
+        assert_eq!(
+            by_tvdb_with_file[&9101]["episodeFile"]["qualityCutoffNotMet"],
+            false
+        );
+        assert_eq!(
+            by_tvdb_with_file[&9102]["episodeFile"]["mediaInfo"]["videoCodec"],
+            "x264"
+        );
+        assert_eq!(
+            by_tvdb_with_file[&9102]["episodeFile"]["qualityCutoffNotMet"],
+            true
+        );
+        assert_eq!(
+            by_tvdb_with_file[&9201]["episodeFile"]["mediaInfo"]["videoCodec"],
+            "av1"
+        );
+        assert_eq!(by_tvdb_with_file[&9201]["episodeFile"]["seasonNumber"], 2);
+        assert!(by_tvdb_with_file[&9202].get("episodeFile").is_none());
+
+        // 3. sonarr_compat_episodes(Some(series_id), ..., include_episode_file = false/true)
+        let s1_eps_no_file = mgr
+            .sonarr_compat_episodes(Some(1001), None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(s1_eps_no_file.len(), 2);
+        for ep in &s1_eps_no_file {
+            let tvdb = ep["tvdbId"].as_u64().unwrap();
+            assert_eq!(ep, by_tvdb_no_file[&tvdb]);
+        }
+
+        let s1_eps_with_file = mgr
+            .sonarr_compat_episodes(Some(1001), None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(s1_eps_with_file.len(), 2);
+        for ep in &s1_eps_with_file {
+            let tvdb = ep["tvdbId"].as_u64().unwrap();
+            assert_eq!(ep, by_tvdb_with_file[&tvdb]);
+        }
+
+        // Filter by episode_ids and episode_file_id with series_id = Some / None
+        let filtered_by_ep_id = mgr
+            .sonarr_compat_episodes(Some(1001), Some(vec![ep2_id]), None, true)
+            .await
+            .unwrap();
+        assert_eq!(filtered_by_ep_id.len(), 1);
+        assert_eq!(filtered_by_ep_id[0]["tvdbId"], 9102);
+
+        let filtered_by_ef_id = mgr
+            .sonarr_compat_episodes(None, None, Some(ef1_id), true)
+            .await
+            .unwrap();
+        assert_eq!(filtered_by_ef_id.len(), 1);
+        assert_eq!(filtered_by_ef_id[0]["tvdbId"], 9101);
+
+        // 4. sonarr_compat_episode_files(None, None) & series_id = Some(...)
+        let all_files = mgr.sonarr_compat_episode_files(None, None).await.unwrap();
+        assert_eq!(all_files.len(), 3);
+        let files_by_fid: HashMap<u64, &Value> = all_files
+            .iter()
+            .map(|f| (f["id"].as_u64().unwrap(), f))
+            .collect();
+        assert_eq!(
+            files_by_fid[&ef1_id],
+            &by_tvdb_with_file[&9101]["episodeFile"]
+        );
+        assert_eq!(
+            files_by_fid[&ef2_id],
+            &by_tvdb_with_file[&9102]["episodeFile"]
+        );
+        assert_eq!(
+            files_by_fid[&ef3_id],
+            &by_tvdb_with_file[&9201]["episodeFile"]
+        );
+        assert_eq!(files_by_fid[&ef3_id]["seasonNumber"], 2);
+        assert_eq!(files_by_fid[&ef3_id]["qualityCutoffNotMet"], true);
+
+        let s1_files = mgr
+            .sonarr_compat_episode_files(Some(1001), None)
+            .await
+            .unwrap();
+        assert_eq!(s1_files.len(), 2);
+        for f in &s1_files {
+            let fid = f["id"].as_u64().unwrap();
+            assert_eq!(f, files_by_fid[&fid]);
+        }
+
+        let s2_files = mgr
+            .sonarr_compat_episode_files(Some(2002), None)
+            .await
+            .unwrap();
+        assert_eq!(s2_files.len(), 1);
+        assert_eq!(&s2_files[0], files_by_fid[&ef3_id]);
+
+        let filtered_files = mgr
+            .sonarr_compat_episode_files(None, Some(vec![ef2_id]))
+            .await
+            .unwrap();
+        assert_eq!(filtered_files.len(), 1);
+        assert_eq!(&filtered_files[0], files_by_fid[&ef2_id]);
     }
 }
