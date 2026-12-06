@@ -1182,8 +1182,10 @@ mod tests {
             woken_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         });
 
-        let mut cfg = SubtitlesModuleConfig::default();
-        cfg.live_enabled = true;
+        let cfg = SubtitlesModuleConfig {
+            live_enabled: true,
+            ..Default::default()
+        };
         let module = SubtitleModule::new(db.clone(), vec!["en".into()])
             .with_events(events.clone())
             .with_subtitles_config(cfg)

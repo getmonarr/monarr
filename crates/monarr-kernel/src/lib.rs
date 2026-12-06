@@ -485,10 +485,17 @@ impl ModuleRegistry {
                 })
                 .collect()
         };
+        let deadline = tokio::time::Instant::now() + timeout;
         for (id, mut h) in handles {
-            if tokio::time::timeout(timeout, &mut h).await.is_err() {
-                warn!(module = %id, "module did not finish within shutdown timeout; aborting");
-                h.abort();
+            if h.is_finished() {
+                let _ = h.await;
+                continue;
+            }
+            if tokio::time::timeout_at(deadline, &mut h).await.is_err() {
+                if !h.is_finished() {
+                    warn!(module = %id, "module did not finish within shutdown timeout; aborting");
+                    h.abort();
+                }
                 let _ = h.await;
             }
         }

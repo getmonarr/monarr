@@ -1846,28 +1846,34 @@ impl MonarrRuntime {
                 .set_approved_native_trackers(cfg.bt_native.approved_private_trackers.clone());
         }
 
-        // TODO(integrator): if TransferRouter gains `remove_backend_by_name`, prune external backends removed by rollback.
         #[cfg(feature = "bt-external")]
         {
+            let mut next_ext: Vec<std::sync::Arc<dyn monarr_core::TransferBackend>> = Vec::new();
             if let Some(ref qb_cfg) = cfg.clients.qbittorrent {
                 if let Ok(qb) = monarr_clients::QbittorrentBackend::new(qb_cfg.clone()) {
-                    self.transfers
-                        .register_backend(std::sync::Arc::new(qb))
-                        .await;
+                    next_ext.push(std::sync::Arc::new(qb));
                 }
             }
             for qb_cfg in &cfg.clients.qbittorrent_instances {
                 if let Ok(qb) = monarr_clients::QbittorrentBackend::new(qb_cfg.clone()) {
-                    self.transfers
-                        .register_backend(std::sync::Arc::new(qb))
-                        .await;
+                    next_ext.push(std::sync::Arc::new(qb));
                 }
             }
             if let Some(ref tr_cfg) = cfg.clients.transmission {
                 if let Ok(tr) = monarr_clients::TransmissionBackend::new(tr_cfg.clone()) {
-                    self.transfers
-                        .register_backend(std::sync::Arc::new(tr))
-                        .await;
+                    next_ext.push(std::sync::Arc::new(tr));
+                }
+            }
+            *self.bt_external_backends.write().await = next_ext.clone();
+            self.transfers
+                .unregister_backend_kind(monarr_core::TransferBackendKind::Qbittorrent)
+                .await;
+            self.transfers
+                .unregister_backend_kind(monarr_core::TransferBackendKind::Transmission)
+                .await;
+            if self.registry.is_enabled_sync(ModuleId::BtExternal) {
+                for b in next_ext {
+                    self.transfers.register_backend(b).await;
                 }
             }
         }

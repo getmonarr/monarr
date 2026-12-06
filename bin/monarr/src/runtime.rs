@@ -165,6 +165,15 @@ impl ArtworkEnrichmentCache {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ShutdownSummary {
+    pub core_tasks_drained: usize,
+    pub core_tasks_aborted: usize,
+    pub telemetry_flushed: bool,
+    pub wal_checkpoint: Option<(i64, i64, i64)>,
+    pub elapsed: std::time::Duration,
+}
+
 pub struct MonarrRuntime {
     pub base_config: MonarrConfig,
     pub config: Arc<RwLock<MonarrConfig>>,
@@ -187,6 +196,8 @@ pub struct MonarrRuntime {
     #[allow(dead_code)]
     pub http_pool: HttpClientPool,
     pub root_cancel: CancellationToken,
+    pub core_cancel: CancellationToken,
+    pub core_tasks: tokio::sync::Mutex<Vec<(&'static str, tokio::task::JoinHandle<()>)>>,
     artwork_enrichment_cache: Arc<ArtworkEnrichmentCache>,
 
     #[cfg(feature = "indexers")]
@@ -203,6 +214,10 @@ pub struct MonarrRuntime {
     pub transfers: TransferRouter,
     #[cfg(feature = "bt-native")]
     pub bt_native: NativeBtEngine,
+    #[cfg(feature = "bt-external")]
+    pub bt_external_backends: Arc<RwLock<Vec<Arc<dyn monarr_core::TransferBackend>>>>,
+    #[cfg(feature = "usenet")]
+    pub usenet: Arc<UsenetEngine>,
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
     pub media: Arc<MediaManager>,
     #[cfg(feature = "crossseed")]
@@ -444,26 +459,9 @@ impl MonarrRuntime {
         let admission = SharedAdmissionController::new(&memory_budget);
         let http_pool = HttpClientPool::default();
         let events = EventBus::default();
-        let cancel = CancellationToken::new();
-        let root_cancel = cancel.clone();
-        let email_cancel = cancel.clone();
-        #[allow(unused_variables)]
-        let bridge_cancel = cancel.clone();
-        #[allow(unused_variables)]
-        let globe_cancel = cancel.clone();
-        let triage_cancel = cancel.clone();
-        #[cfg(all(
-            feature = "plex",
-            any(
-                feature = "mediaserver",
-                feature = "media-subtitles",
-                feature = "media-feeds",
-                feature = "collections",
-                feature = "media-tv",
-                feature = "media-movies"
-            )
-        ))]
-        let defer_cancel = cancel.clone();
+        let root_cancel = CancellationToken::new();
+        let core_cancel = CancellationToken::new();
+        let mut core_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
         let email_events = events.clone();
         let triage_events = events.clone();
         #[cfg(all(
@@ -474,18 +472,24 @@ impl MonarrRuntime {
                 feature = "media-feeds",
                 feature = "collections",
                 feature = "media-tv",
-                feature = "media-movies"
+                feature = "media-movies",
+                feature = "retention"
             )
         ))]
         let defer_events = events.clone();
         let globe = crate::globe::GlobeService::init(&cfg);
         if cfg.globe.home_lat.is_none() || cfg.globe.home_lon.is_none() {
             let globe_wan = globe.clone();
-            tokio::spawn(async move {
-                let _ = globe_wan.detect_wan_home(false).await;
+            let wan_cancel = core_cancel.child_token();
+            let wan_handle = tokio::spawn(async move {
+                tokio::select! {
+                    _ = wan_cancel.cancelled() => {}
+                    _ = globe_wan.detect_wan_home(false) => {}
+                }
             });
+            core_tasks.push(("globe_wan_detect", wan_handle));
         }
-        let registry = ModuleRegistry::new(events.clone(), cancel.clone());
+        let registry = ModuleRegistry::new(events.clone(), root_cancel.clone());
 
         #[cfg(feature = "indexers")]
         let indexers = {
@@ -520,6 +524,10 @@ impl MonarrRuntime {
         let transfers = {
             let router = TransferRouter::new(cfg.clients.clone());
             router.set_approved_native_trackers(cfg.bt_native.approved_private_trackers.clone());
+            let reg_pred = registry.clone();
+            router.set_backend_enabled_predicate(Arc::new(move |kind| {
+                reg_pred.is_enabled_sync(TransferRouter::module_id_for_backend_kind(kind))
+            }));
             router
         };
 
@@ -532,49 +540,61 @@ impl MonarrRuntime {
                 events.clone(),
                 admission.clone(),
             )?;
-            transfers.register_backend(Arc::new(bt.clone())).await;
-            registry
-                .register(
-                    Arc::new(bt.clone()),
-                    cfg.modules.is_enabled(ModuleId::BtNative),
-                )
-                .await;
+            let enabled = cfg.modules.is_enabled(ModuleId::BtNative);
+            registry.register(Arc::new(bt.clone()), enabled).await;
+            if enabled {
+                transfers.register_backend(Arc::new(bt.clone())).await;
+            }
             bt
         };
 
         #[cfg(feature = "bt-external")]
-        {
+        let bt_external_backends = {
+            let mut ext_backends: Vec<Arc<dyn monarr_core::TransferBackend>> = Vec::new();
             if let Some(ref qb_cfg) = cfg.clients.qbittorrent {
                 let qb = QbittorrentBackend::new(qb_cfg.clone())?;
-                transfers.register_backend(Arc::new(qb)).await;
+                ext_backends.push(Arc::new(qb));
             }
             for qb_cfg in &cfg.clients.qbittorrent_instances {
                 let qb = QbittorrentBackend::new(qb_cfg.clone())?;
-                transfers.register_backend(Arc::new(qb)).await;
+                ext_backends.push(Arc::new(qb));
             }
             if let Some(ref tr_cfg) = cfg.clients.transmission {
                 let tr = TransmissionBackend::new(tr_cfg.clone())?;
-                transfers.register_backend(Arc::new(tr)).await;
+                ext_backends.push(Arc::new(tr));
             }
+            let enabled = cfg.modules.is_enabled(ModuleId::BtExternal);
             registry
                 .register(
                     Arc::new(ExternalClientsModule::with_events(
                         transfers.clone(),
                         events.clone(),
                     )),
-                    cfg.modules.is_enabled(ModuleId::BtExternal),
+                    enabled,
                 )
                 .await;
-        }
+            if enabled {
+                for b in &ext_backends {
+                    transfers.register_backend(Arc::clone(b)).await;
+                }
+            }
+            Arc::new(RwLock::new(ext_backends))
+        };
 
         #[cfg(feature = "usenet")]
-        {
-            let usenet = UsenetEngine::new(cfg.usenet.clone());
-            transfers.register_backend(Arc::new(usenet.clone())).await;
+        let usenet = {
+            let usenet = Arc::new(UsenetEngine::new(cfg.usenet.clone()));
+            let enabled = cfg.modules.is_enabled(ModuleId::Usenet);
             registry
-                .register(Arc::new(usenet), cfg.modules.is_enabled(ModuleId::Usenet))
+                .register(Arc::clone(&usenet) as Arc<dyn monarr_core::Module>, enabled)
                 .await;
-        }
+            if enabled {
+                transfers
+                    .register_backend(Arc::clone(&usenet) as Arc<dyn monarr_core::TransferBackend>)
+                    .await;
+            }
+            usenet
+        };
 
         let hmac_hex = db
             .get_or_init_kv_string("artwork.hmac_secret", || {
@@ -612,6 +632,7 @@ impl MonarrRuntime {
             m.set_artwork_store(Arc::clone(&artwork_store));
             m.set_mutation_policy(cfg.general.mutation_policy());
             m.set_storage_media_roots(cfg.storage.media_roots.clone());
+            m.set_admission(admission.clone());
             m
         };
 
@@ -680,6 +701,8 @@ impl MonarrRuntime {
             cfg.general.mutation_policy(),
         );
         #[cfg(feature = "guardian")]
+        guardian.attach_cleanuperr(cleanuperr_runner.clone());
+        #[cfg(feature = "guardian")]
         registry
             .register(
                 Arc::new(guardian.clone()),
@@ -742,7 +765,10 @@ impl MonarrRuntime {
             if let Err(err) = eng.reload_from_store().await {
                 warn!(error = %err, "failed loading racer filters/actions from RacerStore");
             }
-            let sup = Arc::new(eng.build_supervisor(cancel.clone()));
+            let sup = Arc::new(monarr_racer::RacerNetworkSupervisor::new_inactive(Arc::new(
+                eng.clone(),
+            )));
+            eng.attach_supervisor(Arc::clone(&sup));
             (eng, store, sup)
         };
         #[cfg(feature = "racer")]
@@ -943,6 +969,9 @@ impl MonarrRuntime {
             )
             .await;
 
+        #[allow(unused_variables)]
+        let stream_defer_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
         #[cfg(feature = "retention")]
         let maintainerr = {
             let eng = RetentionEngine::new(cfg.arr.retention.clone(), db.clone(), events.clone());
@@ -952,7 +981,27 @@ impl MonarrRuntime {
                 db: db.clone(),
                 transfers: transfers.clone(),
             }));
-            eng
+            let defer_flag = Arc::clone(&stream_defer_flag);
+            #[cfg(feature = "plex")]
+            let defer_plex = plex.clone();
+            let lock_cfg = Arc::clone(&shared_cfg);
+            eng.with_stream_deferral_check(Arc::new(move || {
+                let flagged = defer_flag.load(std::sync::atomic::Ordering::SeqCst);
+                #[cfg(feature = "plex")]
+                {
+                    flagged || defer_plex.should_defer_maintenance().is_some()
+                }
+                #[cfg(not(feature = "plex"))]
+                {
+                    flagged
+                }
+            }))
+            .with_mutation_lock_check(Arc::new(move || {
+                lock_cfg
+                    .try_read()
+                    .map(|c| c.general.lock_runtime_mutations)
+                    .unwrap_or(true)
+            }))
         };
         #[cfg(feature = "retention")]
         registry
@@ -1054,50 +1103,18 @@ impl MonarrRuntime {
             #[cfg(not(feature = "crossseed"))]
             let cs_sink: Option<Arc<dyn monarr_racer::RacerCrossSeedSink>> = None;
 
-            racer.start_action_pipeline(
-                monarr_racer::ActionExecutionDeps {
-                    resolver: Some(resolver),
-                    transfer_backend: tb_opt,
-                    notification_sink: notif_sink,
-                    cross_seed_sink: cs_sink,
-                    secret_provider: Some(secret_provider),
-                    store: Some(Arc::clone(&racer_store)),
-                    http: http_pool.clone(),
-                    events: events.clone(),
-                },
-                cancel.clone(),
-            );
-            if cfg.modules.is_enabled(ModuleId::Racer) {
-                if let Ok(nets) = racer_store.list_networks().await {
-                    let mut specs = Vec::new();
-                    for row in nets {
-                        if !row.enabled {
-                            continue;
-                        }
-                        let sec = if let Some(ref key) = row.vault_secret_key {
-                            open_vault_secret_helper(&db, &vault, key)
-                                .await
-                                .ok()
-                                .flatten()
-                        } else {
-                            None
-                        };
-                        let inv_key = format!("irc.{}.invite_command", row.id);
-                        let inv = open_vault_secret_helper(&db, &vault, &inv_key)
-                            .await
-                            .ok()
-                            .flatten();
-                        specs.push(monarr_racer::SupervisedNetworkSpec::from_row(
-                            &row, sec, inv,
-                        ));
-                    }
-                    racer_supervisor.reconcile(specs).await;
-                }
-            }
+            racer.set_action_deps(monarr_racer::ActionExecutionDeps {
+                resolver: Some(resolver),
+                transfer_backend: tb_opt,
+                notification_sink: notif_sink,
+                cross_seed_sink: cs_sink,
+                secret_provider: Some(secret_provider),
+                store: Some(Arc::clone(&racer_store)),
+                http: http_pool.clone(),
+                events: events.clone(),
+            });
         }
 
-        #[allow(unused_variables)]
-        let stream_defer_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         #[cfg(any(
             feature = "mediaserver",
             feature = "media-subtitles",
@@ -1114,6 +1131,7 @@ impl MonarrRuntime {
                     memory_budget.clone(),
                 )
                 .with_events(events.clone())
+                .with_registry(registry.clone())
                 .with_plex_deferral(Arc::new(move || {
                     flag.load(std::sync::atomic::Ordering::SeqCst)
                 })),
@@ -1206,6 +1224,8 @@ impl MonarrRuntime {
             admission,
             http_pool,
             root_cancel,
+            core_cancel,
+            core_tasks: tokio::sync::Mutex::new(Vec::new()),
             artwork_enrichment_cache,
             #[cfg(feature = "indexers")]
             indexers,
@@ -1221,6 +1241,10 @@ impl MonarrRuntime {
             transfers,
             #[cfg(feature = "bt-native")]
             bt_native,
+            #[cfg(feature = "bt-external")]
+            bt_external_backends,
+            #[cfg(feature = "usenet")]
+            usenet,
             #[cfg(any(feature = "media-tv", feature = "media-movies"))]
             media,
             #[cfg(feature = "crossseed")]
@@ -1274,15 +1298,6 @@ impl MonarrRuntime {
             rss_feeds,
         });
 
-        #[cfg(feature = "guardian")]
-        {
-            let runner = runtime.cleanuperr_runner.clone();
-            let runner_cancel = runtime.root_cancel.child_token();
-            tokio::spawn(async move {
-                let _ = runner.run(runner_cancel).await;
-            });
-        }
-
         #[cfg(any(
             feature = "mediaserver",
             feature = "media-subtitles",
@@ -1291,146 +1306,13 @@ impl MonarrRuntime {
         ))]
         {
             let worker = Arc::clone(&runtime.postprocess_worker);
-            let worker_cancel = runtime.root_cancel.child_token();
-            tokio::spawn(async move {
+            let worker_cancel = runtime.core_cancel.child_token();
+            let h = tokio::spawn(async move {
                 if let Err(err) = worker.run(worker_cancel).await {
                     warn!(error = %err, "postprocess worker exited with error");
                 }
             });
-        }
-
-        #[cfg(any(
-            feature = "bt-native",
-            feature = "bt-external",
-            feature = "usenet",
-            feature = "crossseed",
-            feature = "guardian"
-        ))]
-        if cfg.guardian.disable_qbt_default_share_limits
-            && !cfg.guardian.dry_run
-            && !cfg.general.lock_runtime_mutations
-        {
-            let tr = runtime.transfers.clone();
-            tokio::spawn(async move {
-                use monarr_core::TransferBackend;
-                if let Err(err) = tr.disable_default_share_limits().await {
-                    warn!(error = %err, "failed disabling default client share limits at startup");
-                }
-            });
-        }
-
-        #[cfg(feature = "bt-native")]
-        {
-            let bt = runtime.bt_native.clone();
-            let bt_cancel = runtime.root_cancel.child_token();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = bt_cancel.cancelled() => break,
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
-                            let _ = bt.evaluate_share_limits_once().await;
-                            bt.rebalance_queue().await;
-                        }
-                    }
-                }
-            });
-        }
-
-        #[cfg(any(feature = "media-tv", feature = "media-movies"))]
-        {
-            let m_probe = Arc::clone(&runtime.media);
-            let adm_probe = runtime.admission.clone();
-            let probe_cancel = runtime.root_cancel.child_token();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = probe_cancel.cancelled() => break,
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(300)) => {
-                            if let Err(err) = m_probe.backfill_unprobed_mediainfo(20, Some(&adm_probe)).await {
-                                warn!(error = %err, "idle mediainfo backfill tick failed");
-                            }
-                        }
-                    }
-                }
-            });
-
-            let m_sync = Arc::clone(&runtime.media);
-            let sync_cfg = Arc::clone(&runtime.config);
-            let sync_cancel = runtime.root_cancel.child_token();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = sync_cancel.cancelled() => break,
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(900)) => {
-                            let policy = sync_cfg.read().await.general.mutation_policy();
-                            if policy.allows_kind(MediaKind::Tv) || policy.allows_kind(MediaKind::Movie) {
-                                if let Err(err) = m_sync.sync_due_import_lists().await {
-                                    warn!(error = %err, "periodic import list sync failed");
-                                }
-                            }
-                            #[cfg(feature = "media-movies")]
-                            if policy.allows_kind(MediaKind::Movie) {
-                                if let Err(err) = m_sync.sync_movie_collections(None, false).await {
-                                    warn!(error = %err, "periodic movie collection sync failed");
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-        }
-
-        #[cfg(feature = "retention")]
-        {
-            let ret = runtime.maintainerr.clone();
-            let ret_cfg = Arc::clone(&runtime.config);
-            #[cfg(feature = "plex")]
-            let ret_plex = runtime.plex.clone();
-            let ret_cancel = runtime.root_cancel.child_token();
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = ret_cancel.cancelled() => break,
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(3600)) => {
-                            let cfg_snap = ret_cfg.read().await.clone();
-                            let enabled = cfg_snap.modules.is_enabled(ModuleId::Retention);
-                            if enabled {
-                                if let Err(err) = ret.evaluate_retention(None, None).await {
-                                    warn!(error = %err, "periodic retention tick failed");
-                                } else {
-                                    if let Ok(rules) = ret.list_rules().await {
-                                        for rule in rules.into_iter().filter(|r| r.enabled) {
-                                            if let Err(err) = ret.queue_candidates(&rule.id).await {
-                                                warn!(rule_id = %rule.id, error = %err, "periodic retention queue_candidates failed");
-                                            }
-                                        }
-                                    }
-                                    if cfg_snap.arr.retention.auto_execute_due
-                                        && !cfg_snap.arr.retention.dry_run
-                                        && !cfg_snap.general.lock_runtime_mutations
-                                    {
-                                        #[cfg(feature = "plex")]
-                                        let deferred = cfg_snap.arr.retention.defer_during_active_streams
-                                            && (ret_plex.should_defer_maintenance().is_some()
-                                                || !ret_plex
-                                                    .status_snapshot()
-                                                    .await
-                                                    .active_sessions
-                                                    .is_empty());
-                                        #[cfg(not(feature = "plex"))]
-                                        let deferred = false;
-                                        if !deferred {
-                                            if let Err(err) = ret.execute_due_queue(Some(false)).await {
-                                                warn!(error = %err, "periodic retention execute_due_queue failed");
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            });
+            core_tasks.push(("postprocess_worker", h));
         }
 
         #[cfg(feature = "mcp")]
@@ -1475,27 +1357,28 @@ impl MonarrRuntime {
         }
 
         let heartbeat_events = triage_events.clone();
-        let heartbeat_cancel = triage_cancel.clone();
         let heartbeat_data_dir = cfg.general.data_dir.clone();
-        crate::auto_triage::spawn_auto_triage_watcher(
+        let triage_handle = crate::auto_triage::spawn_auto_triage_watcher(
             triage_events,
             Arc::clone(&runtime.config),
             Arc::clone(&runtime) as Arc<dyn ControlPlane>,
-            triage_cancel,
+            runtime.core_cancel.child_token(),
         );
-        crate::auto_triage::spawn_burnin_telemetry_heartbeat(
+        core_tasks.push(("auto_triage", triage_handle));
+        let heartbeat_handle = crate::auto_triage::spawn_burnin_telemetry_heartbeat(
             heartbeat_data_dir,
             heartbeat_events,
             Arc::clone(&runtime) as Arc<dyn ControlPlane>,
-            heartbeat_cancel,
+            runtime.core_cancel.child_token(),
         );
+        core_tasks.push(("burnin_heartbeat", heartbeat_handle));
 
         // Staggered DB & TelemetryDb maintenance coordinated via unified jittered scheduler.
         {
             let scheduler = monarr_kernel::PeriodicScheduler::new(
                 runtime.registry.clone(),
                 runtime.admission.clone(),
-                runtime.root_cancel.child_token(),
+                runtime.core_cancel.child_token(),
             );
             let maint_db = runtime.db.clone();
             let maint_tel = runtime.telemetry_db.clone();
@@ -1507,7 +1390,7 @@ impl MonarrRuntime {
             } else {
                 std::time::Duration::from_secs(6 * 3600)
             };
-            scheduler.spawn_job(
+            let maint_handle = scheduler.spawn_job(
                 monarr_kernel::PeriodicJobSpec {
                     name: "db_telemetry_maintenance",
                     module_id: None,
@@ -1558,14 +1441,46 @@ impl MonarrRuntime {
                     }
                 },
             );
+            core_tasks.push(("db_telemetry_maintenance", maint_handle));
+
+            #[cfg(feature = "requests")]
+            {
+                let auth_prune = runtime.auth_service.clone();
+                let auth_handle = scheduler.spawn_job(
+                    monarr_kernel::PeriodicJobSpec {
+                        name: "auth_session_prune",
+                        module_id: None,
+                        cadence: std::time::Duration::from_secs(3600),
+                        initial_delay: std::time::Duration::from_secs(60),
+                        jitter_pct: 10,
+                        admission: Some(monarr_kernel::AdmissionKind::DbMaintenance),
+                    },
+                    move || {
+                        let auth_prune = auth_prune.clone();
+                        async move {
+                            match auth_prune.prune_expired_sessions().await {
+                                Ok(pruned) if pruned > 0 => {
+                                    tracing::info!(pruned, "pruned expired auth sessions");
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    warn!(error = %err, "periodic auth session prune failed");
+                                }
+                            }
+                        }
+                    },
+                );
+                core_tasks.push(("auth_session_prune", auth_handle));
+            }
         }
 
         // Background email notifier + IRC two-way bridge outbound notifier & AGY summarizer.
         let email_cfg_handle = Arc::clone(&runtime.config);
         let email_db = runtime.db.clone();
+        let email_cancel = runtime.core_cancel.child_token();
         #[cfg(feature = "notifications")]
         let email_registry = runtime.registry.clone();
-        tokio::spawn(async move {
+        let email_handle = tokio::spawn(async move {
             let mut rx = email_events.subscribe();
             let mut alert_gate = EmailAlertGate::load_from_db(&email_db).await;
             loop {
@@ -1821,182 +1736,209 @@ impl MonarrRuntime {
                 }
             }
         });
+        core_tasks.push(("email_notifier", email_handle));
 
-        // Background IMAP reply poller for irc@ email-to-IRC bridge (strict sender/DKIM + thread verification).
+        // Attach IMAP reply poller for irc@ email-to-IRC bridge to RacerEngine so it runs
+        // strictly within ModuleId::Racer's supervised lifecycle.
         #[cfg(feature = "racer")]
         {
             let poll_cfg = Arc::clone(&runtime.config);
             let poll_db = runtime.db.clone();
             let poll_racer = runtime.racer.clone();
             let poll_tel = Arc::clone(&runtime.irc_bridge_telemetry);
-            tokio::spawn(async move {
-                loop {
-                    let bcfg = poll_cfg.read().await.racer.irc_bridge.clone();
-                    let sleep_secs = if bcfg.enabled {
-                        bcfg.poll_interval_secs.max(10)
-                    } else {
-                        30
-                    };
+            runtime
+                .racer
+                .attach_extra_task(Arc::new(move |bridge_cancel| {
+                    let poll_cfg = Arc::clone(&poll_cfg);
+                    let poll_db = poll_db.clone();
+                    let poll_racer = poll_racer.clone();
+                    let poll_tel = Arc::clone(&poll_tel);
+                    Box::pin(async move {
+                        loop {
+                            if bridge_cancel.is_cancelled() {
+                                break;
+                            }
+                            let bcfg = poll_cfg.read().await.racer.irc_bridge.clone();
+                            let sleep_secs = if bcfg.enabled {
+                                bcfg.poll_interval_secs.max(10)
+                            } else {
+                                30
+                            };
 
-                    if bcfg.enabled {
-                        let poll_ts = chrono::Utc::now().to_rfc3339();
-                        match crate::email::fetch_unseen_imap_messages(&bcfg).await {
-                            Ok(messages) => {
-                                {
-                                    let mut guard =
-                                        poll_tel.lock().unwrap_or_else(|e| e.into_inner());
-                                    guard.last_poll_at = Some(poll_ts);
-                                    guard.last_error = None;
-                                }
-                                if !messages.is_empty() {
-                                    let mut seen_uids = crate::email::load_seen_uids(&poll_db)
-                                        .await
-                                        .unwrap_or_default();
-                                    let mut seen_dirty = false;
-                                    let allowed: Vec<String> =
-                                        if !bcfg.allowed_reply_senders.is_empty() {
-                                            bcfg.allowed_reply_senders
-                                                .iter()
-                                                .map(|s| s.trim().to_ascii_lowercase())
-                                                .collect()
-                                        } else {
-                                            bcfg.notify_to
-                                                .iter()
-                                                .map(|s| s.trim().to_ascii_lowercase())
-                                                .collect()
-                                        };
-
-                                    for msg in messages {
-                                        if seen_uids.contains(&msg.uid) {
-                                            continue;
-                                        }
-                                        seen_uids.push(msg.uid);
-                                        seen_dirty = true;
-
-                                        let sender_email = msg
-                                            .from
-                                            .as_deref()
-                                            .and_then(crate::email::extract_bare_email);
-                                        let sender_ok = sender_email
-                                            .as_deref()
-                                            .is_some_and(|e| allowed.iter().any(|a| a == e));
-                                        let auth_ok =
-                                            crate::email::verify_inbound_bridge_email_auth(
-                                                &msg,
-                                                sender_email.as_deref(),
-                                                bcfg.trusted_authserv_id.as_deref(),
-                                                bcfg.require_dkim_or_spf_pass,
-                                            );
-                                        if !sender_ok || !auth_ok {
-                                            let mut guard =
-                                                poll_tel.lock().unwrap_or_else(|e| e.into_inner());
-                                            guard.replies_rejected += 1;
-                                            warn!(
-                                                uid = msg.uid,
-                                                sender_ok,
-                                                auth_ok,
-                                                "rejected inbound IRC bridge email (unauthorized sender or missing DKIM/SPF)"
-                                            );
-                                            continue;
-                                        }
-
-                                        if let Some(auto_reason) =
-                                            crate::email::is_automated_or_bounce_email(&msg)
+                            if bcfg.enabled {
+                                let poll_ts = chrono::Utc::now().to_rfc3339();
+                                match crate::email::fetch_unseen_imap_messages(&bcfg).await {
+                                    Ok(messages) => {
                                         {
                                             let mut guard =
                                                 poll_tel.lock().unwrap_or_else(|e| e.into_inner());
-                                            guard.replies_rejected += 1;
-                                            warn!(
-                                                uid = msg.uid,
-                                                reason = auto_reason,
-                                                "rejected automated/vacation/bounce IRC bridge email"
-                                            );
-                                            continue;
+                                            guard.last_poll_at = Some(poll_ts);
+                                            guard.last_error = None;
                                         }
+                                        if !messages.is_empty() {
+                                            let mut seen_uids =
+                                                crate::email::load_seen_uids(&poll_db)
+                                                    .await
+                                                    .unwrap_or_default();
+                                            let mut seen_dirty = false;
+                                            let allowed: Vec<String> =
+                                                if !bcfg.allowed_reply_senders.is_empty() {
+                                                    bcfg.allowed_reply_senders
+                                                        .iter()
+                                                        .map(|s| s.trim().to_ascii_lowercase())
+                                                        .collect()
+                                                } else {
+                                                    bcfg.notify_to
+                                                        .iter()
+                                                        .map(|s| s.trim().to_ascii_lowercase())
+                                                        .collect()
+                                                };
 
-                                        let Some(tid) = crate::email::extract_thread_id(
-                                            msg.in_reply_to.as_deref(),
-                                            msg.references.as_deref(),
-                                            &msg.subject,
-                                        ) else {
-                                            let mut guard =
-                                                poll_tel.lock().unwrap_or_else(|e| e.into_inner());
-                                            guard.replies_rejected += 1;
-                                            warn!(uid = msg.uid, "rejected inbound IRC bridge email without valid thread ID");
-                                            continue;
-                                        };
+                                            for msg in messages {
+                                                if seen_uids.contains(&msg.uid) {
+                                                    continue;
+                                                }
+                                                seen_uids.push(msg.uid);
+                                                seen_dirty = true;
 
-                                        let Ok(Some(thread)) =
-                                            crate::email::lookup_irc_bridge_thread(&poll_db, &tid)
-                                                .await
-                                        else {
-                                            let mut guard =
-                                                poll_tel.lock().unwrap_or_else(|e| e.into_inner());
-                                            guard.replies_rejected += 1;
-                                            warn!(uid = msg.uid, thread_id = %tid, "unknown IRC bridge thread ID");
-                                            continue;
-                                        };
+                                                let sender_email = msg
+                                                    .from
+                                                    .as_deref()
+                                                    .and_then(crate::email::extract_bare_email);
+                                                let sender_ok = sender_email.as_deref().is_some_and(
+                                                    |e| allowed.iter().any(|a| a == e),
+                                                );
+                                                let auth_ok =
+                                                    crate::email::verify_inbound_bridge_email_auth(
+                                                        &msg,
+                                                        sender_email.as_deref(),
+                                                        bcfg.trusted_authserv_id.as_deref(),
+                                                        bcfg.require_dkim_or_spf_pass,
+                                                    );
+                                                if !sender_ok || !auth_ok {
+                                                    let mut guard = poll_tel
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    guard.replies_rejected += 1;
+                                                    warn!(
+                                                        uid = msg.uid,
+                                                        sender_ok,
+                                                        auth_ok,
+                                                        "rejected inbound IRC bridge email (unauthorized sender or missing DKIM/SPF)"
+                                                    );
+                                                    continue;
+                                                }
 
-                                        let reply_lines = crate::email::extract_clean_email_reply(
-                                            &msg.text_body,
-                                            bcfg.max_reply_lines,
-                                        );
-                                        if reply_lines.is_empty() {
-                                            continue;
-                                        }
+                                                if let Some(auto_reason) =
+                                                    crate::email::is_automated_or_bounce_email(&msg)
+                                                {
+                                                    let mut guard = poll_tel
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    guard.replies_rejected += 1;
+                                                    warn!(
+                                                        uid = msg.uid,
+                                                        reason = auto_reason,
+                                                        "rejected automated/vacation/bounce IRC bridge email"
+                                                    );
+                                                    continue;
+                                                }
 
-                                        let reply_proof = monarr_racer::EmailBridgeReplyProof {
-                                            email_uid: msg.uid,
-                                            thread_id: tid.clone(),
-                                            sender_email: sender_email.clone().unwrap_or_default(),
-                                        };
-                                        match poll_racer.send_irc_reply(
-                                            &thread.network,
-                                            &thread.target,
-                                            reply_lines,
-                                            &bcfg.blocked_outbound_channels,
-                                            reply_proof,
-                                        ) {
-                                            Ok(_cnt) => {
-                                                let mut guard = poll_tel
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner());
-                                                guard.replies_relayed += 1;
-                                                guard.last_reply_at =
-                                                    Some(chrono::Utc::now().to_rfc3339());
+                                                let Some(tid) = crate::email::extract_thread_id(
+                                                    msg.in_reply_to.as_deref(),
+                                                    msg.references.as_deref(),
+                                                    &msg.subject,
+                                                ) else {
+                                                    let mut guard = poll_tel
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    guard.replies_rejected += 1;
+                                                    warn!(uid = msg.uid, "rejected inbound IRC bridge email without valid thread ID");
+                                                    continue;
+                                                };
+
+                                                let Ok(Some(thread)) =
+                                                    crate::email::lookup_irc_bridge_thread(
+                                                        &poll_db, &tid,
+                                                    )
+                                                    .await
+                                                else {
+                                                    let mut guard = poll_tel
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    guard.replies_rejected += 1;
+                                                    warn!(uid = msg.uid, thread_id = %tid, "unknown IRC bridge thread ID");
+                                                    continue;
+                                                };
+
+                                                let reply_lines =
+                                                    crate::email::extract_clean_email_reply(
+                                                        &msg.text_body,
+                                                        bcfg.max_reply_lines,
+                                                    );
+                                                if reply_lines.is_empty() {
+                                                    continue;
+                                                }
+
+                                                let reply_proof =
+                                                    monarr_racer::EmailBridgeReplyProof {
+                                                        email_uid: msg.uid,
+                                                        thread_id: tid.clone(),
+                                                        sender_email: sender_email
+                                                            .clone()
+                                                            .unwrap_or_default(),
+                                                    };
+                                                match poll_racer.send_irc_reply(
+                                                    &thread.network,
+                                                    &thread.target,
+                                                    reply_lines,
+                                                    &bcfg.blocked_outbound_channels,
+                                                    reply_proof,
+                                                ) {
+                                                    Ok(_cnt) => {
+                                                        let mut guard = poll_tel
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner());
+                                                        guard.replies_relayed += 1;
+                                                        guard.last_reply_at = Some(
+                                                            chrono::Utc::now().to_rfc3339(),
+                                                        );
+                                                    }
+                                                    Err(err) => {
+                                                        let mut guard = poll_tel
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner());
+                                                        guard.replies_rejected += 1;
+                                                        guard.last_error = Some(err.clone());
+                                                        warn!(error = %err, thread_id = %tid, "failed to relay email reply to IRC");
+                                                    }
+                                                }
                                             }
-                                            Err(err) => {
-                                                let mut guard = poll_tel
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner());
-                                                guard.replies_rejected += 1;
-                                                guard.last_error = Some(err.clone());
-                                                warn!(error = %err, thread_id = %tid, "failed to relay email reply to IRC");
+
+                                            if seen_dirty {
+                                                let _ =
+                                                    crate::email::save_seen_uids(&poll_db, &seen_uids)
+                                                        .await;
                                             }
                                         }
                                     }
-
-                                    if seen_dirty {
-                                        let _ = crate::email::save_seen_uids(&poll_db, &seen_uids)
-                                            .await;
+                                    Err(err) => {
+                                        let mut guard =
+                                            poll_tel.lock().unwrap_or_else(|e| e.into_inner());
+                                        guard.last_poll_at = Some(poll_ts);
+                                        guard.last_error = Some(err.to_string());
+                                        warn!(error = %err, "IRC email bridge IMAP poll failed");
                                     }
                                 }
                             }
-                            Err(err) => {
-                                let mut guard = poll_tel.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.last_poll_at = Some(poll_ts);
-                                guard.last_error = Some(err.to_string());
-                                warn!(error = %err, "IRC email bridge IMAP poll failed");
+
+                            tokio::select! {
+                                _ = bridge_cancel.cancelled() => break,
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)) => {}
                             }
                         }
-                    }
-
-                    tokio::select! {
-                        _ = bridge_cancel.cancelled() => break,
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)) => {}
-                    }
-                }
-            });
+                    })
+                }));
         }
 
         #[cfg(any(feature = "media-tv", feature = "media-movies"))]
@@ -2012,14 +1954,16 @@ impl MonarrRuntime {
                 feature = "media-feeds",
                 feature = "collections",
                 feature = "media-tv",
-                feature = "media-movies"
+                feature = "media-movies",
+                feature = "retention"
             )
         ))]
         {
             let stream_flag = Arc::clone(&stream_defer_flag);
             let mut rx = defer_events.subscribe();
             let d_cfg = Arc::clone(&runtime.config);
-            tokio::spawn(async move {
+            let defer_cancel = runtime.core_cancel.child_token();
+            let defer_handle = tokio::spawn(async move {
                 loop {
                     tokio::select! {
                         _ = defer_cancel.cancelled() => break,
@@ -2039,6 +1983,7 @@ impl MonarrRuntime {
                     }
                 }
             });
+            core_tasks.push(("stream_deferral", defer_handle));
         }
 
         match runtime.load_native_indexers_from_db().await {
@@ -2086,7 +2031,8 @@ impl MonarrRuntime {
             let g_tel_db = runtime.telemetry_db.clone();
             let g_svc = Arc::clone(&runtime.globe);
             let g_transfers = runtime.transfers.clone();
-            tokio::spawn(async move {
+            let globe_cancel = runtime.core_cancel.child_token();
+            let globe_handle = tokio::spawn(async move {
                 let mut ticks = 0u64;
                 loop {
                     let (enabled, flush_secs, retain_days) = {
@@ -2114,7 +2060,10 @@ impl MonarrRuntime {
                     }
                 }
             });
+            core_tasks.push(("globe_collector", globe_handle));
         }
+
+        runtime.core_tasks.lock().await.extend(core_tasks);
 
         Ok(runtime)
     }
@@ -2796,6 +2745,118 @@ impl MonarrRuntime {
         }
     }
 
+    pub async fn register_core_task(
+        &self,
+        name: &'static str,
+        handle: tokio::task::JoinHandle<()>,
+    ) {
+        self.core_tasks.lock().await.push((name, handle));
+    }
+
+    /// Bounded graceful shutdown guaranteed to complete within `budget` (clamped `<= 16s` so
+    /// container `docker stop -t 20` never escalates to SIGKILL):
+    /// 1. Stop all registered modules (~11/16 of budget, <= 11s).
+    /// 2. Cancel `core_cancel` and drain all non-module `core_tasks` (~3/16 of budget, <= 3s).
+    /// 3. Flush `telemetry_db` and truncate `monarr.db` WAL (~2/16 of budget, >= 2s reserved).
+    pub async fn shutdown(&self, budget: std::time::Duration) -> ShutdownSummary {
+        let started = std::time::Instant::now();
+        let total_budget = budget
+            .min(std::time::Duration::from_secs(16))
+            .max(std::time::Duration::from_secs(1));
+        let overall_deadline = tokio::time::Instant::now() + total_budget;
+
+        let modules_budget = total_budget.mul_f64(11.0 / 16.0);
+        let core_budget = total_budget.mul_f64(3.0 / 16.0);
+
+        // Phase 1: Stop all registered modules cleanly.
+        self.registry.shutdown_all(modules_budget).await;
+
+        // Phase 2: Cancel and drain all non-module core background tasks before WAL truncation.
+        self.core_cancel.cancel();
+        let tasks = {
+            let mut guard = self.core_tasks.lock().await;
+            std::mem::take(&mut *guard)
+        };
+        let core_deadline = (tokio::time::Instant::now() + core_budget).min(overall_deadline);
+        let mut core_tasks_drained = 0usize;
+        let mut core_tasks_aborted = 0usize;
+        for (name, mut handle) in tasks {
+            if handle.is_finished() {
+                let _ = handle.await;
+                core_tasks_drained += 1;
+                continue;
+            }
+            if tokio::time::timeout_at(core_deadline, &mut handle)
+                .await
+                .is_err()
+            {
+                if !handle.is_finished() {
+                    warn!(
+                        task = name,
+                        "core background task did not finish within shutdown budget; aborting"
+                    );
+                    handle.abort();
+                    core_tasks_aborted += 1;
+                } else {
+                    core_tasks_drained += 1;
+                }
+                let _ = handle.await;
+            } else {
+                core_tasks_drained += 1;
+            }
+        }
+
+        // Phase 3: Flush TelemetryDb coalescer and truncate monarr.db WAL under EXCLUSIVE locking.
+        let remaining = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let flush_budget = remaining
+            .mul_f64(0.5)
+            .max(std::time::Duration::from_millis(250));
+        let telemetry_flushed =
+            match tokio::time::timeout(flush_budget, self.telemetry_db.flush()).await {
+                Ok(Ok(())) => true,
+                Ok(Err(e)) => {
+                    warn!(error = %e, "telemetry_db coalescer flush on shutdown failed");
+                    false
+                }
+                Err(_) => {
+                    warn!("telemetry_db coalescer flush timed out during shutdown");
+                    false
+                }
+            };
+
+        let ckpt_budget = overall_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .max(std::time::Duration::from_millis(250));
+        let wal_checkpoint =
+            match tokio::time::timeout(ckpt_budget, self.db.checkpoint_truncate()).await {
+                Ok(Ok((busy, log, checkpointed))) => {
+                    tracing::info!(
+                        busy,
+                        log,
+                        checkpointed,
+                        "SQLite WAL truncated on graceful shutdown"
+                    );
+                    Some((busy, log, checkpointed))
+                }
+                Ok(Err(e)) => {
+                    warn!(error = %e, "SQLite WAL checkpoint on shutdown failed");
+                    None
+                }
+                Err(_) => {
+                    warn!("SQLite WAL checkpoint timed out during shutdown");
+                    None
+                }
+            };
+
+        ShutdownSummary {
+            core_tasks_drained,
+            core_tasks_aborted,
+            telemetry_flushed,
+            wal_checkpoint,
+            elapsed: started.elapsed(),
+        }
+    }
+
     async fn apply_module_toggle(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
         let desc = self.registry.set_enabled(id, enabled).await?;
         {
@@ -2806,12 +2867,46 @@ impl MonarrRuntime {
         if id == ModuleId::Plex {
             self.media.set_plex_handled_externally(enabled);
         }
-        #[cfg(feature = "racer")]
-        if id == ModuleId::Racer {
+        #[cfg(feature = "bt-native")]
+        if id == ModuleId::BtNative {
             if enabled {
-                let _ = self.reconcile_racer_networks().await;
+                self.transfers
+                    .register_backend(Arc::new(self.bt_native.clone()))
+                    .await;
             } else {
-                self.racer_supervisor.stop_all().await;
+                self.transfers
+                    .unregister_backend_kind(monarr_core::TransferBackendKind::NativeBt)
+                    .await;
+            }
+        }
+        #[cfg(feature = "usenet")]
+        if id == ModuleId::Usenet {
+            if enabled {
+                self.transfers
+                    .register_backend(
+                        Arc::clone(&self.usenet) as Arc<dyn monarr_core::TransferBackend>
+                    )
+                    .await;
+            } else {
+                self.transfers
+                    .unregister_backend_kind(monarr_core::TransferBackendKind::Usenet)
+                    .await;
+            }
+        }
+        #[cfg(feature = "bt-external")]
+        if id == ModuleId::BtExternal {
+            if enabled {
+                let backends = self.bt_external_backends.read().await.clone();
+                for b in backends {
+                    self.transfers.register_backend(b).await;
+                }
+            } else {
+                self.transfers
+                    .unregister_backend_kind(monarr_core::TransferBackendKind::Qbittorrent)
+                    .await;
+                self.transfers
+                    .unregister_backend_kind(monarr_core::TransferBackendKind::Transmission)
+                    .await;
             }
         }
         Ok(desc)
@@ -19025,5 +19120,254 @@ mod tests {
 
         cancel.cancel();
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_drains_core_tasks_and_truncates_wal_without_shm() {
+        let tmp = TempDirGuard::new("monarr-p4c-shutdown");
+        let free_port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free port");
+            probe.local_addr().unwrap().port()
+        };
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.0.clone();
+        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        cfg.web.bind_addr = format!("127.0.0.1:{free_port}");
+        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
+        cfg.globe.home_lat = Some(40.7128);
+        cfg.globe.home_lon = Some(-74.0060);
+        cfg.modules.racer = false;
+        cfg.modules.retention = true;
+
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+        rt.registry.start_enabled().await;
+
+        // 1. Core non-module background tasks are captured and tracked for graceful drain.
+        let initial_core_count = rt.core_tasks.lock().await.len();
+        assert!(
+            initial_core_count >= 4,
+            "expected core background tasks captured in MonarrRuntime.core_tasks, found {initial_core_count}"
+        );
+
+        let sentinel_drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let cancel = rt.core_cancel.child_token();
+            let flag = Arc::clone(&sentinel_drained);
+            let h = tokio::spawn(async move {
+                cancel.cancelled().await;
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            rt.register_core_task("shutdown_sentinel", h).await;
+        }
+
+        // 2. Supervised Racer lifecycle activates/deactivates RacerNetworkSupervisor strictly with module state.
+        #[cfg(feature = "racer")]
+        {
+            assert!(
+                !rt.racer_supervisor.is_active(),
+                "racer_supervisor must stay inactive while ModuleId::Racer is disabled"
+            );
+            rt.toggle_module(ModuleId::Racer, true)
+                .await
+                .expect("enable racer");
+            let mut became_active = false;
+            for _ in 0..40 {
+                if rt.racer_supervisor.is_active() {
+                    became_active = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+            assert!(
+                became_active,
+                "racer_supervisor must activate inside RacerEngine::run when enabled"
+            );
+            rt.toggle_module(ModuleId::Racer, false)
+                .await
+                .expect("disable racer");
+            assert!(
+                !rt.racer_supervisor.is_active(),
+                "racer_supervisor must deactivate cleanly when ModuleId::Racer is disabled"
+            );
+        }
+
+        // 3. TransferRouter predicate + strict-whitelist BTN fail-closed when BtExternal is disabled.
+        #[cfg(feature = "bt-external")]
+        {
+            rt.toggle_module(ModuleId::BtExternal, false)
+                .await
+                .expect("disable bt-external");
+            let btn_res = monarr_core::TransferBackend::add_transfer(
+                &rt.transfers,
+                monarr_core::AddTransferRequest {
+                    source: monarr_core::TransferSource::Magnet(
+                        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=https%3A%2F%2Flandof.tv%2Fannounce".to_string(),
+                    ),
+                    save_path: None,
+                    category: Some("tv".to_string()),
+                    tags: vec![],
+                    paused: true,
+                    skip_hash_check: false,
+                    preferred_backend: None,
+                    tracker_hint: Some("broadcasthe.net".to_string()),
+                    auto_tmm: None,
+                    content_layout: None,
+                    preferred_backend_name: None,
+                    initial_file_priorities: None,
+                    ratio_limit: None,
+                    seeding_time_limit_mins: None,
+                },
+            )
+            .await;
+            assert!(
+                matches!(
+                    btn_res,
+                    Err(MonarrError::ModuleDisabled(ModuleId::BtExternal))
+                ),
+                "disabling bt-external must fail closed with ModuleDisabled(BtExternal) for BTN (never falling back to NativeBt): {btn_res:?}"
+            );
+        }
+
+        // 4. AuthService::prune_expired_sessions removes expired sessions while preserving live ones.
+        #[cfg(feature = "requests")]
+        {
+            let now = chrono::Utc::now();
+            let now_s = now.to_rfc3339();
+            let expired_s = (now - chrono::Duration::hours(2)).to_rfc3339();
+            let future_s = (now + chrono::Duration::hours(24)).to_rfc3339();
+            rt.db
+                .with_conn(move |conn| {
+                    conn.execute(
+                        "INSERT INTO users (id, username, role, auth_provider, enabled, created_at, updated_at)
+                         VALUES ('u-prune-1', 'prune-user', 'admin', 'local', 1, ?1, ?1)",
+                        monarr_db::rusqlite::params![now_s],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    conn.execute(
+                        "INSERT INTO user_sessions (id, user_id, token_hash, created_at, last_seen_at, expires_at)
+                         VALUES ('s-expired', 'u-prune-1', 'hash-expired', ?1, ?1, ?2)",
+                        monarr_db::rusqlite::params![now_s, expired_s],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    conn.execute(
+                        "INSERT INTO user_sessions (id, user_id, token_hash, created_at, last_seen_at, expires_at)
+                         VALUES ('s-active', 'u-prune-1', 'hash-active', ?1, ?1, ?2)",
+                        monarr_db::rusqlite::params![now_s, future_s],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    Ok(())
+                })
+                .await
+                .expect("seed user_sessions");
+
+            let pruned = rt
+                .auth_service
+                .prune_expired_sessions()
+                .await
+                .expect("prune expired sessions");
+            assert_eq!(pruned, 1, "expected exactly 1 expired session pruned");
+
+            let remaining: i64 = rt
+                .db
+                .with_conn(|conn| {
+                    conn.query_row("SELECT COUNT(*) FROM user_sessions", [], |r| r.get(0))
+                        .map_err(|e| MonarrError::Database(e.to_string()))
+                })
+                .await
+                .expect("count remaining sessions");
+            assert_eq!(remaining, 1, "active session must remain after pruning");
+        }
+
+        // Write WAL frames before graceful shutdown.
+        rt.db
+            .set_kv("p4c:shutdown_probe", &json!({ "ok": true }))
+            .await
+            .expect("write kv before shutdown");
+
+        // 5. Execute bounded <= 16s graceful shutdown.
+        let summary = rt.shutdown(std::time::Duration::from_secs(16)).await;
+        assert!(
+            summary.elapsed < std::time::Duration::from_secs(16),
+            "shutdown exceeded 16s budget: {:?}",
+            summary.elapsed
+        );
+        assert!(
+            sentinel_drained.load(std::sync::atomic::Ordering::SeqCst),
+            "core_tasks sentinel did not drain via core_cancel"
+        );
+        assert_eq!(
+            summary.core_tasks_aborted, 0,
+            "all core_tasks must drain cleanly without abort: {summary:?}"
+        );
+        assert!(
+            summary.core_tasks_drained > initial_core_count,
+            "expected all core_tasks drained: {summary:?}"
+        );
+        assert!(
+            rt.core_tasks.lock().await.is_empty(),
+            "core_tasks vec must be emptied by shutdown"
+        );
+        assert!(
+            summary.telemetry_flushed,
+            "telemetry_db coalescer must flush cleanly on shutdown"
+        );
+        let (busy, _log, _ckpt) = summary
+            .wal_checkpoint
+            .expect("WAL checkpoint_truncate must succeed on shutdown");
+        assert_eq!(
+            busy, 0,
+            "WAL checkpoint_truncate must complete with busy == 0 after all tasks drain"
+        );
+
+        // 6. Verify SQLite PRAGMAs and zero monarr.db-shm on disk.
+        let (locking_mode, synchronous, journal_mode): (String, i64, String) = rt
+            .db
+            .with_conn(|conn| {
+                let lm: String = conn
+                    .query_row("PRAGMA locking_mode;", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let sync_mode: i64 = conn
+                    .query_row("PRAGMA synchronous;", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let jm: String = conn
+                    .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok((lm, sync_mode, jm))
+            })
+            .await
+            .expect("query SQLite pragmas");
+
+        assert_eq!(
+            locking_mode.to_ascii_lowercase(),
+            "exclusive",
+            "monarr.db must preserve PRAGMA locking_mode = EXCLUSIVE"
+        );
+        assert_eq!(
+            synchronous, 2,
+            "monarr.db must preserve PRAGMA synchronous = FULL (2)"
+        );
+        assert_eq!(
+            journal_mode.to_ascii_lowercase(),
+            "wal",
+            "monarr.db must stay in WAL mode"
+        );
+
+        assert!(
+            tmp.0.join("monarr.db").exists(),
+            "monarr.db must exist on disk"
+        );
+        assert!(
+            !tmp.0.join("monarr.db-shm").exists(),
+            "monarr.db-shm MUST NOT exist under EXCLUSIVE locking mode"
+        );
+        if tmp.0.join("monarr.db-wal").exists() {
+            let wal_len = std::fs::metadata(tmp.0.join("monarr.db-wal"))
+                .map(|m| m.len())
+                .unwrap_or(1);
+            assert_eq!(
+                wal_len, 0,
+                "monarr.db-wal must be truncated to 0 bytes after checkpoint_truncate"
+            );
+        }
     }
 }

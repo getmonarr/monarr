@@ -1710,13 +1710,14 @@ impl TransmissionBackend {
 const ROUTER_VERSION_CACHE_TTL: Duration = Duration::from_secs(5);
 const ROUTER_VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 
+type BackendEnabledPredicate = Arc<dyn Fn(TransferBackendKind) -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub struct TransferRouter {
     cfg: Arc<StdRwLock<ExternalClientsConfig>>,
     backends: Arc<RwLock<Vec<Arc<dyn TransferBackend>>>>,
     approved_native_trackers: Arc<StdRwLock<Vec<String>>>,
-    backend_enabled_predicate:
-        Arc<StdRwLock<Option<Arc<dyn Fn(TransferBackendKind) -> bool + Send + Sync>>>>,
+    backend_enabled_predicate: Arc<StdRwLock<Option<BackendEnabledPredicate>>>,
     version_cache: RouterVersionCache,
 }
 

@@ -478,7 +478,7 @@ pub fn spawn_auto_triage_watcher(
     config: Arc<RwLock<MonarrConfig>>,
     control: Arc<dyn ControlPlane>,
     cancel: CancellationToken,
-) {
+) -> tokio::task::JoinHandle<()> {
     let (log_tx, mut log_rx) = mpsc::channel::<CapturedLogError>(64);
     if let Ok(mut guard) = error_capture_slot().write() {
         *guard = Some(log_tx);
@@ -605,7 +605,7 @@ pub fn spawn_auto_triage_watcher(
                 }
             }
         }
-    });
+    })
 }
 
 fn read_process_rss_bytes() -> u64 {
@@ -661,7 +661,7 @@ pub fn spawn_burnin_telemetry_heartbeat(
     events: EventBus,
     control: Arc<dyn ControlPlane>,
     cancel: CancellationToken,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let started = Instant::now();
         let telemetry_path = data_dir.join("telemetry").join("burnin-telemetry.jsonl");
@@ -753,7 +753,7 @@ pub fn spawn_burnin_telemetry_heartbeat(
                 }
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]

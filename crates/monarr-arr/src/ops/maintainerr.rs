@@ -35,6 +35,8 @@ pub struct RetentionAuditReport {
     pub candidates: Vec<RetentionCandidate>,
 }
 
+type RetentionCheckFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Watch-informed HnR & hardlink-safe retention janitor (Maintainerr / Janitorr).
 /// Fail-closes whenever `hnr_locked || (respect_hardlinks && nlink > 1)` so seeding
 /// or cross-seeded content is never prematurely deleted.
@@ -44,8 +46,8 @@ pub struct RetentionEngine {
     db: Database,
     events: EventBus,
     safety_checker: Option<Arc<dyn RetentionSafetyChecker>>,
-    stream_deferral_check: Arc<RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>,
-    mutation_lock_check: Arc<RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>,
+    stream_deferral_check: Arc<RwLock<Option<RetentionCheckFn>>>,
+    mutation_lock_check: Arc<RwLock<Option<RetentionCheckFn>>>,
     tick_interval: Arc<RwLock<Duration>>,
 }
 

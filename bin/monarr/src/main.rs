@@ -947,7 +947,8 @@ async fn async_main() -> Result<()> {
             if let Some(b) = bind {
                 cfg.web.bind_addr = b;
             }
-            let shutdown_timeout = Duration::from_secs(cfg.general.shutdown_timeout_secs.max(3));
+            let shutdown_timeout =
+                Duration::from_secs(cfg.general.shutdown_timeout_secs.clamp(3, 16));
             init_logging(&cfg.general.log_level, cfg.general.log_json, false);
             crate::auto_triage::install_panic_capture_hook();
 
@@ -955,24 +956,31 @@ async fn async_main() -> Result<()> {
             rt.registry.start_enabled().await;
             {
                 let scan_rt = std::sync::Arc::clone(&rt);
-                tokio::spawn(async move {
+                let scan_cancel = rt.core_cancel.child_token();
+                let scan_handle = tokio::spawn(async move {
                     let roots = scan_rt.configured_scan_roots().await;
                     if !roots.is_empty() {
-                        match scan_rt.storage.scan_roots(&roots, false).await {
-                            Ok(rep) => tracing::info!(
-                                files_indexed = rep.files_indexed,
-                                unique_inodes = rep.stats.unique_inodes,
-                                shared_hardlink_files = rep.stats.shared_hardlink_files,
-                                skipped_entries = rep.skipped_entries,
-                                duration_ms = rep.duration_ms,
-                                "boot filesystem inode inventory complete"
-                            ),
-                            Err(e) => {
-                                tracing::warn!(error = %e, "boot filesystem inode scan failed")
+                        tokio::select! {
+                            _ = scan_cancel.cancelled() => {
+                                tracing::info!("boot filesystem inode scan cancelled by shutdown");
+                            }
+                            res = scan_rt.storage.scan_roots(&roots, false) => match res {
+                                Ok(rep) => tracing::info!(
+                                    files_indexed = rep.files_indexed,
+                                    unique_inodes = rep.stats.unique_inodes,
+                                    shared_hardlink_files = rep.stats.shared_hardlink_files,
+                                    skipped_entries = rep.skipped_entries,
+                                    duration_ms = rep.duration_ms,
+                                    "boot filesystem inode inventory complete"
+                                ),
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "boot filesystem inode scan failed")
+                                }
                             }
                         }
                     }
                 });
+                rt.register_core_task("boot_inode_scan", scan_handle).await;
             }
             info!(
                 version = env!("CARGO_PKG_VERSION"),
@@ -980,23 +988,21 @@ async fn async_main() -> Result<()> {
             );
 
             shutdown_signal().await;
-            info!("shutdown signal received; flushing active modules and announces");
-            rt.registry.shutdown_all(shutdown_timeout).await;
-            if let Err(e) = rt.telemetry_db.flush().await {
-                tracing::warn!(error = %e, "telemetry_db coalescer flush on shutdown failed");
-            }
-            match rt.db.checkpoint_truncate().await {
-                Ok((busy, log, checkpointed)) => {
-                    info!(
-                        busy,
-                        log, checkpointed, "SQLite WAL truncated on graceful shutdown"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "SQLite WAL checkpoint on shutdown failed");
-                }
-            }
-            info!("monarr exited cleanly");
+            info!(
+                budget_secs = shutdown_timeout.as_secs(),
+                "shutdown signal received; stopping modules, draining core tasks, and truncating WAL"
+            );
+            let summary = rt.shutdown(shutdown_timeout).await;
+            info!(
+                elapsed_ms = summary.elapsed.as_millis() as u64,
+                core_tasks_drained = summary.core_tasks_drained,
+                core_tasks_aborted = summary.core_tasks_aborted,
+                telemetry_flushed = summary.telemetry_flushed,
+                wal_busy = summary.wal_checkpoint.map(|(b, _, _)| b),
+                wal_log = summary.wal_checkpoint.map(|(_, l, _)| l),
+                wal_checkpointed = summary.wal_checkpoint.map(|(_, _, c)| c),
+                "monarr exited cleanly"
+            );
             Ok(())
         }
         Commands::Horizon { action } => {

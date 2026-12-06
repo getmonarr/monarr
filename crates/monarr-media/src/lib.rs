@@ -5592,13 +5592,15 @@ mod tests {
         let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
         let router = TransferRouter::new(ExternalClientsConfig::default());
 
-        let mut cfg = MediaConfig::default();
-        cfg.auto_import_on_complete = true;
-        cfg.tv_root = tv_root.clone();
-        cfg.movie_root = movie_root.clone();
-        cfg.tv_automation_enabled = false;
-        cfg.movie_automation_enabled = false;
-        cfg.metadata_backfill_enabled = false;
+        let cfg = MediaConfig {
+            auto_import_on_complete: true,
+            tv_root: tv_root.clone(),
+            movie_root: movie_root.clone(),
+            tv_automation_enabled: false,
+            movie_automation_enabled: false,
+            metadata_backfill_enabled: false,
+            ..Default::default()
+        };
 
         let mgr = Arc::new(MediaManager::new(
             cfg,
