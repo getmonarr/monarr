@@ -13053,14 +13053,42 @@ impl ControlPlane for MonarrRuntime {
     #[cfg(all(feature = "collections", feature = "plex"))]
     async fn kometa_dry_run(&self, rule_ids: Option<Vec<String>>) -> Result<Value> {
         self.gate(ModuleId::Collections)?;
-        let tx = RuntimePlexCollectionTransport {
-            plex: self.plex.clone(),
-        };
-        let rep = self
-            .kometa
-            .reconcile_rules_with_plex(&tx, rule_ids.as_deref(), None, Some(true), true)
-            .await?;
-        serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
+        match self.plex.build_client() {
+            Ok(_) => {
+                let tx = RuntimePlexCollectionTransport {
+                    plex: self.plex.clone(),
+                };
+                let rep = self
+                    .kometa
+                    .reconcile_rules_with_plex(&tx, rule_ids.as_deref(), None, Some(true), true)
+                    .await?;
+                let mut val =
+                    serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("plex_configured".to_string(), json!(true));
+                }
+                Ok(val)
+            }
+            Err(MonarrError::Config(reason)) => {
+                let rep = self
+                    .kometa
+                    .dry_run_local_preview(rule_ids.as_deref())
+                    .await?;
+                let mut val =
+                    serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("plex_configured".to_string(), json!(false));
+                    obj.insert(
+                        "note".to_string(),
+                        json!(format!(
+                            "{reason}; showing local catalog rule preview without Plex section diff."
+                        )),
+                    );
+                }
+                Ok(val)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     #[cfg(all(feature = "collections", feature = "plex"))]
@@ -14720,6 +14748,7 @@ impl monarr_arr::postops::kometa::sync::PlexCollectionTransport for RuntimePlexC
                     title: c.title,
                     section_key: c.section_key,
                     child_count: c.child_count,
+                    smart: c.smart,
                 },
             )
             .collect())
@@ -14753,6 +14782,7 @@ impl monarr_arr::postops::kometa::sync::PlexCollectionTransport for RuntimePlexC
             title: c.title,
             section_key: c.section_key,
             child_count: c.child_count,
+            smart: c.smart,
         })
     }
 
@@ -14945,7 +14975,10 @@ impl monarr_postprocess::PostProcessJobHandler for KometaPostProcessHandler {
                     retry_after: Some(std::time::Duration::from_secs(120)),
                 }
             }
-            Err(MonarrError::Config(reason)) | Err(MonarrError::Parse(reason)) => {
+            Err(MonarrError::Config(reason))
+            | Err(MonarrError::Parse(reason))
+            | Err(MonarrError::NotFound(reason))
+            | Err(MonarrError::Policy(reason)) => {
                 monarr_postprocess::JobOutcome::PermanentFail { reason }
             }
             Err(e) => monarr_postprocess::JobOutcome::Retry {

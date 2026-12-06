@@ -2668,7 +2668,23 @@ impl MediaManager {
             .db
             .list_grab_history_for_kind(kind, eff_size, offset)
             .await?;
-        let items = self.db.list_catalog_items(Some(kind)).await?;
+        if rows.is_empty() {
+            return Ok(json!({
+                "page": eff_page,
+                "pageSize": eff_size,
+                "sortKey": "date",
+                "sortDirection": "descending",
+                "totalRecords": total,
+                "records": [],
+            }));
+        }
+        let row_item_ids: Vec<String> = rows
+            .iter()
+            .map(|r| r.catalog_item_id.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let items = self.db.get_catalog_items_by_ids(&row_item_ids).await?;
         let item_map: HashMap<String, CatalogItem> =
             items.into_iter().map(|i| (i.id.clone(), i)).collect();
         let domain = if kind == MediaKind::Tv {
@@ -2706,19 +2722,39 @@ impl MediaManager {
             }
         }
 
-        let all_files = self.db.list_media_files(None).await.unwrap_or_default();
-        let mut files_by_item: HashMap<String, Vec<MediaFileEntry>> = HashMap::new();
-        for f in all_files {
-            files_by_item
-                .entry(f.catalog_item_id.clone())
-                .or_default()
-                .push(f);
-        }
-        let all_details = self
-            .db
-            .list_all_media_file_details()
-            .await
-            .unwrap_or_default();
+        let unknown_item_ids: Vec<String> = rows
+            .iter()
+            .filter(|r| {
+                let parsed = if kind == MediaKind::Tv {
+                    parse_episode_title(&r.release_title).quality
+                } else {
+                    parse_movie_title(&r.release_title).quality
+                };
+                parsed.quality == ArrQuality::Unknown
+            })
+            .map(|r| r.catalog_item_id.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let (files_by_item, all_details) = if unknown_item_ids.is_empty() {
+            (HashMap::new(), HashMap::new())
+        } else {
+            let mut f_map: HashMap<String, Vec<MediaFileEntry>> = HashMap::new();
+            for f in self
+                .db
+                .list_media_files_for_items(&unknown_item_ids)
+                .await
+                .unwrap_or_default()
+            {
+                f_map.entry(f.catalog_item_id.clone()).or_default().push(f);
+            }
+            let d_map = self
+                .db
+                .list_media_file_details_for_items(&unknown_item_ids)
+                .await
+                .unwrap_or_default();
+            (f_map, d_map)
+        };
 
         let mut records = Vec::new();
         for r in rows {
@@ -3467,7 +3503,11 @@ impl MediaManager {
             .list_quality_definitions(MediaKind::Movie)
             .await
             .unwrap_or_default();
-        let all_files = self.db.list_media_files(None).await.unwrap_or_default();
+        let all_files = self
+            .db
+            .list_media_files_for_kind(MediaKind::Movie)
+            .await
+            .unwrap_or_default();
         let mut files_by_item: HashMap<String, Vec<MediaFileEntry>> = HashMap::new();
         for f in all_files {
             files_by_item
@@ -3477,7 +3517,7 @@ impl MediaManager {
         }
         let details_by_item = self
             .db
-            .list_all_media_file_details()
+            .list_media_file_details_for_kind(MediaKind::Movie)
             .await
             .unwrap_or_default();
         let all_item_tags = self.db.list_all_item_tags().await.unwrap_or_default();
@@ -4635,6 +4675,16 @@ impl MediaManager {
     #[cfg(feature = "movies")]
     pub async fn radarr_compat_queue(&self) -> Result<Value> {
         let transfers = self.transfers.list_transfers().await.unwrap_or_default();
+        if transfers.is_empty() {
+            return Ok(json!({
+                "page": 1,
+                "pageSize": 20,
+                "sortKey": "timeleft",
+                "sortDirection": "ascending",
+                "totalRecords": 0,
+                "records": [],
+            }));
+        }
         let bindings = self
             .db
             .list_all_transfer_bindings()

@@ -30,8 +30,9 @@ use monarr_db::Database;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -50,6 +51,17 @@ pub struct PlexStatusSnapshot {
     pub last_sync: Option<PlexSyncReport>,
 }
 
+const PLEX_DRIFT_CACHE_TTL: Duration = Duration::from_secs(15);
+const PLEX_DRIFT_STALE_MAX_AGE: Duration = Duration::from_secs(300);
+
+struct ResetAtomicFlagOnDrop(Arc<AtomicBool>);
+
+impl Drop for ResetAtomicFlagOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, AtomicOrdering::SeqCst);
+    }
+}
+
 #[derive(Clone)]
 pub struct PlexEngine {
     cfg: Arc<RwLock<monarr_core::PlexConfig>>,
@@ -59,6 +71,9 @@ pub struct PlexEngine {
     coalescer: ScanCoalescer,
     artwork: Arc<ArtworkCache>,
     client_id: String,
+    drift_cache: Arc<tokio::sync::RwLock<Option<(Instant, PlexDriftReport)>>>,
+    drift_refresh_inflight: Arc<AtomicBool>,
+    drift_refresh_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl PlexEngine {
@@ -106,6 +121,9 @@ impl PlexEngine {
             coalescer,
             artwork,
             client_id,
+            drift_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            drift_refresh_inflight: Arc::new(AtomicBool::new(false)),
+            drift_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -259,6 +277,7 @@ impl PlexEngine {
             matched_count: report.matched_exact_guid + report.matched_path + report.matched_fuzzy,
             at: chrono::Utc::now(),
         });
+        *self.drift_cache.write().await = None;
         Ok(report)
     }
 
@@ -394,8 +413,59 @@ impl PlexEngine {
             .await
     }
 
+    fn spawn_drift_refresh(&self) {
+        if self
+            .drift_refresh_inflight
+            .compare_exchange(false, true, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let _reset = ResetAtomicFlagOnDrop(Arc::clone(&this.drift_refresh_inflight));
+            let _guard = this.drift_refresh_lock.lock().await;
+            match audit_drift(&this.db).await {
+                Ok(rep) => {
+                    *this.drift_cache.write().await = Some((Instant::now(), rep));
+                }
+                Err(e) => {
+                    debug!(error = %e, "background plex drift refresh failed");
+                }
+            }
+        });
+    }
+
     pub async fn drift_report(&self) -> Result<PlexDriftReport> {
-        audit_drift(&self.db).await
+        let stale = {
+            let guard = self.drift_cache.read().await;
+            if let Some((at, rep)) = guard.as_ref() {
+                if at.elapsed() < PLEX_DRIFT_CACHE_TTL {
+                    return Ok(rep.clone());
+                }
+                if at.elapsed() < PLEX_DRIFT_STALE_MAX_AGE {
+                    Some(rep.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(cached) = stale {
+            self.spawn_drift_refresh();
+            return Ok(cached);
+        }
+
+        let _guard = self.drift_refresh_lock.lock().await;
+        if let Some((at, rep)) = self.drift_cache.read().await.as_ref() {
+            if at.elapsed() < PLEX_DRIFT_CACHE_TTL {
+                return Ok(rep.clone());
+            }
+        }
+        let rep = audit_drift(&self.db).await?;
+        *self.drift_cache.write().await = Some((Instant::now(), rep.clone()));
+        Ok(rep)
     }
 
     pub async fn get_signed_artwork_bytes(&self, item_id: &str) -> Result<(Vec<u8>, String)> {

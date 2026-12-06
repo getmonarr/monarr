@@ -15,7 +15,7 @@ use monarr_core::{
 use monarr_db::{
     rusqlite::{params, CachedStatement, OptionalExtension, Params},
     BlocklistEntryRow, DelayProfileRow, ImportExclusionRow, MediaFileDetailsRow, MediaFileEntry,
-    ReleaseProfileRow,
+    ReleaseProfileRow, TvEpisodeFileNodeMeta, TvSeasonAggregate,
 };
 use monarr_kernel::{AdmissionKind, SharedAdmissionController};
 use monarr_scoring::{
@@ -2746,6 +2746,58 @@ impl MediaManager {
     }
 
     #[cfg(feature = "tv")]
+    fn compute_aggregates_from_nodes(
+        nodes: &[CatalogNode],
+        now: DateTime<Utc>,
+    ) -> Vec<TvSeasonAggregate> {
+        let mut by_season: BTreeMap<i32, TvSeasonAggregate> = BTreeMap::new();
+        for n in nodes {
+            match n.node_kind {
+                CatalogNodeKind::Season | CatalogNodeKind::Special => {
+                    let s_num = n.index_number.unwrap_or(1);
+                    let agg = by_season.entry(s_num).or_insert(TvSeasonAggregate {
+                        season_number: s_num,
+                        has_season_node: true,
+                        season_monitored: n.monitored,
+                        episode_count: 0,
+                        available_count: 0,
+                        monitored_count: 0,
+                        next_airing: None,
+                    });
+                    agg.has_season_node = true;
+                    agg.season_monitored = n.monitored;
+                }
+                CatalogNodeKind::Episode => {
+                    let s_num = n.index_number.unwrap_or(0);
+                    let agg = by_season.entry(s_num).or_insert(TvSeasonAggregate {
+                        season_number: s_num,
+                        has_season_node: false,
+                        season_monitored: true,
+                        episode_count: 0,
+                        available_count: 0,
+                        monitored_count: 0,
+                        next_airing: None,
+                    });
+                    agg.episode_count += 1;
+                    if n.status == NodeStatus::Available {
+                        agg.available_count += 1;
+                    }
+                    if n.monitored {
+                        agg.monitored_count += 1;
+                    }
+                    if let Some(dt) = n.air_or_release_at.filter(|d| *d > now) {
+                        if agg.next_airing.is_none_or(|cur| dt < cur) {
+                            agg.next_airing = Some(dt);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        by_season.into_values().collect()
+    }
+
+    #[cfg(feature = "tv")]
     fn catalog_item_to_sonarr_json_with_data(
         &self,
         item: &CatalogItem,
@@ -2755,17 +2807,43 @@ impl MediaManager {
         tags_rows: &[monarr_db::TagRow],
         item_tag_labels: &[String],
     ) -> Value {
-        let meta = SonarrSeriesMeta::from_catalog_item(item);
-        let stats = SonarrDomain::compute_series_stats(nodes, files);
-        let tag_ids: Vec<u64> = item_tag_labels
+        let aggs = Self::compute_aggregates_from_nodes(nodes, Utc::now());
+        let tag_id_map: HashMap<&str, u64> = tags_rows
             .iter()
-            .filter_map(|lbl| {
-                tags_rows.iter().find(|t| t.label == *lbl).and_then(|t| {
+            .map(|t| {
+                let cid =
                     t.id.strip_prefix("sonarr:")
                         .and_then(|s| s.parse::<u64>().ok())
-                        .or_else(|| Some(deterministic_compat_id(&t.id, 100)))
-                })
+                        .unwrap_or_else(|| deterministic_compat_id(&t.id, 100));
+                (t.label.as_str(), cid)
             })
+            .collect();
+        self.catalog_item_to_sonarr_json_with_aggregates(
+            item,
+            profiles,
+            &aggs,
+            files,
+            &tag_id_map,
+            item_tag_labels,
+        )
+    }
+
+    #[cfg(feature = "tv")]
+    fn catalog_item_to_sonarr_json_with_aggregates(
+        &self,
+        item: &CatalogItem,
+        profiles: &[monarr_db::QualityProfileRow],
+        aggs: &[TvSeasonAggregate],
+        files: &[MediaFileEntry],
+        tag_id_map: &HashMap<&str, u64>,
+        item_tag_labels: &[String],
+    ) -> Value {
+        let meta = SonarrSeriesMeta::from_catalog_item(item);
+        let total_size_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
+        let episode_file_count = files.len();
+        let tag_ids: Vec<u64> = item_tag_labels
+            .iter()
+            .filter_map(|lbl| tag_id_map.get(lbl.as_str()).copied())
             .collect();
 
         let qp_id = profiles
@@ -2793,19 +2871,31 @@ impl MediaManager {
                     .unwrap_or_else(|| self.media_cfg().tv_root.to_string_lossy().to_string())
             });
 
-        let seasons: Vec<Value> = if stats.seasons.is_empty() {
-            nodes
-                .iter()
-                .filter(|n| {
-                    matches!(
-                        n.node_kind,
-                        CatalogNodeKind::Season | CatalogNodeKind::Special
-                    )
-                })
-                .map(|n| {
+        let ep_seasons: Vec<&TvSeasonAggregate> =
+            aggs.iter().filter(|a| a.episode_count > 0).collect();
+        let mut total_eps = 0usize;
+        let mut total_avail = 0usize;
+        let mut season_count = 0usize;
+        for a in &ep_seasons {
+            total_eps += a.episode_count;
+            total_avail += a.available_count;
+            if a.season_number > 0 {
+                season_count += 1;
+            }
+        }
+        let percent_of_episodes = if total_eps == 0 {
+            0.0
+        } else {
+            (total_avail as f64 / total_eps as f64) * 100.0
+        };
+
+        let seasons: Vec<Value> = if ep_seasons.is_empty() {
+            aggs.iter()
+                .filter(|a| a.has_season_node)
+                .map(|a| {
                     json!({
-                        "seasonNumber": n.index_number.unwrap_or(1),
-                        "monitored": n.monitored,
+                        "seasonNumber": a.season_number,
+                        "monitored": a.season_monitored,
                         "statistics": {
                             "episodeFileCount": 0,
                             "episodeCount": 0,
@@ -2817,40 +2907,24 @@ impl MediaManager {
                 })
                 .collect()
         } else {
-            stats
-                .seasons
+            ep_seasons
                 .iter()
-                .map(|s| {
-                    let s_mon = nodes
-                        .iter()
-                        .find(|n| {
-                            matches!(
-                                n.node_kind,
-                                CatalogNodeKind::Season | CatalogNodeKind::Special
-                            ) && n.index_number == Some(s.season_number)
-                        })
-                        .map(|n| n.monitored)
-                        .unwrap_or(true);
-                    let next_air = nodes
-                        .iter()
-                        .filter(|n| {
-                            n.node_kind == CatalogNodeKind::Episode
-                                && n.index_number == Some(s.season_number)
-                                && n.air_or_release_at.is_some_and(|dt| dt > Utc::now())
-                        })
-                        .filter_map(|n| n.air_or_release_at)
-                        .min()
-                        .map(|dt| dt.to_rfc3339());
+                .map(|a| {
+                    let pct = if a.episode_count == 0 {
+                        0.0
+                    } else {
+                        (a.available_count as f64 / a.episode_count as f64) * 100.0
+                    };
                     json!({
-                        "seasonNumber": s.season_number,
-                        "monitored": s_mon,
+                        "seasonNumber": a.season_number,
+                        "monitored": a.season_monitored,
                         "statistics": {
-                            "nextAiring": next_air,
-                            "episodeFileCount": s.available_count,
-                            "episodeCount": s.episode_count,
-                            "totalEpisodeCount": s.episode_count,
-                            "sizeOnDisk": s.total_size_bytes,
-                            "percentOfEpisodes": s.percent_complete,
+                            "nextAiring": a.next_airing.map(|dt| dt.to_rfc3339()),
+                            "episodeFileCount": a.available_count,
+                            "episodeCount": a.episode_count,
+                            "totalEpisodeCount": a.episode_count,
+                            "sizeOnDisk": 0,
+                            "percentOfEpisodes": pct,
                         }
                     })
                 })
@@ -2927,12 +3001,12 @@ impl MediaManager {
             "tags": tag_ids,
             "added": item.created_at.to_rfc3339(),
             "statistics": {
-                "seasonCount": stats.season_count,
-                "episodeFileCount": stats.episode_file_count,
-                "episodeCount": stats.episode_count,
-                "totalEpisodeCount": stats.episode_count,
-                "sizeOnDisk": stats.total_size_bytes,
-                "percentOfEpisodes": stats.percent_of_episodes,
+                "seasonCount": season_count,
+                "episodeFileCount": episode_file_count,
+                "episodeCount": total_eps,
+                "totalEpisodeCount": total_eps,
+                "sizeOnDisk": total_size_bytes,
+                "percentOfEpisodes": percent_of_episodes,
             }
         })
     }
@@ -2972,21 +3046,18 @@ impl MediaManager {
     pub async fn sonarr_compat_series_list(&self, tvdb_id: Option<u64>) -> Result<Value> {
         let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
         let profiles = self.db.list_quality_profiles(Some(MediaKind::Tv)).await?;
-        let all_nodes = self
+        let season_aggs = self
             .db
-            .list_catalog_nodes_for_kind(MediaKind::Tv)
+            .list_tv_series_season_aggregates(Utc::now())
             .await
             .unwrap_or_default();
-        let all_files = self.db.list_media_files(None).await.unwrap_or_default();
+        let all_files = self
+            .db
+            .list_media_files_for_kind(MediaKind::Tv)
+            .await
+            .unwrap_or_default();
         let tags_rows = self.db.list_tags().await.unwrap_or_default();
 
-        let mut nodes_by_item: HashMap<String, Vec<CatalogNode>> = HashMap::new();
-        for n in all_nodes {
-            nodes_by_item
-                .entry(n.catalog_item_id.clone())
-                .or_default()
-                .push(n);
-        }
         let mut files_by_item: HashMap<String, Vec<MediaFileEntry>> = HashMap::new();
         for f in all_files {
             files_by_item
@@ -3017,6 +3088,16 @@ impl MediaManager {
         } else {
             self.db.list_all_item_tags().await.unwrap_or_default()
         };
+        let tag_id_map: HashMap<&str, u64> = tags_rows
+            .iter()
+            .map(|t| {
+                let cid =
+                    t.id.strip_prefix("sonarr:")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or_else(|| deterministic_compat_id(&t.id, 100));
+                (t.label.as_str(), cid)
+            })
+            .collect();
         let compat_entries: Vec<(String, Option<u64>)> = filtered_items
             .iter()
             .map(|it| (it.id.clone(), Some(sonarr_compat_series_id(it))))
@@ -3029,11 +3110,16 @@ impl MediaManager {
 
         let mut out = Vec::with_capacity(filtered_items.len());
         for it in filtered_items {
-            let item_nodes = nodes_by_item.get(&it.id).map(Vec::as_slice).unwrap_or(&[]);
+            let item_aggs = season_aggs.get(&it.id).map(Vec::as_slice).unwrap_or(&[]);
             let item_files = files_by_item.get(&it.id).map(Vec::as_slice).unwrap_or(&[]);
             let item_tags = item_tags_map.get(&it.id).map(Vec::as_slice).unwrap_or(&[]);
-            let mut dto = self.catalog_item_to_sonarr_json_with_data(
-                it, &profiles, item_nodes, item_files, &tags_rows, item_tags,
+            let mut dto = self.catalog_item_to_sonarr_json_with_aggregates(
+                it,
+                &profiles,
+                item_aggs,
+                item_files,
+                &tag_id_map,
+                item_tags,
             );
             let cid = compat_ids
                 .get(&it.id)
@@ -3439,13 +3525,16 @@ impl MediaManager {
             return Ok(Vec::new());
         }
 
-        let all_files = if series_id.is_some() {
+        let all_files = if let Some(single) = series_id.and_then(|_| target_items.first()) {
             self.db
-                .list_media_files(Some(target_items[0].id.clone()))
+                .list_media_files(Some(single.id.clone()))
                 .await
                 .unwrap_or_default()
         } else {
-            self.db.list_media_files(None).await.unwrap_or_default()
+            self.db
+                .list_media_files_for_kind(MediaKind::Tv)
+                .await
+                .unwrap_or_default()
         };
         let files_by_id: HashMap<String, MediaFileEntry> =
             all_files.into_iter().map(|f| (f.id.clone(), f)).collect();
@@ -3459,30 +3548,45 @@ impl MediaManager {
             .await
             .unwrap_or_default();
 
-        let (mut nodes_by_item, mut details_by_item) = if series_id.is_some() {
-            (HashMap::new(), HashMap::new())
-        } else {
-            let mut n_map: HashMap<String, Vec<CatalogNode>> = HashMap::new();
-            for n in self
-                .db
-                .list_catalog_nodes_for_kind(MediaKind::Tv)
-                .await
-                .unwrap_or_default()
-            {
-                n_map.entry(n.catalog_item_id.clone()).or_default().push(n);
-            }
-            let d_map = self
-                .db
-                .list_all_media_file_details()
-                .await
-                .unwrap_or_default();
-            (n_map, d_map)
-        };
-        let all_mediainfo = if include_episode_file && series_id.is_none() {
-            self.load_all_mediainfo_map().await.unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
+        let (mut nodes_by_item, mut details_by_item, mut links_by_item, batch_mediainfo_map) =
+            if series_id.is_some() {
+                (
+                    HashMap::new(),
+                    HashMap::new(),
+                    HashMap::new(),
+                    HashMap::new(),
+                )
+            } else {
+                let mut n_map: HashMap<String, Vec<CatalogNode>> = HashMap::new();
+                for n in self
+                    .db
+                    .list_catalog_nodes_for_kind(MediaKind::Tv)
+                    .await
+                    .unwrap_or_default()
+                {
+                    n_map.entry(n.catalog_item_id.clone()).or_default().push(n);
+                }
+                let (d_map, l_map, mi_map) = if include_episode_file {
+                    (
+                        self.db
+                            .list_media_file_details_for_kind(MediaKind::Tv)
+                            .await
+                            .unwrap_or_default(),
+                        HashMap::new(),
+                        self.load_all_tv_mediainfo_map().await.unwrap_or_default(),
+                    )
+                } else {
+                    (
+                        HashMap::new(),
+                        self.db
+                            .list_media_file_node_links_for_kind(MediaKind::Tv)
+                            .await
+                            .unwrap_or_default(),
+                        HashMap::new(),
+                    )
+                };
+                (n_map, d_map, l_map, mi_map)
+            };
 
         let mut out = Vec::new();
         for it in target_items {
@@ -3490,18 +3594,20 @@ impl MediaManager {
                 .get(&it.id)
                 .copied()
                 .unwrap_or_else(|| sonarr_compat_series_id(&it));
-            let (nodes, details) = if series_id.is_some() {
+            let (nodes, details, links) = if series_id.is_some() {
                 (
                     self.db.list_catalog_nodes(&it.id).await.unwrap_or_default(),
                     self.db
                         .list_media_file_details_for_item(&it.id)
                         .await
                         .unwrap_or_default(),
+                    Vec::new(),
                 )
             } else {
                 (
                     nodes_by_item.remove(&it.id).unwrap_or_default(),
                     details_by_item.remove(&it.id).unwrap_or_default(),
+                    links_by_item.remove(&it.id).unwrap_or_default(),
                 )
             };
             let item_mediainfo = if include_episode_file && series_id.is_some() {
@@ -3513,14 +3619,22 @@ impl MediaManager {
             } else {
                 None
             };
-            let mediainfo_map = item_mediainfo.as_ref().unwrap_or(&all_mediainfo);
+            let mediainfo_ref = item_mediainfo.as_ref().unwrap_or(&batch_mediainfo_map);
             let details_by_file_id = index_details_by_file_id(&details);
-            let mut file_id_by_node_id: HashMap<&str, &str> = HashMap::with_capacity(details.len());
+            let mut file_id_by_node_id: HashMap<&str, &str> =
+                HashMap::with_capacity(details.len() + links.len());
             for d in &details {
                 for nid in &d.node_ids {
                     file_id_by_node_id
                         .entry(nid.as_str())
                         .or_insert(d.media_file_id.as_str());
+                }
+            }
+            for (fid, node_ids) in &links {
+                for nid in node_ids {
+                    file_id_by_node_id
+                        .entry(nid.as_str())
+                        .or_insert(fid.as_str());
                 }
             }
 
@@ -3575,7 +3689,7 @@ impl MediaManager {
                             det,
                             n.index_number,
                             n.cutoff_met,
-                            mediainfo_map.get(&mf.id),
+                            mediainfo_ref.get(&mf.id),
                         );
                     }
                 }
@@ -3643,35 +3757,37 @@ impl MediaManager {
             .await
             .unwrap_or_default();
 
-        let (mut files_by_item, mut details_by_item, mut nodes_by_item) = if series_id.is_some() {
-            (HashMap::new(), HashMap::new(), HashMap::new())
-        } else {
-            let mut f_map: HashMap<String, Vec<MediaFileEntry>> = HashMap::new();
-            for f in self.db.list_media_files(None).await.unwrap_or_default() {
-                f_map.entry(f.catalog_item_id.clone()).or_default().push(f);
-            }
-            let d_map = self
-                .db
-                .list_all_media_file_details()
-                .await
-                .unwrap_or_default();
-            let mut n_map: HashMap<String, Vec<CatalogNode>> = HashMap::new();
-            for n in self
-                .db
-                .list_catalog_nodes_for_kind(MediaKind::Tv)
-                .await
-                .unwrap_or_default()
-            {
-                n_map.entry(n.catalog_item_id.clone()).or_default().push(n);
-            }
-            (f_map, d_map, n_map)
-        };
-
-        let all_mediainfo = if series_id.is_none() {
-            self.load_all_mediainfo_map().await.unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
+        let (mut files_by_item, mut details_by_item, mut node_meta_by_item, batch_mediainfo_map) =
+            if series_id.is_some() {
+                (
+                    HashMap::new(),
+                    HashMap::new(),
+                    HashMap::new(),
+                    HashMap::new(),
+                )
+            } else {
+                let mut f_map: HashMap<String, Vec<MediaFileEntry>> = HashMap::new();
+                for f in self
+                    .db
+                    .list_media_files_for_kind(MediaKind::Tv)
+                    .await
+                    .unwrap_or_default()
+                {
+                    f_map.entry(f.catalog_item_id.clone()).or_default().push(f);
+                }
+                let d_map = self
+                    .db
+                    .list_media_file_details_for_kind(MediaKind::Tv)
+                    .await
+                    .unwrap_or_default();
+                let n_map = self
+                    .db
+                    .list_tv_episode_file_node_meta()
+                    .await
+                    .unwrap_or_default();
+                let mi_map = self.load_all_tv_mediainfo_map().await.unwrap_or_default();
+                (f_map, d_map, n_map, mi_map)
+            };
 
         let mut out = Vec::new();
         for it in target_items {
@@ -3690,38 +3806,58 @@ impl MediaManager {
             if files.is_empty() {
                 continue;
             }
-            let (details, nodes) = if series_id.is_some() {
-                (
-                    self.db
-                        .list_media_file_details_for_item(&it.id)
-                        .await
-                        .unwrap_or_default(),
-                    self.db.list_catalog_nodes(&it.id).await.unwrap_or_default(),
-                )
+            let (details, node_metas) = if series_id.is_some() {
+                let dets = self
+                    .db
+                    .list_media_file_details_for_item(&it.id)
+                    .await
+                    .unwrap_or_default();
+                let metas: Vec<TvEpisodeFileNodeMeta> = self
+                    .db
+                    .list_catalog_nodes(&it.id)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|n| TvEpisodeFileNodeMeta {
+                        node_id: n.id,
+                        season_number: n.index_number,
+                        cutoff_met: n.cutoff_met,
+                        episode_file_id: n
+                            .domain_meta
+                            .get("episode_file_id")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
+                    })
+                    .collect();
+                (dets, metas)
             } else {
                 (
                     details_by_item.remove(&it.id).unwrap_or_default(),
-                    nodes_by_item.remove(&it.id).unwrap_or_default(),
+                    node_meta_by_item.remove(&it.id).unwrap_or_default(),
                 )
+            };
+            let single_mediainfo_map = if series_id.is_some() {
+                self.load_mediainfo_map_for_item(&it.id)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
+            let mediainfo_ref = if series_id.is_some() {
+                &single_mediainfo_map
+            } else {
+                &batch_mediainfo_map
             };
 
-            let item_mediainfo = if series_id.is_some() {
-                Some(
-                    self.load_mediainfo_map_for_item(&it.id)
-                        .await
-                        .unwrap_or_default(),
-                )
-            } else {
-                None
-            };
-            let mediainfo_map = item_mediainfo.as_ref().unwrap_or(&all_mediainfo);
             let details_by_file_id = index_details_by_file_id(&details);
-            let mut nodes_by_id: HashMap<&str, &CatalogNode> = HashMap::with_capacity(nodes.len());
-            let mut nodes_by_episode_file_id: HashMap<&str, &CatalogNode> = HashMap::new();
-            for n in &nodes {
-                nodes_by_id.entry(n.id.as_str()).or_insert(n);
-                if let Some(ef_id) = n.domain_meta.get("episode_file_id").and_then(Value::as_str) {
-                    nodes_by_episode_file_id.entry(ef_id).or_insert(n);
+            let mut node_by_id: HashMap<&str, &TvEpisodeFileNodeMeta> =
+                HashMap::with_capacity(node_metas.len());
+            let mut node_by_file_id: HashMap<&str, &TvEpisodeFileNodeMeta> =
+                HashMap::with_capacity(node_metas.len());
+            for nm in &node_metas {
+                node_by_id.insert(nm.node_id.as_str(), nm);
+                if let Some(ref fid) = nm.episode_file_id {
+                    node_by_file_id.entry(fid.as_str()).or_insert(nm);
                 }
             }
 
@@ -3735,11 +3871,11 @@ impl MediaManager {
                 let det = details_by_file_id.get(mf.id.as_str()).copied();
                 let matched_node = det
                     .and_then(|d| d.node_ids.first())
-                    .and_then(|nid| nodes_by_id.get(nid.as_str()).copied())
-                    .or_else(|| nodes_by_episode_file_id.get(mf.id.as_str()).copied());
-                let season_num = matched_node.and_then(|n| n.index_number);
+                    .and_then(|nid| node_by_id.get(nid.as_str()).copied())
+                    .or_else(|| node_by_file_id.get(mf.id.as_str()).copied());
+                let season_num = matched_node.and_then(|n| n.season_number);
                 let cutoff_met = matched_node.map(|n| n.cutoff_met).unwrap_or(true);
-                let mi = mediainfo_map.get(&mf.id);
+                let mi = mediainfo_ref.get(&mf.id);
                 out.push(episode_file_to_sonarr_json(
                     &it, sid, &mf, det, season_num, cutoff_met, mi,
                 ));
@@ -4231,6 +4367,16 @@ impl MediaManager {
     #[cfg(feature = "tv")]
     pub async fn sonarr_compat_queue(&self) -> Result<Value> {
         let transfers = self.transfers.list_transfers().await.unwrap_or_default();
+        if transfers.is_empty() {
+            return Ok(json!({
+                "page": 1,
+                "pageSize": 20,
+                "sortKey": "timeleft",
+                "sortDirection": "ascending",
+                "totalRecords": 0,
+                "records": [],
+            }));
+        }
         let bindings = self
             .db
             .list_all_transfer_bindings()
@@ -4343,94 +4489,82 @@ impl MediaManager {
         page_size: usize,
     ) -> Result<Value> {
         let now = Utc::now();
-        let items = self.db.list_catalog_items(Some(MediaKind::Tv)).await?;
-        let item_map: HashMap<String, CatalogItem> =
-            items.into_iter().map(|i| (i.id.clone(), i)).collect();
-        let nodes = self.db.list_catalog_nodes_for_kind(MediaKind::Tv).await?;
-        let cutoff_quality_by_node: HashMap<String, String> = if cutoff {
-            self.db
-                .list_wanted_cutoff_tv_nodes()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|r| r.current_quality.map(|q| (r.node_id, q)))
-                .collect()
-        } else {
-            HashMap::new()
-        };
-        let compat_map = self
-            .db
-            .list_compat_id_map("sonarr", "item")
-            .await
-            .unwrap_or_default();
-        let mut records = Vec::new();
-        for n in nodes {
-            if n.node_kind != CatalogNodeKind::Episode || !n.monitored {
-                continue;
-            }
-            if cutoff {
-                if n.status != NodeStatus::Available || n.cutoff_met {
-                    continue;
-                }
-            } else {
-                if n.status == NodeStatus::Available {
-                    continue;
-                }
-                if n.air_or_release_at.is_none_or(|dt| dt > now) {
-                    continue;
-                }
-            }
-            let Some(it) = item_map.get(&n.catalog_item_id) else {
-                continue;
-            };
-            if !it.monitored {
-                continue;
-            }
-            let series_cid = compat_map
-                .get(&it.id)
-                .copied()
-                .unwrap_or_else(|| sonarr_compat_series_id(it));
-            let mut rec = json!({
-                "id": sonarr_compat_episode_id(&n),
-                "seriesId": series_cid,
-                "seasonNumber": n.index_number.unwrap_or(0),
-                "episodeNumber": n.secondary_index.unwrap_or(0),
-                "title": n.title,
-                "airDate": n.air_or_release_at.map(|d| d.format("%Y-%m-%d").to_string()),
-                "airDateUtc": n.air_or_release_at.map(|d| d.to_rfc3339()),
-                "hasFile": n.status == NodeStatus::Available,
-                "monitored": n.monitored,
-            });
-            if let Some(q_label) = cutoff_quality_by_node.get(&n.id) {
-                let aq = ArrQuality::from_name(q_label);
-                let qm = QualityModel {
-                    quality: aq,
-                    ..Default::default()
-                };
-                rec["quality"] = json!({
-                    "quality": {
-                        "id": qm.quality.sonarr_id(),
-                        "name": qm.quality.title(),
-                        "source": qm.quality.source(),
-                        "resolution": qm.quality.resolution_px(),
-                    },
-                    "revision": qm.revision,
-                });
-            }
-            records.push(rec);
-        }
         let eff_page = page.max(1);
         let eff_size = page_size.max(1);
         let offset = (eff_page - 1).saturating_mul(eff_size);
-        let total = records.len();
-        let paged: Vec<Value> = records.into_iter().skip(offset).take(eff_size).collect();
+        let (total, rows) = self
+            .db
+            .list_sonarr_compat_wanted_page(cutoff, now, eff_size, offset)
+            .await?;
+
+        let missing_item_ids: Vec<String> = rows
+            .iter()
+            .filter(|r| r.series_compat_id.is_none())
+            .map(|r| r.catalog_item_id.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let fallback_items: HashMap<String, CatalogItem> = if missing_item_ids.is_empty() {
+            HashMap::new()
+        } else {
+            self.db
+                .get_catalog_items_by_ids(&missing_item_ids)
+                .await?
+                .into_iter()
+                .map(|it| (it.id.clone(), it))
+                .collect()
+        };
+
+        let mut records = Vec::with_capacity(rows.len());
+        for r in rows {
+            let series_cid = r.series_compat_id.unwrap_or_else(|| {
+                fallback_items
+                    .get(&r.catalog_item_id)
+                    .map(sonarr_compat_series_id)
+                    .unwrap_or_else(|| deterministic_compat_id(&r.catalog_item_id, 100_000_000))
+            });
+            let ep_id = r
+                .sonarr_episode_id
+                .unwrap_or_else(|| deterministic_compat_id(&r.node_id, 100_000_000));
+            let mut rec = json!({
+                "id": ep_id,
+                "seriesId": series_cid,
+                "seasonNumber": r.season.unwrap_or(0),
+                "episodeNumber": r.episode.unwrap_or(0),
+                "title": r.title,
+                "airDate": r.air_or_release_at.map(|d| d.format("%Y-%m-%d").to_string()),
+                "airDateUtc": r.air_or_release_at.map(|d| d.to_rfc3339()),
+                "hasFile": r.has_file,
+                "monitored": r.monitored,
+            });
+            if cutoff {
+                if let Some(ref q_label) = r.current_quality {
+                    let aq = ArrQuality::from_name(q_label);
+                    let qm = QualityModel {
+                        quality: aq,
+                        ..Default::default()
+                    };
+                    rec["quality"] = json!({
+                        "quality": {
+                            "id": qm.quality.sonarr_id(),
+                            "name": qm.quality.title(),
+                            "source": qm.quality.source(),
+                            "resolution": qm.quality.resolution_px(),
+                        },
+                        "revision": qm.revision,
+                    });
+                }
+            }
+            records.push(rec);
+        }
+
         Ok(json!({
             "page": eff_page,
             "pageSize": eff_size,
             "sortKey": "airDateUtc",
             "sortDirection": "descending",
             "totalRecords": total,
-            "records": paged,
+            "records": records,
         }))
     }
 }
@@ -6200,38 +6334,82 @@ impl MediaManager {
     /// Load all cached `MediaInfoSummary` entries in bounded keyset chunks (`CHUNK = 500`),
     /// decoding JSON payloads after releasing the SQLite connection mutex.
     pub async fn load_all_mediainfo_map(&self) -> Result<HashMap<String, MediaInfoSummary>> {
+        self.load_mediainfo_map_cursor(None).await
+    }
+
+    /// Load cached `MediaInfoSummary` entries scoped to active TV files (`MediaKind::Tv`)
+    /// in bounded keyset chunks (`CHUNK = 500`), decoding JSON payloads off-lock.
+    pub async fn load_all_tv_mediainfo_map(&self) -> Result<HashMap<String, MediaInfoSummary>> {
+        self.load_mediainfo_map_cursor(Some(MediaKind::Tv)).await
+    }
+
+    async fn load_mediainfo_map_cursor(
+        &self,
+        kind: Option<MediaKind>,
+    ) -> Result<HashMap<String, MediaInfoSummary>> {
         const CHUNK: i64 = 500;
+        let kind_s = kind.map(|k| k.as_str().to_string());
         let mut map = HashMap::new();
         let mut cursor: Option<String> = None;
 
         loop {
             let cur = cursor.clone();
+            let k_opt = kind_s.clone();
             let (batch_len, last_id, decoded) = self
                 .db
                 .with_conn_map(
                     move |conn| {
-                        let mut stmt = if cur.is_some() {
-                            conn.prepare_cached(
+                        let sql = match (k_opt.is_some(), cur.is_some()) {
+                            (true, true) => {
+                                "SELECT mfd.media_file_id, mfd.mediainfo_json
+                                 FROM media_file_details mfd
+                                 INNER JOIN media_files mf ON mf.id = mfd.media_file_id
+                                 INNER JOIN catalog_items c ON c.id = mf.catalog_item_id
+                                 WHERE c.kind = ?1 AND mf.superseded = 0
+                                   AND mfd.mediainfo_json IS NOT NULL
+                                   AND mfd.media_file_id > ?2
+                                 ORDER BY mfd.media_file_id ASC
+                                 LIMIT ?3"
+                            }
+                            (true, false) => {
+                                "SELECT mfd.media_file_id, mfd.mediainfo_json
+                                 FROM media_file_details mfd
+                                 INNER JOIN media_files mf ON mf.id = mfd.media_file_id
+                                 INNER JOIN catalog_items c ON c.id = mf.catalog_item_id
+                                 WHERE c.kind = ?1 AND mf.superseded = 0
+                                   AND mfd.mediainfo_json IS NOT NULL
+                                 ORDER BY mfd.media_file_id ASC
+                                 LIMIT ?2"
+                            }
+                            (false, true) => {
                                 "SELECT mfd.media_file_id, mfd.mediainfo_json
                                  FROM media_file_details mfd
                                  WHERE mfd.media_file_id > ?1 AND mfd.mediainfo_json IS NOT NULL
                                  ORDER BY mfd.media_file_id ASC
-                                 LIMIT ?2",
-                            )
-                        } else {
-                            conn.prepare_cached(
+                                 LIMIT ?2"
+                            }
+                            (false, false) => {
                                 "SELECT mfd.media_file_id, mfd.mediainfo_json
                                  FROM media_file_details mfd
                                  WHERE mfd.mediainfo_json IS NOT NULL
                                  ORDER BY mfd.media_file_id ASC
-                                 LIMIT ?1",
-                            )
-                        }
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                        if let Some(last_id) = cur {
-                            collect_mediainfo_raw_rows(&mut stmt, params![last_id, CHUNK])
-                        } else {
-                            collect_mediainfo_raw_rows(&mut stmt, params![CHUNK])
+                                 LIMIT ?1"
+                            }
+                        };
+                        let mut stmt = conn
+                            .prepare_cached(sql)
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        match (k_opt, cur) {
+                            (Some(k), Some(last_id)) => {
+                                collect_mediainfo_raw_rows(&mut stmt, params![k, last_id, CHUNK])
+                            }
+                            (Some(k), None) => {
+                                collect_mediainfo_raw_rows(&mut stmt, params![k, CHUNK])
+                            }
+                            (None, Some(last_id)) => {
+                                collect_mediainfo_raw_rows(&mut stmt, params![last_id, CHUNK])
+                            }
+                            (None, None) => collect_mediainfo_raw_rows(&mut stmt, params![CHUNK]),
                         }
                     },
                     |raw| {

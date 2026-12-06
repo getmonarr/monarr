@@ -618,6 +618,7 @@ async fn series_lookup(
 
 async fn episode_list(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<EpisodeQuery>,
 ) -> Response {
@@ -628,14 +629,19 @@ async fn episode_list(
         Ok(ids) => ids,
         Err(resp) => return resp,
     };
+    let include_episode_file = q.include_episode_file.unwrap_or(false);
+    if q.series_id.is_none() && ep_ids.is_none() && q.episode_file_id.is_none() {
+        return match cache
+            .get_sonarr_episodes_all_json(&st, include_episode_file)
+            .await
+        {
+            Ok(bytes) => bytes_json_response((*bytes).clone()),
+            Err(e) => monarr_err_response(&e),
+        };
+    }
     match st
         .control
-        .sonarr_compat_episodes(
-            q.series_id,
-            ep_ids,
-            q.episode_file_id,
-            q.include_episode_file.unwrap_or(false),
-        )
+        .sonarr_compat_episodes(q.series_id, ep_ids, q.episode_file_id, include_episode_file)
         .await
     {
         Ok(v) => Json(v).into_response(),
@@ -723,6 +729,7 @@ async fn episode_monitor(
 
 async fn episode_file_list(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<EpisodeFileQuery>,
 ) -> Response {
@@ -733,6 +740,12 @@ async fn episode_file_list(
         Ok(ids) => ids,
         Err(resp) => return resp,
     };
+    if q.series_id.is_none() && file_ids.is_none() {
+        return match cache.get_sonarr_episode_files_all_json(&st).await {
+            Ok(bytes) => bytes_json_response((*bytes).clone()),
+            Err(e) => monarr_err_response(&e),
+        };
+    }
     match st
         .control
         .sonarr_compat_episode_files(q.series_id, file_ids)

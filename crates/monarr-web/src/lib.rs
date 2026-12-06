@@ -48,7 +48,7 @@ pub struct WebAppState {
     pub events: EventBus,
 }
 
-const MAX_TELEMETRY_ROUTES: usize = 256;
+const MAX_TELEMETRY_ROUTES: usize = 512;
 const MAX_TELEMETRY_ERRORS: usize = 200;
 const MAX_ACTIVE_SITE_ERRORS: usize = 64;
 const AUTO_REMEDIATE_COOLDOWN: Duration = Duration::from_secs(15 * 60);
@@ -279,6 +279,7 @@ pub(crate) struct WebTelemetryState {
     status_3xx: AtomicU64,
     status_4xx: AtomicU64,
     status_5xx: AtomicU64,
+    status_503_module_unavailable: AtomicU64,
     slow_requests_gt_1s: AtomicU64,
     ws_events_active: AtomicU64,
     ws_globe_active: AtomicU64,
@@ -313,6 +314,7 @@ impl WebTelemetryState {
             status_3xx: AtomicU64::new(0),
             status_4xx: AtomicU64::new(0),
             status_5xx: AtomicU64::new(0),
+            status_503_module_unavailable: AtomicU64::new(0),
             slow_requests_gt_1s: AtomicU64::new(0),
             ws_events_active: AtomicU64::new(0),
             ws_globe_active: AtomicU64::new(0),
@@ -327,25 +329,37 @@ impl WebTelemetryState {
         }
     }
 
-    fn record_http(&self, method: &str, raw_path: &str, status: u16, duration_ms: u64) {
+    fn record_http(
+        &self,
+        method: &str,
+        raw_path: &str,
+        status: u16,
+        duration_ms: u64,
+        is_module_unavailable: bool,
+    ) {
         self.total_requests.fetch_add(1, Ordering::Relaxed);
-        match status {
-            100..=199 => {
-                self.status_1xx.fetch_add(1, Ordering::Relaxed);
+        if is_module_unavailable {
+            self.status_503_module_unavailable
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            match status {
+                100..=199 => {
+                    self.status_1xx.fetch_add(1, Ordering::Relaxed);
+                }
+                200..=299 => {
+                    self.status_2xx.fetch_add(1, Ordering::Relaxed);
+                }
+                300..=399 => {
+                    self.status_3xx.fetch_add(1, Ordering::Relaxed);
+                }
+                400..=499 => {
+                    self.status_4xx.fetch_add(1, Ordering::Relaxed);
+                }
+                500..=599 => {
+                    self.status_5xx.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
             }
-            200..=299 => {
-                self.status_2xx.fetch_add(1, Ordering::Relaxed);
-            }
-            300..=399 => {
-                self.status_3xx.fetch_add(1, Ordering::Relaxed);
-            }
-            400..=499 => {
-                self.status_4xx.fetch_add(1, Ordering::Relaxed);
-            }
-            500..=599 => {
-                self.status_5xx.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {}
         }
         if duration_ms > 1000 {
             self.slow_requests_gt_1s.fetch_add(1, Ordering::Relaxed);
@@ -364,23 +378,25 @@ impl WebTelemetryState {
         entry.count = entry.count.saturating_add(1);
         entry.total_ms = entry.total_ms.saturating_add(duration_ms);
         entry.max_ms = entry.max_ms.max(duration_ms);
-        if (400..=499).contains(&status) {
-            entry.errors_4xx = entry.errors_4xx.saturating_add(1);
-        } else if status >= 500 {
-            entry.errors_5xx = entry.errors_5xx.saturating_add(1);
-        }
-
-        if status >= 400 {
-            if guard.recent_http_errors.len() >= MAX_TELEMETRY_ERRORS {
-                guard.recent_http_errors.pop_front();
+        if !is_module_unavailable {
+            if (400..=499).contains(&status) {
+                entry.errors_4xx = entry.errors_4xx.saturating_add(1);
+            } else if status >= 500 {
+                entry.errors_5xx = entry.errors_5xx.saturating_add(1);
             }
-            guard.recent_http_errors.push_back(HttpErrorRecord {
-                at: chrono::Utc::now().to_rfc3339(),
-                method: truncate_ascii(method, 16),
-                path: truncate_ascii(&norm_path, 120),
-                status,
-                duration_ms,
-            });
+
+            if status >= 400 {
+                if guard.recent_http_errors.len() >= MAX_TELEMETRY_ERRORS {
+                    guard.recent_http_errors.pop_front();
+                }
+                guard.recent_http_errors.push_back(HttpErrorRecord {
+                    at: chrono::Utc::now().to_rfc3339(),
+                    method: truncate_ascii(method, 16),
+                    path: truncate_ascii(&norm_path, 120),
+                    status,
+                    duration_ms,
+                });
+            }
         }
     }
 
@@ -500,6 +516,7 @@ impl WebTelemetryState {
                 "status_3xx": self.status_3xx.load(Ordering::Relaxed),
                 "status_4xx": self.status_4xx.load(Ordering::Relaxed),
                 "status_5xx": self.status_5xx.load(Ordering::Relaxed),
+                "status_503_module_unavailable": self.status_503_module_unavailable.load(Ordering::Relaxed),
                 "slow_requests_gt_1s": self.slow_requests_gt_1s.load(Ordering::Relaxed),
             },
             "websocket": {
@@ -1568,11 +1585,11 @@ async fn web_telemetry_middleware(
     let resp = next.run(req).await;
     let status = resp.status().as_u16();
     let duration_ms = started.elapsed().as_millis() as u64;
-    tel.record_http(&method, &path, status, duration_ms);
-    let slow_threshold_ms = slow_threshold_ms_for_path(&norm_path).max(1_000);
-    let is_slow = !is_streaming_or_sse_route(&norm_path) && duration_ms >= slow_threshold_ms;
     let is_module_unavailable =
         status == 503 && resp.headers().contains_key("x-monarr-module-unavailable");
+    tel.record_http(&method, &path, status, duration_ms, is_module_unavailable);
+    let slow_threshold_ms = slow_threshold_ms_for_path(&norm_path).max(1_000);
+    let is_slow = !is_streaming_or_sse_route(&norm_path) && duration_ms >= slow_threshold_ms;
     if !matches!(status, 401 | 403 | 404)
         && !is_module_unavailable
         && (is_authenticated || is_internal_ui)
@@ -5935,11 +5952,18 @@ async fn api_plex_sessions(State(st): State<WebAppState>, headers: HeaderMap) ->
     json_control_result(st.control.plex_sessions().await)
 }
 
-async fn api_plex_drift(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
+async fn api_plex_drift(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.plex_drift().await)
+    match cache.get_plex_drift_json(&st).await {
+        Ok(bytes) => bytes_json_response((*bytes).clone()),
+        Err(e) => monarr_err_response(&e),
+    }
 }
 
 async fn api_plex_sync(
@@ -5959,6 +5983,7 @@ async fn api_plex_sync(
 
 async fn api_plex_scan(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> Response {
@@ -5966,7 +5991,11 @@ async fn api_plex_scan(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let payload = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
-    json_control_result(st.control.plex_scan(payload).await)
+    let res = st.control.plex_scan(payload).await;
+    if res.is_ok() {
+        cache.invalidate_plex_drift().await;
+    }
+    json_control_result(res)
 }
 
 async fn api_plex_test(
@@ -19507,6 +19536,345 @@ mod tests {
                 "missing manifest link on {route}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn b025_module_unavailable_503_excluded_from_5xx_telemetry_while_real_500_is_recorded() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TelemetryRegressionControl {
+            fail_internal: AtomicBool,
+        }
+        #[async_trait]
+        impl ControlPlane for TelemetryRegressionControl {
+            async fn require_module_enabled(&self, id: ModuleId) -> Result<()> {
+                if id == ModuleId::LiveTv {
+                    return Err(MonarrError::ModuleUnavailable(
+                        "module disabled: livetv".into(),
+                    ));
+                }
+                Ok(())
+            }
+            async fn require_any_module_enabled(&self, _ids: &[ModuleId]) -> Result<()> {
+                Ok(())
+            }
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: "m".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn guardian_audit(&self) -> Result<Value> {
+                if self.fail_internal.load(Ordering::Relaxed) {
+                    Err(MonarrError::Internal("simulated guardian panic".into()))
+                } else {
+                    Ok(json!({ "ok": true }))
+                }
+            }
+        }
+
+        let control = Arc::new(TelemetryRegressionControl {
+            fail_internal: AtomicBool::new(true),
+        });
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("b025-secret")),
+                    ..Default::default()
+                },
+                control,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // Disabled/unavailable module route returns 503 with x-monarr-module-unavailable
+        // and must NOT count toward status_5xx, errors_5xx, or recent_http_errors.
+        for path in ["/api/v1/livetv/channels", "/api/v1/storage/stats"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header(header::AUTHORIZATION, "Bearer b025-secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            assert!(
+                resp.headers().contains_key("x-monarr-module-unavailable"),
+                "expected module unavailable header for {path}"
+            );
+        }
+
+        let tel_before = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/web/telemetry")
+                    .header(header::AUTHORIZATION, "Bearer b025-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tel_before.status(), StatusCode::OK);
+        let body_before: Value = serde_json::from_slice(
+            &axum::body::to_bytes(tel_before.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body_before["http"]["status_5xx"], 0);
+        assert_eq!(body_before["http"]["status_503_module_unavailable"], 2);
+        assert!(body_before["recent_http_errors"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        let routes_before = body_before["routes"].as_array().unwrap();
+        assert!(!routes_before.iter().any(|r| r["route"] == "other"));
+        let storage_route = routes_before
+            .iter()
+            .find(|r| r["route"] == "GET /api/v1/storage/stats")
+            .unwrap();
+        assert_eq!(storage_route["errors_5xx"], 0);
+
+        // A genuine unexpected 500 MUST still increment status_5xx, route errors_5xx,
+        // and recent_http_errors.
+        let err_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/guardian/audit")
+                    .header(header::AUTHORIZATION, "Bearer b025-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(err_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let tel_after = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/web/telemetry")
+                    .header(header::AUTHORIZATION, "Bearer b025-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tel_after.status(), StatusCode::OK);
+        let body_after: Value = serde_json::from_slice(
+            &axum::body::to_bytes(tel_after.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body_after["http"]["status_5xx"], 1);
+        assert_eq!(body_after["http"]["status_503_module_unavailable"], 2);
+        let recent = body_after["recent_http_errors"].as_array().unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0]["status"], 500);
+        assert_eq!(recent[0]["path"], "/api/v1/guardian/audit");
+        let guardian_route = body_after["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["route"] == "GET /api/v1/guardian/audit")
+            .unwrap();
+        assert_eq!(guardian_route["errors_5xx"], 1);
+    }
+
+    #[tokio::test]
+    async fn b016_and_b005_plex_drift_and_sonarr_episode_routes_use_read_cache_and_invalidate() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CacheHitControl {
+            drift_calls: AtomicUsize,
+            episode_calls: AtomicUsize,
+            episode_file_calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl ControlPlane for CacheHitControl {
+            async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
+                Ok(())
+            }
+            async fn require_any_module_enabled(&self, _ids: &[ModuleId]) -> Result<()> {
+                Ok(())
+            }
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: "c".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn plex_drift(&self) -> Result<Value> {
+                let n = self.drift_calls.fetch_add(1, Ordering::Relaxed) + 1;
+                Ok(json!({ "call": n, "counts": { "missing_in_plex": 0 } }))
+            }
+            async fn plex_sync(&self) -> Result<Value> {
+                Ok(json!({ "synced": 1 }))
+            }
+            async fn sonarr_compat_episodes(
+                &self,
+                _series_id: Option<u64>,
+                _episode_ids: Option<Vec<u64>>,
+                _episode_file_id: Option<u64>,
+                include_episode_file: bool,
+            ) -> Result<Value> {
+                let n = self.episode_calls.fetch_add(1, Ordering::Relaxed) + 1;
+                Ok(json!([{ "id": 101, "call": n, "withFile": include_episode_file }]))
+            }
+            async fn sonarr_compat_episode_files(
+                &self,
+                _series_id: Option<u64>,
+                _file_ids: Option<Vec<u64>>,
+            ) -> Result<Value> {
+                let n = self.episode_file_calls.fetch_add(1, Ordering::Relaxed) + 1;
+                Ok(json!([{ "id": 999, "call": n }]))
+            }
+        }
+
+        let control = Arc::new(CacheHitControl {
+            drift_calls: AtomicUsize::new(0),
+            episode_calls: AtomicUsize::new(0),
+            episode_file_calls: AtomicUsize::new(0),
+        });
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("cache-secret")),
+                    enable_sonarr_compat: true,
+                    ..Default::default()
+                },
+                control: control.clone(),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // Two consecutive /api/v1/plex/drift calls hit ControlPlane once.
+        for _ in 0..2 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/plex/drift")
+                        .header(header::AUTHORIZATION, "Bearer cache-secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        assert_eq!(control.drift_calls.load(Ordering::Relaxed), 1);
+
+        // Unfiltered Sonarr episode & episodefile routes share WebReadCache keyed by includeEpisodeFile.
+        for path in [
+            "/sonarr/api/v3/episode",
+            "/sonarr/api/v3/episode",
+            "/sonarr/api/v3/episode?includeEpisodeFile=true",
+            "/sonarr/api/v3/episode?includeEpisodeFile=true",
+            "/sonarr/api/v3/episodefile",
+            "/sonarr/api/v3/episodefile",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header("X-Api-Key", "cache-secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        }
+        assert_eq!(control.episode_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(control.episode_file_calls.load(Ordering::Relaxed), 1);
+
+        // POST /api/v1/plex/sync invalidates both library/arr compat and plex drift caches.
+        let sync_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/plex/sync")
+                    .header(header::AUTHORIZATION, "Bearer cache-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sync_resp.status(), StatusCode::OK);
+
+        let drift_after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/plex/drift")
+                    .header(header::AUTHORIZATION, "Bearer cache-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(drift_after.status(), StatusCode::OK);
+        assert_eq!(control.drift_calls.load(Ordering::Relaxed), 2);
+
+        let ep_after = app
+            .oneshot(
+                Request::builder()
+                    .uri("/sonarr/api/v3/episode")
+                    .header("X-Api-Key", "cache-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ep_after.status(), StatusCode::OK);
+        assert_eq!(control.episode_calls.load(Ordering::Relaxed), 3);
     }
 }
 

@@ -1,18 +1,25 @@
 use chrono::{DateTime, TimeZone, Utc};
 use monarr_core::{MonarrError, Result, SecretString};
 use monarr_storage::artwork::{validate_image_magic, MAX_ARTWORK_BYTES};
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader as XmlReader;
 use reqwest::{Client, Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
+use tracing::warn;
 use url::Url;
 
 pub const PLEX_COLLECTION_PAGE_SIZE: usize = 200;
 pub const PLEX_COLLECTION_BATCH_SIZE: usize = 50;
 pub const OVERLAY_SOURCE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const PLEX_QUERY_UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlexIdentity {
@@ -257,12 +264,39 @@ impl PlexClient {
             )));
         }
         if !status.is_success() {
-            return Err(MonarrError::Network(format!(
-                "plex {} '{}' HTTP {}",
-                method,
-                self.safe_endpoint_for_log(path),
-                status.as_u16()
-            )));
+            let endpoint = self.safe_endpoint_for_log(path);
+            let snippet = resp
+                .text()
+                .await
+                .ok()
+                .map(|body| {
+                    let compact: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let tok = self.token.expose_secret();
+                    let tok_scrubbed = if !tok.is_empty() {
+                        compact.replace(tok, "REDACTED")
+                    } else {
+                        compact
+                    };
+                    let redacted = monarr_core::redact_embedded_urls(&tok_scrubbed);
+                    redacted.chars().take(240).collect::<String>()
+                })
+                .filter(|s| !s.is_empty());
+            let detail = match snippet {
+                Some(s) => format!("plex {method} '{endpoint}' HTTP {}: {s}", status.as_u16()),
+                None => format!("plex {method} '{endpoint}' HTTP {}", status.as_u16()),
+            };
+            if status == StatusCode::NOT_FOUND {
+                return Err(MonarrError::NotFound(detail));
+            }
+            if status.is_client_error()
+                && !matches!(
+                    status,
+                    StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                )
+            {
+                return Err(MonarrError::Parse(detail));
+            }
+            return Err(MonarrError::Network(detail));
         }
         Ok(resp)
     }
@@ -675,7 +709,7 @@ impl PlexClient {
         );
         if !first_batch.is_empty() {
             let uri = build_plex_metadata_uri(machine_id, first_batch);
-            let enc_uri = utf8_percent_encode(&uri, NON_ALPHANUMERIC).to_string();
+            let enc_uri = utf8_percent_encode(&uri, PLEX_QUERY_UNRESERVED).to_string();
             path.push_str(&format!("&uri={enc_uri}"));
         }
         let resp = self.send_method(Method::POST, &path, &[], None).await?;
@@ -698,23 +732,185 @@ impl PlexClient {
     }
 
     /// Non-destructively add items to an existing Plex collection in chunks of <= 50 keys.
+    /// When a multi-key batch receives a deterministic 400/404 (`Parse`/`NotFound`), bisects to
+    /// isolate and skip stale rating keys while failing fast if the collection rejects all items.
     pub async fn add_items_to_collection(
         &self,
         machine_id: &str,
         collection_rating_key: &str,
         rating_keys: &[String],
     ) -> Result<usize> {
-        if rating_keys.is_empty() {
+        let mid = machine_id.trim();
+        if mid.is_empty() {
+            return Err(MonarrError::Config("plex machine_id is empty".into()));
+        }
+        let mut seen = HashSet::with_capacity(rating_keys.len());
+        let mut clean_keys = Vec::with_capacity(rating_keys.len());
+        for rk in rating_keys {
+            let trimmed = rk.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed) {
+                clean_keys.push(trimmed.to_string());
+            }
+        }
+        if clean_keys.is_empty() {
             return Ok(0);
         }
         let enc_col = utf8_percent_encode(collection_rating_key, NON_ALPHANUMERIC).to_string();
         let mut added = 0usize;
-        for batch in rating_keys.chunks(PLEX_COLLECTION_BATCH_SIZE) {
-            let uri = build_plex_metadata_uri(machine_id, batch);
-            let enc_uri = utf8_percent_encode(&uri, NON_ALPHANUMERIC).to_string();
-            let path = format!("/library/collections/{enc_col}/items?uri={enc_uri}");
-            self.send_method(Method::PUT, &path, &[], None).await?;
-            added += batch.len();
+        for batch in clean_keys.chunks(PLEX_COLLECTION_BATCH_SIZE) {
+            match self.put_collection_items_batch(mid, &enc_col, batch).await {
+                Ok(()) => added += batch.len(),
+                Err(err @ (MonarrError::Parse(_) | MonarrError::NotFound(_)))
+                    if batch.len() > 1 =>
+                {
+                    added += self
+                        .bisect_collection_items_batch(
+                            mid,
+                            collection_rating_key,
+                            &enc_col,
+                            batch,
+                            err,
+                        )
+                        .await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(added)
+    }
+
+    async fn put_collection_items_batch(
+        &self,
+        machine_id: &str,
+        enc_col: &str,
+        batch: &[String],
+    ) -> Result<()> {
+        let uri = build_plex_metadata_uri(machine_id, batch);
+        let enc_uri = utf8_percent_encode(&uri, PLEX_QUERY_UNRESERVED).to_string();
+        let path = format!("/library/collections/{enc_col}/items?uri={enc_uri}");
+        self.send_method(Method::PUT, &path, &[], None).await?;
+        Ok(())
+    }
+
+    async fn bisect_collection_items_batch(
+        &self,
+        machine_id: &str,
+        collection_rating_key: &str,
+        enc_col: &str,
+        batch: &[String],
+        batch_err: MonarrError,
+    ) -> Result<usize> {
+        // Probe first and last key when chunk > 2: if both single-key PUTs fail with 400/404,
+        // the collection itself is rejecting updates (smart/deleted), so bail out in 2 probes.
+        if batch.len() > 2 {
+            let first_res = self
+                .put_collection_items_batch(machine_id, enc_col, &batch[..1])
+                .await;
+            let last_res = self
+                .put_collection_items_batch(machine_id, enc_col, &batch[batch.len() - 1..])
+                .await;
+            match (first_res, last_res) {
+                (
+                    Err(e @ (MonarrError::Parse(_) | MonarrError::NotFound(_))),
+                    Err(MonarrError::Parse(_) | MonarrError::NotFound(_)),
+                ) => {
+                    return Err(e);
+                }
+                (Ok(()), Ok(())) => {
+                    let mid_slice = &batch[1..batch.len() - 1];
+                    return Ok(2 + self
+                        .bisect_slice_iterative(
+                            machine_id,
+                            collection_rating_key,
+                            enc_col,
+                            mid_slice,
+                        )
+                        .await?);
+                }
+                (Ok(()), Err(e @ (MonarrError::Parse(_) | MonarrError::NotFound(_)))) => {
+                    warn!(
+                        collection_rating_key,
+                        rating_key = %batch[batch.len() - 1],
+                        error = %e,
+                        "skipping stale/rejected Plex ratingKey during collection update"
+                    );
+                    let mid_slice = &batch[1..batch.len() - 1];
+                    return Ok(1 + self
+                        .bisect_slice_iterative(
+                            machine_id,
+                            collection_rating_key,
+                            enc_col,
+                            mid_slice,
+                        )
+                        .await?);
+                }
+                (Err(e @ (MonarrError::Parse(_) | MonarrError::NotFound(_))), Ok(())) => {
+                    warn!(
+                        collection_rating_key,
+                        rating_key = %batch[0],
+                        error = %e,
+                        "skipping stale/rejected Plex ratingKey during collection update"
+                    );
+                    let mid_slice = &batch[1..batch.len() - 1];
+                    return Ok(1 + self
+                        .bisect_slice_iterative(
+                            machine_id,
+                            collection_rating_key,
+                            enc_col,
+                            mid_slice,
+                        )
+                        .await?);
+                }
+                (Err(e), _) | (_, Err(e)) => return Err(e),
+            }
+        }
+        let added = self
+            .bisect_slice_iterative(machine_id, collection_rating_key, enc_col, batch)
+            .await?;
+        if added == 0 {
+            return Err(batch_err);
+        }
+        Ok(added)
+    }
+
+    async fn bisect_slice_iterative(
+        &self,
+        machine_id: &str,
+        collection_rating_key: &str,
+        enc_col: &str,
+        initial: &[String],
+    ) -> Result<usize> {
+        if initial.is_empty() {
+            return Ok(0);
+        }
+        let mut stack: Vec<&[String]> = vec![initial];
+        let mut added = 0usize;
+        while let Some(slice) = stack.pop() {
+            if slice.is_empty() {
+                continue;
+            }
+            match self
+                .put_collection_items_batch(machine_id, enc_col, slice)
+                .await
+            {
+                Ok(()) => added += slice.len(),
+                Err(e @ (MonarrError::Parse(_) | MonarrError::NotFound(_))) => {
+                    if slice.len() == 1 {
+                        warn!(
+                            collection_rating_key,
+                            rating_key = %slice[0],
+                            error = %e,
+                            "skipping stale/rejected Plex ratingKey during collection update"
+                        );
+                    } else {
+                        let mid = slice.len() / 2;
+                        let (left, right) = slice.split_at(mid);
+                        stack.push(right);
+                        stack.push(left);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(added)
     }
@@ -908,7 +1104,7 @@ impl PlexClient {
         let mut path = format!("/playlists?type={enc_type}&title={enc_title}&smart=0");
         if !first_batch.is_empty() {
             let uri = build_plex_metadata_uri(machine_id, first_batch);
-            let enc_uri = utf8_percent_encode(&uri, NON_ALPHANUMERIC).to_string();
+            let enc_uri = utf8_percent_encode(&uri, PLEX_QUERY_UNRESERVED).to_string();
             path.push_str(&format!("&uri={enc_uri}"));
         }
         let resp = self.send_method(Method::POST, &path, &[], None).await?;
@@ -943,7 +1139,7 @@ impl PlexClient {
         let mut added = 0usize;
         for batch in rating_keys.chunks(PLEX_COLLECTION_BATCH_SIZE) {
             let uri = build_plex_metadata_uri(machine_id, batch);
-            let enc_uri = utf8_percent_encode(&uri, NON_ALPHANUMERIC).to_string();
+            let enc_uri = utf8_percent_encode(&uri, PLEX_QUERY_UNRESERVED).to_string();
             let path = format!("/playlists/{enc_pl}/items?uri={enc_uri}");
             self.send_method(Method::PUT, &path, &[], None).await?;
             added += batch.len();
@@ -1625,10 +1821,10 @@ fn json_rating_key(m: &Value) -> Option<String> {
 }
 
 fn build_plex_metadata_uri(machine_id: &str, rating_keys: &[String]) -> String {
-    let enc_mid = utf8_percent_encode(machine_id, NON_ALPHANUMERIC);
+    let enc_mid = utf8_percent_encode(machine_id, PLEX_QUERY_UNRESERVED);
     let keys_csv = rating_keys
         .iter()
-        .map(|k| utf8_percent_encode(k, NON_ALPHANUMERIC).to_string())
+        .map(|k| utf8_percent_encode(k, PLEX_QUERY_UNRESERVED).to_string())
         .collect::<Vec<_>>()
         .join(",");
     format!("server://{enc_mid}/com.plexapp.plugins.library/library/metadata/{keys_csv}")
@@ -1650,7 +1846,14 @@ fn parse_collection_info(m: &Value, section_key: &str) -> Option<PlexCollectionI
     let title = m.get("title").and_then(Value::as_str)?.to_string();
     let smart = m
         .get("smart")
-        .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "1")))
+        .and_then(|v| {
+            v.as_bool()
+                .or_else(|| v.as_u64().map(|n| n != 0))
+                .or_else(|| {
+                    v.as_str()
+                        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+                })
+        })
         .unwrap_or(false);
     let child_count = m
         .get("childCount")
@@ -1991,5 +2194,127 @@ mod tests {
         )
         .unwrap();
         assert_eq!(client_zero.reload_dvr_guide().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn collection_put_400_is_non_transient_and_bisects_stale_rating_keys() {
+        use axum::{
+            extract::{Path, Query},
+            http::StatusCode,
+            routing::{get, put},
+            Json, Router,
+        };
+        use std::collections::HashMap;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+        use tokio::net::TcpListener;
+
+        let put_calls = Arc::new(AtomicUsize::new(0));
+        let put_calls_ref = Arc::clone(&put_calls);
+        let added_keys: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let added_keys_ref = Arc::clone(&added_keys);
+
+        let app = Router::new()
+            .route(
+                "/library/sections/1/collections",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "MediaContainer": {
+                            "Metadata": [
+                                { "ratingKey": "20895", "title": "Recently Added", "smart": 1, "childCount": 10 },
+                                { "ratingKey": "20896", "title": "Manual", "smart": "0", "childCount": 0 }
+                            ]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/library/collections/{col}/items",
+                put(move |Path(col): Path<String>, Query(q): Query<HashMap<String, String>>| {
+                    let put_calls = Arc::clone(&put_calls_ref);
+                    let added_keys = Arc::clone(&added_keys_ref);
+                    async move {
+                        put_calls.fetch_add(1, Ordering::SeqCst);
+                        if col == "20895" {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                "cannot mutate smart collection",
+                            );
+                        }
+                        let uri = q.get("uri").cloned().unwrap_or_default();
+                        let keys: Vec<String> = uri
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or("")
+                            .split(',')
+                            .map(|s| s.to_string())
+                            .collect();
+                        if keys.iter().any(|k| k == "stale-999") {
+                            return (StatusCode::BAD_REQUEST, "invalid metadata ratingKey");
+                        }
+                        added_keys.lock().unwrap().extend(keys);
+                        (StatusCode::OK, "ok")
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = PlexClient::new(
+            &format!("http://{addr}"),
+            SecretString::new("tok"),
+            "cid".into(),
+        )
+        .unwrap();
+
+        // 1. parse_collection_info recognizes integer smart=1.
+        let cols = client.list_collections("1").await.unwrap();
+        assert_eq!(cols.len(), 2);
+        assert!(cols[0].smart);
+        assert!(!cols[1].smart);
+
+        // 2. Smart/all-rejected collection returns MonarrError::Parse (non-transient) in <= 2 probes.
+        put_calls.store(0, Ordering::SeqCst);
+        let keys_bad_col: Vec<String> = (1..=10).map(|i| format!("{i}")).collect();
+        let err = client
+            .add_items_to_collection("mid-1", "20895", &keys_bad_col)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MonarrError::Parse(_)),
+            "expected Parse, got {err:?}"
+        );
+        assert!(err.to_string().contains("cannot mutate smart collection"));
+        assert!(
+            put_calls.load(Ordering::SeqCst) <= 3,
+            "expected fast abort on collection-level 400, got {} calls",
+            put_calls.load(Ordering::SeqCst)
+        );
+
+        // 3. Single stale key inside batch bisects and adds all valid keys cleanly.
+        let mixed = vec![
+            "101".into(),
+            "102".into(),
+            "stale-999".into(),
+            "103".into(),
+            "104".into(),
+        ];
+        let added = client
+            .add_items_to_collection("mid-1", "20896", &mixed)
+            .await
+            .unwrap();
+        assert_eq!(added, 4);
+        let mut recorded = added_keys.lock().unwrap().clone();
+        recorded.sort();
+        assert_eq!(
+            recorded,
+            vec!["101".to_string(), "102".into(), "103".into(), "104".into()]
+        );
     }
 }

@@ -3068,6 +3068,8 @@ pub mod sync {
         pub title: String,
         pub section_key: String,
         pub child_count: u64,
+        #[serde(default)]
+        pub smart: bool,
     }
 
     /// Decoupled async Plex transport implemented by `bin/monarr` over `PlexEngine`
@@ -3374,10 +3376,14 @@ pub mod sync {
             .iter()
             .find(|c| c.title.trim().to_ascii_lowercase() == target_norm);
 
-        let desired_rks: Vec<String> = desired_matches
-            .iter()
-            .map(|m| m.rating_key.clone())
-            .collect();
+        let mut seen_rks = HashSet::with_capacity(desired_matches.len());
+        let mut desired_rks = Vec::with_capacity(desired_matches.len());
+        for m in desired_matches {
+            let rk = m.rating_key.trim();
+            if !rk.is_empty() && seen_rks.insert(rk) {
+                desired_rks.push(rk.to_string());
+            }
+        }
         let desired_set: HashSet<&str> = desired_rks.iter().map(String::as_str).collect();
         let min_items = presentation.minimum_items.max(1);
 
@@ -3396,11 +3402,35 @@ pub mod sync {
         };
 
         if let Some(col) = existing {
-            let live_members =
-                retry_transient_transport("collection_items", PLEX_TRANSPORT_CALL_TIMEOUT, || {
-                    transport.collection_items(&col.rating_key)
-                })
-                .await?;
+            if col.smart {
+                warn!(
+                    rule_id = %rule.id,
+                    collection = %collection_name,
+                    rating_key = %col.rating_key,
+                    "Plex collection is a smart collection; skipping manual item add/remove"
+                );
+                return Ok(diff);
+            }
+            let live_members = match retry_transient_transport(
+                "collection_items",
+                PLEX_TRANSPORT_CALL_TIMEOUT,
+                || transport.collection_items(&col.rating_key),
+            )
+            .await
+            {
+                Ok(members) => members,
+                Err(MonarrError::NotFound(reason)) => {
+                    warn!(
+                        rule_id = %rule.id,
+                        collection = %collection_name,
+                        rating_key = %col.rating_key,
+                        error = %reason,
+                        "Plex collection disappeared during reconcile; skipping"
+                    );
+                    return Ok(diff);
+                }
+                Err(e) => return Err(e),
+            };
             let live_set: HashSet<&str> = live_members.iter().map(String::as_str).collect();
             for rk in &desired_rks {
                 if live_set.contains(rk.as_str()) {
@@ -5549,6 +5579,304 @@ impl CollectionsEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_rule_groups(
+        &self,
+        rule: &db::KometaRuleRow,
+        target_kind: MediaKind,
+        items: &[CatalogItem],
+        ext_ids: &[ExternalIdRef],
+        mediainfo_map: &HashMap<String, db::MediaInfoDetailsRecord>,
+        tags_map: &HashMap<String, Vec<String>>,
+        movie_cols: &[monarr_db::MovieCollectionRow],
+        plex_by_cat: &HashMap<&str, &PlexItemRow>,
+        now: DateTime<Utc>,
+        missing_candidates: &mut Vec<connectors::ExternalMediaCandidate>,
+    ) -> Result<Vec<rules::MaterializedDynamicGroup>> {
+        let is_dynamic = matches!(
+            rule.builder_type.as_str(),
+            "dynamic_studio" | "dynamic_decade" | "dynamic_genre" | "tmdb_franchise"
+        );
+        if is_dynamic {
+            return Ok(rules::materialize_dynamic_collections(
+                rule, items, movie_cols,
+            ));
+        }
+
+        let mut pres: rules::CollectionPresentationConfig =
+            serde_json::from_value(rule.presentation_json.clone()).unwrap_or_default();
+        if pres.sync_mode.is_empty() {
+            pres.sync_mode = "sync".to_string();
+        }
+
+        let mut desired_items = Vec::new();
+        if rule.builder_type == "smart_filter" {
+            let expr_opt: Option<rules::SmartFilterExpr> = rule
+                .builder_config_json
+                .get("smart_filter")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            for item in items {
+                if item.kind == MediaKind::ChannelFeed
+                    && !rule.include_channel_feeds
+                    && target_kind != MediaKind::ChannelFeed
+                {
+                    continue;
+                }
+                if item.kind != target_kind {
+                    continue;
+                }
+                let ok = match expr_opt.as_ref() {
+                    Some(expr) => {
+                        let ctx = rules::FilterEvalContext {
+                            item,
+                            mediainfo: mediainfo_map.get(&item.id),
+                            tags: tags_map.get(&item.id).map(Vec::as_slice).unwrap_or(&[]),
+                            plex: plex_by_cat.get(item.id.as_str()).copied(),
+                            now,
+                        };
+                        rules::evaluate_smart_filter(expr, &ctx)
+                    }
+                    None => true,
+                };
+                if ok {
+                    desired_items.push(item.clone());
+                }
+            }
+        } else if rule.builder_type == "import_list"
+            && rule.builder_config_json.get("provider").is_none()
+        {
+            if let Some(lid) = rule
+                .builder_config_json
+                .get("list_id")
+                .and_then(Value::as_str)
+            {
+                if let Some(ref prov) = self.metadata_provider {
+                    let _ = prov.sync_import_list(lid).await;
+                }
+                let list_items = db::load_import_list_items(&self.db, lid).await?;
+                let ext_cands: Vec<connectors::ExternalMediaCandidate> = list_items
+                    .into_iter()
+                    .map(|li| connectors::ExternalMediaCandidate {
+                        scheme: li.scheme,
+                        external_id: li.external_id,
+                        kind: MediaKind::parse(&li.kind).unwrap_or(target_kind),
+                        title: li.title,
+                        year: li.year,
+                        rank: li.rank.unwrap_or(0).max(0) as usize,
+                    })
+                    .collect();
+                Self::match_external_candidates_to_catalog(
+                    &ext_cands,
+                    target_kind,
+                    rule.include_channel_feeds,
+                    items,
+                    ext_ids,
+                    &pres,
+                    &mut desired_items,
+                    missing_candidates,
+                );
+            }
+        } else if Self::is_external_list_builder(rule) {
+            let ext_cands = self
+                .fetch_external_builder_candidates(rule, target_kind)
+                .await?;
+            Self::match_external_candidates_to_catalog(
+                &ext_cands,
+                target_kind,
+                rule.include_channel_feeds,
+                items,
+                ext_ids,
+                &pres,
+                &mut desired_items,
+                missing_candidates,
+            );
+        } else if matches!(
+            rule.builder_type.as_str(),
+            "tmdb_chart" | "tmdb_discover" | "tmdb_list"
+        ) {
+            if let Some(ref prov) = self.metadata_provider {
+                let tmdb_ids: Vec<u64> = match rule.builder_type.as_str() {
+                    "tmdb_chart" => {
+                        let chart = rule
+                            .builder_config_json
+                            .get("chart")
+                            .and_then(Value::as_str)
+                            .unwrap_or("popular");
+                        prov.tmdb_chart(target_kind, chart, 2).await?
+                    }
+                    "tmdb_discover" => {
+                        let params = rule
+                            .builder_config_json
+                            .get("params")
+                            .unwrap_or(&rule.builder_config_json);
+                        prov.tmdb_discover(target_kind, params, 2).await?
+                    }
+                    "tmdb_list" => {
+                        let lid = rule
+                            .builder_config_json
+                            .get("list_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        prov.tmdb_list(lid)
+                            .await?
+                            .2
+                            .into_iter()
+                            .map(|(_, id)| id)
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                };
+                let ext_cands: Vec<connectors::ExternalMediaCandidate> = tmdb_ids
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, tid)| connectors::ExternalMediaCandidate {
+                        scheme: "tmdb".to_string(),
+                        external_id: tid.to_string(),
+                        kind: target_kind,
+                        title: String::new(),
+                        year: None,
+                        rank: idx + 1,
+                    })
+                    .collect();
+                Self::match_external_candidates_to_catalog(
+                    &ext_cands,
+                    target_kind,
+                    rule.include_channel_feeds,
+                    items,
+                    ext_ids,
+                    &pres,
+                    &mut desired_items,
+                    missing_candidates,
+                );
+            } else {
+                let ext_cfg = self.effective_external_builder_config(rule);
+                if ext_cfg
+                    .tmdb_api_key
+                    .as_deref()
+                    .is_some_and(|k| !k.trim().is_empty())
+                {
+                    let client =
+                        connectors::ExternalBuilderClient::new(self.http_pool.clone(), ext_cfg);
+                    let ext_cands = match rule.builder_type.as_str() {
+                        "tmdb_chart" => {
+                            let chart = rule
+                                .builder_config_json
+                                .get("chart")
+                                .and_then(Value::as_str)
+                                .unwrap_or("popular");
+                            client.fetch_tmdb_chart(target_kind, chart, 2).await?
+                        }
+                        "tmdb_list" => {
+                            let lid = rule
+                                .builder_config_json
+                                .get("list_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            client.fetch_tmdb_list(lid).await?
+                        }
+                        _ => Vec::new(),
+                    };
+                    Self::match_external_candidates_to_catalog(
+                        &ext_cands,
+                        target_kind,
+                        rule.include_channel_feeds,
+                        items,
+                        ext_ids,
+                        &pres,
+                        &mut desired_items,
+                        missing_candidates,
+                    );
+                }
+            }
+        }
+
+        Ok(vec![rules::MaterializedDynamicGroup {
+            collection_name: rule.name.clone(),
+            items: desired_items,
+            presentation: pres,
+        }])
+    }
+
+    /// Local-only dry-run rule evaluation when Plex is not configured (HTTP 200 preview).
+    pub async fn dry_run_local_preview(
+        &self,
+        rule_ids: Option<&[String]>,
+    ) -> Result<sync::KometaSyncReport> {
+        let all_rules = db::list_kometa_rules(&self.db, Some("collection"), true).await?;
+        let rules: Vec<db::KometaRuleRow> = match rule_ids {
+            Some(ids) if !ids.is_empty() => all_rules
+                .into_iter()
+                .filter(|r| ids.contains(&r.id))
+                .collect(),
+            _ => all_rules,
+        };
+        let items = self.db.list_catalog_items(None).await?;
+        let plex_items = self.db.list_plex_items(None).await?;
+        let ext_ids = self.db.list_all_external_ids().await?;
+        let mediainfo_map = db::load_item_mediainfo_map(&self.db).await?;
+        let tags_map = db::load_catalog_tags_map(&self.db).await?;
+        let movie_cols = self.db.list_movie_collections().await?;
+        let plex_by_cat: HashMap<&str, &PlexItemRow> = plex_items
+            .iter()
+            .filter_map(|p| p.catalog_item_id.as_deref().map(|cid| (cid, p)))
+            .collect();
+
+        let mut report = sync::KometaSyncReport {
+            dry_run: true,
+            ..Default::default()
+        };
+        let now = Utc::now();
+
+        for rule in &rules {
+            let target_kind = MediaKind::parse(&rule.media_kind).unwrap_or(MediaKind::Movie);
+            let groups = self
+                .resolve_rule_groups(
+                    rule,
+                    target_kind,
+                    &items,
+                    &ext_ids,
+                    &mediainfo_map,
+                    &tags_map,
+                    &movie_cols,
+                    &plex_by_cat,
+                    now,
+                    &mut report.missing_candidates,
+                )
+                .await?;
+            let section_label = rule
+                .plex_section_keys
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "unconfigured".to_string());
+            for group in groups {
+                let min_items = group.presentation.minimum_items.max(1);
+                let to_add: Vec<String> = if group.items.len() >= min_items {
+                    group.items.iter().map(|it| it.id.clone()).collect()
+                } else {
+                    Vec::new()
+                };
+                let unmatched_in_plex: Vec<String> =
+                    group.items.iter().map(|it| it.id.clone()).collect();
+                report.collections_evaluated += 1;
+                report.items_added += to_add.len();
+                report.diffs.push(sync::CollectionDiffEntry {
+                    rule_id: rule.id.clone(),
+                    collection_name: group.collection_name,
+                    plex_section_key: section_label.clone(),
+                    plex_collection_rating_key: None,
+                    to_add,
+                    to_remove: Vec::new(),
+                    unchanged: Vec::new(),
+                    unmatched_in_plex,
+                    created: false,
+                    deleted: false,
+                    dry_run: true,
+                });
+            }
+        }
+        Ok(report)
+    }
+
     /// Full declarative Kometa rule reconciler over `0027` (`kometa_rules`,
     /// `kometa_collection_members`), `plex_items` GUID matching, dynamic builders,
     /// and non-destructive `PlexCollectionTransport`.
@@ -5613,209 +5941,20 @@ impl CollectionsEngine {
                 rule.include_channel_feeds,
             );
 
-            let is_dynamic = matches!(
-                rule.builder_type.as_str(),
-                "dynamic_studio" | "dynamic_decade" | "dynamic_genre" | "tmdb_franchise"
-            );
-
-            let groups: Vec<rules::MaterializedDynamicGroup> = if is_dynamic {
-                rules::materialize_dynamic_collections(rule, &items, &movie_cols)
-            } else {
-                let mut pres: rules::CollectionPresentationConfig =
-                    serde_json::from_value(rule.presentation_json.clone()).unwrap_or_default();
-                if pres.sync_mode.is_empty() {
-                    pres.sync_mode = "sync".to_string();
-                }
-
-                let mut desired_items = Vec::new();
-                if rule.builder_type == "smart_filter" {
-                    let expr_opt: Option<rules::SmartFilterExpr> = rule
-                        .builder_config_json
-                        .get("smart_filter")
-                        .and_then(|v| serde_json::from_value(v.clone()).ok());
-                    for item in &items {
-                        if item.kind == MediaKind::ChannelFeed
-                            && !rule.include_channel_feeds
-                            && target_kind != MediaKind::ChannelFeed
-                        {
-                            continue;
-                        }
-                        if item.kind != target_kind {
-                            continue;
-                        }
-                        let ok = match expr_opt.as_ref() {
-                            Some(expr) => {
-                                let ctx = rules::FilterEvalContext {
-                                    item,
-                                    mediainfo: mediainfo_map.get(&item.id),
-                                    tags: tags_map.get(&item.id).map(Vec::as_slice).unwrap_or(&[]),
-                                    plex: plex_by_cat.get(item.id.as_str()).copied(),
-                                    now,
-                                };
-                                rules::evaluate_smart_filter(expr, &ctx)
-                            }
-                            None => true,
-                        };
-                        if ok {
-                            desired_items.push(item.clone());
-                        }
-                    }
-                } else if rule.builder_type == "import_list"
-                    && rule.builder_config_json.get("provider").is_none()
-                {
-                    if let Some(lid) = rule
-                        .builder_config_json
-                        .get("list_id")
-                        .and_then(Value::as_str)
-                    {
-                        if let Some(ref prov) = self.metadata_provider {
-                            let _ = prov.sync_import_list(lid).await;
-                        }
-                        let list_items = db::load_import_list_items(&self.db, lid).await?;
-                        let ext_cands: Vec<connectors::ExternalMediaCandidate> = list_items
-                            .into_iter()
-                            .map(|li| connectors::ExternalMediaCandidate {
-                                scheme: li.scheme,
-                                external_id: li.external_id,
-                                kind: MediaKind::parse(&li.kind).unwrap_or(target_kind),
-                                title: li.title,
-                                year: li.year,
-                                rank: li.rank.unwrap_or(0).max(0) as usize,
-                            })
-                            .collect();
-                        Self::match_external_candidates_to_catalog(
-                            &ext_cands,
-                            target_kind,
-                            rule.include_channel_feeds,
-                            &items,
-                            &ext_ids,
-                            &pres,
-                            &mut desired_items,
-                            &mut report.missing_candidates,
-                        );
-                    }
-                } else if Self::is_external_list_builder(rule) {
-                    let ext_cands = self
-                        .fetch_external_builder_candidates(rule, target_kind)
-                        .await?;
-                    Self::match_external_candidates_to_catalog(
-                        &ext_cands,
-                        target_kind,
-                        rule.include_channel_feeds,
-                        &items,
-                        &ext_ids,
-                        &pres,
-                        &mut desired_items,
-                        &mut report.missing_candidates,
-                    );
-                } else if matches!(
-                    rule.builder_type.as_str(),
-                    "tmdb_chart" | "tmdb_discover" | "tmdb_list"
-                ) {
-                    if let Some(ref prov) = self.metadata_provider {
-                        let tmdb_ids: Vec<u64> = match rule.builder_type.as_str() {
-                            "tmdb_chart" => {
-                                let chart = rule
-                                    .builder_config_json
-                                    .get("chart")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("popular");
-                                prov.tmdb_chart(target_kind, chart, 2).await?
-                            }
-                            "tmdb_discover" => {
-                                let params = rule
-                                    .builder_config_json
-                                    .get("params")
-                                    .unwrap_or(&rule.builder_config_json);
-                                prov.tmdb_discover(target_kind, params, 2).await?
-                            }
-                            "tmdb_list" => {
-                                let lid = rule
-                                    .builder_config_json
-                                    .get("list_id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                prov.tmdb_list(lid)
-                                    .await?
-                                    .2
-                                    .into_iter()
-                                    .map(|(_, id)| id)
-                                    .collect()
-                            }
-                            _ => Vec::new(),
-                        };
-                        let ext_cands: Vec<connectors::ExternalMediaCandidate> = tmdb_ids
-                            .into_iter()
-                            .enumerate()
-                            .map(|(idx, tid)| connectors::ExternalMediaCandidate {
-                                scheme: "tmdb".to_string(),
-                                external_id: tid.to_string(),
-                                kind: target_kind,
-                                title: String::new(),
-                                year: None,
-                                rank: idx + 1,
-                            })
-                            .collect();
-                        Self::match_external_candidates_to_catalog(
-                            &ext_cands,
-                            target_kind,
-                            rule.include_channel_feeds,
-                            &items,
-                            &ext_ids,
-                            &pres,
-                            &mut desired_items,
-                            &mut report.missing_candidates,
-                        );
-                    } else {
-                        let ext_cfg = self.effective_external_builder_config(rule);
-                        if ext_cfg
-                            .tmdb_api_key
-                            .as_deref()
-                            .is_some_and(|k| !k.trim().is_empty())
-                        {
-                            let client = connectors::ExternalBuilderClient::new(
-                                self.http_pool.clone(),
-                                ext_cfg,
-                            );
-                            let ext_cands = match rule.builder_type.as_str() {
-                                "tmdb_chart" => {
-                                    let chart = rule
-                                        .builder_config_json
-                                        .get("chart")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("popular");
-                                    client.fetch_tmdb_chart(target_kind, chart, 2).await?
-                                }
-                                "tmdb_list" => {
-                                    let lid = rule
-                                        .builder_config_json
-                                        .get("list_id")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("");
-                                    client.fetch_tmdb_list(lid).await?
-                                }
-                                _ => Vec::new(),
-                            };
-                            Self::match_external_candidates_to_catalog(
-                                &ext_cands,
-                                target_kind,
-                                rule.include_channel_feeds,
-                                &items,
-                                &ext_ids,
-                                &pres,
-                                &mut desired_items,
-                                &mut report.missing_candidates,
-                            );
-                        }
-                    }
-                }
-
-                vec![rules::MaterializedDynamicGroup {
-                    collection_name: rule.name.clone(),
-                    items: desired_items,
-                    presentation: pres,
-                }]
-            };
+            let groups = self
+                .resolve_rule_groups(
+                    rule,
+                    target_kind,
+                    &items,
+                    &ext_ids,
+                    &mediainfo_map,
+                    &tags_map,
+                    &movie_cols,
+                    &plex_by_cat,
+                    now,
+                    &mut report.missing_candidates,
+                )
+                .await?;
 
             let target_sec_type = if target_kind == MediaKind::Tv {
                 "show"
@@ -6958,6 +7097,7 @@ collections:
                 title: title.to_string(),
                 section_key: section_key.to_string(),
                 child_count: initial_rating_keys.len() as u64,
+                smart: false,
             };
             self.collections.lock().unwrap().push(info.clone());
             self.members
@@ -7144,6 +7284,7 @@ collections:
                 title: "Modern Dune".into(),
                 section_key: "1".into(),
                 child_count: 1,
+                smart: false,
             }]),
             members: Mutex::new(HashMap::from([("col-1".into(), vec!["rk-1984".into()])])),
             posters: Mutex::new(HashMap::new()),
@@ -7603,6 +7744,7 @@ collections:
                     title: "Sci-Fi".into(),
                     section_key: section_key.into(),
                     child_count: 0,
+                    smart: false,
                 }])
             }
             async fn collection_items(&self, _collection_rating_key: &str) -> Result<Vec<String>> {
@@ -7773,5 +7915,48 @@ collections:
         .unwrap_err();
         assert!(matches!(err, MonarrError::Policy(_)));
         assert_eq!(tx.add_calls.load(Ordering::SeqCst), 1);
+
+        // Smart Plex collections skip manual item mutations (0 add/remove calls) and dry_run_local_preview evaluates without Plex.
+        let mut smart_tx = MockPlexTransport {
+            sections: vec![TransportSectionInfo {
+                key: "1".into(),
+                title: "Movies".into(),
+                section_type: "movie".into(),
+            }],
+            collections: Mutex::new(vec![TransportCollectionInfo {
+                rating_key: "20895".into(),
+                title: "Sci-Fi".into(),
+                section_key: "1".into(),
+                child_count: 5,
+                smart: true,
+            }]),
+            members: Mutex::new(HashMap::new()),
+            posters: Mutex::new(HashMap::new()),
+            source_posters: HashMap::new(),
+            write_calls: AtomicUsize::new(0),
+            source_fetch_calls: AtomicUsize::new(0),
+        };
+        let smart_diff = reconcile_collection_with_plex(
+            &db,
+            &smart_tx,
+            &rule,
+            "Sci-Fi",
+            "1",
+            1,
+            &desired,
+            &[],
+            &pres,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(smart_diff.to_add.is_empty());
+        assert_eq!(smart_tx.write_calls.load(Ordering::SeqCst), 0);
+
+        let engine = CollectionsEngine::new(CollectionsModuleConfig::default(), db.clone());
+        let local_preview = engine.dry_run_local_preview(None).await.unwrap();
+        assert!(local_preview.dry_run);
+        assert_eq!(local_preview.collections_evaluated, 1);
+        let _ = &mut smart_tx;
     }
 }

@@ -2,7 +2,7 @@ use monarr_core::{MediaKind, Result};
 use monarr_db::Database;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAX_DRIFT_BUCKET_LEN: usize = 200;
 
@@ -47,24 +47,9 @@ pub struct PlexDriftReport {
 }
 
 pub async fn audit_drift(db: &Database) -> Result<PlexDriftReport> {
-    let catalog = db.list_catalog_items(None).await?;
-    let files = db.list_media_files(None).await?;
+    let catalog = db.list_catalog_drift_summaries().await?;
+    let sample_dir_by_cat = db.list_active_media_sample_dirs().await?;
     let plex_items = db.list_plex_items(None).await?;
-
-    let mut files_by_cat: HashSet<String> = HashSet::new();
-    let mut sample_dir_by_cat: HashMap<String, String> = HashMap::new();
-    for f in &files {
-        files_by_cat.insert(f.catalog_item_id.clone());
-        sample_dir_by_cat
-            .entry(f.catalog_item_id.clone())
-            .or_insert_with(|| {
-                f.path
-                    .parent()
-                    .unwrap_or(&f.path)
-                    .to_string_lossy()
-                    .to_string()
-            });
-    }
 
     let mut plex_by_cat: HashSet<String> = HashSet::new();
     for p in &plex_items {
@@ -80,7 +65,7 @@ pub async fn audit_drift(db: &Database) -> Result<PlexDriftReport> {
         if !matches!(item.kind, MediaKind::Tv | MediaKind::Movie) {
             continue;
         }
-        let has_on_disk = item.status == "available" || files_by_cat.contains(&item.id);
+        let has_on_disk = item.status == "available" || sample_dir_by_cat.contains_key(&item.id);
         if !has_on_disk {
             continue;
         }
@@ -118,11 +103,21 @@ pub async fn audit_drift(db: &Database) -> Result<PlexDriftReport> {
 
     let stale_indices: HashSet<usize> = tokio::task::spawn_blocking(move || {
         let mut stale = HashSet::new();
+        let mut parent_mount_cache: HashMap<PathBuf, bool> = HashMap::new();
         for (idx, p_str) in paths_to_check {
             let p = Path::new(&p_str);
             // Only flag stale if an ancestor volume/root exists on this host (avoids false positives
-            // when Monarr and Plex mount paths differently or root isn't locally mounted).
-            let parent_mounted = p.ancestors().nth(2).is_some_and(Path::exists);
+            // when Monarr and Plex mount paths differently or root isn't locally mounted),
+            // caching ancestor existence per mount prefix instead of re-statting on every item.
+            let parent_mounted = p.ancestors().nth(2).is_some_and(|anc| {
+                if let Some(&cached) = parent_mount_cache.get(anc) {
+                    cached
+                } else {
+                    let exists = anc.exists();
+                    parent_mount_cache.insert(anc.to_path_buf(), exists);
+                    exists
+                }
+            });
             if parent_mounted && !p.exists() {
                 stale.insert(idx);
             }

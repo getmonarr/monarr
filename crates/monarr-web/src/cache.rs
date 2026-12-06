@@ -123,7 +123,11 @@ pub(crate) struct WebReadCache {
     library_all: SingleFlightCache<Vec<CatalogItem>>,
     library_full_json: SingleFlightCache<Bytes>,
     sonarr_series_all: SingleFlightCache<Bytes>,
+    sonarr_episodes_all: SingleFlightCache<Bytes>,
+    sonarr_episodes_all_with_files: SingleFlightCache<Bytes>,
+    sonarr_episode_files_all: SingleFlightCache<Bytes>,
     radarr_movies_all: SingleFlightCache<Bytes>,
+    plex_drift_json: SingleFlightCache<Bytes>,
     sonarr_queue: SingleFlightCache<Value>,
     radarr_queue: SingleFlightCache<Value>,
     activity_queue: SingleFlightCache<Bytes>,
@@ -146,7 +150,11 @@ impl WebReadCache {
             library_all: SingleFlightCache::new(Duration::from_secs(5)),
             library_full_json: SingleFlightCache::new(Duration::from_secs(5)),
             sonarr_series_all: SingleFlightCache::new(Duration::from_secs(8)),
+            sonarr_episodes_all: SingleFlightCache::new(Duration::from_secs(8)),
+            sonarr_episodes_all_with_files: SingleFlightCache::new(Duration::from_secs(8)),
+            sonarr_episode_files_all: SingleFlightCache::new(Duration::from_secs(8)),
             radarr_movies_all: SingleFlightCache::new(Duration::from_secs(8)),
+            plex_drift_json: SingleFlightCache::new(Duration::from_secs(15)),
             sonarr_queue: SingleFlightCache::new(Duration::from_secs(3)),
             radarr_queue: SingleFlightCache::new(Duration::from_secs(3)),
             activity_queue: SingleFlightCache::new(Duration::from_secs(3)),
@@ -316,6 +324,54 @@ impl WebReadCache {
                 let _permit = self.acquire_heavy().await?;
                 let mut val = st.control.radarr_compat_movie_list(None).await?;
                 sanitize_unsigned_artwork_urls(&mut val);
+                let raw =
+                    serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+                Ok(Bytes::from(raw))
+            })
+            .await
+    }
+
+    pub(crate) async fn get_sonarr_episodes_all_json(
+        &self,
+        st: &WebAppState,
+        include_episode_file: bool,
+    ) -> Result<Arc<Bytes>> {
+        let slot = if include_episode_file {
+            &self.sonarr_episodes_all_with_files
+        } else {
+            &self.sonarr_episodes_all
+        };
+        slot.get_or_fetch(|| async {
+            let _permit = self.acquire_heavy().await?;
+            let val = st
+                .control
+                .sonarr_compat_episodes(None, None, None, include_episode_file)
+                .await?;
+            let raw = serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+            Ok(Bytes::from(raw))
+        })
+        .await
+    }
+
+    pub(crate) async fn get_sonarr_episode_files_all_json(
+        &self,
+        st: &WebAppState,
+    ) -> Result<Arc<Bytes>> {
+        self.sonarr_episode_files_all
+            .get_or_fetch(|| async {
+                let _permit = self.acquire_heavy().await?;
+                let val = st.control.sonarr_compat_episode_files(None, None).await?;
+                let raw =
+                    serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
+                Ok(Bytes::from(raw))
+            })
+            .await
+    }
+
+    pub(crate) async fn get_plex_drift_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
+        self.plex_drift_json
+            .get_or_fetch(|| async {
+                let val = st.control.plex_drift().await?;
                 let raw =
                     serde_json::to_vec(&val).map_err(|e| MonarrError::Internal(e.to_string()))?;
                 Ok(Bytes::from(raw))
@@ -568,7 +624,15 @@ impl WebReadCache {
         self.library_all.prune_if_expired(short).await;
         self.library_full_json.prune_if_expired(short).await;
         self.sonarr_series_all.prune_if_expired(compat).await;
+        self.sonarr_episodes_all.prune_if_expired(compat).await;
+        self.sonarr_episodes_all_with_files
+            .prune_if_expired(compat)
+            .await;
+        self.sonarr_episode_files_all.prune_if_expired(compat).await;
         self.radarr_movies_all.prune_if_expired(compat).await;
+        self.plex_drift_json
+            .prune_if_expired(Duration::from_secs(20))
+            .await;
         let queue_ttl = Duration::from_secs(4);
         self.sonarr_queue.prune_if_expired(queue_ttl).await;
         self.radarr_queue.prune_if_expired(queue_ttl).await;
@@ -618,12 +682,20 @@ impl WebReadCache {
 
     pub(crate) async fn invalidate_arr_compat(&self) {
         self.sonarr_series_all.invalidate().await;
+        self.sonarr_episodes_all.invalidate().await;
+        self.sonarr_episodes_all_with_files.invalidate().await;
+        self.sonarr_episode_files_all.invalidate().await;
         self.radarr_movies_all.invalidate().await;
+    }
+
+    pub(crate) async fn invalidate_plex_drift(&self) {
+        self.plex_drift_json.invalidate().await;
     }
 
     pub(crate) async fn invalidate_library_and_wanted(&self) {
         self.library_all.invalidate().await;
         self.library_full_json.invalidate().await;
+        self.plex_drift_json.invalidate().await;
         self.invalidate_arr_compat().await;
         Self::invalidate_map(&self.wanted_missing).await;
         Self::invalidate_map(&self.wanted_cutoff).await;

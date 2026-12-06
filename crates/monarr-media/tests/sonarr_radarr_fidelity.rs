@@ -1557,3 +1557,340 @@ async fn wanted_unreleased_separates_in_cinemas_upcoming_and_tba_sorted_soonest_
     assert_eq!(cin_only["stage_counts"]["upcoming"], 3);
     assert_eq!(cin_only["items"][0]["title"], "Theater Waiting Film");
 }
+
+#[tokio::test]
+async fn b005_to_b012_arr_compat_fast_queries_preserve_parity_across_series_episodes_wanted_history_movies(
+) {
+    let dir = tempdir().unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let events = EventBus::default();
+    let storage = StorageEngine::new(db.clone());
+    let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+    let router = TransferRouter::new(ExternalClientsConfig::default());
+    let mgr = MediaManager::new(
+        MediaConfig {
+            tv_root: dir.path().join("media/tv"),
+            movie_root: dir.path().join("media/movies"),
+            ..Default::default()
+        },
+        ImportMode::Hardlink,
+        db.clone(),
+        storage,
+        indexers,
+        router,
+        events,
+    );
+
+    let now = Utc::now();
+    let mut series = mgr
+        .add_item(AddCatalogRequest {
+            kind: MediaKind::Tv,
+            title: "Fast Query Series".into(),
+            year: Some(2023),
+            external_id: Some("81189".into()),
+            quality_profile: Some("default".into()),
+            monitored: true,
+            root_path: None,
+        })
+        .await
+        .unwrap();
+    series.metadata_json = json!({
+        "tvdb_id": 81189,
+        "sonarr_series_id": 42,
+        "tags": ["fast-tag"],
+        "seasons": [{ "seasonNumber": 1, "monitored": true }]
+    });
+    db.upsert_catalog_item(&series).await.unwrap();
+    db.upsert_tag("sonarr:7", "fast-tag").await.unwrap();
+    db.set_item_tags(&series.id, &["fast-tag".to_string()])
+        .await
+        .unwrap();
+
+    let mut movie = mgr
+        .add_item(AddCatalogRequest {
+            kind: MediaKind::Movie,
+            title: "Fast Query Movie".into(),
+            year: Some(2024),
+            external_id: Some("603".into()),
+            quality_profile: Some("default".into()),
+            monitored: true,
+            root_path: None,
+        })
+        .await
+        .unwrap();
+    movie.metadata_json = json!({
+        "tmdb_id": 603,
+        "radarr_movie_id": 99
+    });
+    db.upsert_catalog_item(&movie).await.unwrap();
+
+    let ep1_id = format!("{}:s01e01", series.id);
+    let ep2_id = format!("{}:s01e02", series.id);
+    let ep3_id = format!("{}:s01e03", series.id);
+    let ep4_id = format!("{}:s01e04", series.id);
+    db.upsert_catalog_nodes_batch(&[
+        CatalogNode {
+            id: ep1_id.clone(),
+            catalog_item_id: series.id.clone(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(1),
+            title: "Pilot".into(),
+            monitored: true,
+            air_or_release_at: Some(now - Duration::days(10)),
+            status: NodeStatus::Available,
+            cutoff_met: true,
+            domain_meta: json!({ "sonarr_episode_id": 1001 }),
+            created_at: now,
+            updated_at: now,
+        },
+        CatalogNode {
+            id: ep2_id.clone(),
+            catalog_item_id: series.id.clone(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(2),
+            title: "Upgrade Needed".into(),
+            monitored: true,
+            air_or_release_at: Some(now - Duration::days(5)),
+            status: NodeStatus::Available,
+            cutoff_met: false,
+            domain_meta: json!({ "sonarr_episode_id": 1002 }),
+            created_at: now,
+            updated_at: now,
+        },
+        CatalogNode {
+            id: ep3_id.clone(),
+            catalog_item_id: series.id.clone(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(3),
+            title: "Missing Aired".into(),
+            monitored: true,
+            air_or_release_at: Some(now - Duration::days(2)),
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: json!({ "sonarr_episode_id": 1003 }),
+            created_at: now,
+            updated_at: now,
+        },
+        CatalogNode {
+            id: ep4_id.clone(),
+            catalog_item_id: series.id.clone(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(4),
+            title: "Unaired Future".into(),
+            monitored: true,
+            air_or_release_at: Some(now + Duration::days(7)),
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: json!({ "sonarr_episode_id": 1004 }),
+            created_at: now,
+            updated_at: now,
+        },
+    ])
+    .await
+    .unwrap();
+
+    let ep1_file_id = "tv-file-1".to_string();
+    let ep2_file_id = "tv-file-2".to_string();
+    let mov_file_id = "mov-file-1".to_string();
+    db.insert_media_files_batch(&[
+        monarr_db::MediaFileEntry {
+            id: ep1_file_id.clone(),
+            catalog_item_id: series.id.clone(),
+            path: dir.path().join("media/tv/Fast/S01E01.mkv"),
+            size_bytes: 2_000_000,
+            dev: 1,
+            ino: 101,
+            quality_label: "Bluray-1080p".into(),
+            score: 120,
+            source_info_hash: None,
+            imported_at: now - Duration::days(9),
+        },
+        monarr_db::MediaFileEntry {
+            id: ep2_file_id.clone(),
+            catalog_item_id: series.id.clone(),
+            path: dir.path().join("media/tv/Fast/S01E02.mkv"),
+            size_bytes: 1_000_000,
+            dev: 1,
+            ino: 102,
+            quality_label: "WEBDL-720p".into(),
+            score: 40,
+            source_info_hash: None,
+            imported_at: now - Duration::days(4),
+        },
+        monarr_db::MediaFileEntry {
+            id: mov_file_id.clone(),
+            catalog_item_id: movie.id.clone(),
+            path: dir.path().join("media/movies/Fast (2024)/Fast.mkv"),
+            size_bytes: 5_000_000,
+            dev: 1,
+            ino: 201,
+            quality_label: "Bluray-2160p".into(),
+            score: 500,
+            source_info_hash: None,
+            imported_at: now - Duration::days(1),
+        },
+    ])
+    .await
+    .unwrap();
+
+    db.upsert_media_file_details_batch(&[
+        monarr_db::MediaFileDetailsRow {
+            media_file_id: ep1_file_id.clone(),
+            node_ids: vec![ep1_id.clone()],
+            quality_json: json!({ "quality": { "id": 7, "name": "Bluray-1080p" } }),
+            custom_formats_json: json!([]),
+            release_group: Some("FASTGRP".into()),
+            scene_name: Some("Fast.Query.Series.S01E01.1080p.BluRay".into()),
+            edition: None,
+            languages_json: json!([{ "id": 1, "name": "English" }]),
+            original_file_path: None,
+            updated_at: now,
+        },
+        monarr_db::MediaFileDetailsRow {
+            media_file_id: ep2_file_id.clone(),
+            node_ids: vec![ep2_id.clone()],
+            quality_json: json!({ "quality": { "id": 5, "name": "WEBDL-720p" } }),
+            custom_formats_json: json!([]),
+            release_group: Some("WEBGRP".into()),
+            scene_name: Some("Fast.Query.Series.S01E02.720p.WEB-DL".into()),
+            edition: None,
+            languages_json: json!([{ "id": 1, "name": "English" }]),
+            original_file_path: None,
+            updated_at: now,
+        },
+        monarr_db::MediaFileDetailsRow {
+            media_file_id: mov_file_id.clone(),
+            node_ids: vec![],
+            quality_json: json!({ "quality": { "id": 19, "name": "Bluray-2160p" } }),
+            custom_formats_json: json!([]),
+            release_group: Some("UHDGRP".into()),
+            scene_name: Some("Fast.Query.Movie.2024.2160p.BluRay".into()),
+            edition: None,
+            languages_json: json!([{ "id": 1, "name": "English" }]),
+            original_file_path: None,
+            updated_at: now,
+        },
+    ])
+    .await
+    .unwrap();
+
+    db.insert_grab_history(&monarr_core::GrabHistoryRecord {
+        id: "hist-tv-1".into(),
+        indexer_id: "idx1".into(),
+        catalog_item_id: series.id.clone(),
+        node_id: Some(ep1_id.clone()),
+        info_hash: Some("hash-tv-1".into()),
+        release_title: "Fast.Query.Series.S01E01.1080p".into(),
+        score: 120,
+        outcome: "grabbed".into(),
+        reason: None,
+        created_at: now - Duration::days(9),
+    })
+    .await
+    .unwrap();
+    db.insert_grab_history(&monarr_core::GrabHistoryRecord {
+        id: "hist-mov-1".into(),
+        indexer_id: "idx1".into(),
+        catalog_item_id: movie.id.clone(),
+        node_id: None,
+        info_hash: Some("hash-mov-1".into()),
+        release_title: "Fast.Query.Movie.2024.2160p".into(),
+        score: 500,
+        outcome: "grabbed".into(),
+        reason: None,
+        created_at: now - Duration::days(1),
+    })
+    .await
+    .unwrap();
+
+    // 1. Series list uses DB season aggregates & TV-scoped media files.
+    let series_val = mgr.sonarr_compat_series_list(None).await.unwrap();
+    let series_arr = series_val.as_array().unwrap();
+    assert_eq!(series_arr.len(), 1);
+    let series_cid = series_arr[0]["id"].as_u64().unwrap();
+    assert!(series_cid > 0);
+    assert_eq!(series_arr[0]["statistics"]["episodeCount"], 4);
+    assert_eq!(series_arr[0]["statistics"]["episodeFileCount"], 2);
+    assert_eq!(series_arr[0]["statistics"]["totalEpisodeCount"], 4);
+    assert_eq!(series_arr[0]["statistics"]["sizeOnDisk"], 3_000_000);
+    assert_eq!(series_arr[0]["tags"], json!([7]));
+
+    // 2. Episodes (with and without includeEpisodeFile).
+    let eps_plain = mgr
+        .sonarr_compat_episodes(None, None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(eps_plain.len(), 4);
+    let ep1_plain = eps_plain.iter().find(|e| e["id"] == 1001).unwrap();
+    assert_eq!(ep1_plain["seriesId"], series_cid);
+    assert_eq!(ep1_plain["hasFile"], true);
+    assert!(ep1_plain.get("episodeFile").is_none());
+
+    let eps_with_files = mgr
+        .sonarr_compat_episodes(None, None, None, true)
+        .await
+        .unwrap();
+    let ep1_with_file = eps_with_files.iter().find(|e| e["id"] == 1001).unwrap();
+    assert_eq!(ep1_with_file["episodeFile"]["releaseGroup"], "FASTGRP");
+    assert_eq!(ep1_with_file["episodeFile"]["seriesId"], series_cid);
+
+    // 3. Episode files never include movie files.
+    let ep_files = mgr.sonarr_compat_episode_files(None, None).await.unwrap();
+    assert_eq!(ep_files.len(), 2);
+    assert!(ep_files.iter().all(|f| f["seriesId"] == series_cid));
+
+    // 4. Wanted missing & cutoff paged queries match SQL filter & IDs.
+    let missing_page = mgr.sonarr_compat_wanted_paged(false, 1, 10).await.unwrap();
+    assert_eq!(missing_page["totalRecords"], 1);
+    assert_eq!(missing_page["records"][0]["id"], 1003);
+    assert_eq!(missing_page["records"][0]["seriesId"], series_cid);
+
+    let cutoff_page = mgr.sonarr_compat_wanted_paged(true, 1, 10).await.unwrap();
+    assert_eq!(cutoff_page["totalRecords"], 1);
+    assert_eq!(cutoff_page["records"][0]["id"], 1002);
+    assert_eq!(cutoff_page["records"][0]["seriesId"], series_cid);
+
+    // 5. History queries return per-kind records only and handle out-of-range empty pages.
+    let tv_hist = mgr
+        .arr_compat_history_paged(MediaKind::Tv, 1, 20)
+        .await
+        .unwrap();
+    assert_eq!(tv_hist["totalRecords"], 1);
+    assert_eq!(tv_hist["records"][0]["seriesId"], series_cid);
+    assert!(tv_hist["records"][0]["episodeId"].as_u64().unwrap() >= 100_000_000);
+    let tv_hist_empty = mgr
+        .arr_compat_history_paged(MediaKind::Tv, 5, 20)
+        .await
+        .unwrap();
+    assert_eq!(tv_hist_empty["records"].as_array().unwrap().len(), 0);
+
+    // 6. Radarr movie list ignores TV files & returns movieFile metadata.
+    let movies_val = mgr.radarr_compat_movie_list(None).await.unwrap();
+    let movies_arr = movies_val.as_array().unwrap();
+    assert_eq!(movies_arr.len(), 1);
+    let movie_cid = movies_arr[0]["id"].as_u64().unwrap();
+    assert!(movie_cid > 0);
+    assert_eq!(movies_arr[0]["hasFile"], true);
+    assert_eq!(movies_arr[0]["sizeOnDisk"], 5_000_000);
+    assert_eq!(movies_arr[0]["movieFile"]["releaseGroup"], "UHDGRP");
+    let mov_hist = mgr
+        .arr_compat_history_paged(MediaKind::Movie, 1, 20)
+        .await
+        .unwrap();
+    assert_eq!(mov_hist["totalRecords"], 1);
+    assert_eq!(mov_hist["records"][0]["movieId"], movie_cid);
+
+    // 7. Empty transfer queue fast path works cleanly.
+    let sq = mgr.sonarr_compat_queue().await.unwrap();
+    assert_eq!(sq["totalRecords"], 0);
+    let rq = mgr.radarr_compat_queue().await.unwrap();
+    assert_eq!(rq["totalRecords"], 0);
+}
