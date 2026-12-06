@@ -425,7 +425,7 @@ pub fn CmdPalette() -> impl IntoView {
             }
             CmdAction::PauseAllTransfers => {
                 spawn_local(async move {
-                    match api_post_urlencoded("/api/v2/torrents/pause", "hashes=all").await {
+                    match api_post_urlencoded("/qbit/api/v2/torrents/pause", "hashes=all").await {
                         Ok(_) => {
                             app.toast("ok", "Paused all transfers");
                             app.trigger_refresh();
@@ -436,7 +436,7 @@ pub fn CmdPalette() -> impl IntoView {
             }
             CmdAction::ResumeAllTransfers => {
                 spawn_local(async move {
-                    match api_post_urlencoded("/api/v2/torrents/resume", "hashes=all").await {
+                    match api_post_urlencoded("/qbit/api/v2/torrents/resume", "hashes=all").await {
                         Ok(_) => {
                             app.toast("ok", "Resumed all transfers");
                             app.trigger_refresh();

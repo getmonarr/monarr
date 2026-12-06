@@ -2225,7 +2225,7 @@ fn TransferInspectorDrawer(
                                                 let h = h_re.clone();
                                                 spawn_local(async move {
                                                     let body = format!("hashes={}", url_encode(&h));
-                                                    match api_post_urlencoded("/api/v2/torrents/reannounce", &body).await {
+                                                    match api_post_urlencoded("/qbit/api/v2/torrents/reannounce", &body).await {
                                                         Ok(_) => { app.toast("ok", "Tracker reannounce triggered"); on_refresh.run(h); }
                                                         Err(e) => app.toast("danger", format!("Reannounce failed: {e}")),
                                                     }
