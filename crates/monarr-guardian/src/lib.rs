@@ -1051,6 +1051,41 @@ impl GuardianEngine {
         )
     }
 
+    /// Lists persisted orphan and RecycleBin records from SQLite without touching disk or backends.
+    pub async fn list_orphans(
+        &self,
+        state: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<OrphanRecycleRecord>> {
+        let normalized = normalize_orphan_state(state);
+        self.store()
+            .list_orphan_recycle(normalized.as_deref(), limit, offset)
+            .await
+    }
+
+    /// Counts persisted orphan and RecycleBin records in SQLite, optionally filtered by state.
+    pub async fn count_orphans(&self, state: Option<&str>) -> Result<usize> {
+        let normalized = normalize_orphan_state(state);
+        self.db
+            .with_conn(move |conn| {
+                let count: i64 = if let Some(st) = normalized {
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM guardian_orphan_recycle WHERE state = ?1",
+                        [&st],
+                        |row| row.get(0),
+                    )
+                } else {
+                    conn.query_row("SELECT COUNT(*) FROM guardian_orphan_recycle", [], |row| {
+                        row.get(0)
+                    })
+                }
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(usize::try_from(count.max(0)).unwrap_or(0))
+            })
+            .await
+    }
+
     pub async fn scan_orphans_full(&self, extra_skip_dirs: &[PathBuf]) -> Result<OrphanScanReport> {
         let cfg = self.config();
         self.orphan_manager()
@@ -1088,6 +1123,13 @@ impl GuardianEngine {
             .restore_orphan(id, &cfg, &policy)
             .await
     }
+}
+
+fn normalize_orphan_state(state: Option<&str>) -> Option<String> {
+    state
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
 }
 
 fn stricter_delete_policy(a: DeletePolicy, b: DeletePolicy) -> DeletePolicy {
@@ -3020,5 +3062,123 @@ mod tests {
         let g = GuardianEngine::new(opt_in, vec![], db, router, EventBus::default());
         let audit = g.audit().await.unwrap();
         assert!(audit.auto_prune_enabled);
+    }
+
+    #[tokio::test]
+    async fn list_orphans_reads_db_with_state_filter_pagination_and_count_without_backend() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        struct CountingBackend(AtomicUsize);
+
+        #[async_trait]
+        impl TransferBackend for CountingBackend {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                "counting-qbit"
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                self.0.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(Vec::new())
+            }
+            async fn get_transfer(&self, _info_hash: &str) -> Result<Option<TransferInfo>> {
+                self.0.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(None)
+            }
+            async fn add_transfer(&self, _req: AddTransferRequest) -> Result<TransferInfo> {
+                Err(MonarrError::Internal("unused".into()))
+            }
+            async fn control_transfer(
+                &self,
+                _info_hash: &str,
+                _action: TransferAction,
+                _delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempdir().unwrap();
+        let db_path = tmp.path().join("monarr.db");
+        let db = Database::open(&db_path).unwrap();
+        let backend = Arc::new(CountingBackend(AtomicUsize::new(0)));
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+
+        let g = GuardianEngine::new(
+            GuardianConfig::default(),
+            vec![tmp.path().join("nonexistent-scan-root")],
+            db,
+            router,
+            EventBus::default(),
+        );
+
+        let t0 = Utc::now() - chrono::Duration::minutes(30);
+        let t1 = t0 + chrono::Duration::minutes(5);
+        let t2 = t0 + chrono::Duration::minutes(10);
+        let mk_row = |id: &str, path: &str, seen: DateTime<Utc>| OrphanRecycleRecord {
+            id: id.into(),
+            original_path: PathBuf::from(path),
+            staged_path: None,
+            dev: 1,
+            ino: 100,
+            size_bytes: 1024,
+            nlink_at_scan: 1,
+            state: "detected".into(),
+            first_seen_at: seen,
+            staged_at: None,
+            purge_after: None,
+            updated_at: seen,
+        };
+        g.store()
+            .upsert_orphan_detected_batch(&[
+                mk_row("orp-1", "/dl/one.mkv", t0),
+                mk_row("orp-2", "/dl/two.mkv", t1),
+                mk_row("orp-3", "/dl/three.mkv", t2),
+            ])
+            .await
+            .unwrap();
+        g.store()
+            .mark_orphan_staged(
+                "orp-2",
+                std::path::Path::new("/dl/.RecycleBin/orp-2/two.mkv"),
+                t2 + chrono::Duration::minutes(1),
+                t2 + chrono::Duration::days(7),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(g.count_orphans(None).await.unwrap(), 3);
+        assert_eq!(g.count_orphans(Some("  DETECTED ")).await.unwrap(), 2);
+        assert_eq!(g.count_orphans(Some("staged")).await.unwrap(), 1);
+        assert_eq!(g.count_orphans(Some("purged")).await.unwrap(), 0);
+
+        let all = g.list_orphans(None, 10, 0).await.unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].id, "orp-2");
+
+        let detected_page0 = g.list_orphans(Some("DETECTED"), 1, 0).await.unwrap();
+        let detected_page1 = g.list_orphans(Some("detected"), 1, 1).await.unwrap();
+        assert_eq!(detected_page0.len(), 1);
+        assert_eq!(detected_page1.len(), 1);
+        assert_eq!(detected_page0[0].id, "orp-1");
+        assert_eq!(detected_page1[0].id, "orp-3");
+
+        let whitespace_filter = g.list_orphans(Some("   "), 10, 0).await.unwrap();
+        assert_eq!(whitespace_filter.len(), 3);
+
+        assert_eq!(
+            backend.0.load(AtomicOrdering::SeqCst),
+            0,
+            "list_orphans/count_orphans must never touch transfer backends"
+        );
+        assert!(
+            !tmp.path().join("monarr.db-shm").exists(),
+            "monarr.db-shm must remain absent"
+        );
     }
 }

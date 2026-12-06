@@ -1334,6 +1334,14 @@ pub trait ControlPlane: Send + Sync {
     async fn guardian_run_automation(&self, _dry_run: Option<bool>) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
+    async fn guardian_list_orphans(
+        &self,
+        _state: Option<String>,
+        _limit: usize,
+        _offset: usize,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
+    }
     async fn guardian_scan_orphans(&self) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }

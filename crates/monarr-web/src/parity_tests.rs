@@ -500,6 +500,29 @@ impl ControlPlane for ParityMockControl {
         Ok(json!({ "dry_run": dry_run.unwrap_or(true), "tags_added": 2 }))
     }
 
+    async fn guardian_list_orphans(
+        &self,
+        state: Option<String>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Value> {
+        let mut items = vec![json!({
+            "id": "orp-1",
+            "original_path": "/data/orphans/foo.mkv",
+            "state": "detected"
+        })];
+        if let Some(want) = state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            items.retain(|o| {
+                o.get("state")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(want))
+            });
+        }
+        let total = items.len();
+        let page: Vec<Value> = items.into_iter().skip(offset).take(limit).collect();
+        Ok(json!({ "total": total, "limit": limit, "offset": offset, "items": page }))
+    }
+
     async fn guardian_scan_orphans(&self) -> Result<Value> {
         Ok(json!({ "found": 1, "orphans": [{ "id": "orp-1", "path": "/data/orphans/foo.mkv" }] }))
     }
@@ -3073,4 +3096,224 @@ async fn youtube_takeout_and_cookies_sync_routes_enforce_auth_and_succeed() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["source"], "cookies_sync");
     assert_eq!(v["summary"]["added"], 3);
+}
+
+#[tokio::test]
+async fn guardian_orphans_get_uses_fast_db_list_and_supports_refresh_and_pagination() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+
+    struct CountingOrphansControl {
+        list_calls: AtomicUsize,
+        scan_calls: AtomicUsize,
+        last_query: StdMutex<Option<(Option<String>, usize, usize)>>,
+    }
+
+    #[async_trait]
+    impl ControlPlane for CountingOrphansControl {
+        async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
+            Ok(())
+        }
+        async fn require_any_module_enabled(&self, _ids: &[ModuleId]) -> Result<()> {
+            Ok(())
+        }
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            vec![]
+        }
+        async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+            Ok(ModuleDescriptor {
+                id,
+                display_name: "mock".to_string(),
+                description: "mock".to_string(),
+                compiled: true,
+                enabled,
+                state: ModuleState::Running,
+                last_error: None,
+            })
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, patch: Value) -> Result<Value> {
+            Ok(patch)
+        }
+        async fn guardian_list_orphans(
+            &self,
+            state: Option<String>,
+            limit: usize,
+            offset: usize,
+        ) -> Result<Value> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            *self.last_query.lock().unwrap() = Some((state.clone(), limit, offset));
+            let mut items = vec![
+                json!({
+                    "id": "orp-1",
+                    "original_path": "/data/orphans/a.mkv",
+                    "state": "detected"
+                }),
+                json!({
+                    "id": "orp-2",
+                    "original_path": "/data/orphans/b.mkv",
+                    "state": "staged"
+                }),
+                json!({
+                    "id": "orp-3",
+                    "original_path": "/data/orphans/c.mkv",
+                    "state": "detected"
+                }),
+            ];
+            if let Some(want) = state.as_deref() {
+                items.retain(|o| {
+                    o.get("state")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(want))
+                });
+            }
+            let total = items.len();
+            let page: Vec<Value> = items.into_iter().skip(offset).take(limit).collect();
+            Ok(json!({ "total": total, "limit": limit, "offset": offset, "items": page }))
+        }
+        async fn guardian_scan_orphans(&self) -> Result<Value> {
+            self.scan_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "found": 2,
+                "orphans": [
+                    { "id": "orp-scan-1", "path": "/data/orphans/new.mkv", "state": "detected" },
+                    { "id": "orp-scan-2", "path": "/data/orphans/old.mkv", "state": "staged" }
+                ]
+            }))
+        }
+    }
+
+    let ctrl = Arc::new(CountingOrphansControl {
+        list_calls: AtomicUsize::new(0),
+        scan_calls: AtomicUsize::new(0),
+        last_query: StdMutex::new(None),
+    });
+    let st = WebAppState {
+        cfg: WebConfig {
+            auth_token: Some(SecretString::new("adm-tok")),
+            auth_bypass_local_lan: false,
+            ..WebConfig::default()
+        },
+        control: ctrl.clone(),
+        mcp: None,
+        events: EventBus::default(),
+    };
+    let app = build_router(st, None);
+
+    let (s, _) = send(&app, "GET", "/api/v1/guardian/orphans", None, None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(ctrl.list_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ctrl.scan_calls.load(Ordering::SeqCst), 0);
+
+    // Default GET uses fast DB-backed list and never calls guardian_scan_orphans.
+    let (s, body) = send(
+        &app,
+        "GET",
+        "/api/v1/guardian/orphans",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(ctrl.list_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ctrl.scan_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(*ctrl.last_query.lock().unwrap(), Some((None, 200, 0)));
+    assert_eq!(body["total"], 3);
+    assert_eq!(body["items"].as_array().unwrap().len(), 3);
+
+    // Query filters + pagination clamping work without scanning.
+    let (s, body) = send(
+        &app,
+        "GET",
+        "/api/v1/guardian/orphans?state=%20DETECTED%20&limit=1&offset=1",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(ctrl.list_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(ctrl.scan_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        *ctrl.last_query.lock().unwrap(),
+        Some((Some("DETECTED".to_string()), 1, 1))
+    );
+    assert_eq!(body["total"], 2);
+    assert_eq!(body["items"].as_array().unwrap().len(), 1);
+    assert_eq!(body["items"][0]["id"], "orp-3");
+
+    // Extreme limits are clamped to 1..=1000 and refresh=false stays on DB list.
+    let (s, _) = send(
+        &app,
+        "GET",
+        "/api/v1/guardian/orphans?refresh=false&limit=0&offset=0",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(ctrl.list_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(ctrl.scan_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(*ctrl.last_query.lock().unwrap(), Some((None, 1, 0)));
+
+    let (s, _) = send(
+        &app,
+        "GET",
+        "/api/v1/guardian/orphans?limit=9999",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(*ctrl.last_query.lock().unwrap(), Some((None, 1000, 0)));
+
+    // Explicit ?refresh=true triggers synchronous guardian_scan_orphans and preserves normalization.
+    let (s, body) = send(
+        &app,
+        "GET",
+        "/api/v1/guardian/orphans?refresh=true",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(ctrl.scan_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(body["items"].as_array().unwrap().len(), 2);
+    assert_eq!(body["orphans"].as_array().unwrap().len(), 2);
+
+    let (s, body) = send(
+        &app,
+        "GET",
+        "/api/v1/guardian/orphans?refresh=true&state=staged",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(ctrl.scan_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(body["total"], 1);
+    assert_eq!(body["items"][0]["id"], "orp-scan-2");
+
+    // POST /api/v1/guardian/orphans/scan still triggers guardian_scan_orphans directly.
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/guardian/orphans/scan",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(ctrl.scan_calls.load(Ordering::SeqCst), 3);
 }

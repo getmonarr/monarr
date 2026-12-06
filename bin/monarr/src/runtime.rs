@@ -11691,6 +11691,32 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(feature = "guardian")]
+    async fn guardian_list_orphans(
+        &self,
+        state: Option<String>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Value> {
+        self.gate(ModuleId::Guardian)?;
+        let limit = limit.clamp(1, 1000);
+        let rows = self
+            .guardian
+            .list_orphans(state.as_deref(), limit, offset)
+            .await?;
+        let total = if offset == 0 && rows.len() < limit {
+            rows.len()
+        } else {
+            self.guardian.count_orphans(state.as_deref()).await?
+        };
+        Ok(json!({
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "items": rows,
+        }))
+    }
+
+    #[cfg(feature = "guardian")]
     async fn guardian_scan_orphans(&self) -> Result<Value> {
         self.gate(ModuleId::Guardian)?;
         let roots = self.configured_scan_roots().await;
