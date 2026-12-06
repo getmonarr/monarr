@@ -87,11 +87,20 @@ impl<'de> Deserialize<'de> for SecretString {
 }
 
 /// Redact passkeys, API keys, auth tokens, and userinfo from tracker/indexer URLs
+/// (including `http://`, `https://`, `udp://`, and percent-encoded `magnet:?` tracker URLs)
 /// before emitting them in logs, error messages, or API/MCP responses.
 pub fn redact_url_secrets(raw_url: &str) -> String {
+    redact_url_secrets_inner(raw_url, 0)
+}
+
+fn redact_url_secrets_inner(raw_url: &str, depth: u8) -> String {
+    if depth > 2 {
+        return "[REDACTED_URL]".to_string();
+    }
     let Ok(mut parsed) = url::Url::parse(raw_url) else {
         return "[REDACTED_URL]".to_string();
     };
+    let is_magnet = parsed.scheme().eq_ignore_ascii_case("magnet");
 
     if parsed.password().is_some() {
         let _ = parsed.set_password(Some("REDACTED"));
@@ -158,6 +167,8 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
                 })
             {
                 (k.into_owned(), "REDACTED".to_string())
+            } else if is_magnet && matches!(kl.as_str(), "tr" | "ws" | "xs" | "as") {
+                (k.into_owned(), redact_url_secrets_inner(&v, depth + 1))
             } else {
                 (k.into_owned(), v.into_owned())
             }
@@ -259,29 +270,37 @@ pub fn redact_url_secrets(raw_url: &str) -> String {
     parsed.to_string()
 }
 
-fn find_http_url_start(text: &str) -> Option<usize> {
+fn find_url_start(text: &str) -> Option<(usize, bool)> {
     let bytes = text.as_bytes();
     for i in 0..bytes.len() {
-        if bytes[i..].len() >= 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"http://") {
-            return Some(i);
+        let rem = &bytes[i..];
+        if (rem.len() >= 7 && rem[..7].eq_ignore_ascii_case(b"http://"))
+            || (rem.len() >= 8 && rem[..8].eq_ignore_ascii_case(b"https://"))
+            || (rem.len() >= 6 && rem[..6].eq_ignore_ascii_case(b"udp://"))
+        {
+            return Some((i, false));
         }
-        if bytes[i..].len() >= 8 && bytes[i..i + 8].eq_ignore_ascii_case(b"https://") {
-            return Some(i);
+        if rem.len() >= 8 && rem[..8].eq_ignore_ascii_case(b"magnet:?") {
+            return Some((i, true));
         }
     }
     None
 }
 
-/// Redact only `http://` / `https://` URL spans embedded inside prose error messages or logs,
-/// keeping HTTP status codes, hostnames, and diagnostic error text intact.
+/// Redact `http://`, `https://`, `udp://`, and `magnet:?` URL spans embedded inside prose error
+/// messages or logs, keeping HTTP status codes, hostnames, and diagnostic error text intact.
 pub fn redact_embedded_urls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = find_http_url_start(rest) {
+    while let Some((start, is_magnet)) = find_url_start(rest) {
         out.push_str(&rest[..start]);
         let after = &rest[start..];
         let end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | '>' | ','))
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '\'' | '"' | ')' | ']' | '>')
+                    || (!is_magnet && c == ',')
+            })
             .unwrap_or(after.len());
         let url_span = &after[..end];
         out.push_str(&redact_url_secrets(url_span));
@@ -291,11 +310,29 @@ pub fn redact_embedded_urls(text: &str) -> String {
     out
 }
 
+fn is_dial_spec_object(map: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let Some(key_str) = map.get("key").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    !key_str.is_empty()
+        && key_str.len() <= 64
+        && key_str.contains('_')
+        && key_str
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && map.get("subsystem").and_then(|v| v.as_str()).is_some()
+        && map.get("unit").and_then(|v| v.as_str()).is_some()
+        && map.get("hard_min").and_then(|v| v.as_u64()).is_some()
+        && map.get("hard_max").and_then(|v| v.as_u64()).is_some()
+}
+
 /// Recursively redact secret fields (`passkey`, `authkey`, `torrent_pass`, `api_key`, `irc_key`,
-/// `password`, `token`, `secret`), credentialed URLs, and email addresses inside arbitrary JSON payloads.
+/// `session_key`, `password`, `token`, `secret`), credentialed URLs, and email addresses inside
+/// arbitrary JSON payloads while preserving non-secret `DialSpec.key` identifiers.
 pub fn redact_json_secrets(val: &mut serde_json::Value) {
     const SECRET_KEYS: &[&str] = &[
         "key",
+        "session_key",
         "passkey",
         "torrent_pass",
         "authkey",
@@ -317,22 +354,25 @@ pub fn redact_json_secrets(val: &mut serde_json::Value) {
     ];
     match val {
         serde_json::Value::Object(map) => {
+            let dial_spec = is_dial_spec_object(map);
             for (k, v) in map.iter_mut() {
                 let kl = k.to_ascii_lowercase();
-                let is_secret_key = SECRET_KEYS.iter().any(|sk| kl == *sk)
-                    || kl.contains("passkey")
-                    || kl.contains("authkey")
-                    || kl.contains("torrent_pass")
-                    || kl.contains("irckey")
-                    || kl.contains("irc_key")
-                    || kl.contains("rsskey")
-                    || kl.contains("rss_key")
-                    || kl.contains("apiuser")
-                    || kl.contains("api_user")
-                    || kl.contains("client_secret")
-                    || kl.ends_with("_secret")
-                    || kl.ends_with("_password")
-                    || kl.ends_with("_token");
+                let is_exempt_dial_key = dial_spec && kl == "key";
+                let is_secret_key = !is_exempt_dial_key
+                    && (SECRET_KEYS.iter().any(|sk| kl == *sk)
+                        || kl.contains("passkey")
+                        || kl.contains("authkey")
+                        || kl.contains("torrent_pass")
+                        || kl.contains("irckey")
+                        || kl.contains("irc_key")
+                        || kl.contains("rsskey")
+                        || kl.contains("rss_key")
+                        || kl.contains("apiuser")
+                        || kl.contains("api_user")
+                        || kl.contains("client_secret")
+                        || kl.ends_with("_secret")
+                        || kl.ends_with("_password")
+                        || kl.ends_with("_token"));
                 if is_secret_key {
                     if let serde_json::Value::String(s) = v {
                         if !s.is_empty() {
@@ -359,11 +399,18 @@ pub fn redact_json_secrets(val: &mut serde_json::Value) {
         }
         serde_json::Value::String(s) => {
             let lower = s.to_ascii_lowercase();
-            if (lower.starts_with("http://") || lower.starts_with("https://"))
+            if (lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("udp://")
+                || lower.starts_with("magnet:?"))
                 && !s.chars().any(char::is_whitespace)
             {
                 *s = redact_url_secrets(s);
-            } else if lower.contains("http://") || lower.contains("https://") {
+            } else if lower.contains("http://")
+                || lower.contains("https://")
+                || lower.contains("udp://")
+                || lower.contains("magnet:?")
+            {
                 *s = redact_embedded_urls(s);
             } else if lower.contains("passkey=")
                 || lower.contains("authkey=")
@@ -553,5 +600,107 @@ mod tests {
         // Unauthed LAN HDHR endpoints are not mangled.
         let hdhr_lan = redact_url_secrets("http://192.168.1.5:8787/hdhr/discover.json");
         assert_eq!(hdhr_lan, "http://192.168.1.5:8787/hdhr/discover.json");
+    }
+
+    #[test]
+    fn dial_spec_key_preserved_while_secret_keys_and_session_key_redacted() {
+        let mut payload = serde_json::json!({
+            "specs": [
+                {
+                    "key": "connection_speed_per_sec",
+                    "subsystem": "discovery",
+                    "unit": "dials/s",
+                    "default": 0,
+                    "hard_min": 0,
+                    "hard_max": 200,
+                    "regime": "all",
+                    "tier": "config_leashed",
+                    "paired_sensors": ["half_open_count"],
+                    "description": "Max outbound dial rate"
+                },
+                {
+                    "key": "max_unchoked_peers",
+                    "subsystem": "choker",
+                    "unit": "peers",
+                    "default": 8,
+                    "hard_min": 1,
+                    "hard_max": 64,
+                    "regime": "all",
+                    "tier": "rl_tunable",
+                    "paired_sensors": ["upload_rate_bps"],
+                    "description": "Max unchoked upload slots"
+                }
+            ],
+            "torrents": [
+                {
+                    "info_hash": "0123456789abcdef0123456789abcdef01234567",
+                    "session_key": "deadbeef12345678",
+                    "recent_announces": [
+                        { "key": "announce_key_secret_99" }
+                    ]
+                }
+            ],
+            "credentials": {
+                "key": "raw_secret_key_value"
+            }
+        });
+        redact_json_secrets(&mut payload);
+        assert_eq!(payload["specs"][0]["key"], "connection_speed_per_sec");
+        assert_eq!(payload["specs"][1]["key"], "max_unchoked_peers");
+        assert_eq!(payload["torrents"][0]["session_key"], "[REDACTED]");
+        assert_eq!(
+            payload["torrents"][0]["recent_announces"][0]["key"],
+            "[REDACTED]"
+        );
+        assert_eq!(payload["credentials"]["key"], "[REDACTED]");
+        let serialized = payload.to_string();
+        assert!(!serialized.contains("deadbeef12345678"));
+        assert!(!serialized.contains("announce_key_secret_99"));
+        assert!(!serialized.contains("raw_secret_key_value"));
+    }
+
+    #[test]
+    fn udp_and_magnet_tracker_urls_redact_passkeys() {
+        let udp_path = redact_url_secrets(
+            "udp://tracker.private.example:6969/0123456789abcdef0123456789abcdef/announce",
+        );
+        assert!(!udp_path.contains("0123456789abcdef"));
+        assert!(udp_path.contains("REDACTED_KEY"));
+        assert!(udp_path.starts_with("udp://tracker.private.example:6969/"));
+
+        let udp_query = redact_url_secrets(
+            "udp://tracker.private.example:6969/announce?passkey=udpsecret999&event=started",
+        );
+        assert!(!udp_query.contains("udpsecret999"));
+        assert!(udp_query.contains("passkey=REDACTED"));
+        assert!(udp_query.contains("event=started"));
+
+        let magnet = "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&dn=Release.2026&tr=https%3A%2F%2Flandof.tv%2F0123456789abcdef0123456789abcdef%2Fannounce&tr=udp%3A%2F%2Ftracker.priv%3A6969%2Ffedcba9876543210fedcba9876543210%2Fannounce%3Fpasskey%3Dmagsecret77";
+        let clean_magnet = redact_url_secrets(magnet);
+        assert!(!clean_magnet.contains("0123456789abcdef"));
+        assert!(!clean_magnet.contains("fedcba9876543210"));
+        assert!(!clean_magnet.contains("magsecret77"));
+        assert!(clean_magnet.contains("REDACTED_KEY"));
+        assert!(clean_magnet.contains("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+
+        let prose = format!(
+            "UDP failed for udp://tracker.private.example:6969/0123456789abcdef0123456789abcdef/announce and magnet {magnet} (timeout)"
+        );
+        let clean_prose = redact_embedded_urls(&prose);
+        assert!(!clean_prose.contains("0123456789abcdef"));
+        assert!(!clean_prose.contains("fedcba9876543210"));
+        assert!(!clean_prose.contains("magsecret77"));
+        assert!(clean_prose.contains("(timeout)"));
+
+        let mut payload = serde_json::json!({
+            "udp_tracker": "udp://tracker.private.example:6969/0123456789abcdef0123456789abcdef/announce",
+            "magnet_uri": magnet,
+            "error": prose
+        });
+        redact_json_secrets(&mut payload);
+        let serialized = payload.to_string();
+        assert!(!serialized.contains("0123456789abcdef"));
+        assert!(!serialized.contains("fedcba9876543210"));
+        assert!(!serialized.contains("magsecret77"));
     }
 }

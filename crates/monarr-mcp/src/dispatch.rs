@@ -157,7 +157,7 @@ impl McpServer {
                     Ok(added) => {
                         self.audit(name, "transfer_add", false, true, "ok", &added.info_hash)
                             .await;
-                        Ok(serde_json::to_value(added).unwrap_or_default())
+                        Ok(self.fence_payload(serde_json::to_value(added).unwrap_or_default()))
                     }
                     Err(e) => {
                         self.audit(name, "transfer_add", false, true, "error", &e.to_string())
@@ -191,7 +191,7 @@ impl McpServer {
                 self.check_read_only(name, &action_desc).await?;
 
                 if action == TransferAction::Remove {
-                    if let Some(preview) = self
+                    if let Some(mut preview) = self
                         .enforce_confirm_or_preview(
                             name,
                             &action_desc,
@@ -200,6 +200,13 @@ impl McpServer {
                         )
                         .await?
                     {
+                        let target_ctx = self.build_remove_preview_context(hash).await;
+                        if let Some(obj) = preview.as_object_mut() {
+                            obj.insert("delete_policy".into(), json!(policy));
+                            if let Some(ctx) = target_ctx {
+                                obj.insert("target".into(), ctx);
+                            }
+                        }
                         return Ok(preview);
                     }
                 }
@@ -278,11 +285,9 @@ impl McpServer {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| MonarrError::Parse("missing 'info_hash'".into()))?
                     .to_string();
-                let res = self.control.tune_transfer(&hash, args.clone()).await?;
-                if let Some(loc) = args.get("location").and_then(|v| v.as_str()) {
-                    self.control.set_transfer_location(&hash, loc).await?;
-                }
-                if let (Some(ids_v), Some(prio)) = (
+                let location = args.get("location").and_then(|v| v.as_str());
+                let trackers = args.get("trackers").filter(|v| !v.is_null());
+                let parsed_file_prio = if let (Some(ids_v), Some(prio)) = (
                     args.get("file_ids"),
                     args.get("priority")
                         .and_then(|v| v.as_u64())
@@ -290,18 +295,63 @@ impl McpServer {
                 ) {
                     let file_ids: Vec<usize> = serde_json::from_value(ids_v.clone())
                         .map_err(|e| MonarrError::Parse(format!("invalid file_ids: {e}")))?;
-                    self.control
+                    Some((file_ids, prio))
+                } else {
+                    None
+                };
+                let mut req = args.clone();
+                if let Some(obj) = req.as_object_mut() {
+                    obj.remove("confirm_token");
+                }
+                if location.is_some() || trackers.is_some() {
+                    let action_desc = format!("transfer_tune:{hash}:{req}");
+                    if let Some(preview) = self
+                        .enforce_confirm_or_preview(
+                            name,
+                            &action_desc,
+                            &args,
+                            "Re-invoke with confirm_token to relocate transfer files or modify tracker URLs.",
+                        )
+                        .await?
+                    {
+                        return Ok(preview);
+                    }
+                }
+                let tune_res = self.control.tune_transfer(&hash, req).await?;
+                let mut steps = serde_json::Map::new();
+                steps.insert("tune".into(), tune_res.clone());
+                if let Some(loc) = location {
+                    let loc_res = self.control.set_transfer_location(&hash, loc).await?;
+                    steps.insert("location".into(), loc_res);
+                }
+                if let Some((file_ids, prio)) = parsed_file_prio {
+                    let prio_res = self
+                        .control
                         .set_transfer_file_priority(&hash, file_ids, prio)
                         .await?;
+                    steps.insert("file_priority".into(), prio_res);
                 }
-                if let Some(tr) = args.get("trackers") {
-                    self.control
+                if let Some(tr) = trackers {
+                    let tr_res = self
+                        .control
                         .edit_transfer_trackers(&hash, tr.clone())
                         .await?;
+                    steps.insert("trackers".into(), tr_res);
                 }
                 self.audit(name, "transfer_tune", false, true, "ok", &hash)
                     .await;
-                Ok(res)
+                let mut out = match tune_res {
+                    Value::Object(map) => map,
+                    other => {
+                        let mut m = serde_json::Map::new();
+                        m.insert("ok".into(), Value::Bool(true));
+                        m.insert("info_hash".into(), Value::String(hash));
+                        m.insert("tune".into(), other);
+                        m
+                    }
+                };
+                out.insert("steps".into(), Value::Object(steps));
+                Ok(Value::Object(out))
             }
             "monarr_transfer_limits" => {
                 let has_update = args.get("download_limit_bps").is_some()
@@ -336,24 +386,47 @@ impl McpServer {
                     .get("dry_run")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                if !dry_run {
-                    self.check_read_only(name, "transfer_migrate").await?;
+                let remove_source = args
+                    .get("remove_source")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let mut req = args.clone();
+                if let Some(obj) = req.as_object_mut() {
+                    obj.remove("confirm_token");
                 }
-                let res = self.control.migrate_transfers(args).await?;
-                self.audit(
-                    name,
-                    "transfer_migrate",
-                    dry_run,
-                    !dry_run,
-                    "ok",
-                    "completed",
-                )
-                .await;
+                let action_desc = format!("transfer_migrate:{req}");
+                if !dry_run {
+                    self.check_read_only(name, &action_desc).await?;
+                    if remove_source {
+                        if let Some(preview) = self
+                            .enforce_confirm_or_preview(
+                                name,
+                                &action_desc,
+                                &args,
+                                "Re-invoke with confirm_token to migrate transfers and remove source entries.",
+                            )
+                            .await?
+                        {
+                            return Ok(preview);
+                        }
+                    }
+                }
+                let res = self.control.migrate_transfers(req).await;
+                self.audit_and_fence(name, &action_desc, dry_run, !dry_run, "completed", res)
+                    .await
+            }
+            "monarr_bt_telemetry" => {
+                let res = self.control.bt_native_telemetry().await?;
                 Ok(self.fence_payload(res))
             }
-            "monarr_bt_telemetry" => self.control.bt_native_telemetry().await,
-            "monarr_bt_telemetry_windows" => self.control.bt_native_telemetry_windows().await,
-            "monarr_bt_diagnose" => self.control.bt_native_diagnose().await,
+            "monarr_bt_telemetry_windows" => {
+                let res = self.control.bt_native_telemetry_windows().await?;
+                Ok(self.fence_payload(res))
+            }
+            "monarr_bt_diagnose" => {
+                let res = self.control.bt_native_diagnose().await?;
+                Ok(self.fence_payload(res))
+            }
             "monarr_bt_dials_get" => self.control.bt_native_dials_get().await,
             "monarr_bt_dials_tune" => {
                 self.check_read_only(name, "bt_dials_tune").await?;
@@ -413,8 +486,20 @@ impl McpServer {
                             "monarr_bt_strict_mode requires boolean 'enabled'".into(),
                         )
                     })?;
+                let action_desc = format!("bt_strict_mode:enabled={enabled}");
+                self.check_read_only(name, &action_desc).await?;
                 if !enabled {
-                    self.check_read_only(name, "bt_strict_mode").await?;
+                    if let Some(preview) = self
+                        .enforce_confirm_or_preview(
+                            name,
+                            &action_desc,
+                            &args,
+                            "Re-invoke with confirm_token to disable global strict private-tracker mode.",
+                        )
+                        .await?
+                    {
+                        return Ok(preview);
+                    }
                 }
                 let res = self.control.bt_native_set_strict_mode(enabled).await?;
                 self.audit(
@@ -973,8 +1058,23 @@ impl McpServer {
                     .get("dry_run")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                let res = self.control.evaluate_queue_hygiene(dry).await?;
-                Ok(self.fence_payload(res))
+                let action_desc = format!("queue_hygiene:dry_run={dry}");
+                if !dry {
+                    if let Some(preview) = self
+                        .guard_live_mutation(
+                            name,
+                            &action_desc,
+                            &args,
+                            "Re-invoke with confirm_token to execute live queue hygiene actions.",
+                        )
+                        .await?
+                    {
+                        return Ok(preview);
+                    }
+                }
+                let res = self.control.evaluate_queue_hygiene(dry).await;
+                self.audit_and_fence(name, &action_desc, dry, !dry, "queue_hygiene", res)
+                    .await
             }
             "monarr_subtitles_scan" => {
                 let dry = args
@@ -1042,9 +1142,27 @@ impl McpServer {
                     .get("min_unwatched_days")
                     .and_then(|v| v.as_u64())
                     .and_then(|v| u32::try_from(v).ok());
-                let dry = args.get("dry_run").and_then(|v| v.as_bool());
-                let res = self.control.evaluate_retention(min_days, dry).await?;
-                Ok(self.fence_payload(res))
+                let dry = args
+                    .get("dry_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let action_desc = format!("retention_evaluate:min_days={min_days:?}:dry_run={dry}");
+                if !dry {
+                    if let Some(preview) = self
+                        .guard_live_mutation(
+                            name,
+                            &action_desc,
+                            &args,
+                            "Re-invoke with confirm_token to execute live retention eviction.",
+                        )
+                        .await?
+                    {
+                        return Ok(preview);
+                    }
+                }
+                let res = self.control.evaluate_retention(min_days, Some(dry)).await;
+                self.audit_and_fence(name, &action_desc, dry, !dry, "retention_evaluate", res)
+                    .await
             }
             "monarr_telemetry_summary" => {
                 let res = self.control.telemetry_summary().await?;
@@ -1242,7 +1360,6 @@ impl McpServer {
                     .await
             }
             "monarr_transfer_blocklist" => {
-                self.check_read_only(name, "transfer_blocklist").await?;
                 let hash = args
                     .get("info_hash")
                     .and_then(|v| v.as_str())
@@ -1251,10 +1368,21 @@ impl McpServer {
                     .get("reason")
                     .and_then(|v| v.as_str())
                     .unwrap_or("mcp blocklisted");
-                let res = self.control.blocklist_transfer(hash, reason).await?;
-                self.audit(name, "transfer_blocklist", false, true, "ok", hash)
-                    .await;
-                Ok(res)
+                let action_desc = format!("transfer_blocklist:{hash}:{reason}");
+                if let Some(preview) = self
+                    .guard_live_mutation(
+                        name,
+                        &action_desc,
+                        &args,
+                        "Re-invoke with confirm_token to blocklist and remove this transfer.",
+                    )
+                    .await?
+                {
+                    return Ok(preview);
+                }
+                let res = self.control.blocklist_transfer(hash, reason).await;
+                self.audit_and_fence(name, &action_desc, false, true, hash, res)
+                    .await
             }
             "monarr_tv_series_detail" => {
                 let item_id = args
@@ -2306,6 +2434,104 @@ impl McpServer {
             }
             other => Err(MonarrError::NotFound(format!("unknown MCP tool '{other}'"))),
         }
+    }
+
+    async fn build_remove_preview_context(&self, hash: &str) -> Option<Value> {
+        let mut ctx = serde_json::Map::new();
+        ctx.insert("info_hash".into(), Value::String(hash.to_string()));
+
+        if let Ok(detail) = self.control.inspect_transfer(hash).await {
+            let info = detail.get("info").unwrap_or(&detail);
+            if let Some(v) = info.get("name") {
+                ctx.insert("name".into(), v.clone());
+            }
+            if let Some(v) = info
+                .get("total_bytes")
+                .or_else(|| info.get("size_bytes"))
+                .or_else(|| info.get("size"))
+            {
+                ctx.insert("size_bytes".into(), v.clone());
+            }
+            if let Some(v) = info.get("backend") {
+                ctx.insert("backend".into(), v.clone());
+            }
+            if let Some(v) = info.get("state") {
+                ctx.insert("state".into(), v.clone());
+            }
+            if let Some(v) = info.get("is_private") {
+                ctx.insert("is_private".into(), v.clone());
+            }
+            if let Some(v) = info.get("tracker_domain") {
+                ctx.insert("tracker_domain".into(), v.clone());
+            }
+            if let Some(v) = info.get("ratio") {
+                ctx.insert("ratio".into(), v.clone());
+            }
+            if let Some(v) = info.get("seed_time_secs") {
+                ctx.insert("seed_time_secs".into(), v.clone());
+            }
+            for extra_key in [
+                "shared_hardlinks",
+                "hardlinks",
+                "hnr_status",
+                "classification",
+                "provenance",
+            ] {
+                if let Some(v) = detail.get(extra_key).or_else(|| info.get(extra_key)) {
+                    ctx.insert(extra_key.into(), v.clone());
+                }
+            }
+        } else if let Ok(transfers) = self.control.list_transfers().await {
+            if let Some(t) = transfers
+                .into_iter()
+                .find(|t| t.info_hash.eq_ignore_ascii_case(hash))
+            {
+                ctx.insert("name".into(), Value::String(t.name));
+                ctx.insert("size_bytes".into(), json!(t.total_bytes));
+                ctx.insert("backend".into(), json!(t.backend));
+                ctx.insert("state".into(), json!(t.state));
+                ctx.insert("is_private".into(), json!(t.is_private));
+                if let Some(dom) = t.tracker_domain {
+                    ctx.insert("tracker_domain".into(), Value::String(dom));
+                }
+                ctx.insert("ratio".into(), json!(t.ratio));
+                ctx.insert("seed_time_secs".into(), json!(t.seed_time_secs));
+            }
+        }
+
+        if let Ok(audit) = self.control.guardian_audit().await {
+            if let Some(entry) = audit
+                .get("entries")
+                .and_then(Value::as_array)
+                .and_then(|entries| {
+                    entries.iter().find(|e| {
+                        e.get("info_hash")
+                            .and_then(Value::as_str)
+                            .is_some_and(|h| h.eq_ignore_ascii_case(hash))
+                    })
+                })
+            {
+                if let Some(v) = entry.get("classification") {
+                    ctx.entry("hnr_classification".to_string())
+                        .or_insert_with(|| v.clone());
+                }
+                if let Some(v) = entry.get("shared_hardlinks") {
+                    ctx.entry("shared_hardlinks".to_string())
+                        .or_insert_with(|| v.clone());
+                }
+                if let Some(v) = entry.get("missing_files") {
+                    ctx.entry("missing_files".to_string())
+                        .or_insert_with(|| v.clone());
+                }
+            }
+        }
+
+        if ctx.len() <= 1 {
+            return None;
+        }
+        let mut val = Value::Object(ctx);
+        crate::sanitize_value(&mut val);
+        Some(val)
     }
 
     async fn guard_live_mutation(

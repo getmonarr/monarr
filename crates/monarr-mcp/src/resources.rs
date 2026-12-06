@@ -1,7 +1,6 @@
+use crate::McpServer;
 use monarr_core::{MonarrError, Result};
-use monarr_kernel::ControlPlane;
 use serde_json::{json, Value};
-use std::sync::Arc;
 
 pub fn resources_list() -> Value {
     json!({
@@ -52,7 +51,7 @@ pub fn resources_list() -> Value {
     })
 }
 
-pub async fn read_resource(control: &Arc<dyn ControlPlane>, uri: &str) -> Result<Value> {
+pub async fn read_resource(server: &McpServer, uri: &str) -> Result<Value> {
     if uri == "monarr://agent-guide" {
         return Ok(json!({
             "contents": [{
@@ -62,6 +61,7 @@ pub async fn read_resource(control: &Arc<dyn ControlPlane>, uri: &str) -> Result
             }]
         }));
     }
+    let control = &server.control;
     let mut content = match uri {
         "monarr://status" => control.status_json().await?,
         "monarr://config" => control.get_redacted_config().await?,
@@ -78,12 +78,30 @@ pub async fn read_resource(control: &Arc<dyn ControlPlane>, uri: &str) -> Result
             )));
         }
     };
-    monarr_core::secret::redact_json_secrets(&mut content);
+    let is_untrusted = matches!(
+        uri,
+        "monarr://transfers" | "monarr://bt/telemetry" | "monarr://bt/diagnose"
+    );
+    if is_untrusted {
+        content = server.fence_payload(content);
+    } else {
+        monarr_core::secret::redact_json_secrets(&mut content);
+    }
+    let pretty = serde_json::to_string_pretty(&content).unwrap_or_default();
+    let text = if content
+        .get("untrusted_external_data")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        format!("{}{pretty}", crate::UNTRUSTED_TEXT_BANNER)
+    } else {
+        pretty
+    };
     Ok(json!({
         "contents": [{
             "uri": uri,
             "mimeType": "application/json",
-            "text": serde_json::to_string_pretty(&content).unwrap_or_default()
+            "text": text
         }]
     }))
 }

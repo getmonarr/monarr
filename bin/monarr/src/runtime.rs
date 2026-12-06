@@ -3363,7 +3363,10 @@ impl ControlPlane for MonarrRuntime {
         ) = {
             let mut cfg = self.config.write().await;
             let prev_modules = cfg.modules.clone();
-            cfg.apply_json_patch(&patch)?;
+            let mut candidate = cfg.clone();
+            candidate.apply_json_patch(&patch)?;
+            validate_config_patch_policy(&cfg, &candidate, &patch)?;
+            *cfg = candidate;
             let mut module_toggles: Vec<(ModuleId, bool)> = Vec::new();
             if patch.get("modules").is_some() {
                 for &id in ModuleId::ALL {
@@ -4068,10 +4071,17 @@ impl ControlPlane for MonarrRuntime {
         if trimmed.is_empty() {
             return Err(MonarrError::Config("location path cannot be empty".into()));
         }
-        self.transfers
-            .set_location(info_hash, std::path::Path::new(trimmed))
-            .await?;
-        Ok(json!({ "ok": true, "info_hash": info_hash, "location": trimmed }))
+        let download_roots = {
+            let cfg = self.config.read().await;
+            configured_download_roots_for_config(&cfg)
+        };
+        let resolved = validate_and_resolve_transfer_location(trimmed, &download_roots)?;
+        self.transfers.set_location(info_hash, &resolved).await?;
+        Ok(json!({
+            "ok": true,
+            "info_hash": info_hash,
+            "location": resolved.display().to_string()
+        }))
     }
 
     #[cfg(any(
@@ -17812,6 +17822,262 @@ fn is_secret_config_key(key: &str) -> bool {
     )
 }
 
+const STRICT_WHITELIST_TRACKER_DOMAINS: &[&str] =
+    &["broadcasthe.net", "landof.tv", "passthepopcorn.me"];
+
+fn is_strict_whitelist_domain_entry(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host = reqwest::Url::parse(&trimmed)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        })
+        .unwrap_or(trimmed);
+    STRICT_WHITELIST_TRACKER_DOMAINS
+        .iter()
+        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+}
+
+pub(crate) fn validate_config_patch_policy(
+    current: &MonarrConfig,
+    candidate: &MonarrConfig,
+    patch: &Value,
+) -> Result<()> {
+    if let Some(raw_list) = patch
+        .pointer("/bt_native/approved_private_trackers")
+        .and_then(Value::as_array)
+    {
+        for entry in raw_list {
+            if let Some(s) = entry.as_str() {
+                if is_strict_whitelist_domain_entry(s) {
+                    return Err(MonarrError::Policy(format!(
+                        "cannot add strict-whitelist tracker '{s}' to bt_native.approved_private_trackers via runtime config patch; edit monarr.toml directly and restart"
+                    )));
+                }
+            }
+        }
+    }
+    if candidate.bt_native.approved_private_trackers != current.bt_native.approved_private_trackers {
+        if let Some(strict) = candidate
+            .bt_native
+            .approved_private_trackers
+            .iter()
+            .find(|d| is_strict_whitelist_domain_entry(d))
+        {
+            return Err(MonarrError::Policy(format!(
+                "cannot add strict-whitelist tracker '{strict}' to bt_native.approved_private_trackers via runtime config patch; edit monarr.toml directly and restart"
+            )));
+        }
+        return Err(MonarrError::Policy(
+            "modifying bt_native.approved_private_trackers via runtime config patch is forbidden; edit monarr.toml directly and restart"
+                .into(),
+        ));
+    }
+    if current.mcp.read_only && !candidate.mcp.read_only {
+        return Err(MonarrError::Policy(
+            "cannot weaken mcp.read_only from true to false via runtime config patch; edit monarr.toml directly and restart"
+                .into(),
+        ));
+    }
+    if current.mcp.require_explicit_confirm_for_destructive
+        && !candidate.mcp.require_explicit_confirm_for_destructive
+    {
+        return Err(MonarrError::Policy(
+            "cannot weaken mcp.require_explicit_confirm_for_destructive from true to false via runtime config patch; edit monarr.toml directly and restart"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    feature = "bt-native",
+    feature = "bt-external",
+    feature = "usenet",
+    feature = "crossseed",
+    feature = "guardian",
+    test
+))]
+fn configured_download_roots_for_config(cfg: &MonarrConfig) -> Vec<std::path::PathBuf> {
+    let mut roots: Vec<std::path::PathBuf> = cfg
+        .storage
+        .download_roots
+        .iter()
+        .filter(|p| !p.as_os_str().is_empty())
+        .cloned()
+        .collect();
+    if !cfg.bt_native.download_dir.as_os_str().is_empty() {
+        roots.push(cfg.bt_native.download_dir.clone());
+    }
+    if !cfg.usenet.download_dir.as_os_str().is_empty() {
+        roots.push(cfg.usenet.download_dir.clone());
+    }
+    if roots.is_empty() {
+        let def = MonarrConfig::default();
+        roots.extend(def.storage.download_roots);
+        roots.push(def.bt_native.download_dir);
+        roots.push(def.usenet.download_dir);
+    }
+    roots
+}
+
+#[cfg(any(
+    feature = "bt-native",
+    feature = "bt-external",
+    feature = "usenet",
+    feature = "crossseed",
+    feature = "guardian",
+    test
+))]
+fn lexical_normalize_location(path: &std::path::Path) -> Result<std::path::PathBuf> {
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+            std::path::Component::RootDir => out.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                return Err(MonarrError::Policy(
+                    "location path must not contain '..' traversal segments".into(),
+                ));
+            }
+            std::path::Component::Normal(seg) => out.push(seg),
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(any(
+    feature = "bt-native",
+    feature = "bt-external",
+    feature = "usenet",
+    feature = "crossseed",
+    feature = "guardian",
+    test
+))]
+fn canonicalize_with_existing_ancestor(path: &std::path::Path) -> Result<std::path::PathBuf> {
+    let normalized = lexical_normalize_location(path)?;
+    let abs = if normalized.is_absolute() {
+        normalized
+    } else {
+        std::env::current_dir()
+            .map_err(|_| MonarrError::Policy("failed to resolve working directory".into()))?
+            .join(&normalized)
+    };
+    let mut existing = abs.as_path();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(existing) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let target = std::fs::canonicalize(existing).map_err(|_| {
+                        MonarrError::Policy(
+                            "location path traverses a broken or unresolvable symlink".into(),
+                        )
+                    })?;
+                    let mut resolved = target;
+                    for seg in suffix.into_iter().rev() {
+                        resolved.push(seg);
+                    }
+                    return Ok(resolved);
+                }
+                break;
+            }
+            Err(_) => {
+                let Some(name) = existing.file_name() else {
+                    break;
+                };
+                suffix.push(name.to_os_string());
+                let Some(parent) = existing.parent() else {
+                    break;
+                };
+                existing = parent;
+            }
+        }
+    }
+    let mut resolved = if existing.exists() {
+        std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf())
+    } else {
+        existing.to_path_buf()
+    };
+    for seg in suffix.into_iter().rev() {
+        resolved.push(seg);
+    }
+    Ok(resolved)
+}
+
+#[cfg(any(
+    feature = "bt-native",
+    feature = "bt-external",
+    feature = "usenet",
+    feature = "crossseed",
+    feature = "guardian",
+    test
+))]
+pub(crate) fn validate_and_resolve_transfer_location(
+    raw: &str,
+    download_roots: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(MonarrError::Config("location path cannot be empty".into()));
+    }
+    if trimmed.bytes().any(|b| b == 0 || b < 0x20) {
+        return Err(MonarrError::Policy(
+            "location path contains invalid control or null characters".into(),
+        ));
+    }
+    let req_path = std::path::Path::new(trimmed);
+    let _ = lexical_normalize_location(req_path)?;
+
+    let mut resolved_roots = Vec::with_capacity(download_roots.len());
+    for root in download_roots {
+        if let Ok(r) = canonicalize_with_existing_ancestor(root) {
+            resolved_roots.push(r);
+        }
+    }
+    if resolved_roots.is_empty() {
+        return Err(MonarrError::Policy(
+            "no configured download directories available".into(),
+        ));
+    }
+
+    if req_path.is_absolute() {
+        let candidate = canonicalize_with_existing_ancestor(req_path)?;
+        if resolved_roots
+            .iter()
+            .any(|root| candidate.starts_with(root))
+        {
+            return Ok(candidate);
+        }
+        return Err(MonarrError::Policy(
+            "location path is outside configured download directories".into(),
+        ));
+    }
+
+    if let Ok(direct) = canonicalize_with_existing_ancestor(req_path) {
+        if resolved_roots.iter().any(|root| direct.starts_with(root)) {
+            return Ok(direct);
+        }
+    }
+    let anchored = download_roots[0].join(req_path);
+    let candidate = canonicalize_with_existing_ancestor(&anchored)?;
+    if resolved_roots
+        .iter()
+        .any(|root| candidate.starts_with(root))
+    {
+        Ok(candidate)
+    } else {
+        Err(MonarrError::Policy(
+            "location path is outside configured download directories".into(),
+        ))
+    }
+}
+
 pub(crate) fn sanitize_config_patch_for_overlay(val: &Value) -> Value {
     let normalized = monarr_core::normalize_config_patch_module_aliases(val);
     sanitize_config_patch_for_overlay_inner(&normalized)
@@ -21176,6 +21442,113 @@ mod tests {
             .unwrap();
         assert_eq!(slots["total"], 2);
         assert_eq!(slots["items"].as_array().unwrap().len(), 2);
+
+        let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
+    async fn patch_config_rejects_approved_private_trackers_and_mcp_weakening() {
+        let tmp = TempDirGuard::new("monarr-patch-policy");
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.0.clone();
+        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        cfg.mcp.read_only = true;
+        cfg.mcp.require_explicit_confirm_for_destructive = true;
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+
+        for bad_patch in [
+            json!({ "bt_native": { "approved_private_trackers": ["broadcasthe.net"] } }),
+            json!({ "bt_native": { "approved_private_trackers": ["landof.tv."] } }),
+            json!({ "bt_native": { "approved_private_trackers": ["https://tracker.broadcasthe.net/announce"] } }),
+            json!({ "bt_native": { "approved_private_trackers": ["other-private.example"] } }),
+            json!({ "mcp": { "read_only": false } }),
+            json!({ "mcp": { "require_explicit_confirm_for_destructive": false } }),
+        ] {
+            let err = rt
+                .patch_config(bad_patch.clone())
+                .await
+                .expect_err(&format!("expected Policy error for {bad_patch}"));
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected MonarrError::Policy for {bad_patch}, got {err:?}"
+            );
+        }
+
+        // Verify live config remained completely unchanged after rejected patches.
+        let cfg_after = rt.config.read().await;
+        assert!(cfg_after.bt_native.approved_private_trackers.is_empty());
+        assert!(cfg_after.mcp.read_only);
+        assert!(cfg_after.mcp.require_explicit_confirm_for_destructive);
+        drop(cfg_after);
+
+        let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
+    async fn set_transfer_location_rejects_outside_root_traversal_and_symlink_escapes() {
+        let tmp = TempDirGuard::new("monarr-loc-guard");
+        let dl_root = tmp.0.join("downloads");
+        let outside_dir = tmp.0.join("outside");
+        std::fs::create_dir_all(&dl_root).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        #[cfg(unix)]
+        let symlink_escape = {
+            let link = dl_root.join("escape_link");
+            std::os::unix::fs::symlink(&outside_dir, &link).unwrap();
+            link
+        };
+
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.0.clone();
+        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        cfg.storage.download_roots = vec![dl_root.clone()];
+        cfg.bt_native.download_dir = dl_root.clone();
+        cfg.usenet.download_dir = dl_root.clone();
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+
+        // Direct ControlPlane::set_transfer_location must reject /tmp/outside-root with Policy.
+        let err_outside = rt
+            .set_transfer_location("0123456789abcdef0123456789abcdef01234567", "/tmp/outside-root")
+            .await
+            .expect_err("must reject /tmp/outside-root");
+        assert!(
+            matches!(err_outside, MonarrError::Policy(_)),
+            "expected Policy error, got {err_outside:?}"
+        );
+
+        let traversal = format!("{}/../outside", dl_root.display());
+        let err_trav = rt
+            .set_transfer_location("0123456789abcdef0123456789abcdef01234567", &traversal)
+            .await
+            .expect_err("must reject .. traversal");
+        assert!(
+            matches!(err_trav, MonarrError::Policy(_)),
+            "expected Policy error, got {err_trav:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let escape_target = format!("{}/subdir", symlink_escape.display());
+            let err_sym = rt
+                .set_transfer_location("0123456789abcdef0123456789abcdef01234567", &escape_target)
+                .await
+                .expect_err("must reject symlink escape");
+            assert!(
+                matches!(err_sym, MonarrError::Policy(_)),
+                "expected Policy error, got {err_sym:?}"
+            );
+        }
+
+        // Valid path inside configured download root resolves cleanly.
+        let inside = dl_root.join("tv").join("show");
+        let resolved = validate_and_resolve_transfer_location(
+            &inside.display().to_string(),
+            std::slice::from_ref(&dl_root),
+        )
+        .expect("inside root should resolve");
+        let canon_root = std::fs::canonicalize(&dl_root).unwrap();
+        assert!(resolved.starts_with(&canon_root));
 
         let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
     }
