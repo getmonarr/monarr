@@ -1406,10 +1406,19 @@ mod tests {
         let applied = fresh.load_learned(dir.path()).unwrap();
         // Only max_unchoked_peers is valid; all 5 single-key inversions are rejected.
         assert_eq!(applied, 1);
-        assert_eq!(fresh.epoch(), 2, "load_learned must bump tuning_epoch when applied > 0");
+        assert_eq!(
+            fresh.epoch(),
+            2,
+            "load_learned must bump tuning_epoch when applied > 0"
+        );
         assert_eq!(fresh.max_unchoked_peers.load(Ordering::Relaxed), 10);
         assert_eq!(fresh.min_pipeline_depth.load(Ordering::Relaxed), 48);
-        assert_eq!(fresh.disk_backpressure_threshold_mib.load(Ordering::Relaxed), 32);
+        assert_eq!(
+            fresh
+                .disk_backpressure_threshold_mib
+                .load(Ordering::Relaxed),
+            32
+        );
         assert_eq!(fresh.refill_watermark_std_pct.load(Ordering::Relaxed), 75);
         assert_eq!(fresh.owner_quota_med_3m.load(Ordering::Relaxed), 36);
         assert_eq!(fresh.endgame_tail_age_gate_ms.load(Ordering::Relaxed), 1500);

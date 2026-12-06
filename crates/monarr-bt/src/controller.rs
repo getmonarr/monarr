@@ -318,14 +318,10 @@ impl BtTuningController {
             let tripwire = sample
                 .rss_bytes
                 .is_some_and(|rss| rss > self.rss_hard_ceiling_bytes);
-            if let Some(act) = g.bandit.step_in_regime(
-                &self.dials,
-                ctx,
-                &sample.regime,
-                reward,
-                tripwire,
-                now,
-            ) {
+            if let Some(act) =
+                g.bandit
+                    .step_in_regime(&self.dials, ctx, &sample.regime, reward, tripwire, now)
+            {
                 let decision = ControllerDecision {
                     ts_utc: Utc::now(),
                     tuning_epoch: self.dials.epoch(),
@@ -525,7 +521,7 @@ impl BtTuningController {
 
     /// Analyze live counters, recent causal windows, dials, and RL state into actionable bottlenecks.
     pub fn diagnose_telemetry(&self, snap: &BtEngineTelemetry) -> Value {
-        self.diagnose_telemetry_with_extras(snap, None)
+        self.diagnose_telemetry_with_extras(snap, Some(&snap.extras))
     }
 
     /// Analyze live counters, optional subsystem extras (`network_guard`, `port_mapping`,
@@ -706,8 +702,8 @@ impl BtTuningController {
             .filter(|t| t.consecutive_failures >= 3)
             .count();
         let total_tracker_outage = c.announces_failed > 0 && c.announces_ok == 0;
-        let majority_tracker_failures =
-            c.announces_failed >= 3 && c.announces_failed.saturating_mul(2) >= c.announces_total.max(1);
+        let majority_tracker_failures = c.announces_failed >= 3
+            && c.announces_failed.saturating_mul(2) >= c.announces_total.max(1);
         if c.announces_dormant > 0
             || c.announces_suppressed_permanent > 0
             || total_tracker_outage
@@ -868,9 +864,8 @@ impl BtTuningController {
         let disk_fsync_ema = disk_stats.map(|d| d.fsync_latency_ema_ms).unwrap_or(0.0);
         let disk_fsync_p95 = disk_stats.map(|d| d.fsync_latency_p95_ms).unwrap_or(0.0);
         let hash_q = disk_stats.map(|d| d.hash_queue_depth).unwrap_or(0);
-        let has_disk_errors = c.total_disk_read_errors > 0
-            || c.total_disk_write_errors > 0
-            || c.disk_fault_stops > 0;
+        let has_disk_errors =
+            c.total_disk_read_errors > 0 || c.total_disk_write_errors > 0 || c.disk_fault_stops > 0;
         let has_disk_latency = disk_read_ema >= 25.0
             || disk_read_p95 >= 100.0
             || disk_write_ema >= 50.0
@@ -1796,6 +1791,7 @@ mod tests {
                 consecutive_failures: 0,
                 recent_announces: Vec::new(),
             }],
+            extras: BtEngineTelemetryExtras::default(),
         }
     }
 
@@ -1942,9 +1938,7 @@ mod tests {
         let mut s4 = dummy_snap(dials.epoch(), 0.70, ver, wire, 0);
         s4.counters.total_corrupt_pieces = 2;
         s4.counters.protocol_errors = 1;
-        let rb3 = ctrl
-            .tick(&s4, t)
-            .expect("expired TTL must revert canary");
+        let rb3 = ctrl.tick(&s4, t).expect("expired TTL must revert canary");
         assert_eq!(rb3.source, "canary_rollback");
         assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 384);
 
@@ -2054,7 +2048,8 @@ mod tests {
     }
 
     #[test]
-    fn bandit_trial_on_in_flight_cap_cancelled_neutrally_on_critical_pressure_and_never_restores_pre_pressure_cap() {
+    fn bandit_trial_on_in_flight_cap_cancelled_neutrally_on_critical_pressure_and_never_restores_pre_pressure_cap(
+    ) {
         use crate::bandit::{ActiveTrial, WorkloadContext};
 
         let dials = Arc::new(BtTuningDials::default());

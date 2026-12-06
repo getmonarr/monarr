@@ -679,7 +679,10 @@ fn validate_torrent_fetch_url(
         }
     }
     if parsed.port() == Some(0) {
-        return Err((StatusCode::FORBIDDEN, "rejected port 0 in torrent URL".into()));
+        return Err((
+            StatusCode::FORBIDDEN,
+            "rejected port 0 in torrent URL".into(),
+        ));
     }
     let host = parsed
         .host()
@@ -1565,7 +1568,10 @@ fn extract_peer_counts(detail: Option<&Value>, telem: Option<&Value>) -> (u64, u
     let mut connected_seeds: u64 = 0;
     let mut connected_leechs: u64 = 0;
     let mut had_peers_array = false;
-    if let Some(peers) = detail.and_then(|d| d.get("peers")).and_then(Value::as_array) {
+    if let Some(peers) = detail
+        .and_then(|d| d.get("peers"))
+        .and_then(Value::as_array)
+    {
         had_peers_array = true;
         for p in peers {
             let prog = p.get("progress").and_then(Value::as_f64).unwrap_or(0.0);
@@ -1741,8 +1747,7 @@ fn to_qbit_torrent_json_enriched(
         .and_then(|d| d.get("queue_position"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let (num_seeds, num_leechs, num_complete, num_incomplete) =
-        extract_peer_counts(detail, telem);
+    let (num_seeds, num_leechs, num_complete, num_incomplete) = extract_peer_counts(detail, telem);
     let availability = if t.progress >= 1.0 {
         1.0 + (num_seeds as f64)
     } else if num_seeds > 0 {
@@ -2931,14 +2936,9 @@ async fn qbit_torrents_files(
                 .pointer("/info/total_bytes")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let (piece_size, _, pieces_num) = resolve_piece_geometry(
-                &bridge,
-                &hash,
-                total_size,
-                Some(&detail),
-                telem_entry,
-            )
-            .await;
+            let (piece_size, _, pieces_num) =
+                resolve_piece_geometry(&bridge, &hash, total_size, Some(&detail), telem_entry)
+                    .await;
             let files = detail
                 .pointer("/info/files")
                 .and_then(Value::as_array)
@@ -2996,14 +2996,8 @@ async fn qbit_torrents_files(
             else {
                 return json_err(StatusCode::NOT_FOUND, format!("torrent '{hash}' not found"));
             };
-            let (piece_size, _, pieces_num) = resolve_piece_geometry(
-                &bridge,
-                &hash,
-                t.total_bytes,
-                None,
-                telem_entry,
-            )
-            .await;
+            let (piece_size, _, pieces_num) =
+                resolve_piece_geometry(&bridge, &hash, t.total_bytes, None, telem_entry).await;
             let mut byte_offset: u64 = 0;
             let mut out = Vec::new();
             for (idx, f) in t.files.iter().enumerate() {
@@ -3330,14 +3324,8 @@ async fn qbit_torrents_properties(
     let amount_left = total_size.saturating_sub(completed_bytes);
     let eta = compute_eta(amount_left, dl_speed, progress);
 
-    let (piece_size, pieces_have, pieces_num) = resolve_piece_geometry(
-        &bridge,
-        &hash,
-        total_size,
-        detail_opt.as_ref(),
-        telem_entry,
-    )
-    .await;
+    let (piece_size, pieces_have, pieces_num) =
+        resolve_piece_geometry(&bridge, &hash, total_size, detail_opt.as_ref(), telem_entry).await;
 
     let (seeds, leechs, seeds_total, peers_total) =
         extract_peer_counts(detail_opt.as_ref(), telem_entry);
@@ -4915,11 +4903,7 @@ async fn qbit_app_preferences(
         .transfer_global_limits(None)
         .await
         .unwrap_or(Value::Null);
-    let queue_prefs = st
-        .control
-        .bt_queue_prefs_get()
-        .await
-        .unwrap_or(Value::Null);
+    let queue_prefs = st.control.bt_queue_prefs_get().await.unwrap_or(Value::Null);
     let save_path = default_save_path_from_cfg(&cfg_val);
     let listen_port = cfg_val
         .pointer("/bt_native/listen_addr")
@@ -5242,8 +5226,7 @@ async fn qbit_app_set_preferences(
                 for &k in QUEUE_PREF_KEYS {
                     if let Some(v) = obj.get(k) {
                         if k == "torrent_content_layout" {
-                            if let Some(layout) =
-                                v.as_str().and_then(TransferContentLayout::parse)
+                            if let Some(layout) = v.as_str().and_then(TransferContentLayout::parse)
                             {
                                 if let Ok(lv) = serde_json::to_value(layout) {
                                     q_obj.insert(k.into(), lv);
@@ -6473,7 +6456,11 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-            assert_eq!(arr.len(), 2, "filter={flt} should return both paused torrents");
+            assert_eq!(
+                arr.len(),
+                2,
+                "filter={flt} should return both paused torrents"
+            );
             let dl_item = arr.iter().find(|t| t["hash"] == paused_dl_hash).unwrap();
             assert_eq!(dl_item["state"], "stoppedDL");
             assert_eq!(dl_item["eta"], 4); // 524_288 left / 131_072 bps = 4s

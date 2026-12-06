@@ -881,7 +881,11 @@ impl McpServer {
                                 .unwrap_or(false)
                         })
                     });
-                    let bt_diag = self.control.bt_native_diagnose_torrent(&t.info_hash).await.ok();
+                    let bt_diag = self
+                        .control
+                        .bt_native_diagnose_torrent(&t.info_hash)
+                        .await
+                        .ok();
                     let mut findings = Vec::new();
                     if t.state == TransferState::Error {
                         findings.push("Transfer is in Error state".to_string());
@@ -896,10 +900,8 @@ impl McpServer {
                     if let Some(ref bd) = bt_diag {
                         if let Some(cause) = bd.get("cause").and_then(|v| v.as_str()) {
                             if cause != "healthy" {
-                                let summary = bd
-                                    .get("summary")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or(cause);
+                                let summary =
+                                    bd.get("summary").and_then(|v| v.as_str()).unwrap_or(cause);
                                 findings.push(format!("BT diagnosis ({cause}): {summary}"));
                             }
                         }
@@ -910,14 +912,10 @@ impl McpServer {
                         }
                         if let Some(missing) = e.get("missing_files").and_then(|v| v.as_u64()) {
                             if missing > 0 {
-                                findings.push(format!(
-                                    "{missing} file(s) missing on disk"
-                                ));
+                                findings.push(format!("{missing} file(s) missing on disk"));
                             }
                         }
-                        if let Some(links) =
-                            e.get("shared_hardlinks").and_then(|v| v.as_u64())
-                        {
+                        if let Some(links) = e.get("shared_hardlinks").and_then(|v| v.as_u64()) {
                             if links > 0 {
                                 findings.push(format!(
                                     "{links} file(s) share hardlinks with media library or cross-seeds"

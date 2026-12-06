@@ -4407,7 +4407,10 @@ fn render_openmetrics(
 
     let mut out = String::with_capacity(4096);
 
-    let _ = writeln!(out, "# HELP monarr_runtime_up Monarr daemon health status (1=up).");
+    let _ = writeln!(
+        out,
+        "# HELP monarr_runtime_up Monarr daemon health status (1=up)."
+    );
     let _ = writeln!(out, "# TYPE monarr_runtime_up gauge");
     let _ = writeln!(out, "monarr_runtime_up 1");
 
@@ -4539,23 +4542,91 @@ fn render_openmetrics(
         let host_mem = bt.get("host_memory");
 
         let gauges: [(&str, &str, u64); 17] = [
-            ("monarr_bt_uptime_seconds", "Native BitTorrent engine uptime in seconds.", u64_at(root, "uptime_secs")),
-            ("monarr_bt_tuning_epoch", "Current native BitTorrent dial tuning epoch.", u64_at(root, "tuning_epoch")),
-            ("monarr_bt_listener_running", "Whether the native BitTorrent TCP/uTP listener is active (1=yes, 0=no).", bool_at(root, "listener_running")),
-            ("monarr_bt_strict_private_mode_active", "Whether strict private-tracker kill-switch mode is active (1=yes, 0=no).", bool_at(root, "strict_private_mode_active")),
-            ("monarr_bt_dht_socket_running", "Whether the public DHT UDP socket is running (1=yes, 0=no).", bool_at(root, "dht_socket_running")),
-            ("monarr_bt_active_torrents", "Total active torrents tracked by native_bt.", u64_at(root, "active_torrents")),
-            ("monarr_bt_downloading_torrents", "Active downloading torrents in native_bt.", u64_at(root, "downloading_torrents")),
-            ("monarr_bt_seeding_torrents", "Active seeding torrents in native_bt.", u64_at(root, "seeding_torrents")),
-            ("monarr_bt_connected_peers", "Total connected peers across all native_bt torrents.", u64_at(root, "connected_peers_total")),
-            ("monarr_bt_global_active_peers", "Global active peer slots in native_bt.", u64_at(root, "global_active_peers")),
-            ("monarr_bt_banned_ips", "Currently banned peer IPs in native_bt.", u64_at(root, "banned_ips_count")),
-            ("monarr_bt_process_rss_bytes", "Resident set size (RSS) of the Monarr process in bytes.", u64_at(root, "process_rss_bytes")),
-            ("monarr_bt_disk_cache_used_bytes", "Current native_bt disk cache bytes in use.", u64_at(disk_cache, "used_bytes")),
-            ("monarr_bt_disk_cache_max_bytes", "Maximum native_bt disk cache capacity in bytes.", u64_at(disk_cache, "max_bytes")),
-            ("monarr_bt_disk_cache_entries", "Cached piece entries in native_bt disk cache.", u64_at(disk_cache, "entry_count")),
-            ("monarr_bt_write_queue_pending_bytes", "Pending disk write queue bytes in native_bt.", u64_at(counters, "write_queue_pending_bytes")),
-            ("monarr_bt_compliance_overall", "Overall BEP-27/private-tracker compliance audit state (1=compliant, 0=violation).", bool_at(compliance, "overall_compliant")),
+            (
+                "monarr_bt_uptime_seconds",
+                "Native BitTorrent engine uptime in seconds.",
+                u64_at(root, "uptime_secs"),
+            ),
+            (
+                "monarr_bt_tuning_epoch",
+                "Current native BitTorrent dial tuning epoch.",
+                u64_at(root, "tuning_epoch"),
+            ),
+            (
+                "monarr_bt_listener_running",
+                "Whether the native BitTorrent TCP/uTP listener is active (1=yes, 0=no).",
+                bool_at(root, "listener_running"),
+            ),
+            (
+                "monarr_bt_strict_private_mode_active",
+                "Whether strict private-tracker kill-switch mode is active (1=yes, 0=no).",
+                bool_at(root, "strict_private_mode_active"),
+            ),
+            (
+                "monarr_bt_dht_socket_running",
+                "Whether the public DHT UDP socket is running (1=yes, 0=no).",
+                bool_at(root, "dht_socket_running"),
+            ),
+            (
+                "monarr_bt_active_torrents",
+                "Total active torrents tracked by native_bt.",
+                u64_at(root, "active_torrents"),
+            ),
+            (
+                "monarr_bt_downloading_torrents",
+                "Active downloading torrents in native_bt.",
+                u64_at(root, "downloading_torrents"),
+            ),
+            (
+                "monarr_bt_seeding_torrents",
+                "Active seeding torrents in native_bt.",
+                u64_at(root, "seeding_torrents"),
+            ),
+            (
+                "monarr_bt_connected_peers",
+                "Total connected peers across all native_bt torrents.",
+                u64_at(root, "connected_peers_total"),
+            ),
+            (
+                "monarr_bt_global_active_peers",
+                "Global active peer slots in native_bt.",
+                u64_at(root, "global_active_peers"),
+            ),
+            (
+                "monarr_bt_banned_ips",
+                "Currently banned peer IPs in native_bt.",
+                u64_at(root, "banned_ips_count"),
+            ),
+            (
+                "monarr_bt_process_rss_bytes",
+                "Resident set size (RSS) of the Monarr process in bytes.",
+                u64_at(root, "process_rss_bytes"),
+            ),
+            (
+                "monarr_bt_disk_cache_used_bytes",
+                "Current native_bt disk cache bytes in use.",
+                u64_at(disk_cache, "used_bytes"),
+            ),
+            (
+                "monarr_bt_disk_cache_max_bytes",
+                "Maximum native_bt disk cache capacity in bytes.",
+                u64_at(disk_cache, "max_bytes"),
+            ),
+            (
+                "monarr_bt_disk_cache_entries",
+                "Cached piece entries in native_bt disk cache.",
+                u64_at(disk_cache, "entry_count"),
+            ),
+            (
+                "monarr_bt_write_queue_pending_bytes",
+                "Pending disk write queue bytes in native_bt.",
+                u64_at(counters, "write_queue_pending_bytes"),
+            ),
+            (
+                "monarr_bt_compliance_overall",
+                "Overall BEP-27/private-tracker compliance audit state (1=compliant, 0=violation).",
+                bool_at(compliance, "overall_compliant"),
+            ),
         ];
         for (name, help, val) in gauges {
             let _ = writeln!(out, "# HELP {name} {help}");
@@ -4575,48 +4646,203 @@ fn render_openmetrics(
         let _ = writeln!(out, "# TYPE monarr_bt_memory_pressure_level gauge");
         for lvl in ["normal", "elevated", "high", "critical"] {
             let active = u64::from(pressure == lvl);
-            let _ = writeln!(out, "monarr_bt_memory_pressure_level{{level=\"{lvl}\"}} {active}");
+            let _ = writeln!(
+                out,
+                "monarr_bt_memory_pressure_level{{level=\"{lvl}\"}} {active}"
+            );
         }
 
         let bt_counters: [(&str, &str, u64); 38] = [
-            ("monarr_bt_verified_downloaded_bytes_total", "Total hash-verified bytes downloaded.", u64_at(counters, "total_verified_downloaded_bytes")),
-            ("monarr_bt_flushed_uploaded_bytes_total", "Total uploaded bytes flushed to peers.", u64_at(counters, "total_flushed_uploaded_bytes")),
-            ("monarr_bt_wire_rx_bytes_total", "Total wire bytes received.", u64_at(counters, "total_wire_rx_bytes")),
-            ("monarr_bt_wire_tx_bytes_total", "Total wire bytes transmitted.", u64_at(counters, "total_wire_tx_bytes")),
-            ("monarr_bt_duplicate_block_bytes_total", "Duplicate block bytes discarded.", u64_at(counters, "total_duplicate_block_bytes")),
-            ("monarr_bt_corrupt_pieces_total", "Pieces failing SHA-1/SHA-256 verification.", u64_at(counters, "total_corrupt_pieces")),
-            ("monarr_bt_corrupt_bytes_total", "Bytes discarded due to corrupt pieces.", u64_at(counters, "total_corrupt_bytes")),
-            ("monarr_bt_pieces_verified_total", "Total pieces verified successfully.", u64_at(counters, "total_pieces_verified")),
-            ("monarr_bt_pieces_served_total", "Total pieces served to peers.", u64_at(counters, "total_pieces_served")),
-            ("monarr_bt_disk_cache_hits_total", "Disk cache read hits.", u64_at(disk_cache, "hits")),
-            ("monarr_bt_disk_cache_misses_total", "Disk cache read misses.", u64_at(disk_cache, "misses")),
-            ("monarr_bt_disk_read_errors_total", "Disk read I/O errors.", u64_at(counters, "total_disk_read_errors")),
-            ("monarr_bt_disk_write_errors_total", "Disk write I/O errors.", u64_at(counters, "total_disk_write_errors")),
-            ("monarr_bt_disk_fault_stops_total", "Torrents auto-stopped due to disk faults.", u64_at(counters, "disk_fault_stops")),
-            ("monarr_bt_disk_fault_recoveries_total", "Torrents recovered from disk faults.", u64_at(counters, "disk_fault_recoveries")),
-            ("monarr_bt_inbound_connections_accepted_total", "Inbound peer connections accepted.", u64_at(counters, "inbound_connections_accepted")),
-            ("monarr_bt_inbound_connections_rejected_banned_total", "Inbound peer connections rejected due to IP ban.", u64_at(counters, "inbound_connections_rejected_banned")),
-            ("monarr_bt_inbound_connections_rejected_cap_total", "Inbound peer connections rejected due to peer cap.", u64_at(counters, "inbound_connections_rejected_cap")),
-            ("monarr_bt_outbound_dials_attempted_total", "Outbound peer dial attempts.", u64_at(counters, "outbound_dials_attempted")),
-            ("monarr_bt_outbound_dials_succeeded_total", "Outbound peer dial successes.", u64_at(counters, "outbound_dials_succeeded")),
-            ("monarr_bt_outbound_dials_failed_total", "Outbound peer dial failures.", u64_at(counters, "outbound_dials_failed")),
-            ("monarr_bt_handshake_failures_total", "Peer handshake failures.", u64_at(counters, "handshake_failures")),
-            ("monarr_bt_protocol_errors_total", "Peer wire protocol errors.", u64_at(counters, "protocol_errors")),
-            ("monarr_bt_corrupt_auto_bans_total", "Peers auto-banned for corrupt data.", u64_at(counters, "corrupt_auto_bans")),
-            ("monarr_bt_announces_total", "Total tracker announces executed.", u64_at(counters, "announces_total")),
-            ("monarr_bt_announces_ok_total", "Successful tracker announces.", u64_at(counters, "announces_ok")),
-            ("monarr_bt_announces_failed_total", "Failed tracker announces.", u64_at(counters, "announces_failed")),
-            ("monarr_bt_announces_dormant_total", "Tracker announces entering dormant state.", u64_at(counters, "announces_dormant")),
-            ("monarr_bt_announces_suppressed_permanent_total", "Tracker announces permanently suppressed.", u64_at(counters, "announces_suppressed_permanent")),
-            ("monarr_bt_bep27_private_guards_enforced_total", "BEP-27 private-torrent isolation guards enforced.", u64_at(counters, "bep27_private_guards_enforced")),
-            ("monarr_bt_strict_whitelist_blocks_total", "Strict tracker whitelist blocks enforced.", u64_at(counters, "strict_whitelist_blocks")),
-            ("monarr_bt_ssrf_blocks_total", "SSRF guard blocks enforced.", u64_at(counters, "ssrf_blocks")),
-            ("monarr_bt_vpn_kill_switch_blocks_total", "VPN kill-switch blocks enforced.", u64_at(counters, "vpn_kill_switch_blocks")),
-            ("monarr_bt_mse_handshakes_succeeded_total", "MSE/PE encrypted handshakes succeeded.", u64_at(counters, "mse_handshakes_succeeded")),
-            ("monarr_bt_mse_rc4_sessions_total", "MSE RC4 encrypted peer sessions.", u64_at(counters, "mse_rc4_sessions")),
-            ("monarr_bt_utp_connections_accepted_total", "Inbound uTP connections accepted.", u64_at(counters, "utp_connections_accepted")),
-            ("monarr_bt_utp_dials_succeeded_total", "Outbound uTP dials succeeded.", u64_at(counters, "utp_dials_succeeded")),
-            ("monarr_bt_write_budget_wait_total", "Disk write budget backpressure waits.", u64_at(counters, "write_budget_wait_count")),
+            (
+                "monarr_bt_verified_downloaded_bytes_total",
+                "Total hash-verified bytes downloaded.",
+                u64_at(counters, "total_verified_downloaded_bytes"),
+            ),
+            (
+                "monarr_bt_flushed_uploaded_bytes_total",
+                "Total uploaded bytes flushed to peers.",
+                u64_at(counters, "total_flushed_uploaded_bytes"),
+            ),
+            (
+                "monarr_bt_wire_rx_bytes_total",
+                "Total wire bytes received.",
+                u64_at(counters, "total_wire_rx_bytes"),
+            ),
+            (
+                "monarr_bt_wire_tx_bytes_total",
+                "Total wire bytes transmitted.",
+                u64_at(counters, "total_wire_tx_bytes"),
+            ),
+            (
+                "monarr_bt_duplicate_block_bytes_total",
+                "Duplicate block bytes discarded.",
+                u64_at(counters, "total_duplicate_block_bytes"),
+            ),
+            (
+                "monarr_bt_corrupt_pieces_total",
+                "Pieces failing SHA-1/SHA-256 verification.",
+                u64_at(counters, "total_corrupt_pieces"),
+            ),
+            (
+                "monarr_bt_corrupt_bytes_total",
+                "Bytes discarded due to corrupt pieces.",
+                u64_at(counters, "total_corrupt_bytes"),
+            ),
+            (
+                "monarr_bt_pieces_verified_total",
+                "Total pieces verified successfully.",
+                u64_at(counters, "total_pieces_verified"),
+            ),
+            (
+                "monarr_bt_pieces_served_total",
+                "Total pieces served to peers.",
+                u64_at(counters, "total_pieces_served"),
+            ),
+            (
+                "monarr_bt_disk_cache_hits_total",
+                "Disk cache read hits.",
+                u64_at(disk_cache, "hits"),
+            ),
+            (
+                "monarr_bt_disk_cache_misses_total",
+                "Disk cache read misses.",
+                u64_at(disk_cache, "misses"),
+            ),
+            (
+                "monarr_bt_disk_read_errors_total",
+                "Disk read I/O errors.",
+                u64_at(counters, "total_disk_read_errors"),
+            ),
+            (
+                "monarr_bt_disk_write_errors_total",
+                "Disk write I/O errors.",
+                u64_at(counters, "total_disk_write_errors"),
+            ),
+            (
+                "monarr_bt_disk_fault_stops_total",
+                "Torrents auto-stopped due to disk faults.",
+                u64_at(counters, "disk_fault_stops"),
+            ),
+            (
+                "monarr_bt_disk_fault_recoveries_total",
+                "Torrents recovered from disk faults.",
+                u64_at(counters, "disk_fault_recoveries"),
+            ),
+            (
+                "monarr_bt_inbound_connections_accepted_total",
+                "Inbound peer connections accepted.",
+                u64_at(counters, "inbound_connections_accepted"),
+            ),
+            (
+                "monarr_bt_inbound_connections_rejected_banned_total",
+                "Inbound peer connections rejected due to IP ban.",
+                u64_at(counters, "inbound_connections_rejected_banned"),
+            ),
+            (
+                "monarr_bt_inbound_connections_rejected_cap_total",
+                "Inbound peer connections rejected due to peer cap.",
+                u64_at(counters, "inbound_connections_rejected_cap"),
+            ),
+            (
+                "monarr_bt_outbound_dials_attempted_total",
+                "Outbound peer dial attempts.",
+                u64_at(counters, "outbound_dials_attempted"),
+            ),
+            (
+                "monarr_bt_outbound_dials_succeeded_total",
+                "Outbound peer dial successes.",
+                u64_at(counters, "outbound_dials_succeeded"),
+            ),
+            (
+                "monarr_bt_outbound_dials_failed_total",
+                "Outbound peer dial failures.",
+                u64_at(counters, "outbound_dials_failed"),
+            ),
+            (
+                "monarr_bt_handshake_failures_total",
+                "Peer handshake failures.",
+                u64_at(counters, "handshake_failures"),
+            ),
+            (
+                "monarr_bt_protocol_errors_total",
+                "Peer wire protocol errors.",
+                u64_at(counters, "protocol_errors"),
+            ),
+            (
+                "monarr_bt_corrupt_auto_bans_total",
+                "Peers auto-banned for corrupt data.",
+                u64_at(counters, "corrupt_auto_bans"),
+            ),
+            (
+                "monarr_bt_announces_total",
+                "Total tracker announces executed.",
+                u64_at(counters, "announces_total"),
+            ),
+            (
+                "monarr_bt_announces_ok_total",
+                "Successful tracker announces.",
+                u64_at(counters, "announces_ok"),
+            ),
+            (
+                "monarr_bt_announces_failed_total",
+                "Failed tracker announces.",
+                u64_at(counters, "announces_failed"),
+            ),
+            (
+                "monarr_bt_announces_dormant_total",
+                "Tracker announces entering dormant state.",
+                u64_at(counters, "announces_dormant"),
+            ),
+            (
+                "monarr_bt_announces_suppressed_permanent_total",
+                "Tracker announces permanently suppressed.",
+                u64_at(counters, "announces_suppressed_permanent"),
+            ),
+            (
+                "monarr_bt_bep27_private_guards_enforced_total",
+                "BEP-27 private-torrent isolation guards enforced.",
+                u64_at(counters, "bep27_private_guards_enforced"),
+            ),
+            (
+                "monarr_bt_strict_whitelist_blocks_total",
+                "Strict tracker whitelist blocks enforced.",
+                u64_at(counters, "strict_whitelist_blocks"),
+            ),
+            (
+                "monarr_bt_ssrf_blocks_total",
+                "SSRF guard blocks enforced.",
+                u64_at(counters, "ssrf_blocks"),
+            ),
+            (
+                "monarr_bt_vpn_kill_switch_blocks_total",
+                "VPN kill-switch blocks enforced.",
+                u64_at(counters, "vpn_kill_switch_blocks"),
+            ),
+            (
+                "monarr_bt_mse_handshakes_succeeded_total",
+                "MSE/PE encrypted handshakes succeeded.",
+                u64_at(counters, "mse_handshakes_succeeded"),
+            ),
+            (
+                "monarr_bt_mse_rc4_sessions_total",
+                "MSE RC4 encrypted peer sessions.",
+                u64_at(counters, "mse_rc4_sessions"),
+            ),
+            (
+                "monarr_bt_utp_connections_accepted_total",
+                "Inbound uTP connections accepted.",
+                u64_at(counters, "utp_connections_accepted"),
+            ),
+            (
+                "monarr_bt_utp_dials_succeeded_total",
+                "Outbound uTP dials succeeded.",
+                u64_at(counters, "utp_dials_succeeded"),
+            ),
+            (
+                "monarr_bt_write_budget_wait_total",
+                "Disk write budget backpressure waits.",
+                u64_at(counters, "write_budget_wait_count"),
+            ),
         ];
         for (name, help, val) in bt_counters {
             let _ = writeln!(out, "# HELP {name} {help}");
@@ -20774,7 +21000,10 @@ mod tests {
         )
         .unwrap();
         let small_series = parse_and_validate_openmetrics(&small_text);
-        assert!(small_series > 30 && small_series <= 120, "series={small_series}");
+        assert!(
+            small_series > 30 && small_series <= 120,
+            "series={small_series}"
+        );
 
         // Now repeat with 1,000 torrents and verify exact same bounded series count (<= 120)!
         let ctrl_big = Arc::new(BtObsTestControl::new(1000));

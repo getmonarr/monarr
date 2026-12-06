@@ -294,8 +294,7 @@ pub fn classify_context_with_hysteresis(
         //  stay:  >= 192 MiB avg torrent or >= 1 MiB pieces with >= 6 peers).
         let is_large_fast = match prev {
             Some(WorkloadContext::LargeFast) => {
-                (avg_bytes >= 192 * 1024 * 1024 || avg_piece_bytes >= 1024 * 1024)
-                    && avg_peers >= 6
+                (avg_bytes >= 192 * 1024 * 1024 || avg_piece_bytes >= 1024 * 1024) && avg_peers >= 6
             }
             _ => {
                 (avg_bytes >= 256 * 1024 * 1024 || avg_piece_bytes >= 2 * 1024 * 1024)
@@ -855,14 +854,13 @@ impl ContextualDialBandit {
                 let diff = reward - prev;
                 let next_ema = prev * (1.0 - BANDIT_EMA_ALPHA) + reward * BANDIT_EMA_ALPHA;
                 // Exponentially weighted variance tracking for significance testing.
-                pol.reward_var_ema =
-                    (1.0 - BANDIT_EMA_ALPHA) * (pol.reward_var_ema + BANDIT_EMA_ALPHA * diff * diff);
+                pol.reward_var_ema = (1.0 - BANDIT_EMA_ALPHA)
+                    * (pol.reward_var_ema + BANDIT_EMA_ALPHA * diff * diff);
                 pol.reward_ema = Some(next_ema);
                 // Decay `best_reward` smoothly toward live EMA so old 15s spikes never freeze best_dials forever.
                 if let Some(best) = pol.best_reward {
                     pol.best_reward = Some(
-                        best * (1.0 - BANDIT_BEST_DECAY_ALPHA)
-                            + next_ema * BANDIT_BEST_DECAY_ALPHA,
+                        best * (1.0 - BANDIT_BEST_DECAY_ALPHA) + next_ema * BANDIT_BEST_DECAY_ALPHA,
                     );
                 }
             }
@@ -1376,7 +1374,10 @@ mod tests {
             "start_swarm_init_wait_ms",
             Some("cold_start")
         ));
-        assert!(!is_dial_active_in_regime("pump_tick_ms", Some("steady_state")));
+        assert!(!is_dial_active_in_regime(
+            "pump_tick_ms",
+            Some("steady_state")
+        ));
         assert!(!is_dial_active_in_regime(
             "endgame_age_gate_ms",
             Some("steady_state")
@@ -1427,7 +1428,8 @@ mod tests {
     }
 
     #[test]
-    fn monte_carlo_1000_stationary_trials_with_15pct_gaussian_noise_has_under_5pct_drift_and_zero_context_thrash() {
+    fn monte_carlo_1000_stationary_trials_with_15pct_gaussian_noise_has_under_5pct_drift_and_zero_context_thrash(
+    ) {
         use crate::storage_io::DiskCacheStats;
         use crate::telemetry::{
             BtComplianceAuditReport, BtGlobalCountersSnapshot, BtTorrentTelemetry,
@@ -1533,6 +1535,7 @@ mod tests {
                 consecutive_failures: 0,
                 recent_announces: Vec::new(),
             }],
+            extras: crate::telemetry::BtEngineTelemetryExtras::default(),
         };
 
         let dials = BtTuningDials::default();

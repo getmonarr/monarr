@@ -4282,12 +4282,14 @@ impl ControlPlane for MonarrRuntime {
 
     #[cfg(feature = "bt-native")]
     async fn bt_native_diagnose_torrent(&self, info_hash: &str) -> Result<Value> {
-        // Note for @integrator: once w2-scale-decomp merges, native_bt entries can
-        // optionally delegate directly to `self.bt_native.diagnose_torrent(info_hash)`.
         self.gate_any(&[ModuleId::BtNative, ModuleId::BtExternal, ModuleId::Usenet])?;
         let needle = info_hash.trim();
         if needle.is_empty() {
             return Err(MonarrError::Parse("missing 'info_hash'".into()));
+        }
+        if let Ok(native_diag) = self.bt_native.diagnose_torrent(needle) {
+            return serde_json::to_value(native_diag)
+                .map_err(|e| MonarrError::Internal(format!("serialize torrent diagnosis: {e}")));
         }
         let transfers = self.list_transfers().await?;
         let info = transfers
@@ -18640,7 +18642,9 @@ fn classify_torrent_stall(
                 || a.get("ok").and_then(Value::as_bool) == Some(false)
         });
 
-    let peers = detail.and_then(|d| d.get("peers")).and_then(Value::as_array);
+    let peers = detail
+        .and_then(|d| d.get("peers"))
+        .and_then(Value::as_array);
     let peer_count = peers
         .map(|p| p.len() as u64)
         .or(bt_connected_peers)
@@ -18697,7 +18701,8 @@ fn classify_torrent_stall(
         || tracker_status_lc.contains("no space")
         || tracker_status_lc.contains("enospc")
         || tracker_status_lc.contains("disk full")
-        || (disk_fault_stops > 0 && matches!(info.state, TransferState::Paused | TransferState::Error))
+        || (disk_fault_stops > 0
+            && matches!(info.state, TransferState::Paused | TransferState::Error))
     {
         (
             "disk_full_auto_paused",
@@ -21886,7 +21891,10 @@ mod tests {
         // 1. disk_full_auto_paused
         let mut t = base_transfer(TransferState::Paused);
         t.tracker_status = Some("ENOSPC: no space left on device".into());
-        assert_eq!(classify_torrent_stall(&t, None, None)["cause"], "disk_full_auto_paused");
+        assert_eq!(
+            classify_torrent_stall(&t, None, None)["cause"],
+            "disk_full_auto_paused"
+        );
 
         // 2. paused
         let t = base_transfer(TransferState::Paused);
@@ -21907,7 +21915,10 @@ mod tests {
         // 5. tracker_rejected
         let mut t = base_transfer(TransferState::Downloading);
         t.tracker_status = Some("unregistered torrent".into());
-        assert_eq!(classify_torrent_stall(&t, None, None)["cause"], "tracker_rejected");
+        assert_eq!(
+            classify_torrent_stall(&t, None, None)["cause"],
+            "tracker_rejected"
+        );
 
         // 6. disk_write_backpressure
         let t = base_transfer(TransferState::Downloading);

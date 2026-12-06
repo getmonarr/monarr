@@ -77,10 +77,11 @@ use storage_io::{
 use swarm::MetadataFetchState;
 use swarm::{BandwidthLimiter, SwarmCoordinator, TorrentRuntimeEntry};
 use telemetry::{
-    append_security_event_jsonl, append_telemetry_jsonl, read_host_memory_snapshot_async,
-    BtComplianceAuditReport, BtEngineTelemetry, BtGlobalCountersSnapshot, BtSecurityEvent,
-    BtTelemetryCounters, BtTorrentTelemetry, HostMemorySnapshot, MemoryPressureLevel,
-    ResumePermissionsCache,
+    append_security_event_jsonl, append_summary_telemetry_jsonl, append_telemetry_jsonl,
+    read_host_memory_snapshot_async, BtComplianceAuditReport, BtDiskIoTelemetry,
+    BtEngineSummaryTelemetry, BtEngineTelemetry, BtEngineTelemetryExtras, BtGlobalCountersSnapshot,
+    BtNetGuardTelemetry, BtSecurityEvent, BtTelemetryCounters, BtTorrentTelemetry, BtUtpTelemetry,
+    HostMemorySnapshot, MemoryPressureLevel, ResumePermissionsCache,
 };
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -1028,6 +1029,9 @@ impl NativeBtEngine {
             host_memory.mem_budget_scale_bps = ctrl_pressure.scale_bps();
         }
 
+        let counters = self.telemetry.snapshot();
+        let extras = self.build_telemetry_extras(&counters);
+
         BtEngineTelemetry {
             captured_at: Utc::now(),
             uptime_secs: self.started_at.elapsed().as_secs(),
@@ -1049,7 +1053,7 @@ impl NativeBtEngine {
             process_rss_bytes: host_memory.process_rss_bytes,
             host_memory,
             disk_cache: self.disk.cache_stats(),
-            counters: self.telemetry.snapshot(),
+            counters,
             compliance_audit: BtComplianceAuditReport {
                 honest_immutable_identity,
                 strict_whitelist_interlock_active,
@@ -1069,6 +1073,53 @@ impl NativeBtEngine {
             },
             recent_security_events: self.telemetry.recent_security_events_snapshot(),
             torrents,
+            extras,
+        }
+    }
+
+    fn build_telemetry_extras(
+        &self,
+        counters: &BtGlobalCountersSnapshot,
+    ) -> BtEngineTelemetryExtras {
+        let io = self.disk.io_metrics();
+        let read_ms = (io.read_latency_us_ema as f64) / 1_000.0;
+        let write_ms = (io.write_latency_us_ema as f64) / 1_000.0;
+        let fsync_ms = (io.fsync_latency_us_ema as f64) / 1_000.0;
+        let disk_io_stats = Some(BtDiskIoTelemetry {
+            read_latency_ema_ms: read_ms,
+            read_latency_p95_ms: read_ms,
+            write_latency_ema_ms: write_ms,
+            write_latency_p95_ms: write_ms,
+            fsync_latency_ema_ms: fsync_ms,
+            fsync_latency_p95_ms: fsync_ms,
+            hash_queue_depth: io.hash_queue_depth as usize,
+            write_queue_pending_bytes: io.write_queue_in_use_bytes,
+        });
+        let ng_status = net_guard::inspect_net_guard_status(
+            self.cfg.bind_interface.as_deref(),
+            self.cfg.proxy_url.as_deref(),
+        );
+        let mut net_guard_telem = BtNetGuardTelemetry::from(&ng_status);
+        net_guard_telem.proxy_configured =
+            net_guard::non_empty_opt(self.cfg.proxy_url.as_deref()).is_some();
+        net_guard_telem.kill_switch_blocks = counters.vpn_kill_switch_blocks;
+        net_guard_telem.ssrf_blocks = counters.ssrf_blocks;
+        let utp_stats = Some(BtUtpTelemetry {
+            active_connections: 0,
+            mean_queue_delay_ms: 0.0,
+            retransmits_total: counters.utp_retransmits,
+            buffer_used_bytes: 0,
+            buffer_cap_bytes: 0,
+            buffer_utilization_pct: 0.0,
+            dials_succeeded: counters.utp_dials_succeeded,
+            dials_failed: counters.utp_dials_failed,
+            connections_accepted: counters.utp_connections_accepted,
+        });
+        BtEngineTelemetryExtras {
+            network_guard: Some(net_guard_telem),
+            port_mapping: None,
+            utp_stats,
+            disk_io_stats,
         }
     }
 
@@ -1270,6 +1321,8 @@ impl NativeBtEngine {
             });
         }
 
+        let extras = self.build_telemetry_extras(&summary.counters);
+
         BtEngineTelemetry {
             captured_at: summary.captured_at,
             uptime_secs: summary.uptime_secs,
@@ -1311,6 +1364,7 @@ impl NativeBtEngine {
             },
             recent_security_events: Vec::new(),
             torrents,
+            extras,
         }
     }
 
@@ -3513,9 +3567,10 @@ impl Module for NativeBtEngine {
                 }
                 _ = telemetry_ticker.tick() => {
                     let snap = self.controller_telemetry_snapshot().await;
+                    let summary = BtEngineSummaryTelemetry::from(&snap);
                     let resume_dir = self.cfg.resume_dir.clone();
                     match tokio::task::spawn_blocking(move || {
-                        append_telemetry_jsonl(&resume_dir, &snap)
+                        append_summary_telemetry_jsonl(&resume_dir, &summary)
                     })
                     .await
                     {

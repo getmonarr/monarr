@@ -3729,11 +3729,22 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert_eq!(dials_compact["result"]["structuredContent"]["specs_included"], false);
-        assert_eq!(dials_compact["result"]["structuredContent"]["specs_count"], 54);
-        assert!(dials_compact["result"]["structuredContent"].get("specs").is_none());
         assert_eq!(
-            dials_full["result"]["structuredContent"]["specs"].as_array().unwrap().len(),
+            dials_compact["result"]["structuredContent"]["specs_included"],
+            false
+        );
+        assert_eq!(
+            dials_compact["result"]["structuredContent"]["specs_count"],
+            54
+        );
+        assert!(dials_compact["result"]["structuredContent"]
+            .get("specs")
+            .is_none());
+        assert_eq!(
+            dials_full["result"]["structuredContent"]["specs"]
+                .as_array()
+                .unwrap()
+                .len(),
             54
         );
         assert_eq!(
@@ -3748,7 +3759,8 @@ mod tests {
         );
 
         // (b2) Compact encoding drops wire bytes >= 40% vs legacy pretty-printed duplicate
-        let legacy_pretty = serde_json::to_string_pretty(&dials_full["result"]["structuredContent"]).unwrap();
+        let legacy_pretty =
+            serde_json::to_string_pretty(&dials_full["result"]["structuredContent"]).unwrap();
         let legacy_envelope = json!({
             "jsonrpc": "2.0",
             "id": 6,
@@ -3785,27 +3797,113 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(denied["result"]["isError"], true);
-        assert_eq!(denied["result"]["structuredContent"]["code"], "TOOLSET_DISABLED");
+        assert_eq!(
+            denied["result"]["structuredContent"]["code"],
+            "TOOLSET_DISABLED"
+        );
         assert_eq!(denied["result"]["structuredContent"]["category"], "policy");
         assert_eq!(denied["result"]["structuredContent"]["retryable"], false);
         assert!(denied["result"]["structuredContent"]["suggested_action"].is_string());
 
         let cases: Vec<(MonarrError, &str, &str, bool)> = vec![
-            (MonarrError::Policy("BTN blocked".into()), "POLICY_BLOCKED", "policy", false),
-            (MonarrError::Policy("unauthorized token".into()), "UNAUTHORIZED", "auth", false),
-            (MonarrError::NotFound("torrent missing".into()), "NOT_FOUND", "not_found", false),
-            (MonarrError::Parse("bad json".into()), "INVALID_ARGUMENT", "validation", false),
-            (MonarrError::Config("bad value".into()), "INVALID_ARGUMENT", "validation", false),
-            (MonarrError::RateLimited { retry_after_ms: 2500 }, "RATE_LIMITED", "rate_limit", true),
-            (MonarrError::Storage("ENOSPC".into()), "STORAGE_ERROR", "storage", true),
-            (MonarrError::Database("busy".into()), "STORAGE_ERROR", "storage", true),
-            (MonarrError::Io(std::io::Error::other("disk io")), "STORAGE_ERROR", "storage", true),
-            (MonarrError::Network("timeout".into()), "NETWORK_ERROR", "network", true),
-            (MonarrError::Indexer { indexer: "btn".into(), message: "503".into() }, "INDEXER_ERROR", "upstream", true),
-            (MonarrError::Transfer { backend: "native_bt".into(), message: "down".into() }, "TRANSFER_BACKEND_ERROR", "backend", true),
-            (MonarrError::Internal("boom".into()), "INTERNAL_ERROR", "internal", true),
-            (MonarrError::ModuleDisabled(ModuleId::BtNative), "module_disabled", "module_unavailable", true),
-            (MonarrError::ModuleNotCompiled(ModuleId::BtNative), "module_not_compiled", "module_unavailable", false),
+            (
+                MonarrError::Policy("BTN blocked".into()),
+                "POLICY_BLOCKED",
+                "policy",
+                false,
+            ),
+            (
+                MonarrError::Policy("unauthorized token".into()),
+                "UNAUTHORIZED",
+                "auth",
+                false,
+            ),
+            (
+                MonarrError::NotFound("torrent missing".into()),
+                "NOT_FOUND",
+                "not_found",
+                false,
+            ),
+            (
+                MonarrError::Parse("bad json".into()),
+                "INVALID_ARGUMENT",
+                "validation",
+                false,
+            ),
+            (
+                MonarrError::Config("bad value".into()),
+                "INVALID_ARGUMENT",
+                "validation",
+                false,
+            ),
+            (
+                MonarrError::RateLimited {
+                    retry_after_ms: 2500,
+                },
+                "RATE_LIMITED",
+                "rate_limit",
+                true,
+            ),
+            (
+                MonarrError::Storage("ENOSPC".into()),
+                "STORAGE_ERROR",
+                "storage",
+                true,
+            ),
+            (
+                MonarrError::Database("busy".into()),
+                "STORAGE_ERROR",
+                "storage",
+                true,
+            ),
+            (
+                MonarrError::Io(std::io::Error::other("disk io")),
+                "STORAGE_ERROR",
+                "storage",
+                true,
+            ),
+            (
+                MonarrError::Network("timeout".into()),
+                "NETWORK_ERROR",
+                "network",
+                true,
+            ),
+            (
+                MonarrError::Indexer {
+                    indexer: "btn".into(),
+                    message: "503".into(),
+                },
+                "INDEXER_ERROR",
+                "upstream",
+                true,
+            ),
+            (
+                MonarrError::Transfer {
+                    backend: "native_bt".into(),
+                    message: "down".into(),
+                },
+                "TRANSFER_BACKEND_ERROR",
+                "backend",
+                true,
+            ),
+            (
+                MonarrError::Internal("boom".into()),
+                "INTERNAL_ERROR",
+                "internal",
+                true,
+            ),
+            (
+                MonarrError::ModuleDisabled(ModuleId::BtNative),
+                "module_disabled",
+                "module_unavailable",
+                true,
+            ),
+            (
+                MonarrError::ModuleNotCompiled(ModuleId::BtNative),
+                "module_not_compiled",
+                "module_unavailable",
+                false,
+            ),
         ];
 
         for (idx, (err, exp_code, exp_cat, exp_retry)) in cases.into_iter().enumerate() {
@@ -3822,9 +3920,14 @@ mod tests {
             assert_eq!(sc["code"], exp_code, "case {idx}");
             assert_eq!(sc["category"], exp_cat, "case {idx}");
             assert_eq!(sc["retryable"], exp_retry, "case {idx}");
-            assert!(sc["message"].as_str().is_some_and(|s| !s.is_empty()), "case {idx}");
             assert!(
-                sc["suggested_action"].as_str().is_some_and(|s| !s.is_empty()),
+                sc["message"].as_str().is_some_and(|s| !s.is_empty()),
+                "case {idx}"
+            );
+            assert!(
+                sc["suggested_action"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
                 "case {idx}"
             );
         }
@@ -3881,15 +3984,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(banned_resp["result"]["isError"], false);
-        assert_eq!(banned_resp["result"]["structuredContent"]["banned_ips_count"], 2);
-        assert_eq!(banned_resp["result"]["structuredContent"]["untrusted_external_data"], true);
+        assert_eq!(
+            banned_resp["result"]["structuredContent"]["banned_ips_count"],
+            2
+        );
+        assert_eq!(
+            banned_resp["result"]["structuredContent"]["untrusted_external_data"],
+            true
+        );
         assert!(!banned_resp.to_string().contains('\u{202E}'));
 
         // 3. Mutating new BT tools refused in read_only
         for (id, tool, args) in [
-            (3, "monarr_transfer_reannounce", json!({ "info_hash": "0000000000000000000000000000000000000000" })),
-            (4, "monarr_bt_peers_ban", json!({ "peers": ["203.0.113.5:51413"] })),
-            (5, "monarr_transfer_queue_priority", json!({ "info_hash": "0000000000000000000000000000000000000000", "action": "top" })),
+            (
+                3,
+                "monarr_transfer_reannounce",
+                json!({ "info_hash": "0000000000000000000000000000000000000000" }),
+            ),
+            (
+                4,
+                "monarr_bt_peers_ban",
+                json!({ "peers": ["203.0.113.5:51413"] }),
+            ),
+            (
+                5,
+                "monarr_transfer_queue_priority",
+                json!({ "info_hash": "0000000000000000000000000000000000000000", "action": "top" }),
+            ),
         ] {
             let deny = ro_mcp
                 .handle_jsonrpc(json!({
@@ -3898,8 +4019,14 @@ mod tests {
                 }))
                 .await
                 .unwrap();
-            assert_eq!(deny["result"]["isError"], true, "{tool} must fail in read_only");
-            assert_eq!(deny["result"]["structuredContent"]["code"], "POLICY_BLOCKED");
+            assert_eq!(
+                deny["result"]["isError"], true,
+                "{tool} must fail in read_only"
+            );
+            assert_eq!(
+                deny["result"]["structuredContent"]["code"],
+                "POLICY_BLOCKED"
+            );
         }
 
         // 4. monarr_bt_peers_ban requires 2-phase confirm_token in read-write mode
@@ -3911,7 +4038,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ban_prev["result"]["isError"], false);
-        assert_eq!(ban_prev["result"]["structuredContent"]["confirmation_required"], true);
+        assert_eq!(
+            ban_prev["result"]["structuredContent"]["confirmation_required"],
+            true
+        );
         assert_eq!(ctrl.ban_calls.load(Ordering::SeqCst), 0);
         let tok = ban_prev["result"]["structuredContent"]["confirm_token"]
             .as_str()
@@ -3960,7 +4090,10 @@ mod tests {
         assert_eq!(diag["result"]["isError"], false);
         let dsc = &diag["result"]["structuredContent"];
         assert_eq!(dsc["untrusted_external_data"], true);
-        assert_eq!(dsc["diagnostics"][0]["bt_diagnosis"]["cause"], "all_peers_choked");
+        assert_eq!(
+            dsc["diagnostics"][0]["bt_diagnosis"]["cause"],
+            "all_peers_choked"
+        );
         assert!(!diag.to_string().contains('\u{202E}'));
         assert!(dsc["diagnostics"][0]["findings"]
             .as_array()

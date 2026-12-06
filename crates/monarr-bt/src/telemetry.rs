@@ -512,6 +512,8 @@ pub struct BtEngineTelemetry {
     #[serde(default)]
     pub recent_security_events: Vec<BtSecurityEvent>,
     pub torrents: Vec<BtTorrentTelemetry>,
+    #[serde(flatten, default)]
+    pub extras: BtEngineTelemetryExtras,
 }
 
 /// Additive network-guard / VPN kill-switch health snapshot for telemetry and diagnostics.
@@ -669,10 +671,7 @@ pub struct BtEngineSummaryTelemetry {
 impl BtEngineSummaryTelemetry {
     /// Project a full `BtEngineTelemetry` snapshot (plus optional subsystem extras) into an
     /// O(1)-size summary suitable for periodic JSONL persistence.
-    pub fn from_full(
-        snap: &BtEngineTelemetry,
-        extras: Option<&BtEngineTelemetryExtras>,
-    ) -> Self {
+    pub fn from_full(snap: &BtEngineTelemetry, extras: Option<&BtEngineTelemetryExtras>) -> Self {
         Self {
             captured_at: snap.captured_at,
             uptime_secs: snap.uptime_secs,
@@ -704,7 +703,7 @@ impl BtEngineSummaryTelemetry {
 
 impl From<&BtEngineTelemetry> for BtEngineSummaryTelemetry {
     fn from(snap: &BtEngineTelemetry) -> Self {
-        Self::from_full(snap, None)
+        Self::from_full(snap, Some(&snap.extras))
     }
 }
 
