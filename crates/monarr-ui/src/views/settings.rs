@@ -1,7 +1,8 @@
 use crate::api::{
     api_delete, api_get, api_patch, api_post, arr_field, b_field, copy_to_clipboard, i_field,
-    s_field, url_encode,
+    s_field, spawn_mutation, url_encode,
 };
+use crate::components::modals::ui_kit as k;
 use crate::components::primitives::{EmptyState, ScoreBreakdown, StatusBadge, StructuredData};
 use crate::state::{
     canonical_mod_id, parse_module_status, AppState, ModuleStatus, Route, SettingsTab,
@@ -223,6 +224,9 @@ fn ProfilesWorkspace() -> impl IntoView {
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
         let k = kind.get();
+        if k == "subtitles" {
+            return;
+        }
         spawn_local(async move {
             if let Ok(v) = api_get(&format!("/api/v1/profiles/quality?kind={k}")).await {
                 qp.set(arr_field(&v, &["profiles", "items"]).to_vec());
@@ -242,10 +246,21 @@ fn ProfilesWorkspace() -> impl IntoView {
                 <div class="segmented">
                     <button class=move || if kind.get() == "tv" { "seg-btn active" } else { "seg-btn" } type="button" on:click=move |_| kind.set("tv".to_string())>"TV Series"</button>
                     <button class=move || if kind.get() == "movie" { "seg-btn active" } else { "seg-btn" } type="button" on:click=move |_| kind.set("movie".to_string())>"Movies"</button>
+                    <Show when=move || app.is_module_compiled("media-subtitles")>
+                        <button class=move || if kind.get() == "subtitles" { "seg-btn active" } else { "seg-btn" } type="button" on:click=move |_| kind.set("subtitles".to_string())>"Subtitles"</button>
+                    </Show>
                 </div>
-                <button class="btn sm primary" type="button" on:click=move |_| yaml_open.set(true)>"Import Recyclarr YAML"</button>
+                <Show when=move || kind.get() != "subtitles">
+                    <button class="btn sm primary" type="button" on:click=move |_| yaml_open.set(true)>"Import Recyclarr YAML"</button>
+                </Show>
             </div>
 
+            {k::show_if(
+                Box::new(move || kind.get() == "subtitles" && app.is_module_compiled("media-subtitles")),
+                Box::new(move || render_subtitles_profiles_panel(app)),
+            )}
+
+            <Show when=move || kind.get() != "subtitles">
             <div class="two-col">
                 <div class="card">
                     <div class="card-title">{move || format!("Quality Profiles ({})", qp.get().len())}</div>
@@ -312,6 +327,7 @@ fn ProfilesWorkspace() -> impl IntoView {
                     {move || view! { <StructuredData value=naming_preview.get() /> }}
                 </Show>
             </div>
+            </Show>
 
             <Show when=move || yaml_open.get()>
                 <div class="backdrop" on:click=move |_| yaml_open.set(false)>
@@ -334,6 +350,423 @@ fn ProfilesWorkspace() -> impl IntoView {
             </Show>
         </div>
     }
+}
+
+fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
+    let profiles = RwSignal::new(Vec::<Value>::new());
+    let providers = RwSignal::new(Vec::<Value>::new());
+    let local_tick = RwSignal::new(0u64);
+
+    let edit_base = RwSignal::new(Option::<Value>::None);
+    let p_name = RwSignal::new(String::new());
+    let p_langs = RwSignal::new("en".to_string());
+    let p_cutoff = RwSignal::new(String::new());
+    let p_min_ep = RwSignal::new("70".to_string());
+    let p_min_mv = RwSignal::new("75".to_string());
+    let p_default = RwSignal::new(false);
+    let p_forced = RwSignal::new(false);
+    let p_hi = RwSignal::new(false);
+    let p_upgrade = RwSignal::new(true);
+    let p_sync = RwSignal::new(false);
+
+    let cfg_prov = RwSignal::new(Option::<(String, bool)>::None);
+    let prov_key = RwSignal::new(String::new());
+    let prov_user = RwSignal::new(String::new());
+    let prov_pass = RwSignal::new(String::new());
+
+    let reset_form = move || {
+        edit_base.set(None);
+        p_name.set(String::new());
+        p_langs.set("en".to_string());
+        p_cutoff.set(String::new());
+        p_min_ep.set("70".to_string());
+        p_min_mv.set("75".to_string());
+        p_default.set(false);
+        p_forced.set(false);
+        p_hi.set(false);
+        p_upgrade.set(true);
+        p_sync.set(false);
+    };
+
+    Effect::new(move |_| {
+        let _t = app.refresh_tick.get();
+        let _lt = local_tick.get();
+        let running = app.is_module_running("media-subtitles");
+        spawn_local(async move {
+            if running {
+                match api_get("/api/v1/subtitles/profiles").await {
+                    Ok(v) => profiles.set(arr_field(&v, &["profiles", "items"]).to_vec()),
+                    Err(e) => app.toast("danger", format!("Subtitle profiles load failed: {e}")),
+                }
+            } else {
+                profiles.set(Vec::new());
+            }
+            match api_get("/api/v1/subtitles/providers").await {
+                Ok(v) => providers.set(arr_field(&v, &["providers", "items"]).to_vec()),
+                Err(e) => app.toast("danger", format!("Subtitle providers load failed: {e}")),
+            }
+        });
+    });
+
+    let save_profile = move || {
+        let name = p_name.get_untracked().trim().to_string();
+        if name.is_empty() {
+            app.toast("warn", "Enter a language profile name");
+            return;
+        }
+        let forced = p_forced.get_untracked();
+        let hi_val = if p_hi.get_untracked() {
+            "include"
+        } else {
+            "exclude"
+        };
+        let items: Vec<Value> = p_langs
+            .get_untracked()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|l| {
+                json!({
+                    "lang": l.to_ascii_lowercase(),
+                    "forced": forced,
+                    "hi": hi_val,
+                    "audio_exclude": false,
+                })
+            })
+            .collect();
+        if items.is_empty() {
+            app.toast("warn", "Enter at least one ISO language code (e.g. en)");
+            return;
+        }
+        let cutoff = p_cutoff.get_untracked().trim().to_ascii_lowercase();
+        let min_ep: i32 = p_min_ep.get_untracked().trim().parse().unwrap_or(70);
+        let min_mv: i32 = p_min_mv.get_untracked().trim().parse().unwrap_or(75);
+        let editing_val = edit_base.get_untracked();
+        let editing_id = editing_val
+            .as_ref()
+            .map(|v| s_field(v, &["id"]).to_string())
+            .filter(|s| !s.is_empty());
+        let mut body = editing_val.unwrap_or_else(|| json!({}));
+        if let Some(o) = body.as_object_mut() {
+            o.insert("name".into(), json!(name));
+            o.insert("is_default".into(), json!(p_default.get_untracked()));
+            o.insert("items".into(), json!(items));
+            o.insert(
+                "cutoff_lang".into(),
+                if cutoff.is_empty() { Value::Null } else { json!(cutoff) },
+            );
+            o.insert("only_forced".into(), json!(forced));
+            o.insert("min_score_episode".into(), json!(min_ep));
+            o.insert("min_score_movie".into(), json!(min_mv));
+            o.insert("upgrade_enabled".into(), json!(p_upgrade.get_untracked()));
+            o.insert("auto_sync_enabled".into(), json!(p_sync.get_untracked()));
+        }
+        reset_form();
+        match editing_id {
+            Some(id) => spawn_mutation(
+                app,
+                "PUT",
+                format!("/api/v1/subtitles/profiles/{}", url_encode(&id)),
+                Some(body),
+                "Subtitle profile saved",
+                Some(local_tick),
+            ),
+            None => spawn_mutation(
+                app,
+                "POST",
+                "/api/v1/subtitles/profiles".to_string(),
+                Some(body),
+                "Subtitle profile saved",
+                Some(local_tick),
+            ),
+        }
+    };
+
+    let editor = k::div(
+        "subbox stack",
+        vec![
+            k::dyn_v(Box::new(move || {
+                k::div_text(
+                    "field-label",
+                    if edit_base.get().is_some() {
+                        "Edit Subtitle Profile".to_string()
+                    } else {
+                        "Create Subtitle Profile".to_string()
+                    },
+                )
+            })),
+            k::div(
+                "two-col",
+                vec![
+                    k::input("Name", "text", "English + Spanish", p_name),
+                    k::input("Languages (CSV ISO-639)", "text", "en, es, fr", p_langs),
+                ],
+            ),
+            k::div(
+                "two-col",
+                vec![
+                    k::input("Cutoff Language (optional)", "text", "en", p_cutoff),
+                    k::div(
+                        "two-col",
+                        vec![
+                            k::input("Min EP %", "number", "70", p_min_ep),
+                            k::input("Min MV %", "number", "75", p_min_mv),
+                        ],
+                    ),
+                ],
+            ),
+            k::div(
+                "flex wrap",
+                vec![
+                    k::check("Default", p_default),
+                    k::check("Forced only", p_forced),
+                    k::check("Include HI", p_hi),
+                    k::check("Upgrades", p_upgrade),
+                    k::check("Auto-Sync", p_sync),
+                ],
+            ),
+            k::div(
+                "flex",
+                vec![
+                    k::btn_dis(
+                        "btn sm primary",
+                        "Save Profile",
+                        Box::new(move || !app.is_module_running("media-subtitles")),
+                        "",
+                        Box::new(save_profile),
+                    ),
+                    k::show_if(
+                        Box::new(move || edit_base.get().is_some()),
+                        Box::new(move || k::btn("btn sm", "Cancel", Box::new(reset_form))),
+                    ),
+                ],
+            ),
+        ],
+    );
+
+    let profiles_card = k::div(
+        "card",
+        vec![
+            k::div(
+                "card-head",
+                vec![
+                    k::dyn_v(Box::new(move || {
+                        k::div_text("card-title", format!("Subtitle Language Profiles ({})", profiles.get().len()))
+                    })),
+                    k::show_if(
+                        Box::new(move || edit_base.get().is_some()),
+                        Box::new(move || k::btn("btn xs", "+ New Profile", Box::new(reset_form))),
+                    ),
+                ],
+            ),
+            k::dyn_v(Box::new(move || {
+                let list = profiles.get();
+                if list.is_empty() {
+                    return view! { <EmptyState title="No subtitle language profiles yet".to_string() /> }.into_any();
+                }
+                let rows: Vec<AnyView> = list
+                    .into_iter()
+                    .map(|p| {
+                        let id = s_field(&p, &["id"]).to_string();
+                        let name = s_field(&p, &["name"]).to_string();
+                        let is_def = b_field(&p, &["is_default"]);
+                        let langs_str: String = arr_field(&p, &["items"])
+                            .iter()
+                            .map(|it| s_field(it, &["lang"]))
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let score_hint = format!(
+                            "Min score EP {}% / MV {}%",
+                            i_field(&p, &["min_score_episode"]),
+                            i_field(&p, &["min_score_movie"])
+                        );
+                        let p_for_edit = p;
+                        let id_del = id;
+                        let langs_e = langs_str.clone();
+                        let mut tags = vec![k::strong(name)];
+                        if is_def {
+                            tags.push(k::span("badge accent", "Default".to_string()));
+                        }
+                        tags.push(k::span("badge mono", langs_str));
+                        let acts = k::div(
+                            "flex",
+                            vec![
+                                k::btn("btn xs", "Edit", Box::new(move || {
+                                    let pf = &p_for_edit;
+                                    edit_base.set(Some(pf.clone()));
+                                    p_name.set(s_field(pf, &["name"]).to_string());
+                                    p_langs.set(langs_e.clone());
+                                    p_cutoff.set(s_field(pf, &["cutoff_lang"]).to_string());
+                                    p_min_ep.set(i_field(pf, &["min_score_episode"]).to_string());
+                                    p_min_mv.set(i_field(pf, &["min_score_movie"]).to_string());
+                                    p_default.set(b_field(pf, &["is_default"]));
+                                    p_forced.set(b_field(pf, &["only_forced"]));
+                                    p_hi.set(arr_field(pf, &["items"]).iter().any(|it| s_field(it, &["hi"]) != "exclude"));
+                                    p_upgrade.set(b_field(pf, &["upgrade_enabled"]));
+                                    p_sync.set(b_field(pf, &["auto_sync_enabled"]));
+                                })),
+                                k::btn_dis(
+                                    "btn xs danger",
+                                    "Delete",
+                                    Box::new(move || !app.is_module_running("media-subtitles")),
+                                    "",
+                                    Box::new(move || {
+                                        spawn_mutation(app, "DELETE", format!("/api/v1/subtitles/profiles/{}", url_encode(&id_del)), None, "Subtitle profile deleted", Some(local_tick));
+                                    }),
+                                ),
+                            ],
+                        );
+                        k::div(
+                            "subbox row",
+                            vec![
+                                k::div("", vec![k::div("flex wrap", tags), k::div_text("field-hint mono", score_hint)]),
+                                acts,
+                            ],
+                        )
+                    })
+                    .collect();
+                k::div("stack", rows)
+            })),
+            editor,
+        ],
+    );
+
+    let providers_card = k::div(
+        "card",
+        vec![
+            k::div_text("card-title", "Subtitle Providers".to_string()),
+            k::dyn_v(Box::new(move || {
+                let mut items: Vec<AnyView> = providers
+                    .get()
+                    .into_iter()
+                    .map(|pr| {
+                        let pid = s_field(&pr, &["provider", "id"]).to_string();
+                        let pname = s_field(&pr, &["name"]).to_string();
+                        let enabled = b_field(&pr, &["enabled"]);
+                        let configured = b_field(&pr, &["configured"]);
+                        let needs_creds = matches!(pid.as_str(), "opensubtitles" | "subdl");
+                        let pid_tog = pid.clone();
+                        let pid_tst = pid.clone();
+                        let pid_cfg = pid.clone();
+                        let mut acts = vec![k::btn("btn xs", if enabled { "Disable" } else { "Enable" }, Box::new(move || {
+                            spawn_mutation(app, "PATCH", format!("/api/v1/subtitles/providers/{}", url_encode(&pid_tog)), Some(json!({ "enabled": !enabled })), if enabled { "Provider disabled" } else { "Provider enabled" }, Some(local_tick));
+                        }))];
+                        if needs_creds {
+                            acts.push(k::btn("btn xs", "Configure", Box::new(move || {
+                                prov_key.set(String::new());
+                                prov_user.set(String::new());
+                                prov_pass.set(String::new());
+                                cfg_prov.set(Some((pid_cfg.clone(), enabled)));
+                            })));
+                        }
+                        acts.push(k::btn_dis(
+                            "btn xs primary",
+                            "Test",
+                            Box::new(move || !app.is_module_running("media-subtitles")),
+                            "",
+                            Box::new(move || {
+                                let p = pid_tst.clone();
+                                spawn_local(async move {
+                                    match api_post(&format!("/api/v1/subtitles/providers/{}/test", url_encode(&p)), json!({})).await {
+                                        Ok(v) if b_field(&v, &["ok"]) => app.toast("ok", format!("{p} OK ({} results in {} ms)", i_field(&v, &["results_count"]), i_field(&v, &["latency_ms"]))),
+                                        Ok(v) => {
+                                            let err = s_field(&v, &["error", "message"]);
+                                            app.toast("danger", if err.is_empty() { format!("{p} probe failed") } else { format!("{p}: {err}") });
+                                        }
+                                        Err(e) => app.toast("danger", e.to_string()),
+                                    }
+                                });
+                            }),
+                        ));
+                        let left = k::div(
+                            "",
+                            vec![
+                                k::div("flex wrap", vec![k::strong(pname), k::span("badge mono", pid)]),
+                                k::div(
+                                    "flex wrap",
+                                    vec![
+                                        k::span(if enabled { "badge ok" } else { "badge info" }, if enabled { "Enabled".to_string() } else { "Disabled".to_string() }),
+                                        k::span(if configured { "badge ok" } else { "badge warn" }, if configured { "Configured".to_string() } else { "Needs Key".to_string() }),
+                                    ],
+                                ),
+                            ],
+                        );
+                        k::div("subbox row", vec![left, k::div("flex wrap", acts)])
+                    })
+                    .collect();
+
+                if let Some((pid, cur_enabled)) = cfg_prov.get() {
+                    let is_os = pid == "opensubtitles";
+                    let pid_save = pid.clone();
+                    let mut fields = vec![
+                        k::div(
+                            "card-head",
+                            vec![
+                                k::div_text("field-label", format!("Configure {pid} Credentials (Vault write-only)")),
+                                k::btn("btn xs", "Close", Box::new(move || cfg_prov.set(None))),
+                            ],
+                        ),
+                        k::input("", "password", "API Key (leave blank to keep)", prov_key),
+                    ];
+                    if is_os {
+                        fields.push(k::div(
+                            "two-col",
+                            vec![
+                                k::input("", "text", "OpenSubtitles Username", prov_user),
+                                k::input("", "password", "OpenSubtitles Password", prov_pass),
+                            ],
+                        ));
+                    }
+                    fields.push(k::btn("btn sm primary", "Save Credentials", Box::new(move || {
+                        let mut body = json!({ "enabled": cur_enabled });
+                        if let Some(o) = body.as_object_mut() {
+                            let k = prov_key.get_untracked();
+                            if !k.trim().is_empty() {
+                                o.insert("api_key".into(), json!(k.trim()));
+                            }
+                            if is_os {
+                                let u = prov_user.get_untracked();
+                                if !u.trim().is_empty() {
+                                    o.insert("username".into(), json!(u.trim()));
+                                }
+                                let pw = prov_pass.get_untracked();
+                                if !pw.is_empty() {
+                                    o.insert("password".into(), json!(pw));
+                                }
+                            }
+                        }
+                        prov_key.set(String::new());
+                        prov_user.set(String::new());
+                        prov_pass.set(String::new());
+                        cfg_prov.set(None);
+                        spawn_mutation(app, "PATCH", format!("/api/v1/subtitles/providers/{}", url_encode(&pid_save)), Some(body), "Provider credentials saved", Some(local_tick));
+                    })));
+                    items.push(k::div("subbox stack", fields));
+                }
+                k::div("stack", items)
+            })),
+        ],
+    );
+
+    k::div(
+        "stack",
+        vec![
+            k::show_if(
+                Box::new(move || !app.is_module_running("media-subtitles")),
+                Box::new(|| {
+                    k::div(
+                        "banner warn",
+                        vec![k::span(
+                            "",
+                            "Subtitles module is disabled. Enable media-subtitles in Settings -> Setup.".to_string(),
+                        )],
+                    )
+                }),
+            ),
+            k::div("two-col", vec![profiles_card, providers_card]),
+        ],
+    )
 }
 
 #[component]

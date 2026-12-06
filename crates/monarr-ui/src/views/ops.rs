@@ -2,6 +2,7 @@ use crate::api::{
     api_get, api_patch, api_post, arr_field, b_field, f_field, i_field, s_field, short_iso_time,
     url_encode,
 };
+use crate::components::modals::ui_kit as k;
 use crate::components::primitives::{
     EmptyState, KpiCard, SensitiveText, StatusBadge, StructuredData,
 };
@@ -363,6 +364,7 @@ fn GuardianWorkspace() -> impl IntoView {
 fn AutomationWorkspace() -> impl IntoView {
     let app = expect_context::<AppState>();
     let out = RwSignal::new(Value::Null);
+    let transcode_jobs = RwSignal::new(Vec::<Value>::new());
     let racer_st = RwSignal::new(Value::Null);
     let jobs = RwSignal::new(Vec::<Value>::new());
     let retention_q = RwSignal::new(Vec::<Value>::new());
@@ -410,12 +412,39 @@ fn AutomationWorkspace() -> impl IntoView {
         spawn_local(async move {
             match api_post(ep, body).await {
                 Ok(v) => {
+                    if ep == "/api/v1/transcode/plan" {
+                        transcode_jobs.set(arr_field(&v, &["jobs"]).to_vec());
+                    }
                     out.set(v);
                     app.toast("ok", format!("{lbl} complete"));
                 }
                 Err(e) => app.toast("danger", e.to_string()),
             }
         });
+    };
+
+    let open_transcode_confirm = move |mut job_payload: Value| {
+        let src = s_field(&job_payload, &["source_path"]).to_string();
+        let codec = s_field(&job_payload, &["target_codec"]).to_string();
+        let jid = s_field(&job_payload, &["job_id", "id"]).to_string();
+        if let Some(obj) = job_payload.as_object_mut() {
+            obj.insert("dry_run".to_string(), json!(false));
+        }
+        let target_desc = if !src.is_empty() {
+            format!("{src} -> {}", if codec.is_empty() { "target codec" } else { &codec })
+        } else {
+            format!("job {jid}")
+        };
+        app.danger_confirm.set(Some(DangerConfirmReq {
+            title: "Execute Transcode Job (Live)".to_string(),
+            subtitle: target_desc,
+            blast_summary: "Runs live ffmpeg transcode with hardlink/HnR safety (copy-on-write when nlink > 1 or HnR locked).".to_string(),
+            confirm_label: "Execute Transcode".to_string(),
+            endpoint: "/api/v1/transcode/execute".to_string(),
+            method: "POST".to_string(),
+            payload: job_payload,
+            on_done_msg: "Live transcode executed".to_string(),
+        }));
     };
 
     view! {
@@ -462,6 +491,45 @@ fn AutomationWorkspace() -> impl IntoView {
                         })
                         .collect_view()
                     }}
+                    <Show when=move || app.is_module_compiled("transcode")>
+                        <button
+                            class="btn sm danger"
+                            type="button"
+                            disabled=move || !app.is_module_running("transcode")
+                            title=move || if app.is_module_running("transcode") { "Execute transcode job (live)" } else { "Disabled: transcode module is disabled" }
+                            on:click=move |_| {
+                                if let Some(first) = transcode_jobs.get_untracked().into_iter().next() {
+                                    open_transcode_confirm(first);
+                                    return;
+                                }
+                                if let Some(qjob) = jobs.get_untracked().into_iter().find(|j| {
+                                    s_field(j, &["job_kind", "kind", "job_type"]) == "transcode"
+                                }) {
+                                    let jid = s_field(&qjob, &["id"]).to_string();
+                                    if !jid.is_empty() {
+                                        open_transcode_confirm(json!({ "job_id": jid, "dry_run": false }));
+                                        return;
+                                    }
+                                }
+                                spawn_local(async move {
+                                    match api_post("/api/v1/transcode/plan", json!({ "dry_run": true })).await {
+                                        Ok(v) => {
+                                            let planned = arr_field(&v, &["jobs"]).to_vec();
+                                            out.set(v);
+                                            if let Some(first) = planned.first().cloned() {
+                                                transcode_jobs.set(planned);
+                                                open_transcode_confirm(first);
+                                            } else {
+                                                transcode_jobs.set(Vec::new());
+                                                app.toast("info", "No transcode jobs planned");
+                                            }
+                                        }
+                                        Err(e) => app.toast("danger", e.to_string()),
+                                    }
+                                });
+                            }
+                        >"Transcode Execute"</button>
+                    </Show>
                     <button class="btn sm danger" type="button" on:click=move |_| {
                         app.danger_confirm.set(Some(DangerConfirmReq {
                             title: "Execute Retention Queue (Live)".to_string(),
@@ -488,6 +556,42 @@ fn AutomationWorkspace() -> impl IntoView {
                 </div>
             </div>
 
+            {k::show_if(
+                Box::new(move || app.is_module_compiled("transcode") && !transcode_jobs.get().is_empty()),
+                Box::new(move || {
+                    let rows: Vec<Vec<AnyView>> = transcode_jobs.get().into_iter().map(|tj| {
+                        let src = s_field(&tj, &["source_path"]).to_string();
+                        let codec = s_field(&tj, &["target_codec"]).to_string();
+                        let cow = b_field(&tj, &["copy_on_write_required"]);
+                        let st = s_field(&tj, &["status"]).to_string();
+                        let tj_exec = tj;
+                        vec![
+                            k::span("mono trunc sensitive-text", src),
+                            k::span("badge mono", codec),
+                            k::span(if cow { "badge warn" } else { "badge ok" }, if cow { "CoW Required".to_string() } else { "In-Place Safe".to_string() }),
+                            k::span("badge info", st),
+                            k::btn_dis(
+                                "btn xs danger",
+                                "Execute (Live)",
+                                Box::new(move || !app.is_module_running("transcode")),
+                                "",
+                                Box::new(move || open_transcode_confirm(tj_exec.clone())),
+                            ),
+                        ]
+                    }).collect();
+                    k::div(
+                        "card",
+                        vec![
+                            k::card_head(
+                                format!("Planned Transcode Jobs ({})", rows.len()),
+                                k::btn("btn xs", "Clear", Box::new(move || transcode_jobs.set(Vec::new()))),
+                            ),
+                            k::table(&["Source Path", "Codec", "Safety", "Status", "Action"], rows, ""),
+                        ],
+                    )
+                }),
+            )}
+
             <div class="two-col">
                 <div class="card">
                     <div class="card-title">"Background Post-Process Worker Queue"</div>
@@ -506,24 +610,36 @@ fn AutomationWorkspace() -> impl IntoView {
                         }
                         list.into_iter().map(|j| {
                             let id = s_field(&j, &["id"]).to_string();
-                            let kind = s_field(&j, &["kind", "job_type"]).to_string();
+                            let kind = s_field(&j, &["job_kind", "kind", "job_type"]).to_string();
                             let st = s_field(&j, &["status"]).to_string();
+                            let is_tc = kind == "transcode" && app.is_module_compiled("transcode");
                             let id_r = id.clone();
+                            let id_tc = id.clone();
                             view! {
                                 <div class="subbox row">
                                     <div><strong>{kind}</strong><span class="badge">{st}</span></div>
-                                    <button class="btn xs" type="button" on:click=move |_| {
-                                        let i = id_r.clone();
-                                        spawn_local(async move {
-                                            match api_post(&format!("/api/v1/postprocess/jobs/{}/retry", url_encode(&i)), json!({})).await {
-                                                Ok(_) => {
-                                                    app.toast("ok", "Job requeued");
-                                                    app.trigger_refresh();
+                                    <div class="flex">
+                                        {is_tc.then(|| view! {
+                                            <button
+                                                class="btn xs danger"
+                                                type="button"
+                                                disabled=move || !app.is_module_running("transcode")
+                                                on:click=move |_| open_transcode_confirm(json!({ "job_id": id_tc.clone(), "dry_run": false }))
+                                            >"Execute (Live)"</button>
+                                        })}
+                                        <button class="btn xs" type="button" on:click=move |_| {
+                                            let i = id_r.clone();
+                                            spawn_local(async move {
+                                                match api_post(&format!("/api/v1/postprocess/jobs/{}/retry", url_encode(&i)), json!({})).await {
+                                                    Ok(_) => {
+                                                        app.toast("ok", "Job requeued");
+                                                        app.trigger_refresh();
+                                                    }
+                                                    Err(e) => app.toast("danger", e.to_string()),
                                                 }
-                                                Err(e) => app.toast("danger", e.to_string()),
-                                            }
-                                        });
-                                    }>"Retry"</button>
+                                            });
+                                        }>"Retry"</button>
+                                    </div>
                                 </div>
                             }
                         }).collect_view().into_any()

@@ -1,6 +1,6 @@
 use crate::api::{
-    api_delete, api_get, api_patch, api_post, arr_field, b_field, fmt_bytes, i_field,
-    item_fanart_url, item_poster_url, s_field, url_encode,
+    api_delete, api_get, api_patch, api_post, api_post_form, arr_field, b_field, fmt_bytes,
+    i_field, item_fanart_url, item_poster_url, s_field, spawn_mutation, url_encode,
 };
 use crate::components::icons::{Icon, IconKind};
 use crate::components::primitives::{SensitiveText, StatusBadge, StructuredData};
@@ -195,6 +195,15 @@ fn DetailDrawer() -> impl IntoView {
                                             </button>
                                         }
                                     }).collect_view()}
+                                    <Show when=move || app.is_module_compiled("media-subtitles")>
+                                        <button
+                                            class=move || if active_tab.get() == "subtitles" { "subnav-tab active" } else { "subnav-tab" }
+                                            type="button"
+                                            on:click=move |_| active_tab.set("subtitles".to_string())
+                                        >
+                                            "Subtitles"
+                                        </button>
+                                    </Show>
                                 </div>
                             </div>
 
@@ -508,6 +517,11 @@ fn DetailDrawer() -> impl IntoView {
                                         </div>
                                     </div>
                                 </Show>
+
+                                {ui_kit::show_if(
+                                    Box::new(move || active_tab.get() == "subtitles" && app.is_module_compiled("media-subtitles")),
+                                    Box::new(move || render_subtitles_drawer_tab(app, id_for_art.get_value())),
+                                )}
                             </div>
                         </aside>
                     </div>
@@ -515,6 +529,633 @@ fn DetailDrawer() -> impl IntoView {
             }}
         </Show>
     }
+}
+
+pub(crate) mod ui_kit {
+    use super::*;
+
+    pub fn dyn_v(f: Box<dyn Fn() -> AnyView + Send + Sync>) -> AnyView {
+        view! { {move || f()} }.into_any()
+    }
+
+    pub fn show_if(
+        when: Box<dyn Fn() -> bool + Send + Sync>,
+        body: Box<dyn Fn() -> AnyView + Send + Sync>,
+    ) -> AnyView {
+        let memo = Memo::new(move |_| when());
+        view! { {move || if memo.get() { body() } else { ().into_any() }} }.into_any()
+    }
+
+    pub fn div(cls: &'static str, children: Vec<AnyView>) -> AnyView {
+        view! { <div class=cls>{children}</div> }.into_any()
+    }
+
+    pub fn div_text(cls: &'static str, text: String) -> AnyView {
+        view! { <div class=cls>{text}</div> }.into_any()
+    }
+
+    pub fn span(cls: &'static str, text: String) -> AnyView {
+        view! { <span class=cls>{text}</span> }.into_any()
+    }
+
+    pub fn strong(text: String) -> AnyView {
+        view! { <strong>{text}</strong> }.into_any()
+    }
+
+    pub fn card_head(title: String, right: AnyView) -> AnyView {
+        div("card-head", vec![div_text("card-title", title), right])
+    }
+
+    pub fn btn(cls: &'static str, label: &'static str, cb: Box<dyn Fn()>) -> AnyView {
+        view! { <button class=cls type="button" on:click=move |_| cb()>{label}</button> }
+            .into_any()
+    }
+
+    pub fn btn_dis(
+        cls: &'static str,
+        label: &'static str,
+        disabled: Box<dyn Fn() -> bool + Send + Sync>,
+        title: &'static str,
+        cb: Box<dyn Fn()>,
+    ) -> AnyView {
+        view! {
+            <button class=cls type="button" disabled=disabled title=title on:click=move |_| cb()>
+                {label}
+            </button>
+        }
+        .into_any()
+    }
+
+    pub fn input(
+        label: &'static str,
+        ty: &'static str,
+        ph: &'static str,
+        sig: RwSignal<String>,
+    ) -> AnyView {
+        let mut children: Vec<AnyView> = Vec::with_capacity(2);
+        if !label.is_empty() {
+            children.push(view! { <label class="field-label">{label}</label> }.into_any());
+        }
+        children.push(
+            view! {
+                <input
+                    type=ty
+                    placeholder=ph
+                    prop:value=move || sig.get()
+                    on:input=move |ev| sig.set(event_target_value(&ev))
+                />
+            }
+            .into_any(),
+        );
+        div("field", children)
+    }
+
+    pub fn check(label: &'static str, sig: RwSignal<bool>) -> AnyView {
+        view! {
+            <label class="check-row">
+                <input
+                    type="checkbox"
+                    prop:checked=move || sig.get()
+                    on:change=move |ev| sig.set(event_target_checked(&ev))
+                />
+                <span>{label}</span>
+            </label>
+        }
+        .into_any()
+    }
+
+    pub fn select(
+        label: &'static str,
+        sig: RwSignal<String>,
+        opts: &'static [(&'static str, &'static str)],
+    ) -> AnyView {
+        let mut children: Vec<AnyView> = Vec::with_capacity(2);
+        if !label.is_empty() {
+            children.push(view! { <label class="field-label">{label}</label> }.into_any());
+        }
+        let opt_views: Vec<AnyView> = opts
+            .iter()
+            .map(|&(v, l)| view! { <option value=v>{l}</option> }.into_any())
+            .collect();
+        children.push(
+            view! {
+                <select prop:value=move || sig.get() on:change=move |ev| sig.set(event_target_value(&ev))>
+                    {opt_views}
+                </select>
+            }
+            .into_any(),
+        );
+        div("field", children)
+    }
+
+    pub fn select_dyn(sig: RwSignal<String>, opts: Vec<(String, String)>) -> AnyView {
+        let opt_views: Vec<AnyView> = opts
+            .into_iter()
+            .map(|(v, l)| view! { <option value=v>{l}</option> }.into_any())
+            .collect();
+        view! {
+            <select style="flex:1;min-width:160px;" prop:value=move || sig.get() on:change=move |ev| sig.set(event_target_value(&ev))>
+                {opt_views}
+            </select>
+        }
+        .into_any()
+    }
+
+    pub fn table(
+        headers: &'static [&'static str],
+        rows: Vec<Vec<AnyView>>,
+        max_h: &'static str,
+    ) -> AnyView {
+        let ths: Vec<AnyView> = headers
+            .iter()
+            .map(|&h| view! { <th>{h}</th> }.into_any())
+            .collect();
+        let trs: Vec<AnyView> = rows
+            .into_iter()
+            .map(|cells| {
+                let tds: Vec<AnyView> = cells
+                    .into_iter()
+                    .map(|c| view! { <td>{c}</td> }.into_any())
+                    .collect();
+                view! { <tr>{tds}</tr> }.into_any()
+            })
+            .collect();
+        view! {
+            <div class="table-wrap" style=max_h>
+                <table>
+                    <thead><tr>{ths}</tr></thead>
+                    <tbody>{trs}</tbody>
+                </table>
+            </div>
+        }
+        .into_any()
+    }
+
+    pub fn render_sub_candidates(
+        app: AppState,
+        heading: String,
+        item_id: String,
+        sr: &Value,
+        tick: RwSignal<u64>,
+        on_clear: Box<dyn Fn()>,
+    ) -> AnyView {
+        let fid = s_field(sr, &["media_file_id"]).to_string();
+        let cands = arr_field(sr, &["candidates"]).to_vec();
+        let errs: String = arr_field(sr, &["errors"])
+            .iter()
+            .filter_map(|e| {
+                e.as_str()
+                    .or_else(|| e.get("error").and_then(Value::as_str))
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let body = if cands.is_empty() {
+            div_text("field-hint", "No subtitle candidates returned.".to_string())
+        } else {
+            let rows: Vec<Vec<AnyView>> = cands
+                .into_iter()
+                .take(30)
+                .map(|entry| {
+                    let cand = entry.get("candidate").unwrap_or(&entry);
+                    let score = entry
+                        .get("breakdown")
+                        .map(|b| i_field(b, &["score_pct"]))
+                        .unwrap_or_else(|| i_field(cand, &["score"]));
+                    let prov = s_field(cand, &["provider"]).to_string();
+                    let lang = s_field(cand, &["language"]).to_string();
+                    let rel = s_field(cand, &["release_name"]).to_string();
+                    let forced = b_field(cand, &["forced"]);
+                    let hi = b_field(cand, &["hearing_impaired"]);
+                    let bl = b_field(&entry, &["blacklisted"]);
+                    let flags = format!(
+                        "{lang}{}{}",
+                        if forced { " [F]" } else { "" },
+                        if hi { " [HI]" } else { "" }
+                    );
+                    let mut payload = json!({
+                        "catalog_item_id": item_id,
+                        "media_file_id": fid,
+                        "candidate": cand.clone(),
+                    });
+                    if let Some(obj) = payload.as_object_mut() {
+                        if let Some(s) = sr.get("season").filter(|v| !v.is_null()) {
+                            obj.insert("season".into(), s.clone());
+                        }
+                        if let Some(ep) = sr.get("episode").filter(|v| !v.is_null()) {
+                            obj.insert("episode".into(), ep.clone());
+                        }
+                    }
+                    let fid_req = fid.clone();
+                    let dis = bl || fid_req.is_empty();
+                    let dl_btn = btn_dis(
+                        "btn xs primary",
+                        if bl { "Blacklisted" } else { "Download" },
+                        Box::new(move || dis),
+                        "",
+                        Box::new(move || {
+                            spawn_mutation(
+                                app,
+                                "POST",
+                                format!("/api/v1/subtitles/files/{}/download", url_encode(&fid_req)),
+                                Some(payload.clone()),
+                                "Subtitle download queued",
+                                Some(tick),
+                            );
+                        }),
+                    );
+                    vec![
+                        span("mono", format!("{score}%")),
+                        span("badge", flags),
+                        span("", prov),
+                        span("trunc sensitive-text", rel),
+                        dl_btn,
+                    ]
+                })
+                .collect();
+            table(
+                &["Score", "Lang", "Provider", "Release", "Action"],
+                rows,
+                "max-height:240px;",
+            )
+        };
+        let mut children = vec![card_head(heading, btn("btn xs", "Clear", on_clear))];
+        if !errs.is_empty() {
+            children.push(div_text("field-hint", errs));
+        }
+        children.push(body);
+        div("card", children)
+    }
+}
+
+fn render_subtitles_drawer_tab(app: AppState, item_id: String) -> AnyView {
+    use ui_kit as k;
+    let id_sv = StoredValue::new(item_id);
+    let data = RwSignal::new(Value::Null);
+    let profiles = RwSignal::new(Vec::<Value>::new());
+    let sel_prof = RwSignal::new(String::new());
+    let search_res = RwSignal::new(Value::Null);
+    let searching = RwSignal::new(false);
+    let up_file_id = RwSignal::new(String::new());
+    let up_lang = RwSignal::new("en".to_string());
+    let up_forced = RwSignal::new(false);
+    let up_hi = RwSignal::new(false);
+    let file_input_ref = NodeRef::<leptos::html::Input>::new();
+    let local_tick = RwSignal::new(0u64);
+
+    Effect::new(move |_| {
+        let _t = app.refresh_tick.get();
+        let _lt = local_tick.get();
+        let id = id_sv.get_value();
+        if !app.is_module_running("media-subtitles") {
+            data.set(Value::Null);
+            profiles.set(Vec::new());
+            return;
+        }
+        spawn_local(async move {
+            match api_get(&format!("/api/v1/subtitles/items/{}/tracks", url_encode(&id))).await {
+                Ok(v) => {
+                    sel_prof.set(if b_field(&v, &["disabled"]) {
+                        "__disabled__".to_string()
+                    } else {
+                        s_field(&v, &["profile_id"]).to_string()
+                    });
+                    if up_file_id.get_untracked().is_empty() {
+                        if let Some(first) = arr_field(&v, &["files"]).first() {
+                            up_file_id.set(s_field(first, &["media_file_id"]).to_string());
+                        }
+                    }
+                    data.set(v);
+                }
+                Err(e) => app.toast("danger", format!("Failed to load subtitles: {e}")),
+            }
+            if let Ok(v) = api_get("/api/v1/subtitles/profiles").await {
+                profiles.set(arr_field(&v, &["profiles", "items"]).to_vec());
+            }
+        });
+    });
+
+    let run_search = move |fid_opt: Option<String>| {
+        let id = id_sv.get_value();
+        searching.set(true);
+        spawn_local(async move {
+            let body = fid_opt
+                .map(|fid| json!({ "file_id": fid }))
+                .unwrap_or_else(|| json!({}));
+            let res = api_post(
+                &format!("/api/v1/subtitles/items/{}/search", url_encode(&id)),
+                body,
+            )
+            .await;
+            searching.set(false);
+            match res {
+                Ok(v) => {
+                    let cnt = arr_field(&v, &["candidates"]).len();
+                    search_res.set(v);
+                    app.toast("ok", format!("Found {cnt} subtitle candidate(s)"));
+                }
+                Err(e) => app.toast("danger", e.to_string()),
+            }
+        });
+    };
+
+    let prof_card = k::div(
+        "card",
+        vec![
+            k::card_head(
+                "Language Profile & Search".to_string(),
+                k::btn_dis(
+                    "btn sm primary",
+                    "Search Subtitles",
+                    Box::new(move || searching.get() || !app.is_module_running("media-subtitles")),
+                    "",
+                    Box::new(move || run_search(None)),
+                ),
+            ),
+            k::div(
+                "flex wrap",
+                vec![
+                    k::dyn_v(Box::new(move || {
+                        let mut opts = vec![
+                            (String::new(), "Inherit Default Profile".to_string()),
+                            ("__disabled__".to_string(), "Disabled for this Item".to_string()),
+                        ];
+                        for p in profiles.get() {
+                            opts.push((
+                                s_field(&p, &["id"]).to_string(),
+                                s_field(&p, &["name"]).to_string(),
+                            ));
+                        }
+                        k::select_dyn(sel_prof, opts)
+                    })),
+                    k::btn_dis(
+                        "btn sm",
+                        "Assign Profile",
+                        Box::new(move || !app.is_module_running("media-subtitles")),
+                        "",
+                        Box::new(move || {
+                            let id = id_sv.get_value();
+                            let chosen = sel_prof.get_untracked();
+                            let body = match chosen.as_str() {
+                                "__disabled__" => json!({ "profile_id": Value::Null, "disabled": true }),
+                                "" => json!({ "profile_id": Value::Null, "disabled": false }),
+                                pid => json!({ "profile_id": pid, "disabled": false }),
+                            };
+                            spawn_mutation(
+                                app,
+                                "PUT",
+                                format!("/api/v1/subtitles/items/{}/profile", url_encode(&id)),
+                                Some(body),
+                                "Subtitle profile updated",
+                                Some(local_tick),
+                            );
+                        }),
+                    ),
+                ],
+            ),
+        ],
+    );
+
+    k::div(
+        "stack",
+        vec![
+            k::show_if(
+                Box::new(move || !app.is_module_running("media-subtitles")),
+                Box::new(|| {
+                    k::div(
+                        "banner warn",
+                        vec![k::span(
+                            "",
+                            "Subtitles module is disabled. Enable media-subtitles in Settings -> Setup.".to_string(),
+                        )],
+                    )
+                }),
+            ),
+            prof_card,
+            k::dyn_v(Box::new(move || {
+                let sr = search_res.get();
+                if sr.is_null() {
+                    return ().into_any();
+                }
+                let heading = format!("Search Candidates ({})", arr_field(&sr, &["candidates"]).len());
+                k::render_sub_candidates(
+                    app,
+                    heading,
+                    id_sv.get_value(),
+                    &sr,
+                    local_tick,
+                    Box::new(move || search_res.set(Value::Null)),
+                )
+            })),
+            k::dyn_v(Box::new(move || {
+                let d = data.get();
+                let files = arr_field(&d, &["files"]).to_vec();
+                if files.is_empty() {
+                    return k::div(
+                        "card",
+                        vec![k::div_text(
+                            "field-hint",
+                            "No media files recorded for subtitle management.".to_string(),
+                        )],
+                    );
+                }
+                let mut cards: Vec<AnyView> = files
+                    .iter()
+                    .map(|f| {
+                        let fid = s_field(f, &["media_file_id"]).to_string();
+                        let fpath = s_field(f, &["path"]).to_string();
+                        let tracks = arr_field(f, &["tracks", "sidecar_tracks"]).to_vec();
+                        let embedded = arr_field(f, &["embedded_tracks"]).len();
+                        let missing: String = arr_field(f, &["missing_slots"])
+                            .iter()
+                            .map(|ms| {
+                                let ml = s_field(ms, &["lang"]);
+                                if b_field(ms, &["is_upgrade"]) {
+                                    format!("Upgrade:{ml}")
+                                } else {
+                                    format!("Missing:{ml}")
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let summary = format!(
+                            "{embedded} embedded · {} sidecar{}",
+                            tracks.len(),
+                            if missing.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · {missing}")
+                            }
+                        );
+                        let fid_s = fid.clone();
+                        let tracks_view = if tracks.is_empty() {
+                            k::div_text("field-hint", "No sidecar subtitle tracks stored.".to_string())
+                        } else {
+                            let rows: Vec<Vec<AnyView>> = tracks
+                                .into_iter()
+                                .map(|t| {
+                                    let tid = s_field(&t, &["id"]).to_string();
+                                    let tpath = s_field(&t, &["path"]).to_string();
+                                    let lang = s_field(&t, &["language"]).to_string();
+                                    let prov = s_field(&t, &["provider"]).to_string();
+                                    let score = i_field(&t, &["score"]);
+                                    let synced = b_field(&t, &["synced"]);
+                                    let off_ms = i_field(&t, &["sync_offset_ms"]);
+                                    let sync_lbl = if synced {
+                                        if off_ms != 0 {
+                                            format!("Synced ({off_ms}ms)")
+                                        } else {
+                                            "Synced".to_string()
+                                        }
+                                    } else {
+                                        "Unsynced".to_string()
+                                    };
+                                    let tid_sy = tid.clone();
+                                    let tid_bl = tid.clone();
+                                    let tid_dl = tid;
+                                    let vp = fpath.clone();
+                                    let sp = tpath;
+                                    let acts = k::div(
+                                        "flex",
+                                        vec![
+                                            k::btn("btn xs", "Sync", Box::new(move || {
+                                                let tid_c = tid_sy.clone();
+                                                let body = json!({ "video_path": vp, "sidecar_path": sp });
+                                                spawn_local(async move {
+                                                    match api_post(&format!("/api/v1/subtitles/tracks/{}/sync", url_encode(&tid_c)), body).await {
+                                                        Ok(v) if b_field(&v, &["synced"]) => {
+                                                            let off = i_field(&v, &["offset_ms", "sync_offset_ms"]);
+                                                            let msg = if off != 0 { format!("Subtitle synced ({off} ms)") } else { "Subtitle synced".to_string() };
+                                                            app.toast("ok", msg);
+                                                            local_tick.update(|n| *n += 1);
+                                                        }
+                                                        Ok(v) => {
+                                                            let err = s_field(&v, &["error", "message"]);
+                                                            app.toast("danger", if err.is_empty() { "Subtitle sync failed" } else { err });
+                                                            local_tick.update(|n| *n += 1);
+                                                        }
+                                                        Err(e) => app.toast("danger", e.to_string()),
+                                                    }
+                                                });
+                                            })),
+                                            k::btn("btn xs warning", "Blacklist", Box::new(move || {
+                                                spawn_mutation(app, "POST", format!("/api/v1/subtitles/tracks/{}/blacklist", url_encode(&tid_bl)), Some(json!({ "reason": "blacklisted via UI" })), "Subtitle blacklisted", Some(local_tick));
+                                            })),
+                                            k::btn("btn xs danger", "Delete", Box::new(move || {
+                                                spawn_mutation(app, "DELETE", format!("/api/v1/subtitles/tracks/{}", url_encode(&tid_dl)), None, "Subtitle track deleted", Some(local_tick));
+                                            })),
+                                        ],
+                                    );
+                                    vec![
+                                        k::span("badge", lang),
+                                        k::span("", if prov.is_empty() { "sidecar".to_string() } else { prov }),
+                                        k::span("mono", if score > 0 { format!("{score}%") } else { "—".to_string() }),
+                                        k::span(if synced { "badge ok" } else { "badge info" }, sync_lbl),
+                                        acts,
+                                    ]
+                                })
+                                .collect();
+                            k::table(&["Lang", "Provider", "Score", "Sync", "Actions"], rows, "")
+                        };
+                        let head = k::div(
+                            "card-head",
+                            vec![
+                                k::div(
+                                    "",
+                                    vec![
+                                        k::div_text("mono trunc sensitive-text", fpath),
+                                        k::div_text("field-hint", summary),
+                                    ],
+                                ),
+                                k::btn_dis(
+                                    "btn xs",
+                                    "Search File",
+                                    Box::new(move || searching.get() || !app.is_module_running("media-subtitles")),
+                                    "",
+                                    Box::new(move || run_search(Some(fid_s.clone()))),
+                                ),
+                            ],
+                        );
+                        k::div("card", vec![head, tracks_view])
+                    })
+                    .collect();
+
+                let file_opts: Vec<(String, String)> = files
+                    .iter()
+                    .map(|f| {
+                        let fid = s_field(f, &["media_file_id"]).to_string();
+                        let p = s_field(f, &["path"]);
+                        (fid, p.rsplit('/').next().unwrap_or(p).to_string())
+                    })
+                    .collect();
+
+                let upload_btn = k::btn_dis(
+                    "btn sm primary",
+                    "Upload Subtitle",
+                    Box::new(move || !app.is_module_running("media-subtitles")),
+                    "",
+                    Box::new(move || {
+                        let fid = up_file_id.get_untracked();
+                        if fid.is_empty() {
+                            app.toast("warn", "Select a target media file");
+                            return;
+                        }
+                        let Some(inp) = file_input_ref.get() else {
+                            app.toast("warn", "Select a subtitle file first");
+                            return;
+                        };
+                        let Some(file) = inp.files().and_then(|fl| fl.get(0)) else {
+                            app.toast("warn", "Select a subtitle file first");
+                            return;
+                        };
+                        let Ok(form) = web_sys::FormData::new() else {
+                            app.toast("danger", "Failed to build FormData");
+                            return;
+                        };
+                        let lang = up_lang.get_untracked();
+                        let lang = if lang.trim().is_empty() { "en" } else { lang.trim() };
+                        let _ = form.append_with_blob_and_filename("file", &file, &file.name());
+                        let _ = form.append_with_str("lang", lang);
+                        let _ = form.append_with_str("forced", if up_forced.get_untracked() { "true" } else { "false" });
+                        let _ = form.append_with_str("hi", if up_hi.get_untracked() { "true" } else { "false" });
+                        spawn_local(async move {
+                            match api_post_form(&format!("/api/v1/subtitles/files/{}/upload", url_encode(&fid)), &form).await {
+                                Ok(_) => {
+                                    inp.set_value("");
+                                    app.toast("ok", "Subtitle uploaded");
+                                    local_tick.update(|n| *n += 1);
+                                }
+                                Err(e) => app.toast("danger", e.to_string()),
+                            }
+                        });
+                    }),
+                );
+
+                cards.push(k::div(
+                    "card",
+                    vec![
+                        k::div_text("card-title", "Upload Sidecar Subtitle (.srt / .ass / .vtt)".to_string()),
+                        k::div(
+                            "flex wrap",
+                            vec![
+                                k::select_dyn(up_file_id, file_opts),
+                                k::input("", "text", "en", up_lang),
+                                k::check("Forced", up_forced),
+                                k::check("HI", up_hi),
+                            ],
+                        ),
+                        k::div(
+                            "flex wrap",
+                            vec![
+                                view! { <input type="file" accept=".srt,.ass,.ssa,.vtt,.sub" node_ref=file_input_ref /> }.into_any(),
+                                upload_btn,
+                            ],
+                        ),
+                    ],
+                ));
+                k::div("stack", cards)
+            })),
+        ],
+    )
 }
 
 #[component]

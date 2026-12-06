@@ -1,7 +1,8 @@
 use crate::api::{
-    api_delete, api_get, api_patch, api_post, arr_field, b_field, copy_to_clipboard, i_field,
-    s_field, url_encode,
+    api_delete, api_get, api_patch, api_post, api_put, arr_field, b_field, copy_to_clipboard,
+    i_field, s_field, spawn_mutation, url_encode,
 };
+use crate::components::modals::ui_kit as k;
 use crate::components::primitives::{EmptyState, SensitiveText, StatusBadge};
 use crate::state::{AppState, RequestsTab, Route};
 use leptos::prelude::*;
@@ -19,7 +20,6 @@ pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
     let issues = RwSignal::new(Vec::<Value>::new());
     let users = RwSignal::new(Vec::<Value>::new());
     let invites = RwSignal::new(Vec::<Value>::new());
-    let notifs = RwSignal::new(Vec::<Value>::new());
     let selected_item = RwSignal::new(Value::Null);
     let issue_title = RwSignal::new(String::new());
     let issue_msg = RwSignal::new(String::new());
@@ -57,7 +57,6 @@ pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
         let _tick = app.refresh_tick.get();
         let admin = app.auth.get().is_admin;
         let inv_ok = app.is_module_compiled("requests");
-        let notif_ok = app.is_module_running("notifications");
         spawn_local(async move {
             if admin && inv_ok {
                 if let Ok(v) = api_get("/api/v1/auth/invites").await {
@@ -65,13 +64,6 @@ pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
                 }
             } else {
                 invites.set(Vec::new());
-            }
-            if admin && notif_ok {
-                if let Ok(v) = api_get("/api/v1/notifications/channels").await {
-                    notifs.set(arr_field(&v, &["channels", "items"]).to_vec());
-                }
-            } else {
-                notifs.set(Vec::new());
             }
         });
     });
@@ -375,28 +367,10 @@ pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
                     </div>
                 </Show>
 
-                <Show when=move || tab.get() == RequestsTab::Notifications && is_admin()>
-                    <div class="card">
-                        <div class="card-title">"Request Notification Channels"</div>
-                        {move || {
-                            if !app.is_module_running("notifications") {
-                                return view! {
-                                    <EmptyState
-                                        title="Notifications module disabled in this build".to_string()
-                                        detail="Enable notifications in monarr.toml or build features to configure channels.".to_string()
-                                    />
-                                }.into_any();
-                            }
-                            let list = notifs.get();
-                            if list.is_empty() {
-                                return view! { <EmptyState title="No notification channels configured".to_string() /> }.into_any();
-                            }
-                            list.into_iter().map(|n| {
-                                view! { <div class="subbox row"><strong>{s_field(&n, &["name", "kind"]).to_string()}</strong><span class="badge">{s_field(&n, &["provider", "channel"]).to_string()}</span></div> }
-                            }).collect_view().into_any()
-                        }}
-                    </div>
-                </Show>
+                {k::show_if(
+                    Box::new(move || tab.get() == RequestsTab::Notifications && is_admin()),
+                    Box::new(move || render_notifications_workspace(app)),
+                )}
             </div>
 
             // Request Confirm Modal
@@ -435,4 +409,479 @@ pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
             </Show>
         </div>
     }
+}
+
+fn split_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn render_notifications_workspace(app: AppState) -> AnyView {
+    let email_st = RwSignal::new(Value::Null);
+    let em_enabled = RwSignal::new(false);
+    let em_notify = RwSignal::new(true);
+    let em_mode = RwSignal::new("imap_pop".to_string());
+    let em_addr = RwSignal::new(String::new());
+    let em_name = RwSignal::new(String::new());
+    let em_to = RwSignal::new(String::new());
+    let em_user = RwSignal::new(String::new());
+    let em_pass = RwSignal::new(String::new());
+    let em_smtp_host = RwSignal::new(String::new());
+    let em_smtp_port = RwSignal::new("587".to_string());
+    let em_smtp_tls = RwSignal::new(true);
+    let em_in_proto = RwSignal::new("imap".to_string());
+    let em_in_host = RwSignal::new(String::new());
+    let em_in_port = RwSignal::new("993".to_string());
+    let em_in_tls = RwSignal::new(true);
+    let em_mm_url = RwSignal::new(String::new());
+    let em_mm_domain = RwSignal::new(String::new());
+    let em_mm_tok = RwSignal::new(String::new());
+
+    let send_to = RwSignal::new(String::new());
+    let send_subj = RwSignal::new("Monarr Test Alert".to_string());
+    let send_body = RwSignal::new("Test notification from Monarr.".to_string());
+
+    let channels = RwSignal::new(Vec::<Value>::new());
+    let ch_name = RwSignal::new(String::new());
+    let ch_kind = RwSignal::new("discord".to_string());
+    let ch_target = RwSignal::new(String::new());
+    let ch_secret = RwSignal::new(String::new());
+
+    let local_tick = RwSignal::new(0u64);
+
+    let hydrate_email = move |v: &Value| {
+        em_enabled.set(b_field(v, &["enabled"]));
+        em_notify.set(b_field(v, &["notify_on_events"]));
+        let m = s_field(v, &["mode"]);
+        if !m.is_empty() {
+            em_mode.set(m.to_string());
+        }
+        em_addr.set(s_field(v, &["address"]).to_string());
+        em_name.set(s_field(v, &["display_name"]).to_string());
+        let to_csv = arr_field(v, &["notify_to"])
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        em_to.set(to_csv);
+        em_user.set(s_field(v, &["username"]).to_string());
+        em_smtp_host.set(s_field(v, &["smtp_host"]).to_string());
+        let sp = i_field(v, &["smtp_port"]);
+        if sp > 0 {
+            em_smtp_port.set(sp.to_string());
+        }
+        em_smtp_tls.set(b_field(v, &["smtp_tls"]));
+        let proto = if s_field(v, &["incoming_protocol"]) == "pop3" {
+            "pop3"
+        } else {
+            "imap"
+        };
+        em_in_proto.set(proto.to_string());
+        if proto == "pop3" {
+            em_in_host.set(s_field(v, &["pop3_host"]).to_string());
+            let pp = i_field(v, &["pop3_port"]);
+            if pp > 0 {
+                em_in_port.set(pp.to_string());
+            }
+            em_in_tls.set(b_field(v, &["pop3_tls"]));
+        } else {
+            em_in_host.set(s_field(v, &["imap_host"]).to_string());
+            let ipo = i_field(v, &["imap_port"]);
+            if ipo > 0 {
+                em_in_port.set(ipo.to_string());
+            }
+            em_in_tls.set(b_field(v, &["imap_tls"]));
+        }
+        em_mm_url.set(s_field(v, &["muddlemail_url"]).to_string());
+        em_mm_domain.set(s_field(v, &["muddlemail_domain"]).to_string());
+        email_st.set(v.clone());
+    };
+
+    Effect::new(move |_| {
+        let _t = app.refresh_tick.get();
+        let _lt = local_tick.get();
+        let notif_ok = app.is_module_running("notifications");
+        spawn_local(async move {
+            match api_get("/api/v1/email/status").await {
+                Ok(v) => hydrate_email(&v),
+                Err(e) => app.toast("danger", format!("Email status failed: {e}")),
+            }
+            if notif_ok {
+                match api_get("/api/v1/notifications/channels").await {
+                    Ok(v) => channels.set(arr_field(&v, &["channels", "items"]).to_vec()),
+                    Err(e) => app.toast("danger", format!("Channels load failed: {e}")),
+                }
+            } else {
+                channels.set(Vec::new());
+            }
+        });
+    });
+
+    let save_email = move || {
+        let proto = em_in_proto.get_untracked();
+        let in_port: u16 = em_in_port
+            .get_untracked()
+            .trim()
+            .parse()
+            .unwrap_or(if proto == "pop3" { 995 } else { 993 });
+        let smtp_port: u16 = em_smtp_port.get_untracked().trim().parse().unwrap_or(587);
+        let mut body = json!({
+            "enabled": em_enabled.get_untracked(),
+            "notify_on_events": em_notify.get_untracked(),
+            "mode": em_mode.get_untracked(),
+            "address": em_addr.get_untracked().trim(),
+            "display_name": em_name.get_untracked().trim(),
+            "notify_to": split_csv(&em_to.get_untracked()),
+            "username": em_user.get_untracked().trim(),
+            "smtp_host": em_smtp_host.get_untracked().trim(),
+            "smtp_port": smtp_port,
+            "smtp_tls": em_smtp_tls.get_untracked(),
+            "incoming_protocol": proto,
+            "muddlemail_url": em_mm_url.get_untracked().trim(),
+            "muddlemail_domain": em_mm_domain.get_untracked().trim(),
+        });
+        if let Some(obj) = body.as_object_mut() {
+            if proto == "pop3" {
+                obj.insert("pop3_host".into(), json!(em_in_host.get_untracked().trim()));
+                obj.insert("pop3_port".into(), json!(in_port));
+                obj.insert("pop3_tls".into(), json!(em_in_tls.get_untracked()));
+            } else {
+                obj.insert("imap_host".into(), json!(em_in_host.get_untracked().trim()));
+                obj.insert("imap_port".into(), json!(in_port));
+                obj.insert("imap_tls".into(), json!(em_in_tls.get_untracked()));
+            }
+            let pw = em_pass.get_untracked();
+            if !pw.is_empty() {
+                obj.insert("password".into(), json!(pw));
+            }
+            let tok = em_mm_tok.get_untracked();
+            if !tok.trim().is_empty() {
+                obj.insert("muddlemail_provision_token".into(), json!(tok.trim()));
+            }
+        }
+        spawn_local(async move {
+            match api_put("/api/v1/email/config", body).await {
+                Ok(v) => {
+                    em_pass.set(String::new());
+                    em_mm_tok.set(String::new());
+                    hydrate_email(&v);
+                    app.toast("ok", "Email configuration saved");
+                }
+                Err(e) => app.toast("danger", e.to_string()),
+            }
+        });
+    };
+
+    let mode_panel = k::dyn_v(Box::new(move || {
+        if em_mode.get() == "muddlemail" {
+            let has_tok = b_field(&email_st.get(), &["has_muddlemail_provision_token"]);
+            let tok_lbl = if has_tok {
+                "Provision Token (Sealed — leave blank to reuse)"
+            } else {
+                "Provision Token"
+            };
+            k::div(
+                "subbox stack",
+                vec![
+                    k::div(
+                        "two-col",
+                        vec![
+                            k::input("MuddleMail URL", "url", "https://mail.example.com", em_mm_url),
+                            k::input("Domain", "text", "example.com", em_mm_domain),
+                        ],
+                    ),
+                    k::input(tok_lbl, "password", "MuddleMail MCP bearer token", em_mm_tok),
+                    k::btn(
+                        "btn sm",
+                        "Provision MuddleMail",
+                        Box::new(move || {
+                            let mut payload = json!({
+                                "muddlemail_url": em_mm_url.get_untracked().trim(),
+                                "domain": em_mm_domain.get_untracked().trim(),
+                                "address": em_addr.get_untracked().trim(),
+                            });
+                            let tok = em_mm_tok.get_untracked();
+                            if !tok.trim().is_empty() {
+                                if let Some(o) = payload.as_object_mut() {
+                                    o.insert("provision_token".into(), json!(tok.trim()));
+                                }
+                            }
+                            em_mm_tok.set(String::new());
+                            spawn_mutation(
+                                app,
+                                "POST",
+                                "/api/v1/email/provision".to_string(),
+                                Some(payload),
+                                "MuddleMail mailbox provisioned",
+                                Some(local_tick),
+                            );
+                        }),
+                    ),
+                ],
+            )
+        } else {
+            k::div(
+                "subbox stack",
+                vec![
+                    k::div(
+                        "two-col",
+                        vec![
+                            k::input("SMTP Host", "text", "smtp.example.com", em_smtp_host),
+                            k::input("SMTP Port", "number", "587", em_smtp_port),
+                        ],
+                    ),
+                    k::check("SMTP TLS / STARTTLS", em_smtp_tls),
+                    k::div(
+                        "two-col",
+                        vec![
+                            k::select("Incoming Protocol", em_in_proto, &[("imap", "IMAP"), ("pop3", "POP3")]),
+                            k::input("Incoming Host", "text", "imap.example.com", em_in_host),
+                        ],
+                    ),
+                    k::div(
+                        "two-col",
+                        vec![
+                            k::input("Incoming Port", "number", "993", em_in_port),
+                            k::check("Incoming TLS", em_in_tls),
+                        ],
+                    ),
+                ],
+            )
+        }
+    }));
+
+    let email_card = k::div(
+        "card",
+        vec![
+            k::div(
+                "card-head",
+                vec![
+                    k::div(
+                        "",
+                        vec![
+                            k::div_text("card-title", "Email Alerts (SMTP / MuddleMail)".to_string()),
+                            k::div_text(
+                                "field-hint",
+                                "Active on NAS & Full builds; secrets sealed in AES-256-GCM Vault.".to_string(),
+                            ),
+                        ],
+                    ),
+                    k::dyn_v(Box::new(move || {
+                        let st = email_st.get();
+                        let on = b_field(&st, &["enabled"]);
+                        let has_pw = b_field(&st, &["has_password"]);
+                        k::div(
+                            "flex wrap",
+                            vec![
+                                k::span(if on { "badge ok" } else { "badge info" }, if on { "Enabled".to_string() } else { "Disabled".to_string() }),
+                                k::span(if has_pw { "badge ok" } else { "badge warn" }, if has_pw { "Password Sealed".to_string() } else { "No Password".to_string() }),
+                            ],
+                        )
+                    })),
+                ],
+            ),
+            k::div("flex wrap", vec![k::check("Enable Email", em_enabled), k::check("Notify on Events", em_notify)]),
+            k::div(
+                "two-col",
+                vec![
+                    k::select("Mode", em_mode, &[("imap_pop", "SMTP / IMAP / POP3"), ("muddlemail", "MuddleMail Self-Provision")]),
+                    k::input("From Address", "email", "monarr@example.com", em_addr),
+                ],
+            ),
+            k::div(
+                "two-col",
+                vec![
+                    k::input("Display Name", "text", "Monarr", em_name),
+                    k::input("Notify Recipients (CSV)", "text", "admin@example.com", em_to),
+                ],
+            ),
+            k::div(
+                "two-col",
+                vec![
+                    k::input("Username", "text", "SMTP/IMAP username", em_user),
+                    k::input("Password (Vault write-only)", "password", "Leave blank to keep existing", em_pass),
+                ],
+            ),
+            mode_panel,
+            k::div(
+                "flex wrap",
+                vec![
+                    k::btn("btn sm primary", "Save Email Config", Box::new(save_email)),
+                    k::btn("btn sm", "Test Connection", Box::new(move || {
+                        spawn_local(async move {
+                            match api_post("/api/v1/email/test", json!({})).await {
+                                Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(false) => {
+                                    let err = s_field(&v, &["error", "message", "detail"]);
+                                    app.toast("danger", if err.is_empty() { "Email connection test failed" } else { err });
+                                }
+                                Ok(_) => app.toast("ok", "Email connection test passed"),
+                                Err(e) => app.toast("danger", e.to_string()),
+                            }
+                        });
+                    })),
+                ],
+            ),
+            k::div(
+                "subbox stack",
+                vec![
+                    k::div_text("field-label", "Send Test Email".to_string()),
+                    k::input("", "text", "To (optional CSV; defaults to Notify Recipients)", send_to),
+                    k::input("", "text", "Subject", send_subj),
+                    k::input("", "text", "Message body...", send_body),
+                    k::btn("btn sm", "Send Email", Box::new(move || {
+                        let to_list = split_csv(&send_to.get_untracked());
+                        let mut payload = json!({
+                            "subject": send_subj.get_untracked().trim(),
+                            "body": send_body.get_untracked(),
+                        });
+                        if !to_list.is_empty() {
+                            if let Some(o) = payload.as_object_mut() {
+                                o.insert("to".into(), json!(to_list));
+                            }
+                        }
+                        spawn_mutation(app, "POST", "/api/v1/email/send".to_string(), Some(payload), "Test email sent", Some(local_tick));
+                    })),
+                ],
+            ),
+        ],
+    );
+
+    let channels_card = k::div(
+        "card",
+        vec![
+            k::div_text("card-title", "Notification Channels (Webhooks & Push)".to_string()),
+            k::dyn_v(Box::new(move || {
+                if !app.is_module_running("notifications") {
+                    let compiled = app.is_module_compiled("notifications");
+                    return view! {
+                        <EmptyState
+                            title=if compiled { "Notifications module disabled".to_string() } else { "Webhook/push module not compiled".to_string() }
+                            detail=if compiled {
+                                "Enable the notifications module in Settings -> Setup to manage Discord/Webhook/Push channels. Email Alerts on the left remain active.".to_string()
+                            } else {
+                                "Built without the notifications feature; use Email Alerts on the left for outbound alerts.".to_string()
+                            }
+                        />
+                    }.into_any();
+                }
+                let add_form = k::div(
+                    "subbox stack",
+                    vec![
+                        k::div_text("field-label", "Add Notification Channel".to_string()),
+                        k::div(
+                            "two-col",
+                            vec![
+                                k::input("", "text", "Channel name", ch_name),
+                                k::select(
+                                    "",
+                                    ch_kind,
+                                    &[
+                                        ("discord", "Discord"),
+                                        ("webhook", "Webhook"),
+                                        ("slack", "Slack"),
+                                        ("telegram", "Telegram"),
+                                        ("gotify", "Gotify"),
+                                        ("pushover", "Pushover"),
+                                        ("ntfy", "ntfy"),
+                                    ],
+                                ),
+                            ],
+                        ),
+                        k::input("", "url", "Webhook URL or target endpoint", ch_target),
+                        k::input("", "password", "Optional secret / token", ch_secret),
+                        k::btn("btn sm primary", "+ Add Channel", Box::new(move || {
+                            let name = ch_name.get_untracked().trim().to_string();
+                            let target = ch_target.get_untracked().trim().to_string();
+                            if name.is_empty() || target.is_empty() {
+                                app.toast("warn", "Enter channel name and target URL");
+                                return;
+                            }
+                            let mut body = json!({
+                                "name": name,
+                                "kind": ch_kind.get_untracked(),
+                                "target": target,
+                                "enabled": true,
+                            });
+                            let sec = ch_secret.get_untracked();
+                            if !sec.trim().is_empty() {
+                                if let Some(o) = body.as_object_mut() {
+                                    o.insert("secret".into(), json!(sec.trim()));
+                                }
+                            }
+                            ch_name.set(String::new());
+                            ch_target.set(String::new());
+                            ch_secret.set(String::new());
+                            spawn_mutation(app, "POST", "/api/v1/notifications/channels".to_string(), Some(body), "Channel saved", Some(local_tick));
+                        })),
+                    ],
+                );
+                let list = channels.get();
+                let items = if list.is_empty() {
+                    view! { <EmptyState title="No notification channels configured".to_string() /> }.into_any()
+                } else {
+                    let rows: Vec<AnyView> = list
+                        .into_iter()
+                        .map(|n| {
+                            let id = s_field(&n, &["id"]).to_string();
+                            let name = s_field(&n, &["name", "kind"]).to_string();
+                            let kind = s_field(&n, &["kind", "channel_type", "provider"]).to_string();
+                            let target = s_field(&n, &["target", "webhook_url", "url"]).to_string();
+                            let enabled = b_field(&n, &["enabled"]);
+                            let id_t = id.clone();
+                            let id_tog = id.clone();
+                            let id_del = id;
+                            let mut tog_payload = n.clone();
+                            if let Some(o) = tog_payload.as_object_mut() {
+                                o.insert("enabled".into(), json!(!enabled));
+                                o.remove("secret");
+                            }
+                            let mut left = vec![k::div(
+                                "flex wrap",
+                                vec![
+                                    k::strong(name),
+                                    k::span("badge", kind),
+                                    k::span(if enabled { "badge ok" } else { "badge info" }, if enabled { "On".to_string() } else { "Off".to_string() }),
+                                ],
+                            )];
+                            if !target.is_empty() {
+                                left.push(k::div_text("field-hint trunc mono sensitive-text", target));
+                            }
+                            let acts = k::div(
+                                "flex",
+                                vec![
+                                    k::btn("btn xs", "Test", Box::new(move || {
+                                        let i = id_t.clone();
+                                        spawn_local(async move {
+                                            match api_post(&format!("/api/v1/notifications/channels/{}/test", url_encode(&i)), json!({})).await {
+                                                Ok(v) if s_field(&v, &["status"]).eq_ignore_ascii_case("failed") => {
+                                                    let err = s_field(&v, &["error_detail", "error", "message"]);
+                                                    app.toast("danger", if err.is_empty() { "Test notification failed" } else { err });
+                                                }
+                                                Ok(_) => app.toast("ok", "Test notification sent"),
+                                                Err(e) => app.toast("danger", e.to_string()),
+                                            }
+                                        });
+                                    })),
+                                    k::btn("btn xs", if enabled { "Disable" } else { "Enable" }, Box::new(move || {
+                                        spawn_mutation(app, "PATCH", format!("/api/v1/notifications/channels/{}", url_encode(&id_tog)), Some(tog_payload.clone()), if enabled { "Channel disabled" } else { "Channel enabled" }, Some(local_tick));
+                                    })),
+                                    k::btn("btn xs danger", "Delete", Box::new(move || {
+                                        spawn_mutation(app, "DELETE", format!("/api/v1/notifications/channels/{}", url_encode(&id_del)), None, "Channel deleted", Some(local_tick));
+                                    })),
+                                ],
+                            );
+                            k::div("subbox row", vec![k::div("", left), acts])
+                        })
+                        .collect();
+                    k::div("stack", rows)
+                };
+                k::div("stack", vec![add_form, items])
+            })),
+        ],
+    );
+
+    k::div("two-col", vec![email_card, channels_card])
 }

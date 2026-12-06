@@ -100,31 +100,14 @@ pub fn set_root_dataset(key: &str, value: &str) {
     }
 }
 
-pub async fn api_req(method: &str, path: &str, body: Option<Value>) -> Result<Value, ApiError> {
-    let opts = RequestInit::new();
-    opts.set_method(method);
-    opts.set_mode(RequestMode::SameOrigin);
-    opts.set_credentials(RequestCredentials::Include);
+async fn api_send_req(
+    path: &str,
+    opts: &RequestInit,
+    headers: &Headers,
+) -> Result<Value, ApiError> {
+    opts.set_headers(headers);
 
-    let headers = Headers::new().map_err(|e| ApiError {
-        status: 0,
-        message: format!("headers error: {e:?}"),
-    })?;
-    let _ = headers.set("Accept", "application/json");
-    if let Some(tok) = get_token() {
-        let _ = headers.set("Authorization", &format!("Bearer {tok}"));
-    }
-    if let Some(ref val) = body {
-        let _ = headers.set("Content-Type", "application/json");
-        let serialized = serde_json::to_string(val).map_err(|e| ApiError {
-            status: 0,
-            message: e.to_string(),
-        })?;
-        opts.set_body(&JsValue::from_str(&serialized));
-    }
-    opts.set_headers(&headers);
-
-    let req = Request::new_with_str_and_init(path, &opts).map_err(|e| ApiError {
+    let req = Request::new_with_str_and_init(path, opts).map_err(|e| ApiError {
         status: 0,
         message: format!("request error: {e:?}"),
     })?;
@@ -196,6 +179,42 @@ pub async fn api_req(method: &str, path: &str, body: Option<Value>) -> Result<Va
     Ok(parsed)
 }
 
+fn api_base_init(method: &str) -> Result<(RequestInit, Headers), ApiError> {
+    let opts = RequestInit::new();
+    opts.set_method(method);
+    opts.set_mode(RequestMode::SameOrigin);
+    opts.set_credentials(RequestCredentials::Include);
+
+    let headers = Headers::new().map_err(|e| ApiError {
+        status: 0,
+        message: format!("headers error: {e:?}"),
+    })?;
+    let _ = headers.set("Accept", "application/json");
+    if let Some(tok) = get_token() {
+        let _ = headers.set("Authorization", &format!("Bearer {tok}"));
+    }
+    Ok((opts, headers))
+}
+
+pub async fn api_req(method: &str, path: &str, body: Option<Value>) -> Result<Value, ApiError> {
+    let (opts, headers) = api_base_init(method)?;
+    if let Some(ref val) = body {
+        let _ = headers.set("Content-Type", "application/json");
+        let serialized = serde_json::to_string(val).map_err(|e| ApiError {
+            status: 0,
+            message: e.to_string(),
+        })?;
+        opts.set_body(&JsValue::from_str(&serialized));
+    }
+    api_send_req(path, &opts, &headers).await
+}
+
+pub async fn api_post_form(path: &str, form: &web_sys::FormData) -> Result<Value, ApiError> {
+    let (opts, headers) = api_base_init("POST")?;
+    opts.set_body(form.as_ref());
+    api_send_req(path, &opts, &headers).await
+}
+
 pub async fn api_get(path: &str) -> Result<Value, ApiError> {
     api_req("GET", path, None).await
 }
@@ -214,6 +233,29 @@ pub async fn api_put(path: &str, body: Value) -> Result<Value, ApiError> {
 
 pub async fn api_delete(path: &str) -> Result<Value, ApiError> {
     api_req("DELETE", path, None).await
+}
+
+pub fn spawn_mutation(
+    app: crate::state::AppState,
+    method: &'static str,
+    path: String,
+    body: Option<Value>,
+    ok_msg: &'static str,
+    tick: Option<RwSignal<u64>>,
+) {
+    spawn_local(async move {
+        match api_req(method, &path, body).await {
+            Ok(_) => {
+                app.toast("ok", ok_msg);
+                if let Some(t) = tick {
+                    t.update(|n| *n += 1);
+                } else {
+                    app.trigger_refresh();
+                }
+            }
+            Err(e) => app.toast("danger", e.to_string()),
+        }
+    });
 }
 
 pub fn report_client_error(tab: &str, message: &str) {
