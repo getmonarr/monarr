@@ -700,7 +700,127 @@ struct FilePoolInner {
 #[derive(Debug)]
 struct FileHandlePool {
     inner: Mutex<FilePoolInner>,
+    cow_lock: Mutex<()>,
     counters: Option<Arc<BtTelemetryCounters>>,
+}
+
+fn open_file_nofollow(path: &Path, need_write: bool) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    if need_write {
+        opts.create(true).read(true).write(true).truncate(false);
+    } else {
+        opts.read(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    opts.open(path)
+}
+
+fn open_existing_nofollow(path: &Path, write: bool) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    if write {
+        opts.write(true);
+    } else {
+        opts.read(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    opts.open(path)
+}
+
+#[cfg(unix)]
+fn file_is_hardlinked(file: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().is_ok_and(|m| m.is_file() && m.nlink() > 1)
+}
+
+#[cfg(not(unix))]
+fn file_is_hardlinked(_file: &File) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn path_is_hardlinked(path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_file() && meta.nlink() > 1),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(not(unix))]
+fn path_is_hardlinked(_path: &Path) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+/// Break a shared hardlink (`nlink > 1`) via copy-on-write so in-place torrent piece
+/// writes never mutate sibling cross-seed or `*arr` media library files.
+#[cfg(unix)]
+fn break_hardlink_cow(path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    static COW_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() || meta.nlink() <= 1 {
+        return Ok(false);
+    }
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let seq = COW_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".monarr-cow-{}-{seq}.tmp", std::process::id()));
+
+    let copy_res: std::io::Result<()> = match reflink_copy::reflink(path, &tmp) {
+        Ok(()) => {
+            if let Ok(f) = open_existing_nofollow(&tmp, false) {
+                f.sync_data()?;
+            }
+            Ok(())
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            let mut src = open_existing_nofollow(path, false)?;
+            let mut dst = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(meta.mode() & 0o777)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .open(&tmp)?;
+            std::io::copy(&mut src, &mut dst)?;
+            dst.sync_data()?;
+            drop(dst);
+            let _ = std::fs::set_permissions(&tmp, meta.permissions());
+            Ok(())
+        }
+    };
+
+    if let Err(e) = copy_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    let _ = crate::resume::sync_dir(parent);
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+fn break_hardlink_cow(_path: &Path) -> std::io::Result<bool> {
+    Ok(false)
 }
 
 impl FileHandlePool {
@@ -711,49 +831,12 @@ impl FileHandlePool {
                 tick: 0,
                 handles: HashMap::new(),
             }),
+            cow_lock: Mutex::new(()),
             counters,
         }
     }
 
-    fn get_or_open(&self, save_root: &Path, path: &Path, need_write: bool) -> Result<Arc<File>> {
-        if let Ok(mut g) = self.inner.lock() {
-            let mut next_tick = g.tick;
-            if let Some((file, last_tick, writable)) = g.handles.get_mut(path) {
-                if !need_write || *writable {
-                    next_tick = next_tick.wrapping_add(1);
-                    *last_tick = next_tick;
-                    let cloned = Arc::clone(file);
-                    g.tick = next_tick;
-                    if let Some(ref c) = self.counters {
-                        c.file_pool_hits.fetch_add(1, Ordering::Relaxed);
-                    }
-                    return Ok(cloned);
-                }
-            }
-        }
-
-        if let Some(ref c) = self.counters {
-            c.file_pool_misses.fetch_add(1, Ordering::Relaxed);
-        }
-        ensure_no_symlink_escape(save_root, path)?;
-        if need_write {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let opened = if need_write {
-            OpenOptions::new()
-                .create(true)
-                .read(true)
-                .write(true)
-                .truncate(false)
-                .open(path)
-        } else {
-            File::open(path)
-        }
-        .map_err(|e| MonarrError::Storage(format!("open '{}' failed: {e}", path.display())))?;
-        let arc_file = Arc::new(opened);
-
+    fn insert_handle(&self, path: &Path, arc_file: Arc<File>, writable: bool) {
         if let Ok(mut g) = self.inner.lock() {
             if g.handles.len() >= g.max_open && !g.handles.contains_key(path) {
                 if let Some(evict) = g
@@ -767,12 +850,81 @@ impl FileHandlePool {
             }
             g.tick = g.tick.wrapping_add(1);
             let tick = g.tick;
-            g.handles.insert(
-                path.to_path_buf(),
-                (Arc::clone(&arc_file), tick, need_write),
-            );
+            g.handles
+                .insert(path.to_path_buf(), (arc_file, tick, writable));
+        }
+    }
+
+    fn get_or_open(&self, save_root: &Path, path: &Path, need_write: bool) -> Result<Arc<File>> {
+        if let Ok(mut g) = self.inner.lock() {
+            let mut evict_hardlinked = false;
+            let mut hit: Option<Arc<File>> = None;
+            let next_tick = g.tick.wrapping_add(1);
+            if let Some((file, last_tick, writable)) = g.handles.get_mut(path) {
+                if !need_write || *writable {
+                    if need_write && file_is_hardlinked(file) {
+                        evict_hardlinked = true;
+                    } else {
+                        *last_tick = next_tick;
+                        hit = Some(Arc::clone(file));
+                    }
+                }
+            }
+            if evict_hardlinked {
+                g.handles.remove(path);
+            } else if let Some(cloned) = hit {
+                g.tick = next_tick;
+                if let Some(ref c) = self.counters {
+                    c.file_pool_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(cloned);
+            }
         }
 
+        if let Some(ref c) = self.counters {
+            c.file_pool_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        ensure_no_symlink_escape(save_root, path)?;
+        if need_write {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+
+        if need_write && path_is_hardlinked(path)? {
+            let _cow_guard = self
+                .cow_lock
+                .lock()
+                .map_err(|_| MonarrError::Internal("file pool cow lock poisoned".into()))?;
+            ensure_no_symlink_escape(save_root, path)?;
+            let broke = break_hardlink_cow(path)?;
+            if broke {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.handles.remove(path);
+                }
+            } else if let Ok(mut g) = self.inner.lock() {
+                let next_tick = g.tick.wrapping_add(1);
+                let mut hit: Option<Arc<File>> = None;
+                if let Some((file, last_tick, writable)) = g.handles.get_mut(path) {
+                    if *writable && !file_is_hardlinked(file) {
+                        *last_tick = next_tick;
+                        hit = Some(Arc::clone(file));
+                    }
+                }
+                if let Some(cloned) = hit {
+                    g.tick = next_tick;
+                    return Ok(cloned);
+                }
+            }
+            let opened = open_file_nofollow(path, true)?;
+            let arc_file = Arc::new(opened);
+            self.insert_handle(path, Arc::clone(&arc_file), true);
+            return Ok(arc_file);
+        }
+
+        let opened = open_file_nofollow(path, need_write)?;
+        let arc_file = Arc::new(opened);
+        self.insert_handle(path, Arc::clone(&arc_file), need_write);
         Ok(arc_file)
     }
 
@@ -972,10 +1124,7 @@ pub fn ensure_no_symlink_escape(save_root: &Path, target: &Path) -> Result<()> {
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
                     Err(e) => {
-                        return Err(MonarrError::Storage(format!(
-                            "symlink metadata check failed on '{}': {e}",
-                            cur.display()
-                        )));
+                        return Err(MonarrError::Io(e));
                     }
                 }
             }
@@ -1096,12 +1245,7 @@ impl DiskIoEngine {
                 if let Some(parent) = f.path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                let _handle = OpenOptions::new()
-                    .create(true)
-                    .read(true)
-                    .write(true)
-                    .truncate(false)
-                    .open(&f.path)?;
+                let _handle = open_file_nofollow(&f.path, true)?;
             }
             Ok(())
         })
@@ -1121,10 +1265,8 @@ impl DiskIoEngine {
                 if !f.path.exists() {
                     continue;
                 }
-                let file = OpenOptions::new()
-                    .write(true)
-                    .open(&f.path)
-                    .or_else(|_| OpenOptions::new().read(true).open(&f.path))?;
+                let file = open_existing_nofollow(&f.path, true)
+                    .or_else(|_| open_existing_nofollow(&f.path, false))?;
                 file.sync_data()?;
             }
             Ok(())
@@ -1653,7 +1795,10 @@ impl DiskIoEngine {
                             if open_files.len() >= 64 {
                                 open_files.clear();
                             }
-                            open_files.insert(slice.path.clone(), File::open(&slice.path).ok());
+                            open_files.insert(
+                                slice.path.clone(),
+                                open_existing_nofollow(&slice.path, false).ok(),
+                            );
                         }
                         let Some(Some(f)) = open_files.get_mut(&slice.path) else {
                             ok = false;
@@ -1724,7 +1869,10 @@ impl DiskIoEngine {
                         if open_files.len() >= 64 {
                             open_files.clear();
                         }
-                        open_files.insert(slice.path.clone(), File::open(&slice.path).ok());
+                        open_files.insert(
+                            slice.path.clone(),
+                            open_existing_nofollow(&slice.path, false).ok(),
+                        );
                     }
                     let Some(Some(f)) = open_files.get_mut(&slice.path) else {
                         ok = false;
@@ -2444,5 +2592,155 @@ mod tests {
             handle.join().unwrap();
         }
         assert_eq!(std::fs::read_dir(root.as_ref()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_only_dir_open_classifies_as_disk_fault_denied_not_transient() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let release_dir = dir.path().join("Test.Release");
+        std::fs::create_dir_all(&release_dir).unwrap();
+        // Make parent directory read+execute only so open(O_CREAT|O_RDWR) fails with EACCES.
+        std::fs::set_permissions(&release_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let file1 = vec![0x41u8; 16_384];
+        let file2 = vec![0x5Au8; 16_384];
+        let meta = make_multifile_metainfo(&file1, &file2, 16_384);
+        let map = Arc::new(PieceMap::from_metainfo(&meta, dir.path()));
+        let disk = DiskIoEngine::new(64 * 1024);
+
+        let res = disk
+            .write_verified_piece(meta.info_hash_v1, Arc::clone(&map), 0, file1)
+            .await;
+
+        // Always restore write permissions before assertions so tempdir cleans up cleanly.
+        let _ = std::fs::set_permissions(&release_dir, std::fs::Permissions::from_mode(0o700));
+
+        // If tests run as root (uid 0), DAC bypass allows opening inside 0o500 dirs.
+        if let Err(err) = res {
+            let kind = classify_disk_fault(&err);
+            assert_eq!(
+                kind,
+                DiskFaultKind::Denied,
+                "open() EACCES must classify as Denied (hard fault), not Transient: {err}"
+            );
+            assert!(kind.is_hard());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hardlink_cow_protects_sibling_inode_and_bytes_on_write() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempdir().unwrap();
+        let piece_len = 16_384usize;
+        let original_file1 = vec![0x11u8; piece_len];
+        let file2 = vec![0x22u8; piece_len];
+        let updated_file1 = vec![0x99u8; piece_len];
+
+        // First write the initial version of file1 and hardlink it to a sibling library path.
+        let meta_orig = make_multifile_metainfo(&original_file1, &file2, piece_len);
+        let map_orig = Arc::new(PieceMap::from_metainfo(&meta_orig, dir.path()));
+        let disk = DiskIoEngine::new(64 * 1024);
+        disk.write_verified_piece(
+            meta_orig.info_hash_v1,
+            Arc::clone(&map_orig),
+            0,
+            original_file1.clone(),
+        )
+        .await
+        .unwrap();
+
+        let torrent_file = dir.path().join("Test.Release/disc1.mkv");
+        let library_link = dir.path().join("library_disc1.mkv");
+        std::fs::hard_link(&torrent_file, &library_link).unwrap();
+
+        let orig_ino = std::fs::metadata(&library_link).unwrap().ino();
+        assert_eq!(std::fs::metadata(&torrent_file).unwrap().nlink(), 2);
+        assert_eq!(std::fs::metadata(&library_link).unwrap().nlink(), 2);
+
+        // Case 1 (hot cached writable FD in FileHandlePool): writing a different verified piece
+        // to the same path MUST detect nlink > 1, break the hardlink via CoW, and leave sibling untouched.
+        let meta_updated = make_multifile_metainfo(&updated_file1, &file2, piece_len);
+        let map_updated = Arc::new(PieceMap::from_metainfo(&meta_updated, dir.path()));
+        disk.write_verified_piece(
+            meta_updated.info_hash_v1,
+            Arc::clone(&map_updated),
+            0,
+            updated_file1.clone(),
+        )
+        .await
+        .unwrap();
+
+        let after_lib_meta = std::fs::metadata(&library_link).unwrap();
+        let after_tor_meta = std::fs::metadata(&torrent_file).unwrap();
+        assert_eq!(after_lib_meta.ino(), orig_ino, "sibling inode must not change");
+        assert_eq!(after_lib_meta.nlink(), 1, "sibling link count drops to 1");
+        assert_eq!(after_tor_meta.nlink(), 1, "torrent file is now unshared");
+        assert_ne!(
+            after_tor_meta.ino(),
+            orig_ino,
+            "torrent file must occupy a fresh CoW inode"
+        );
+        assert_eq!(
+            std::fs::read(&library_link).unwrap(),
+            original_file1,
+            "sibling cross-seed/library bytes must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read(&torrent_file).unwrap(),
+            updated_file1,
+            "torrent path must hold the new verified bytes"
+        );
+
+        // Case 2 (cold FileHandlePool): re-link and write via a fresh DiskIoEngine.
+        let library_link2 = dir.path().join("library_disc1_cold.mkv");
+        std::fs::hard_link(&torrent_file, &library_link2).unwrap();
+        let cold_orig_ino = std::fs::metadata(&library_link2).unwrap().ino();
+        assert_eq!(std::fs::metadata(&torrent_file).unwrap().nlink(), 2);
+
+        let cold_disk = DiskIoEngine::new(64 * 1024);
+        cold_disk
+            .write_verified_piece(
+                meta_orig.info_hash_v1,
+                Arc::clone(&map_orig),
+                0,
+                original_file1.clone(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::metadata(&library_link2).unwrap().ino(), cold_orig_ino);
+        assert_eq!(std::fs::read(&library_link2).unwrap(), updated_file1);
+        assert_eq!(std::fs::read(&torrent_file).unwrap(), original_file1);
+        assert_ne!(
+            std::fs::metadata(&torrent_file).unwrap().ino(),
+            cold_orig_ino
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_file_nofollow_rejects_symlink_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let real = dir.path().join("real.bin");
+        let link = dir.path().join("link.bin");
+        std::fs::write(&real, b"hello").unwrap();
+        symlink(&real, &link).unwrap();
+
+        assert!(
+            open_file_nofollow(&link, false).is_err(),
+            "O_NOFOLLOW read open must reject symlink"
+        );
+        assert!(
+            open_file_nofollow(&link, true).is_err(),
+            "O_NOFOLLOW write open must reject symlink"
+        );
+        assert_eq!(std::fs::read(&real).unwrap(), b"hello");
     }
 }
