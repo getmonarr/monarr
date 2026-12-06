@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 const QBIT_GLOBE_PEERS_FRESH_TTL: std::time::Duration = std::time::Duration::from_secs(4);
-const QBIT_GLOBE_INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const QBIT_GLOBE_INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const QBIT_GLOBE_PER_TORRENT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
 const QBIT_GLOBE_FANOUT_BUDGET: std::time::Duration = std::time::Duration::from_millis(1200);
 const MAX_GLOBE_PEER_TORRENTS: usize = 24;
@@ -760,13 +760,14 @@ impl QbittorrentBackend {
 
         let body = tokio::time::timeout(QBIT_GLOBE_INFO_TIMEOUT, async {
             self.ensure_auth().await?;
-            self.get_json_or_text_with_retry("/api/v2/torrents/info")
+            self.get_json_or_text_with_retry("/api/v2/torrents/info?filter=active")
                 .await
         })
         .await
         .map_err(|_| MonarrError::Transfer {
             backend: "qbittorrent".into(),
-            message: "timed out fetching /api/v2/torrents/info for globe peers".into(),
+            message: "timed out fetching /api/v2/torrents/info?filter=active for globe peers"
+                .into(),
         })??;
         let mut candidates: Vec<QbitPeerCandidateJson> =
             serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
@@ -1161,6 +1162,94 @@ mod tests {
         assert_eq!(
             queried_hashes.lock().unwrap().len(),
             MAX_GLOBE_PEER_TORRENTS
+        );
+    }
+
+    #[tokio::test]
+    async fn list_all_peers_queries_active_filter_and_respects_5s_info_timeout() {
+        use axum::extract::Query;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use monarr_core::config::QbittorrentConfig;
+        use monarr_core::SecretString;
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        assert_eq!(QBIT_GLOBE_INFO_TIMEOUT, std::time::Duration::from_secs(5));
+
+        let seen_filters = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen_filters_srv = Arc::clone(&seen_filters);
+
+        let app = Router::new()
+            .route(
+                "/api/v2/torrents/info",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let seen_filters_srv = Arc::clone(&seen_filters_srv);
+                    async move {
+                        seen_filters_srv
+                            .lock()
+                            .unwrap()
+                            .push(q.get("filter").cloned());
+                        Json(serde_json::json!([{
+                            "hash": "active0000000000000000000000000000000001",
+                            "name": "Active.Release",
+                            "state": "uploading",
+                            "dlspeed": 0,
+                            "upspeed": 4096,
+                            "num_seeds": 0,
+                            "num_leechs": 1,
+                            "connections_count": 1,
+                            "last_activity": 200
+                        }]))
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/sync/torrentPeers",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "peers": {
+                            "1.1.1.1:51413": {
+                                "ip": "1.1.1.1",
+                                "port": 51413,
+                                "client": "qBittorrent/5.0.0",
+                                "progress": 1.0,
+                                "dl_speed": 0,
+                                "up_speed": 4096,
+                                "downloaded": 0,
+                                "uploaded": 4096,
+                                "flags": "U",
+                                "connection": "BT",
+                                "country_code": "AU"
+                            }
+                        }
+                    }))
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = QbittorrentBackend::new(QbittorrentConfig {
+            id: None,
+            url: format!("http://{addr}"),
+            username: String::new(),
+            password: SecretString::new(""),
+            default_category: None,
+            read_only: false,
+            allowed_write_categories: Vec::new(),
+            audit_concurrency: 4,
+        })
+        .unwrap();
+
+        let batches = client.list_all_peers_impl().await.unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            seen_filters.lock().unwrap().as_slice(),
+            &[Some("active".to_string())]
         );
     }
 }

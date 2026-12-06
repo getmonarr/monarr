@@ -34,6 +34,8 @@ const QBIT_STALE_MAX_AGE: Duration = Duration::from_secs(300);
 const QBIT_FAILURE_COOLDOWN: Duration = Duration::from_secs(15);
 const QBIT_TRANSFERS_FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 const QBIT_VERSION_FETCH_TIMEOUT: Duration = Duration::from_millis(1800);
+const QBIT_GET_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const QBIT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Strict-whitelist private trackers where `native_bt` is blocked by default unless explicitly
 /// staff-approved, and external clients must pass exact version validation.
@@ -180,6 +182,7 @@ pub struct QbittorrentBackend {
     cfg: Arc<StdRwLock<QbittorrentConfig>>,
     authenticated: Arc<AtomicBool>,
     http: Client,
+    http_fresh: Client,
     file_cache: QbitFileCache,
     version_cache: QbitVersionCache,
     version_refresh_cooldown: Arc<RwLock<Option<Instant>>>,
@@ -291,11 +294,41 @@ pub(crate) fn parse_tracker_tier(val: &serde_json::Value) -> Option<i64> {
     }
 }
 
+fn is_transient_qbit_transport_error(err: &reqwest::Error) -> bool {
+    err.is_request() || err.is_connect() || err.is_body() || err.is_timeout()
+}
+
+fn format_qbit_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut msg = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        let detail = cause.to_string();
+        if !detail.is_empty() && !msg.contains(&detail) {
+            msg.push_str(": ");
+            msg.push_str(&detail);
+        }
+        source = cause.source();
+    }
+    msg
+}
+
 impl QbittorrentBackend {
     pub fn new(cfg: QbittorrentConfig) -> Result<Self> {
+        let cookie_jar = Arc::new(reqwest::cookie::Jar::default());
         let http = Client::builder()
-            .cookie_store(true)
+            .cookie_provider(Arc::clone(&cookie_jar))
             .pool_max_idle_per_host(cfg.audit_concurrency.clamp(1, 8))
+            .pool_idle_timeout(Some(QBIT_POOL_IDLE_TIMEOUT))
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(20))
+            .user_agent("Monarr/0.1.0")
+            .build()
+            .map_err(|e| MonarrError::Network(e.to_string()))?;
+        let http_fresh = Client::builder()
+            .cookie_provider(cookie_jar)
+            .pool_max_idle_per_host(0)
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
             .user_agent("Monarr/0.1.0")
             .build()
@@ -311,6 +344,7 @@ impl QbittorrentBackend {
             cfg: Arc::new(StdRwLock::new(cfg)),
             authenticated: Arc::new(AtomicBool::new(false)),
             http,
+            http_fresh,
             file_cache: Arc::new(RwLock::new(HashMap::new())),
             version_cache: Arc::new(RwLock::new(None)),
             version_refresh_cooldown: Arc::new(RwLock::new(None)),
@@ -390,18 +424,51 @@ impl QbittorrentBackend {
     }
 
     async fn get_json_or_text_with_retry(&self, path: &str) -> Result<String> {
+        self.get_json_or_text_with_retry_timeout(path, QBIT_GET_REQUEST_TIMEOUT)
+            .await
+    }
+
+    async fn get_json_or_text_with_retry_timeout(
+        &self,
+        path: &str,
+        request_timeout: Duration,
+    ) -> Result<String> {
         let url = self.endpoint(path);
-        for attempt in 0..2 {
-            let resp = self
-                .http
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| MonarrError::Transfer {
-                    backend: "qbittorrent".into(),
-                    message: e.to_string(),
-                })?;
-            if resp.status() == StatusCode::FORBIDDEN && attempt == 0 {
+        let mut auth_retried = false;
+        let mut transport_retried = false;
+
+        loop {
+            let client = if transport_retried {
+                &self.http_fresh
+            } else {
+                &self.http
+            };
+            let mut req = client.get(&url).timeout(request_timeout);
+            if transport_retried {
+                req = req.header(reqwest::header::CONNECTION, "close");
+            }
+
+            let resp = match req.send().await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    if !transport_retried && is_transient_qbit_transport_error(&e) {
+                        transport_retried = true;
+                        debug!(
+                            backend = %self.backend_name,
+                            path = %path,
+                            error = %format_qbit_reqwest_error(&e),
+                            "qBittorrent GET transient transport error; retrying once on fresh connection"
+                        );
+                        continue;
+                    }
+                    return Err(MonarrError::Transfer {
+                        backend: "qbittorrent".into(),
+                        message: format_qbit_reqwest_error(&e),
+                    });
+                }
+            };
+            if resp.status() == StatusCode::FORBIDDEN && !auth_retried {
+                auth_retried = true;
                 self.authenticated.store(false, AtomicOrdering::SeqCst);
                 self.login().await?;
                 continue;
@@ -412,15 +479,29 @@ impl QbittorrentBackend {
                     message: format!("{path} HTTP {}", resp.status()),
                 });
             }
-            return resp.text().await.map_err(|e| MonarrError::Transfer {
-                backend: "qbittorrent".into(),
-                message: format!("{path} body read failed: {e}"),
-            });
+            match resp.text().await {
+                Ok(text) => return Ok(text),
+                Err(e) => {
+                    if !transport_retried && is_transient_qbit_transport_error(&e) {
+                        transport_retried = true;
+                        debug!(
+                            backend = %self.backend_name,
+                            path = %path,
+                            error = %format_qbit_reqwest_error(&e),
+                            "qBittorrent GET body read failed; retrying once on fresh connection"
+                        );
+                        continue;
+                    }
+                    return Err(MonarrError::Transfer {
+                        backend: "qbittorrent".into(),
+                        message: format!(
+                            "{path} body read failed: {}",
+                            format_qbit_reqwest_error(&e)
+                        ),
+                    });
+                }
+            }
         }
-        Err(MonarrError::Transfer {
-            backend: "qbittorrent".into(),
-            message: format!("{path} failed after auth retry"),
-        })
     }
 
     async fn fetch_client_version(&self) -> Result<ClientVersionInfo> {
@@ -472,34 +553,59 @@ impl QbittorrentBackend {
     async fn login(&self) -> Result<()> {
         self.authenticated.store(false, AtomicOrdering::SeqCst);
         let cfg = self.cfg();
-        let resp = self
-            .http
-            .post(self.endpoint("/api/v2/auth/login"))
-            .form(&[
-                ("username", cfg.username.as_str()),
-                ("password", cfg.password.expose_secret()),
-            ])
-            .send()
-            .await
-            .map_err(|e| MonarrError::Transfer {
-                backend: "qbittorrent".into(),
-                message: format!("login request failed: {e}"),
-            })?;
-        if !resp.status().is_success() {
-            return Err(MonarrError::Transfer {
-                backend: "qbittorrent".into(),
-                message: format!("login HTTP {}", resp.status()),
-            });
+        for attempt in 0..2 {
+            let client = if attempt == 0 {
+                &self.http
+            } else {
+                &self.http_fresh
+            };
+            let mut req = client
+                .post(self.endpoint("/api/v2/auth/login"))
+                .timeout(QBIT_GET_REQUEST_TIMEOUT)
+                .form(&[
+                    ("username", cfg.username.as_str()),
+                    ("password", cfg.password.expose_secret()),
+                ]);
+            if attempt > 0 {
+                req = req.header(reqwest::header::CONNECTION, "close");
+            }
+            let resp = match req.send().await {
+                Ok(resp) => resp,
+                Err(e) if attempt == 0 && is_transient_qbit_transport_error(&e) => {
+                    debug!(
+                        backend = %self.backend_name,
+                        error = %format_qbit_reqwest_error(&e),
+                        "qBittorrent login transient transport error; retrying once on fresh connection"
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    return Err(MonarrError::Transfer {
+                        backend: "qbittorrent".into(),
+                        message: format!("login request failed: {}", format_qbit_reqwest_error(&e)),
+                    });
+                }
+            };
+            if !resp.status().is_success() {
+                return Err(MonarrError::Transfer {
+                    backend: "qbittorrent".into(),
+                    message: format!("login HTTP {}", resp.status()),
+                });
+            }
+            let body = resp.text().await.unwrap_or_default();
+            if body.trim().eq_ignore_ascii_case("Fails.") {
+                return Err(MonarrError::Transfer {
+                    backend: "qbittorrent".into(),
+                    message: "invalid qBittorrent credentials".into(),
+                });
+            }
+            self.authenticated.store(true, AtomicOrdering::SeqCst);
+            return Ok(());
         }
-        let body = resp.text().await.unwrap_or_default();
-        if body.trim().eq_ignore_ascii_case("Fails.") {
-            return Err(MonarrError::Transfer {
-                backend: "qbittorrent".into(),
-                message: "invalid qBittorrent credentials".into(),
-            });
-        }
-        self.authenticated.store(true, AtomicOrdering::SeqCst);
-        Ok(())
+        Err(MonarrError::Transfer {
+            backend: "qbittorrent".into(),
+            message: "login failed after transient transport retry".into(),
+        })
     }
 
     pub(crate) fn map_state(s: &str) -> TransferState {
@@ -5438,5 +5544,243 @@ mod tests {
         assert_eq!(btn_ok.backend, TransferBackendKind::Qbittorrent);
         assert_eq!(qbit_adds.load(Ordering::SeqCst), 1);
         assert_eq!(native_adds.load(Ordering::SeqCst), 0);
+    }
+
+    async fn read_raw_http_request(stream: &mut tokio::net::TcpStream) -> Option<String> {
+        use tokio::io::AsyncReadExt as _;
+        let mut buf = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 512];
+        loop {
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Some(String::from_utf8_lossy(&buf).into_owned());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_maindata_retries_transient_keepalive_reset_with_fresh_connection() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conn_count_srv = Arc::clone(&conn_count);
+
+        let srv = tokio::spawn(async move {
+            // Connection 1: serves rid=0 with keep-alive, then abruptly drops the socket when rid=1
+            // arrives on that reused pooled connection (simulating qBittorrent closing idle/stale socket).
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            conn_count_srv.fetch_add(1, AtomicOrdering::SeqCst);
+            let req1 = read_raw_http_request(&mut sock1).await.unwrap();
+            assert!(
+                req1.contains("GET /api/v2/sync/maindata?rid=0 "),
+                "req1={req1}"
+            );
+            let body1 = serde_json::json!({
+                "rid": 1,
+                "full_update": true,
+                "torrents": {
+                    "deadbeef01": {
+                        "name": "Transient.Show.S01E01",
+                        "state": "downloading",
+                        "progress": 0.5,
+                        "save_path": "/downloads/tv"
+                    }
+                }
+            })
+            .to_string();
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                body1.len(),
+                body1
+            );
+            sock1.write_all(resp1.as_bytes()).await.unwrap();
+            sock1.flush().await.unwrap();
+
+            // Wait for hyper to reuse pooled connection #1 for rid=1, then drop without responding.
+            let stale_req = read_raw_http_request(&mut sock1).await.unwrap();
+            assert!(
+                stale_req.contains("GET /api/v2/sync/maindata?rid=1 "),
+                "stale_req={stale_req}"
+            );
+            drop(sock1);
+
+            // Connection 2: retry must open a fresh TCP connection with `Connection: close`.
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            conn_count_srv.fetch_add(1, AtomicOrdering::SeqCst);
+            let retry_req = read_raw_http_request(&mut sock2).await.unwrap();
+            assert!(
+                retry_req.contains("GET /api/v2/sync/maindata?rid=1 "),
+                "retry_req={retry_req}"
+            );
+            assert!(
+                retry_req.to_ascii_lowercase().contains("connection: close"),
+                "retry must request Connection: close, got:\n{retry_req}"
+            );
+            let body2 = serde_json::json!({
+                "rid": 2,
+                "full_update": false,
+                "torrents": {
+                    "deadbeef01": {
+                        "state": "uploading",
+                        "progress": 1.0,
+                        "content_path": "/downloads/tv/Transient.Show.S01E01.mkv"
+                    }
+                }
+            })
+            .to_string();
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body2.len(),
+                body2
+            );
+            sock2.write_all(resp2.as_bytes()).await.unwrap();
+            sock2.flush().await.unwrap();
+        });
+
+        let qb = QbittorrentBackend::new(QbittorrentConfig {
+            id: Some("sync-retry".into()),
+            url: format!("http://{addr}"),
+            username: String::new(),
+            password: SecretString::new(""),
+            default_category: None,
+            read_only: false,
+            allowed_write_categories: Vec::new(),
+            audit_concurrency: 2,
+        })
+        .unwrap();
+
+        let d0 = qb.sync_maindata().await.unwrap();
+        assert!(d0.is_empty());
+
+        let d1 = qb.sync_maindata().await.unwrap();
+        assert_eq!(d1.len(), 1);
+        assert_eq!(d1[0].info_hash, "deadbeef01");
+        assert_eq!(
+            d1[0].save_path,
+            PathBuf::from("/downloads/tv/Transient.Show.S01E01.mkv")
+        );
+        assert_eq!(qb.sync_state.read().await.rid, 2);
+        assert_eq!(conn_count.load(AtomicOrdering::SeqCst), 2);
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sync_maindata_retries_transient_error_then_reauths_on_403_and_timeouts() {
+        use tokio::io::AsyncWriteExt as _;
+
+        // Part A: transient drop -> fresh retry gets 403 -> login sets SID -> fresh retry succeeds.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            // 1. Initial login succeeds and sets SID cookie.
+            let (mut sock_login1, _) = listener.accept().await.unwrap();
+            let req = read_raw_http_request(&mut sock_login1).await.unwrap();
+            assert!(req.starts_with("POST /api/v2/auth/login "), "req={req}");
+            sock_login1
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nSet-Cookie: SID=sess1; Path=/\r\nContent-Length: 3\r\nConnection: close\r\n\r\nOk.",
+                )
+                .await
+                .unwrap();
+            drop(sock_login1);
+
+            // 2. First sync_maindata attempt drops socket abruptly.
+            let (mut sock_drop, _) = listener.accept().await.unwrap();
+            let req = read_raw_http_request(&mut sock_drop).await.unwrap();
+            assert!(
+                req.contains("GET /api/v2/sync/maindata?rid=0 "),
+                "req={req}"
+            );
+            drop(sock_drop);
+
+            // 3. Fresh retry hits 403 Forbidden (e.g. qBittorrent restarted and lost SID).
+            let (mut sock_403, _) = listener.accept().await.unwrap();
+            let req = read_raw_http_request(&mut sock_403).await.unwrap();
+            assert!(req.to_ascii_lowercase().contains("connection: close"));
+            sock_403
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden",
+                )
+                .await
+                .unwrap();
+            drop(sock_403);
+
+            // 4. Re-login issues new SID cookie.
+            let (mut sock_login2, _) = listener.accept().await.unwrap();
+            let req = read_raw_http_request(&mut sock_login2).await.unwrap();
+            assert!(req.starts_with("POST /api/v2/auth/login "), "req={req}");
+            sock_login2
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nSet-Cookie: SID=sess2; Path=/\r\nContent-Length: 3\r\nConnection: close\r\n\r\nOk.",
+                )
+                .await
+                .unwrap();
+            drop(sock_login2);
+
+            // 5. Final retry on fresh client carries new SID=sess2 cookie and succeeds.
+            let (mut sock_ok, _) = listener.accept().await.unwrap();
+            let req = read_raw_http_request(&mut sock_ok).await.unwrap();
+            assert!(
+                req.contains("SID=sess2"),
+                "fresh client must share cookie jar after re-login, got:\n{req}"
+            );
+            let body = r#"{"rid":7,"full_update":true,"torrents":{}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock_ok.write_all(resp.as_bytes()).await.unwrap();
+            drop(sock_ok);
+
+            // Part B: timeout on first attempt retries cleanly on fresh connection.
+            let (mut sock_slow, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let _ = read_raw_http_request(&mut sock_slow).await;
+                tokio::time::sleep(Duration::from_millis(220)).await;
+                drop(sock_slow);
+            });
+
+            let (mut sock_fast, _) = listener.accept().await.unwrap();
+            let req = read_raw_http_request(&mut sock_fast).await.unwrap();
+            assert!(req.to_ascii_lowercase().contains("connection: close"));
+            sock_fast
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+
+        let qb = QbittorrentBackend::new(QbittorrentConfig {
+            id: Some("sync-reauth".into()),
+            url: format!("http://{addr}"),
+            username: "admin".into(),
+            password: SecretString::new("secret"),
+            default_category: None,
+            read_only: false,
+            allowed_write_categories: Vec::new(),
+            audit_concurrency: 2,
+        })
+        .unwrap();
+
+        let d0 = qb.sync_maindata().await.unwrap();
+        assert!(d0.is_empty());
+        assert_eq!(qb.sync_state.read().await.rid, 7);
+
+        let body = qb
+            .get_json_or_text_with_retry_timeout(
+                "/api/v2/sync/maindata?rid=7",
+                Duration::from_millis(80),
+            )
+            .await
+            .unwrap();
+        assert_eq!(body, "{}");
+        srv.await.unwrap();
     }
 }
