@@ -95,6 +95,7 @@ cat > "$DIST_DIR/index.html" << 'EOF'
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>Monarr — Media &amp; Acquisition Control Plane</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico" />
+  <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="stylesheet" href="/assets/monarr-ui.css?v=__CSS_V__" />
 </head>
 <body>

@@ -303,6 +303,7 @@ pub(crate) fn is_portal_allowed_route(method: &Method, path: &str) -> bool {
         || path.starts_with("/requests/")
         || path == "/healthz"
         || path == "/favicon.ico"
+        || path == "/manifest.webmanifest"
         || path == "/api/v1/health"
         || path == "/api/v1/auth/me"
         || path == "/api/v1/auth/login"
@@ -350,6 +351,7 @@ fn is_public_unauth_route(method: &Method, path: &str) -> bool {
         && (is_spa_shell_route(path)
             || path == "/healthz"
             || path == "/favicon.ico"
+            || path == "/manifest.webmanifest"
             || path == "/api/v1/health"
             || path == "/api/v1/auth/me"
             || path.starts_with("/assets/")

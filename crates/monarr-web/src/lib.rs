@@ -1552,8 +1552,10 @@ async fn web_telemetry_middleware(
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
     let norm_path = normalize_route_path(&path);
-    let is_internal_ui =
-        norm_path == "/" || norm_path == "/favicon.ico" || norm_path.starts_with("/assets/");
+    let is_internal_ui = norm_path == "/"
+        || norm_path == "/favicon.ico"
+        || norm_path == "/manifest.webmanifest"
+        || norm_path.starts_with("/assets/");
     let live_snapshot = if let Some(ref live) = live_web_cfg {
         Some(live.read().await.clone())
     } else {
@@ -2424,7 +2426,7 @@ fn transfer_state_str(s: TransferState) -> &'static str {
     }
 }
 
-const CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' ws: wss:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+const CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' ws: wss:; font-src 'self' data:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
 async fn security_headers_middleware(req: axum::extract::Request, next: Next) -> Response {
     let mut resp = next.run(req).await;
@@ -2672,6 +2674,7 @@ fn build_router_with_telemetry_live_config_and_livetv(
     let mut app = Router::new()
         .route("/healthz", get(healthz))
         .route("/favicon.ico", get(favicon_svg))
+        .route("/manifest.webmanifest", get(manifest_webmanifest))
         .route("/api/v1/health", get(healthz))
         .route("/", get(index_html))
         .route("/overview", get(index_html))
@@ -3463,6 +3466,22 @@ async fn favicon_svg() -> Response {
             (header::CACHE_CONTROL, "public, max-age=86400"),
         ],
         SVG,
+    )
+        .into_response()
+}
+
+async fn manifest_webmanifest() -> Response {
+    const MANIFEST_JSON: &str = r##"{"name":"Monarr","short_name":"Monarr","start_url":"/requests","scope":"/","display":"standalone","theme_color":"#0f141e","background_color":"#0f141e","icons":[{"src":"/favicon.ico","sizes":"any","type":"image/svg+xml"}]}"##;
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/manifest+json; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        MANIFEST_JSON,
     )
         .into_response()
 }
@@ -11675,6 +11694,7 @@ mod tests {
         );
 
         assert!(CONTENT_SECURITY_POLICY_VALUE.contains("'wasm-unsafe-eval'"));
+        assert!(CONTENT_SECURITY_POLICY_VALUE.contains("manifest-src 'self'"));
         assert!(!CONTENT_SECURITY_POLICY_VALUE.contains("script-src 'self' 'unsafe-inline'"));
 
         let mut html = String::new();
@@ -11682,6 +11702,7 @@ mod tests {
             .read_to_string(&mut html)
             .unwrap();
         assert!(html.contains(r#"id="app""#));
+        assert!(html.contains(r#"<link rel="manifest" href="/manifest.webmanifest" />"#));
         assert!(html.contains("/assets/monarr-ui.css?v="));
         assert!(html.contains("/assets/monarr-boot.js?v="));
         assert!(html.contains("/assets/globe.js?v="));
@@ -19289,6 +19310,199 @@ mod tests {
                 .is_some_and(|ct| ct.starts_with("text/event-stream")),
             "expected text/event-stream content-type"
         );
+    }
+
+    #[tokio::test]
+    async fn pwa_manifest_serves_without_auth_with_security_headers_and_html_link() {
+        struct UsersConfiguredControl;
+        #[async_trait]
+        impl ControlPlane for UsersConfiguredControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: "m".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn seerr_auth_check(&self) -> Result<Value> {
+                Ok(json!({ "users_total": 1, "setup_required": false }))
+            }
+            async fn seerr_validate_session(&self, token: &str) -> Result<Value> {
+                if token == "requester-session" {
+                    Ok(json!({
+                        "valid": true,
+                        "user": {
+                            "id": "u-req",
+                            "username": "requester",
+                            "role": "user",
+                            "is_admin": false
+                        }
+                    }))
+                } else {
+                    Ok(json!({ "valid": false }))
+                }
+            }
+        }
+
+        let token_app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("secret-token")),
+                    enable_ui: true,
+                    ..Default::default()
+                },
+                control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let users_app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: None,
+                    enable_ui: true,
+                    ..Default::default()
+                },
+                control: Arc::new(UsersConfiguredControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let check_manifest_resp = |resp: Response| async move {
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/manifest+json; charset=utf-8")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::X_FRAME_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("DENY")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::REFERRER_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-referrer")
+            );
+            let csp = resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(csp.contains("default-src 'self'"));
+            assert!(csp.contains("manifest-src 'self'"));
+            assert!(csp.contains("frame-ancestors 'none'"));
+
+            let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let manifest: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(manifest["name"], "Monarr");
+            assert_eq!(manifest["short_name"], "Monarr");
+            assert_eq!(manifest["start_url"], "/requests");
+            assert_eq!(manifest["scope"], "/");
+            assert_eq!(manifest["display"], "standalone");
+            assert_eq!(manifest["theme_color"], "#0f141e");
+            assert_eq!(manifest["background_color"], "#0f141e");
+            let icons = manifest["icons"].as_array().expect("manifest icons array");
+            assert_eq!(icons.len(), 1);
+            assert_eq!(icons[0]["src"], "/favicon.ico");
+            assert_eq!(icons[0]["sizes"], "any");
+            assert_eq!(icons[0]["type"], "image/svg+xml");
+        };
+
+        // 1. Unauthenticated request with configured auth_token succeeds.
+        let r_token = token_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/manifest.webmanifest")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        check_manifest_resp(r_token).await;
+
+        // 2. Unauthenticated request when DB users exist succeeds.
+        let r_unauth = users_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/manifest.webmanifest")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        check_manifest_resp(r_unauth).await;
+
+        // 3. Authenticated non-admin requester session succeeds.
+        let r_requester = users_app
+            .oneshot(
+                Request::builder()
+                    .uri("/manifest.webmanifest")
+                    .header(header::COOKIE, "monarr_session=requester-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        check_manifest_resp(r_requester).await;
+
+        // 4. GET / and GET /requests HTML shells include rel="manifest".
+        for route in ["/", "/requests"] {
+            let resp = token_app
+                .clone()
+                .oneshot(Request::builder().uri(route).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "route={route}");
+            let csp = resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(csp.contains("manifest-src 'self'"), "route={route}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 128 * 1024)
+                .await
+                .unwrap();
+            let html = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(
+                html.contains(r#"<link rel="manifest" href="/manifest.webmanifest" />"#),
+                "missing manifest link on {route}"
+            );
+        }
     }
 }
 
