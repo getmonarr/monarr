@@ -70,16 +70,16 @@ pub fn CmdPalette() -> impl IntoView {
         let open = app.cmd_open.get();
         let q = query.get().trim().to_string();
         let incog = app.incognito.get();
-        let livetv_compiled = app.is_module_compiled("live-tv");
-        if !open || !app.auth.get_untracked().is_admin || !livetv_compiled || q.len() < 2 {
+        let livetv_active = app.module_active("live-tv");
+        if !open || !app.auth.get_untracked().is_admin || !livetv_active || q.len() < 2 {
             livetv_channels.set(Vec::new());
             return;
         }
         let seq = livetv_search_seq.get_untracked().wrapping_add(1);
         livetv_search_seq.set(seq);
         let cb = Closure::once(move || {
-            if !livetv_compiled
-                || livetv_search_seq.get_untracked() != seq
+            if !livetv_active
+                || livetv_search_seq.try_get_untracked() != Some(seq)
                 || !app.cmd_open.get_untracked()
             {
                 return;
@@ -91,8 +91,9 @@ pub fn CmdPalette() -> impl IntoView {
             );
             spawn_local(async move {
                 if let Ok(v) = api_get(&url).await {
-                    if livetv_search_seq.get_untracked() == seq {
-                        livetv_channels.set(arr_field(&v, &["items", "channels"]).to_vec());
+                    if livetv_search_seq.try_get_untracked() == Some(seq) {
+                        let _ =
+                            livetv_channels.try_set(arr_field(&v, &["items", "channels"]).to_vec());
                     }
                 }
             });
@@ -360,7 +361,7 @@ pub fn CmdPalette() -> impl IntoView {
                     });
                 }
             }
-            if livetv_compiled {
+            if app.module_active("live-tv") {
                 let incog = app.incognito.get();
                 for ch in livetv_channels.get().iter().take(8) {
                     if incog && b_field(ch, &["is_adult", "adult"]) {

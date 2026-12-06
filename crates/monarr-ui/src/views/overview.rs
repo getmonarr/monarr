@@ -35,10 +35,7 @@ pub fn OverviewView() -> impl IntoView {
                 readiness.set(v);
             }
             if let Ok(v) = api_get("/api/v1/transition/status").await {
-                transition_status.set(v);
-            }
-            if let Ok(v) = api_get("/api/v1/plex/sessions").await {
-                plex_sessions.set(arr_field(&v, &["sessions", "items"]).to_vec());
+                let _ = transition_status.try_set(v);
             }
             if let Ok(v) = api_get("/api/v1/calendar").await {
                 let mut items = arr_field(&v, &["events", "items"]).to_vec();
@@ -125,6 +122,19 @@ pub fn OverviewView() -> impl IntoView {
         });
     });
 
+    Effect::new(move |_| {
+        let _tick = app.refresh_tick.get();
+        if !app.module_active("plex") {
+            plex_sessions.set(Vec::new());
+            return;
+        }
+        spawn_local(async move {
+            if let Ok(v) = api_get("/api/v1/plex/sessions").await {
+                let _ = plex_sessions.try_set(arr_field(&v, &["sessions", "items"]).to_vec());
+            }
+        });
+    });
+
     let run_scorer = move || {
         let raw = scorer_in.get_untracked().trim().to_string();
         if raw.is_empty() {
@@ -155,8 +165,10 @@ pub fn OverviewView() -> impl IntoView {
             ],
         );
         let (_, _, _, _, pending_prunes) = guardian_stats.get();
-        let pending_prunes =
-            pending_prunes.max(i_field(&st, &["pending_prune_proposals", "guardian_pending"]));
+        let pending_prunes = pending_prunes.max(i_field(
+            &st,
+            &["pending_prune_proposals", "guardian_pending"],
+        ));
         let tx = transition_status.get();
         let tx_phase = s_field(&tx, &["phase"]).to_string();
         let tx_first_boot = b_field(&tx, &["first_boot_recommended"]);
@@ -201,9 +213,11 @@ pub fn OverviewView() -> impl IntoView {
                     el(
                         "flex wrap",
                         vec![
-                            btn("btn sm primary", "Launch Zero-Config Transition", move || {
-                                app.navigate(Route::Settings(SettingsTab::Transition))
-                            }),
+                            btn(
+                                "btn sm primary",
+                                "Launch Zero-Config Transition",
+                                move || app.navigate(Route::Settings(SettingsTab::Transition)),
+                            ),
                             btn("btn sm ghost", "Dismiss", move || {
                                 set_stored("monarr_tx_banner_dismissed", "true", true);
                                 tx_banner_dismissed.set(true);
@@ -508,10 +522,7 @@ pub fn OverviewView() -> impl IntoView {
             ),
             el(
                 "flex",
-                vec![
-                    scorer_input,
-                    btn("btn primary", "Explain", run_scorer),
-                ],
+                vec![scorer_input, btn("btn primary", "Explain", run_scorer)],
             ),
             dyn_v(move || score_breakdown(scorer_out.get())),
         ],

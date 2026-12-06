@@ -334,7 +334,10 @@ pub(super) mod kit {
         el("card-head", kids)
     }
 
-    pub fn segmented(items: Vec<(&'static str, &'static str)>, active: RwSignal<String>) -> AnyView {
+    pub fn segmented(
+        items: Vec<(&'static str, &'static str)>,
+        active: RwSignal<String>,
+    ) -> AnyView {
         segmented_cb(items, active, move |s| active.set(s.to_string()))
     }
 
@@ -378,7 +381,13 @@ pub(super) mod kit {
             .copied()
             .map(|f| {
                 btn_dyn_boxed(
-                    Box::new(move || if active.get() == f { "chip active" } else { "chip" }),
+                    Box::new(move || {
+                        if active.get() == f {
+                            "chip active"
+                        } else {
+                            "chip"
+                        }
+                    }),
                     Box::new(|| false),
                     Box::new(move || f.to_string()),
                     Box::new(move || active.set(f.to_string())),
@@ -442,7 +451,11 @@ pub(super) mod kit {
         el(
             "subbox row",
             vec![
-                el_s("", "min-width:0;", vec![title, div_t("field-hint trunc", sub)]),
+                el_s(
+                    "",
+                    "min-width:0;",
+                    vec![title, div_t("field-hint trunc", sub)],
+                ),
                 right,
             ],
         )
@@ -481,13 +494,7 @@ pub(super) mod kit {
         )
     }
 
-    pub fn fire_post(
-        app: AppState,
-        ep: String,
-        body: Value,
-        ok_msg: &'static str,
-        refresh: bool,
-    ) {
+    pub fn fire_post(app: AppState, ep: String, body: Value, ok_msg: &'static str, refresh: bool) {
         spawn_local(async move {
             match api_post(&ep, body).await {
                 Ok(_) => {
@@ -535,7 +542,10 @@ use kit::*;
 
 fn schedule_badge(it: &Value) -> (&'static str, String) {
     if b_field(it, &["_radar"]) {
-        ("violet", format!("Radar · Heat {}", i_field(it, &["heat_score", "heat"])))
+        (
+            "violet",
+            format!("Radar · Heat {}", i_field(it, &["heat_score", "heat"])),
+        )
     } else if b_field(it, &["has_file", "downloaded"]) {
         ("ok", "Downloaded".to_string())
     } else {
@@ -566,7 +576,11 @@ fn cal_cell_view(
             el(cls, vec![sensitive(t)])
         })
         .collect();
-    let cls = if active { "cal-cell selected" } else { "cal-cell" };
+    let cls = if active {
+        "cal-cell selected"
+    } else {
+        "cal-cell"
+    };
     view! {
         <div
             class=cls
@@ -600,8 +614,21 @@ pub fn ScheduleView() -> impl IntoView {
         let _tick = app.refresh_tick.get();
         spawn_local(async move {
             if let Ok(v) = api_get("/api/v1/calendar").await {
-                events.set(arr_field(&v, &["events", "items"]).to_vec());
+                let _ = events.try_set(arr_field(&v, &["events", "items"]).to_vec());
             }
+        });
+    });
+
+    Effect::new(move |_| {
+        let _tick = app.refresh_tick.get();
+        if !app.module_active("horizon") {
+            horizon_premieres.set(Vec::new());
+            horizon_next.set(Vec::new());
+            horizon_conflicts.set(Vec::new());
+            horizon_recent.set(Vec::new());
+            return;
+        }
+        spawn_local(async move {
             if let Ok(v) = api_get("/api/v1/horizon/premieres").await {
                 let mut list = Vec::new();
                 for (key, fallback_kind) in [
@@ -622,7 +649,7 @@ pub fn ScheduleView() -> impl IntoView {
                         list.push(item);
                     }
                 }
-                horizon_premieres.set(list);
+                let _ = horizon_premieres.try_set(list);
             }
             if let Ok(v) = api_get("/api/v1/horizon/next").await {
                 let list: Vec<Value> = arr_field(&v, &["items", "events"])
@@ -633,13 +660,13 @@ pub fn ScheduleView() -> impl IntoView {
                         item
                     })
                     .collect();
-                horizon_next.set(list);
+                let _ = horizon_next.try_set(list);
             }
             if let Ok(v) = api_get("/api/v1/horizon/conflicts").await {
-                horizon_conflicts.set(arr_field(&v, &["conflicts", "items"]).to_vec());
+                let _ = horizon_conflicts.try_set(arr_field(&v, &["conflicts", "items"]).to_vec());
             }
             if let Ok(v) = api_get("/api/v1/horizon/recent").await {
-                horizon_recent.set(arr_field(&v, &["items", "recent"]).to_vec());
+                let _ = horizon_recent.try_set(arr_field(&v, &["items", "recent"]).to_vec());
             }
         });
     });
@@ -727,7 +754,10 @@ pub fn ScheduleView() -> impl IntoView {
                         ],
                         view_mode,
                     ),
-                    segmented(vec![("all", "all"), ("tv", "tv"), ("movie", "movie")], kind_filter),
+                    segmented(
+                        vec![("all", "all"), ("tv", "tv"), ("movie", "movie")],
+                        kind_filter,
+                    ),
                 ],
             ),
             el(
@@ -742,7 +772,7 @@ pub fn ScheduleView() -> impl IntoView {
                     ),
                     btn_dyn(
                         || "btn sm",
-                        || false,
+                        move || !app.module_active("horizon"),
                         move || format!("Radar Ops ({})", horizon_conflicts.get().len()),
                         move || radar_drawer_open.set(true),
                     ),
@@ -768,18 +798,36 @@ pub fn ScheduleView() -> impl IntoView {
                             ),
                         ],
                     ),
-                    btn("btn sm primary", "Sync Horizon Sources", move || {
-                        fire_post(
-                            app,
-                            "/api/v1/horizon/sync".to_string(),
-                            json!({}),
-                            "Horizon synced",
-                            true,
-                        );
-                    }),
+                    btn_dyn(
+                        || "btn sm primary",
+                        move || !app.module_active("horizon"),
+                        move || {
+                            if app.module_active("horizon") {
+                                "Sync Horizon Sources".to_string()
+                            } else {
+                                "Horizon Disabled".to_string()
+                            }
+                        },
+                        move || {
+                            fire_post(
+                                app,
+                                "/api/v1/horizon/sync".to_string(),
+                                json!({}),
+                                "Horizon synced",
+                                true,
+                            );
+                        },
+                    ),
                 ],
             ),
             dyn_v(move || {
+                let vm = view_mode.get();
+                if vm == "forecast" && !app.module_active("horizon") {
+                    return empty_state(
+                        "Horizon Radar module is disabled",
+                        "Enable [modules] horizon in Settings → Setup & Modules to track upcoming premieres.",
+                    );
+                }
                 let mut list = merged_items();
                 if list.is_empty() {
                     return empty_state(
@@ -787,7 +835,6 @@ pub fn ScheduleView() -> impl IntoView {
                         "Adjust filters or sync Horizon sources.",
                     );
                 }
-                let vm = view_mode.get();
                 match vm.as_str() {
                     "agenda" | "forecast" => {
                         if vm == "forecast" {
@@ -803,7 +850,14 @@ pub fn ScheduleView() -> impl IntoView {
                                 let sub = schedule_detail_str(&it);
                                 let (tone, lbl) = schedule_badge(&it);
                                 tr_cells(vec![
-                                    td_t("mono", if date.is_empty() { "TBD".to_string() } else { date }),
+                                    td_t(
+                                        "mono",
+                                        if date.is_empty() {
+                                            "TBD".to_string()
+                                        } else {
+                                            date
+                                        },
+                                    ),
                                     td_v("", sensitive(title)),
                                     td_t("field-hint", sub),
                                     td_v("", status_badge(tone, lbl)),
@@ -867,7 +921,11 @@ pub fn ScheduleView() -> impl IntoView {
                                 let (tone, lbl) = schedule_badge(&it);
                                 let title = s_field(&it, &["series_title", "title"]).to_string();
                                 subbox_row(
-                                    el_s("trunc sensitive-text", "font-weight:600;", vec![sensitive(title)]),
+                                    el_s(
+                                        "trunc sensitive-text",
+                                        "font-weight:600;",
+                                        vec![sensitive(title)],
+                                    ),
                                     schedule_detail_str(&it),
                                     status_badge(tone, lbl),
                                 )
@@ -926,13 +984,25 @@ pub fn ScheduleView() -> impl IntoView {
                 "subnav-tabs",
                 vec![
                     btn_dyn(
-                        move || if radar_tab.get() == "recent" { "subnav-tab active" } else { "subnav-tab" },
+                        move || {
+                            if radar_tab.get() == "recent" {
+                                "subnav-tab active"
+                            } else {
+                                "subnav-tab"
+                            }
+                        },
                         || false,
                         || "Recent Additions".to_string(),
                         move || radar_tab.set("recent".to_string()),
                     ),
                     btn_dyn(
-                        move || if radar_tab.get() == "conflicts" { "subnav-tab active" } else { "subnav-tab" },
+                        move || {
+                            if radar_tab.get() == "conflicts" {
+                                "subnav-tab active"
+                            } else {
+                                "subnav-tab"
+                            }
+                        },
                         || false,
                         || "Conflicts".to_string(),
                         move || radar_tab.set("conflicts".to_string()),
@@ -951,11 +1021,17 @@ pub fn ScheduleView() -> impl IntoView {
                 let cards: Vec<AnyView> = list
                     .into_iter()
                     .map(|it| {
-                        let title = s_field(&it, &["title", "series_title", "name", "id"]).to_string();
-                        let sub = s_field(&it, &["reason", "status", "source", "air_date"]).to_string();
+                        let title =
+                            s_field(&it, &["title", "series_title", "name", "id"]).to_string();
+                        let sub =
+                            s_field(&it, &["reason", "status", "source", "air_date"]).to_string();
                         let mut head_kids = vec![strong_cls(
                             "sensitive-text",
-                            if title.is_empty() { "Radar Item".to_string() } else { title },
+                            if title.is_empty() {
+                                "Radar Item".to_string()
+                            } else {
+                                title
+                            },
                         )];
                         if !sub.is_empty() {
                             head_kids.push(span_t("badge info", sub));

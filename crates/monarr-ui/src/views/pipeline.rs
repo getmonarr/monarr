@@ -260,21 +260,21 @@ fn TransfersWorkspace() -> impl IntoView {
                 Ok(buf) => {
                     let bytes = js_sys::Uint8Array::new(&buf).to_vec();
                     if bytes.is_empty() {
-                        torrent_b64.set(None);
-                        torrent_filename.set(String::new());
+                        let _ = torrent_b64.try_set(None);
+                        let _ = torrent_filename.try_set(String::new());
                         app.toast("warn", "Selected .torrent file is empty");
                     } else {
-                        torrent_b64.set(Some(encode_base64(&bytes)));
-                        torrent_filename.set(fname);
+                        let _ = torrent_b64.try_set(Some(encode_base64(&bytes)));
+                        let _ = torrent_filename.try_set(fname);
                     }
                 }
                 Err(e) => {
-                    torrent_b64.set(None);
-                    torrent_filename.set(String::new());
+                    let _ = torrent_b64.try_set(None);
+                    let _ = torrent_filename.try_set(String::new());
                     app.toast("danger", format!("Failed to read .torrent file: {e:?}"));
                 }
             }
-            torrent_reading.set(false);
+            let _ = torrent_reading.try_set(false);
         });
     };
 
@@ -291,9 +291,9 @@ fn TransfersWorkspace() -> impl IntoView {
                     dl = dl.saturating_add(t.dl);
                     ul = ul.saturating_add(t.ul);
                 }
-                app.dl_rate_bps.set(dl);
-                app.ul_rate_bps.set(ul);
-                transfers.set(items);
+                let _ = app.dl_rate_bps.try_set(dl);
+                let _ = app.ul_rate_bps.try_set(ul);
+                let _ = transfers.try_set(items);
             }
         });
     };
@@ -304,10 +304,10 @@ fn TransfersWorkspace() -> impl IntoView {
         }
         spawn_local(async move {
             if let Ok(v) = api_get("/api/v1/transfers/bt-telemetry?include_torrents=false").await {
-                bt_telemetry.set(v);
+                let _ = bt_telemetry.try_set(v);
             }
             if let Ok(v) = api_get("/api/v1/transfers/bt-diagnose").await {
-                bt_diagnose.set(v);
+                let _ = bt_diagnose.try_set(v);
             }
         });
     };
@@ -318,8 +318,8 @@ fn TransfersWorkspace() -> impl IntoView {
         }
         spawn_local(async move {
             if let Ok(v) = api_get("/api/v1/transfers/bt-dials").await {
-                bt_dials.set(v);
-                draft_dials.set(BTreeMap::new());
+                let _ = bt_dials.try_set(v);
+                let _ = draft_dials.try_set(BTreeMap::new());
             }
         });
     };
@@ -328,23 +328,35 @@ fn TransfersWorkspace() -> impl IntoView {
         spawn_local(async move {
             let enc = url_encode(&hash);
             if let Ok(v) = api_get(&format!("/api/v1/transfers/{enc}")).await {
-                if inspected_hash.get_untracked().as_deref() == Some(hash.as_str()) {
-                    inspect_data.set(v);
+                if inspected_hash
+                    .try_get_untracked()
+                    .and_then(|o| o)
+                    .as_deref()
+                    == Some(hash.as_str())
+                {
+                    let _ = inspect_data.try_set(v);
                 }
             }
             if let Ok(v) = api_get(&format!("/api/v1/transfers/{enc}/diagnose")).await {
-                if inspected_hash.get_untracked().as_deref() == Some(hash.as_str()) {
-                    inspect_diag.set(v);
+                if inspected_hash
+                    .try_get_untracked()
+                    .and_then(|o| o)
+                    .as_deref()
+                    == Some(hash.as_str())
+                {
+                    let _ = inspect_diag.try_set(v);
                 }
             }
         });
     };
 
     let open_inspector = move |hash: String| {
-        inspected_hash.set(Some(hash.clone()));
-        inspect_data.set(Value::Null);
-        inspect_diag.set(Value::Null);
-        inspect_tab.set("general".to_string());
+        if inspected_hash.try_set(Some(hash.clone())).is_some() {
+            return;
+        }
+        let _ = inspect_data.try_set(Value::Null);
+        let _ = inspect_diag.try_set(Value::Null);
+        let _ = inspect_tab.try_set("general".to_string());
         refresh_inspector(hash);
     };
 
@@ -394,10 +406,10 @@ fn TransfersWorkspace() -> impl IntoView {
         let seq = search_seq.get_untracked().wrapping_add(1);
         search_seq.set(seq);
         let cb = Closure::once(move || {
-            if search_seq.get_untracked() == seq {
-                search_debounced.set(val);
-                scroll_top.set(0.0);
-                focused_idx.set(None);
+            if search_seq.try_get_untracked() == Some(seq) {
+                let _ = search_debounced.try_set(val);
+                let _ = scroll_top.try_set(0.0);
+                let _ = focused_idx.try_set(None);
             }
         });
         let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(
@@ -414,8 +426,11 @@ fn TransfersWorkspace() -> impl IntoView {
             if !document_is_visible() {
                 return;
             }
-            let n = poll_tick.get_untracked().wrapping_add(1);
-            poll_tick.set(n);
+            let Some(prev) = poll_tick.try_get_untracked() else {
+                return;
+            };
+            let n = prev.wrapping_add(1);
+            let _ = poll_tick.try_set(n);
             fetch_transfers();
             if n % 3 == 0 {
                 fetch_bt_health();
@@ -423,7 +438,7 @@ fn TransfersWorkspace() -> impl IntoView {
                     load_bt_dials();
                 }
             }
-            if let Some(h) = inspected_hash.get_untracked() {
+            if let Some(Some(h)) = inspected_hash.try_get_untracked() {
                 refresh_inspector(h);
             }
         });
@@ -637,7 +652,7 @@ fn TransfersWorkspace() -> impl IntoView {
                     Err(e) => errs.push(e.to_string()),
                 }
             }
-            batch_busy.set(false);
+            let _ = batch_busy.try_set(false);
             if errs.is_empty() {
                 app.toast("ok", format!("{ok_label} ({ok} transfer(s))"));
             } else {
@@ -1136,10 +1151,10 @@ fn TransfersWorkspace() -> impl IntoView {
                                                                 json!({ "action": "set_enabled", "enabled": next }),
                                                             )
                                                             .await;
-                                                            dials_busy.set(false);
+                                                            let _ = dials_busy.try_set(false);
                                                             match res {
                                                                 Ok(v) => {
-                                                                    bt_dials.set(v);
+                                                                    let _ = bt_dials.try_set(v);
                                                                     app.toast("ok", if next { "RL Auto-Tune enabled" } else { "RL Auto-Tune paused" });
                                                                 }
                                                                 Err(e) => app.toast("danger", format!("RL toggle failed: {e}")),
@@ -1159,10 +1174,10 @@ fn TransfersWorkspace() -> impl IntoView {
                                                                 json!({ "action": "reset_all" }),
                                                             )
                                                             .await;
-                                                            dials_busy.set(false);
+                                                            let _ = dials_busy.try_set(false);
                                                             match res {
                                                                 Ok(v) => {
-                                                                    bt_dials.set(v);
+                                                                    let _ = bt_dials.try_set(v);
                                                                     app.toast("ok", "RL bandit state reset");
                                                                 }
                                                                 Err(e) => app.toast("danger", format!("RL reset failed: {e}")),
@@ -1191,11 +1206,11 @@ fn TransfersWorkspace() -> impl IntoView {
                                                             let lbl = p_name.clone();
                                                             spawn_local(async move {
                                                                 let res = api_post("/api/v1/transfers/bt-dials", payload).await;
-                                                                dials_busy.set(false);
+                                                                let _ = dials_busy.try_set(false);
                                                                 match res {
                                                                     Ok(v) => {
-                                                                        bt_dials.set(v);
-                                                                        draft_dials.set(BTreeMap::new());
+                                                                        let _ = bt_dials.try_set(v);
+                                                                        let _ = draft_dials.try_set(BTreeMap::new());
                                                                         app.toast("ok", format!("Applied preset '{lbl}' (180s canary)"));
                                                                     }
                                                                     Err(e) => app.toast("danger", format!("Preset apply failed: {e}")),
@@ -1236,7 +1251,7 @@ fn TransfersWorkspace() -> impl IntoView {
                                                         spawn_local(async move {
                                                             match api_post("/api/v1/transfers/bt-dials/commit", json!({})).await {
                                                                 Ok(v) => {
-                                                                    bt_dials.set(v);
+                                                                    let _ = bt_dials.try_set(v);
                                                                     app.toast("ok", "Canary dials committed");
                                                                 }
                                                                 Err(e) => app.toast("danger", format!("Commit failed: {e}")),
@@ -1247,8 +1262,8 @@ fn TransfersWorkspace() -> impl IntoView {
                                                         spawn_local(async move {
                                                             match api_post("/api/v1/transfers/bt-dials/rollback", json!({})).await {
                                                                 Ok(v) => {
-                                                                    bt_dials.set(v);
-                                                                    draft_dials.set(BTreeMap::new());
+                                                                    let _ = bt_dials.try_set(v);
+                                                                    let _ = draft_dials.try_set(BTreeMap::new());
                                                                     app.toast("ok", "Canary rolled back");
                                                                 }
                                                                 Err(e) => app.toast("danger", format!("Rollback failed: {e}")),
@@ -1285,11 +1300,11 @@ fn TransfersWorkspace() -> impl IntoView {
                                                                 }),
                                                             )
                                                             .await;
-                                                            dials_busy.set(false);
+                                                            let _ = dials_busy.try_set(false);
                                                             match res {
                                                                 Ok(v) => {
-                                                                    bt_dials.set(v);
-                                                                    draft_dials.set(BTreeMap::new());
+                                                                    let _ = bt_dials.try_set(v);
+                                                                    let _ = draft_dials.try_set(BTreeMap::new());
                                                                     app.toast("ok", "Applied dial changes (180s canary)");
                                                                 }
                                                                 Err(e) => app.toast("danger", format!("Dial update failed: {e}")),
@@ -1731,11 +1746,11 @@ fn TransfersWorkspace() -> impl IntoView {
                                                 match api_post("/api/v1/transfers", Value::Object(body)).await {
                                                     Ok(_) => {
                                                         app.transfer_add_open.set(false);
-                                                        magnet_in.set(String::new());
-                                                        cat_in.set(String::new());
-                                                        paused_in.set(false);
-                                                        torrent_b64.set(None);
-                                                        torrent_filename.set(String::new());
+                                                        let _ = magnet_in.try_set(String::new());
+                                                        let _ = cat_in.try_set(String::new());
+                                                        let _ = paused_in.try_set(false);
+                                                        let _ = torrent_b64.try_set(None);
+                                                        let _ = torrent_filename.try_set(String::new());
                                                         app.toast("ok", "Transfer added");
                                                         app.trigger_refresh();
                                                     }
@@ -1854,7 +1869,7 @@ fn TransferInspectorDrawer(
                             let h = h_p.clone();
                             spawn_local(async move {
                                 match api_post(&format!("/api/v1/transfers/{}/control", url_encode(&h)), json!({ "action": "pause" })).await {
-                                    Ok(_) => { app.toast("ok", "Transfer paused"); app.trigger_refresh(); on_refresh.run(h); }
+                                    Ok(_) => { app.toast("ok", "Transfer paused"); app.trigger_refresh(); let _ = on_refresh.try_run(h); }
                                     Err(e) => app.toast("danger", format!("Pause failed: {e}")),
                                 }
                             });
@@ -1863,7 +1878,7 @@ fn TransferInspectorDrawer(
                             let h = h_r.clone();
                             spawn_local(async move {
                                 match api_post(&format!("/api/v1/transfers/{}/control", url_encode(&h)), json!({ "action": "resume" })).await {
-                                    Ok(_) => { app.toast("ok", "Transfer resumed"); app.trigger_refresh(); on_refresh.run(h); }
+                                    Ok(_) => { app.toast("ok", "Transfer resumed"); app.trigger_refresh(); let _ = on_refresh.try_run(h); }
                                     Err(e) => app.toast("danger", format!("Resume failed: {e}")),
                                 }
                             });
@@ -1872,7 +1887,7 @@ fn TransferInspectorDrawer(
                             let h = h_c.clone();
                             spawn_local(async move {
                                 match api_post(&format!("/api/v1/transfers/{}/control", url_encode(&h)), json!({ "action": "recheck" })).await {
-                                    Ok(_) => { app.toast("ok", "Recheck started"); app.trigger_refresh(); on_refresh.run(h); }
+                                    Ok(_) => { app.toast("ok", "Recheck started"); app.trigger_refresh(); let _ = on_refresh.try_run(h); }
                                     Err(e) => app.toast("danger", format!("Recheck failed: {e}")),
                                 }
                             });
@@ -2006,11 +2021,11 @@ fn TransferInspectorDrawer(
                                                             ).await {
                                                                 Ok(_) => {
                                                                     app.toast("ok", "Updated file priorities");
-                                                                    selected_files.set(BTreeSet::new());
-                                                                    on_refresh.run(h);
+                                                                    let _ = selected_files.try_set(BTreeSet::new());
+                                                                    let _ = on_refresh.try_run(h);
                                                                 }
                                                                 Err(e) => {
-                                                                    file_policy_err.set(Some(e.to_string()));
+                                                                    let _ = file_policy_err.try_set(Some(e.to_string()));
                                                                     app.toast("danger", e.to_string());
                                                                 }
                                                             }
@@ -2094,9 +2109,9 @@ fn TransferInspectorDrawer(
                                                                                     &format!("/api/v1/transfers/{}/file-priority", url_encode(&h)),
                                                                                     json!({ "file_ids": [fidx], "priority": p }),
                                                                                 ).await {
-                                                                                    Ok(_) => { app.toast("ok", "Priority updated"); on_refresh.run(h); }
+                                                                                    Ok(_) => { app.toast("ok", "Priority updated"); let _ = on_refresh.try_run(h); }
                                                                                     Err(e) => {
-                                                                                        file_policy_err.set(Some(e.to_string()));
+                                                                                        let _ = file_policy_err.try_set(Some(e.to_string()));
                                                                                         app.toast("danger", e.to_string());
                                                                                     }
                                                                                 }
@@ -2181,15 +2196,20 @@ fn TransferInspectorDrawer(
                                                                                 let h = h_peer.clone();
                                                                                 spawn_local(async move {
                                                                                     match api_post("/api/v1/transfers/ban-peers", json!({ "peers": [target] })).await {
-                                                                                        Ok(_) => { app.toast("ok", "Peer banned"); on_refresh.run(h); }
+                                                                                        Ok(_) => { app.toast("ok", "Peer banned"); let _ = on_refresh.try_run(h); }
                                                                                         Err(e) => app.toast("danger", format!("Ban failed: {e}")),
                                                                                     }
                                                                                 });
                                                                             } else {
                                                                                 armed_ban_peer.set(Some(target.clone()));
                                                                                 let cb = Closure::once(move || {
-                                                                                    if armed_ban_peer.get_untracked().as_deref() == Some(target.as_str()) {
-                                                                                        armed_ban_peer.set(None);
+                                                                                    if armed_ban_peer
+                                                                                        .try_get_untracked()
+                                                                                        .and_then(|o| o)
+                                                                                        .as_deref()
+                                                                                        == Some(target.as_str())
+                                                                                    {
+                                                                                        let _ = armed_ban_peer.try_set(None);
                                                                                     }
                                                                                 });
                                                                                 let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), 4000);
@@ -2226,7 +2246,7 @@ fn TransferInspectorDrawer(
                                                 spawn_local(async move {
                                                     let body = format!("hashes={}", url_encode(&h));
                                                     match api_post_urlencoded("/qbit/api/v2/torrents/reannounce", &body).await {
-                                                        Ok(_) => { app.toast("ok", "Tracker reannounce triggered"); on_refresh.run(h); }
+                                                        Ok(_) => { app.toast("ok", "Tracker reannounce triggered"); let _ = on_refresh.try_run(h); }
                                                         Err(e) => app.toast("danger", format!("Reannounce failed: {e}")),
                                                     }
                                                 });
@@ -2356,7 +2376,7 @@ fn TransferInspectorDrawer(
                                                 let h = h_tune.clone();
                                                 spawn_local(async move {
                                                     match api_patch(&format!("/api/v1/transfers/{}/tune", url_encode(&h)), Value::Object(patch)).await {
-                                                        Ok(_) => { app.toast("ok", "Transfer tuning updated"); on_refresh.run(h); }
+                                                        Ok(_) => { app.toast("ok", "Transfer tuning updated"); let _ = on_refresh.try_run(h); }
                                                         Err(e) => app.toast("danger", format!("Tune failed: {e}")),
                                                     }
                                                 });
@@ -2376,7 +2396,7 @@ fn TransferInspectorDrawer(
                                                     let h = h_loc.clone();
                                                     spawn_local(async move {
                                                         match api_post(&format!("/api/v1/transfers/{}/location", url_encode(&h)), json!({ "location": path })).await {
-                                                            Ok(_) => { app.toast("ok", "Transfer relocated"); on_refresh.run(h); app.trigger_refresh(); }
+                                                            Ok(_) => { app.toast("ok", "Transfer relocated"); let _ = on_refresh.try_run(h); app.trigger_refresh(); }
                                                             Err(e) => app.toast("danger", format!("Relocate failed: {e}")),
                                                         }
                                                     });
@@ -2421,9 +2441,9 @@ fn TransferInspectorDrawer(
                                                 <div class="stack" style="gap:4px;">
                                                     <div class="flex wrap">
                                                         <StatusBadge tone=diag_tone label=format!("Diagnosis: {}", cause.replace('_', " ")) />
-                                                        <span style="font-weight:600;">{dsum}</span>
+                                                        <span class="sensitive-text" style="font-weight:600;">{dsum}</span>
                                                     </div>
-                                                    {(!dact.is_empty()).then(|| view! { <div class="field-hint">{dact}</div> })}
+                                                    {(!dact.is_empty()).then(|| view! { <div class="field-hint sensitive-text">{dact}</div> })}
                                                 </div>
                                             </div>
                                         })}
@@ -2513,7 +2533,7 @@ fn WantedWorkspace() -> impl IntoView {
                 } else {
                     arr_field(&v, &["items", "records", "queue"]).to_vec()
                 };
-                rows.set(list);
+                let _ = rows.try_set(list);
             }
         });
     });
@@ -2644,7 +2664,7 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
                     } else {
                         arr_field(&v, &["items", "records"]).to_vec()
                     };
-                    rows.set(list);
+                    let _ = rows.try_set(list);
                 }
                 Err(e) => app.toast("danger", format!("Failed to load subtitles {m}: {e}")),
             }
@@ -2830,7 +2850,7 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
                                             match api_post(&format!("/api/v1/subtitles/items/{}/search", url_encode(&id_s)), body).await {
                                                 Ok(v) => {
                                                     let cnt = arr_field(&v, &["candidates"]).len();
-                                                    search_target.set(Some((t_s, id_s, v)));
+                                                    let _ = search_target.try_set(Some((t_s, id_s, v)));
                                                     app.toast("ok", format!("Found {cnt} subtitle candidate(s)"));
                                                 }
                                                 Err(e) => app.toast("danger", e.to_string()),
@@ -2887,13 +2907,13 @@ fn CrossSeedWorkspace() -> impl IntoView {
         let _tick = app.refresh_tick.get();
         spawn_local(async move {
             if let Ok(v) = api_get("/api/v1/crossseed/status").await {
-                status.set(v);
+                let _ = status.try_set(v);
             }
             if let Ok(v) = api_get("/api/v1/crossseed/link-diagnostics").await {
-                diag.set(v);
+                let _ = diag.try_set(v);
             }
             if let Ok(v) = api_get("/api/v1/crossseed/matches").await {
-                matches.set(arr_field(&v, &["matches", "items"]).to_vec());
+                let _ = matches.try_set(arr_field(&v, &["matches", "items"]).to_vec());
             }
         });
     });
@@ -3027,10 +3047,11 @@ fn HistoryWorkspace() -> impl IntoView {
         let _tick = app.refresh_tick.get();
         spawn_local(async move {
             if let Ok(v) = api_get("/api/v1/activity/history").await {
-                history.set(arr_field(&v, &["records", "items", "history"]).to_vec());
+                let _ = history.try_set(arr_field(&v, &["records", "items", "history"]).to_vec());
             }
             if let Ok(v) = api_get("/api/v1/activity/blocklist").await {
-                blocklist.set(arr_field(&v, &["records", "items", "blocklist"]).to_vec());
+                let _ =
+                    blocklist.try_set(arr_field(&v, &["records", "items", "blocklist"]).to_vec());
             }
         });
     });

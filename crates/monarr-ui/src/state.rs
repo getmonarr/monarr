@@ -54,6 +54,8 @@ pub fn canonical_mod_id(raw: &str) -> &str {
         || trimmed.eq_ignore_ascii_case("media-server")
     {
         "media-server"
+    } else if trimmed.eq_ignore_ascii_case("live_tv") || trimmed.eq_ignore_ascii_case("livetv") {
+        "live-tv"
     } else {
         trimmed
     }
@@ -507,6 +509,12 @@ impl AppState {
 
     pub fn navigate(&self, target: Route) {
         let cur = self.route.get_untracked();
+        if cur == target {
+            self.mobile_rail_open.set(false);
+            self.modules_popover_open.set(false);
+            self.speed_popover_open.set(false);
+            return;
+        }
         if cur != Route::Globe {
             self.prev_non_globe_route.set(cur);
         }
@@ -598,6 +606,13 @@ impl AppState {
 
     pub fn is_module_running(&self, id: &str) -> bool {
         self.module_status(id) == ModuleStatus::Running
+    }
+
+    pub fn module_active(&self, id: &str) -> bool {
+        matches!(
+            self.module_status(id),
+            ModuleStatus::Running | ModuleStatus::Degraded
+        )
     }
 
     pub fn is_module_compiled(&self, id: &str) -> bool {

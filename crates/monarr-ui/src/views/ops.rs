@@ -541,7 +541,14 @@ fn AutomationWorkspace() -> impl IntoView {
             obj.insert("dry_run".to_string(), json!(false));
         }
         let target_desc = if !src.is_empty() {
-            format!("{src} -> {}", if codec.is_empty() { "target codec" } else { &codec })
+            format!(
+                "{src} -> {}",
+                if codec.is_empty() {
+                    "target codec"
+                } else {
+                    &codec
+                }
+            )
         } else {
             format!("job {jid}")
         };
@@ -778,28 +785,39 @@ fn PlexWorkspace() -> impl IntoView {
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
+        if !app.module_active("plex") {
+            status.set(Value::Null);
+            sessions.set(Vec::new());
+            drift.set(Value::Null);
+            return;
+        }
         spawn_local(async move {
             if let Ok(v) = api_get("/api/v1/plex/status").await {
                 let u = s_field(&v, &["url", "server_url"]).to_string();
-                if !u.is_empty() && plex_url.get_untracked().is_empty() {
-                    plex_url.set(u);
+                if !u.is_empty() && plex_url.try_get_untracked().is_some_and(|s| s.is_empty()) {
+                    let _ = plex_url.try_set(u);
                 }
-                status.set(v);
+                let _ = status.try_set(v);
             }
             if let Ok(v) = api_get("/api/v1/plex/sessions").await {
-                sessions.set(arr_field(&v, &["sessions", "items"]).to_vec());
+                let _ = sessions.try_set(arr_field(&v, &["sessions", "items"]).to_vec());
             }
             if let Ok(v) = api_get("/api/v1/plex/drift").await {
-                drift.set(v);
+                let _ = drift.try_set(v);
             }
         });
     });
 
     view! {
         <div class="page-wrap">
+            <Show when=move || !app.module_active("plex")>
+                <div class="banner info" role="status">
+                    <span>"Plex module is disabled. Enable [modules] plex in Settings → Setup & Modules to sync libraries and monitor playback sessions."</span>
+                </div>
+            </Show>
             <div class="toolbar">
                 <div class="toolbar-group">
-                    <button class="btn sm primary" type="button" on:click=move |_| {
+                    <button class="btn sm primary" type="button" disabled=move || !app.module_active("plex") on:click=move |_| {
                         spawn_local(async move {
                             match api_post("/api/v1/plex/sync", json!({})).await {
                                 Ok(_) => { app.toast("ok", "Plex library index synced"); app.trigger_refresh(); }
@@ -807,15 +825,18 @@ fn PlexWorkspace() -> impl IntoView {
                             }
                         });
                     }>"Sync Plex Index"</button>
-                    <button class="btn sm" type="button" on:click=move |_| {
+                    <button class="btn sm" type="button" disabled=move || !app.module_active("plex") on:click=move |_| {
                         spawn_local(async move {
                             if let Ok(v) = api_post("/api/v1/plex/auth/pin", json!({})).await {
-                                pin_info.set(v);
+                                let _ = pin_info.try_set(v);
                             }
                         });
                     }>"Sign in with Plex PIN"</button>
                 </div>
                 {move || {
+                    if !app.module_active("plex") {
+                        return view! { <StatusBadge tone="info" label="Disabled".to_string() /> };
+                    }
                     let st = status.get();
                     let h = st.get("health");
                     let connected = h
