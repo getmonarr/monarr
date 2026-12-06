@@ -391,8 +391,11 @@ impl LsdPeerTransport {
     }
 }
 
-/// Spawn a public-only BEP-14 LSD announcer/receiver loop guarded by `strict_private_mode`
+/// Spawn a public-only BEP-14 LSD announcer/receiver loop guarded by `strict_private_mode`,
+/// `enable_lsd_public`, VPN/proxy kill-switches (`proxy_url`, `bind_interface`),
 /// and per-torrent `policy.is_private` + `policy.lsd_enabled`.
+///
+/// Returns `Ok(true)` if the loop was spawned, or `Ok(false)` when gated off.
 pub fn spawn_lsd_loop(
     cancel: tokio_util::sync::CancellationToken,
     strict_private_mode: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -402,11 +405,20 @@ pub fn spawn_lsd_loop(
         >,
     >,
     listen_port: u16,
-) -> Result<()> {
+    enable_lsd_public: bool,
+    bind_interface: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Result<bool> {
     use std::sync::atomic::Ordering;
 
-    if strict_private_mode.load(Ordering::SeqCst) || cancel.is_cancelled() || listen_port == 0 {
-        return Ok(());
+    if !enable_lsd_public
+        || strict_private_mode.load(Ordering::SeqCst)
+        || cancel.is_cancelled()
+        || listen_port == 0
+        || crate::net_guard::non_empty_opt(proxy_url).is_some()
+        || crate::net_guard::non_empty_opt(bind_interface).is_some()
+    {
+        return Ok(false);
     }
 
     tokio::spawn(async move {
@@ -498,7 +510,7 @@ pub fn spawn_lsd_loop(
             }
         }
     });
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -637,5 +649,52 @@ mod tests {
             parse_lsd_packet(zero_port),
             Err(MonarrError::Parse(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn spawn_lsd_loop_refuses_when_disabled_or_vpn_proxy_kill_switch_active() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let strict = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entries = std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
+
+        assert!(
+            !spawn_lsd_loop(
+                cancel.clone(),
+                std::sync::Arc::clone(&strict),
+                std::sync::Arc::clone(&entries),
+                6881,
+                false,
+                None,
+                None,
+            )
+            .unwrap(),
+            "LSD must not spawn when enable_lsd_public is false"
+        );
+        assert!(
+            !spawn_lsd_loop(
+                cancel.clone(),
+                std::sync::Arc::clone(&strict),
+                std::sync::Arc::clone(&entries),
+                6881,
+                true,
+                None,
+                Some("socks5h://127.0.0.1:1080"),
+            )
+            .unwrap(),
+            "LSD must not spawn when proxy_url kill-switch is active"
+        );
+        assert!(
+            !spawn_lsd_loop(
+                cancel,
+                strict,
+                entries,
+                6881,
+                true,
+                Some("wg0"),
+                None,
+            )
+            .unwrap(),
+            "LSD must not spawn when bind_interface kill-switch is active"
+        );
     }
 }

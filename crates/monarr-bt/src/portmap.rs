@@ -11,6 +11,7 @@ const NATPMP_PORT: u16 = 5351;
 const UPNP_MULTICAST_ADDR: &str = "239.255.255.250:1900";
 const LEASE_SECS: u32 = 3600;
 const RENEW_INTERVAL_SECS: u64 = 1800;
+const MAX_UPNP_XML_BYTES: usize = 64 * 1024;
 
 /// Encode an RFC 6886 NAT-PMP mapping request packet (`opcode=1` UDP, `opcode=2` TCP).
 pub fn encode_natpmp_map_request(
@@ -73,9 +74,56 @@ pub fn parse_ssdp_location(raw_response: &str) -> Option<Url> {
 
 fn is_private_lan_url(url: &Url) -> bool {
     match url.host() {
-        Some(url::Host::Ipv4(v4)) => v4.is_private() || v4.is_link_local(),
+        // Restrict strictly to RFC1918 private LAN addresses (10/8, 172.16/12, 192.168/16).
+        // Explicitly excludes link-local 169.254.0.0/16 (cloud IMDS 169.254.169.254), loopback,
+        // and public/routable addresses.
+        Some(url::Host::Ipv4(v4)) => v4.is_private(),
         _ => false,
     }
+}
+
+fn build_portmap_http_client() -> Result<Client> {
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()
+        .map_err(|e| MonarrError::Network(format!("failed to build portmap HTTP client: {e}")))
+}
+
+async fn read_response_text_capped(mut resp: reqwest::Response, max_bytes: usize) -> Option<String> {
+    if !resp.status().is_success() {
+        return None;
+    }
+    if resp.content_length().is_some_and(|len| len > max_bytes as u64) {
+        return None;
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .map(|l| l.min(max_bytes))
+        .unwrap_or(0);
+    let mut raw = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if raw.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    String::from_utf8(raw).ok()
+}
+
+async fn fetch_upnp_description_xml(http: &Client, location: &Url) -> Option<String> {
+    if location.scheme() != "http" || !is_private_lan_url(location) {
+        return None;
+    }
+    let resp = http
+        .get(location.clone())
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .ok()?;
+    read_response_text_capped(resp, MAX_UPNP_XML_BYTES).await
 }
 
 /// Extract the UPnP WANIPConnection / WANPPPConnection `<controlURL>` from an IGD XML description.
@@ -91,7 +139,7 @@ pub fn extract_upnp_control_url(base_url: &Url, xml: &str) -> Option<(Url, Strin
             let section = &tail[..section_end];
             if let Some(ctrl_path) = extract_xml_tag_text(section, "controlURL") {
                 if let Ok(resolved) = base_url.join(ctrl_path.trim()) {
-                    if is_private_lan_url(&resolved) {
+                    if resolved.scheme() == "http" && is_private_lan_url(&resolved) {
                         return Some((resolved, service_type.to_string()));
                     }
                 }
@@ -177,15 +225,7 @@ async fn discover_upnp_control(http: &Client) -> Option<(Url, String)> {
         .ok()?;
     let text = String::from_utf8_lossy(&buf[..n]);
     let location = parse_ssdp_location(&text)?;
-    let xml = http
-        .get(location.clone())
-        .timeout(Duration::from_secs(3))
-        .send()
-        .await
-        .ok()?
-        .text()
-        .await
-        .ok()?;
+    let xml = fetch_upnp_description_xml(http, &location).await?;
     extract_upnp_control_url(&location, &xml)
 }
 
@@ -267,10 +307,10 @@ pub fn spawn_port_mapping_loop(
     }
 
     tokio::spawn(async move {
-        let http = Client::builder()
-            .no_proxy()
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let Ok(http) = build_portmap_http_client() else {
+            debug!("skipping UPnP/NAT-PMP port mapping: failed to construct hardened HTTP client");
+            return;
+        };
         let gateway = discover_default_gateway_v4();
         let upnp = discover_upnp_control(&http).await;
 
@@ -359,5 +399,83 @@ mod tests {
         let (ctrl, stype) = extract_upnp_control_url(&loc, xml).unwrap();
         assert_eq!(ctrl.as_str(), "http://192.168.1.1:5000/ctl/IPConn");
         assert_eq!(stype, "urn:schemas-upnp-org:service:WANIPConnection:1");
+    }
+
+    #[tokio::test]
+    async fn upnp_rejects_imds_link_local_redirects_non_http_and_oversized_xml() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Cloud IMDS (169.254.169.254) and loopback must be rejected.
+        let imds_ssdp = "HTTP/1.1 200 OK\r\nLOCATION: http://169.254.169.254/latest/meta-data/\r\n\r\n";
+        assert!(parse_ssdp_location(imds_ssdp).is_none());
+        let loop_ssdp = "HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:8787/rootDesc.xml\r\n\r\n";
+        assert!(parse_ssdp_location(loop_ssdp).is_none());
+
+        // controlURL pointing to IMDS or non-http scheme must be rejected.
+        let base = Url::parse("http://192.168.1.1:5000/rootDesc.xml").unwrap();
+        let imds_xml = "<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>http://169.254.169.254/latest/meta-data/</controlURL></service>";
+        assert!(extract_upnp_control_url(&base, imds_xml).is_none());
+        let https_xml = "<service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>https://192.168.1.1:5000/ctl</controlURL></service>";
+        assert!(extract_upnp_control_url(&base, https_xml).is_none());
+
+        // Hardened portmap HTTP client must refuse 302 redirects and >64 KiB XML bodies.
+        let http = build_portmap_http_client().unwrap();
+
+        let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let target_hits_c = std::sync::Arc::clone(&target_hits);
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = target_listener.accept().await {
+                target_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+            }
+        });
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = redir_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let resp = http
+            .get(format!("http://{redir_addr}/rootDesc.xml"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        assert!(read_response_text_capped(resp, MAX_UPNP_XML_BYTES)
+            .await
+            .is_none());
+        assert_eq!(target_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let big_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let big_addr = big_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = big_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let body = vec![b'A'; MAX_UPNP_XML_BYTES + 4096];
+                let hdr = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&body).await;
+            }
+        });
+        let big_resp = http
+            .get(format!("http://{big_addr}/big.xml"))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            read_response_text_capped(big_resp, MAX_UPNP_XML_BYTES)
+                .await
+                .is_none(),
+            "oversized UPnP XML response must be rejected"
+        );
     }
 }

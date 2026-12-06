@@ -1039,7 +1039,7 @@ impl NativeBtEngine {
                 });
             }
         };
-        let is_magnet_pending = meta.pieces_v1.is_empty() && meta.piece_layers.is_empty();
+        let is_magnet_pending = meta.files.is_empty() && meta.total_piece_count() == 0;
         if is_magnet_pending && !PUBLIC_DISCOVERY_COMPILED {
             return Err(MonarrError::Policy(
                 "magnet metadata exchange unavailable: binary compiled without bt-public-discovery"
@@ -2152,6 +2152,12 @@ impl TransferBackend for NativeBtEngine {
         meta.announce = list.first().and_then(|t| t.first()).cloned();
         meta.announce_list = list;
         check_strict_whitelist_interlock(&meta, &self.cfg.approved_private_trackers)?;
+        check_public_discovery_quarantine(&meta)?;
+        let new_policy = SwarmPolicy::derive_with_strict(
+            &meta,
+            &self.cfg,
+            self.coordinator.is_strict_private_mode(),
+        );
 
         let announce = meta.announce.clone();
         let announce_list = meta.announce_list.clone();
@@ -2168,6 +2174,9 @@ impl TransferBackend for NativeBtEngine {
         }
         if let Ok(mut g) = entry.metainfo.write() {
             *g = Arc::new(meta);
+        }
+        if let Ok(mut p) = entry.policy.write() {
+            *p = new_policy;
         }
         let resume_dir = self.cfg.resume_dir.clone();
         let snapshot = entry.to_compact_state();
@@ -2342,7 +2351,7 @@ impl TransferBackend for NativeBtEngine {
                 entry.advance_lifecycle_epoch();
                 entry.cancel_pending_stop();
                 let meta = entry.metainfo_arc();
-                let is_magnet_pending = meta.pieces_v1.is_empty() && meta.piece_layers.is_empty();
+                let is_magnet_pending = meta.files.is_empty() && meta.total_piece_count() == 0;
                 let is_complete = !is_magnet_pending
                     && (entry
                         .picker
@@ -4553,5 +4562,163 @@ mod tests {
         cancel_2.cancel();
         task_2.await.unwrap();
         assert!(!engine.coordinator.listener_running.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn edit_trackers_rederives_policy_and_enforces_quarantine() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let mut cfg = BtNativeConfig {
+            resume_dir: dir.path().join("resume"),
+            download_dir: dir.path().join("downloads"),
+            listen_addr: "127.0.0.1:0".into(),
+            enable_utp: false,
+            enable_port_mapping: false,
+            approved_private_trackers: vec!["landof.tv".into()],
+            private_tracker_mode: monarr_core::config::PrivateTrackerMode::PublicAllowed,
+            enable_dht_public: true,
+            enable_pex_public: true,
+            ..Default::default()
+        };
+        std::fs::create_dir_all(&cfg.resume_dir).unwrap();
+        std::fs::create_dir_all(&cfg.download_dir).unwrap();
+        cfg.ssrf_mitigation = false;
+        let engine = NativeBtEngine::new(cfg, db, storage, EventBus::default()).unwrap();
+
+        let mut info = BTreeMap::new();
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"pub.bin".to_vec()));
+        info.insert(b"length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(
+            b"pieces".to_vec(),
+            BencodeValue::Bytes(Sha1::digest(vec![0x33u8; 16_384]).to_vec()),
+        );
+        let mut root = BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(b"https://tracker.opentrackr.org:1337/announce".to_vec()),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let raw = BencodeValue::Dict(root).encode();
+
+        let info_out = engine
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::TorrentBytes(raw),
+                save_path: None,
+                category: None,
+                tags: vec![],
+                paused: true,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+            })
+            .await
+            .unwrap();
+
+        let res = engine
+            .edit_trackers(
+                &info_out.info_hash,
+                &["https://landof.tv./0123456789abcdef0123456789abcdef/announce".into()],
+                &[],
+                None,
+            )
+            .await;
+
+        if crate::PUBLIC_DISCOVERY_COMPILED {
+            assert!(
+                matches!(res, Err(MonarrError::Policy(_))),
+                "edit_trackers must enforce public-discovery quarantine, got: {res:?}"
+            );
+        } else {
+            res.unwrap();
+            let entry = engine
+                .entries
+                .read()
+                .await
+                .get(&info_out.info_hash)
+                .cloned()
+                .unwrap();
+            assert!(
+                entry.policy().is_private,
+                "edit_trackers must re-derive entry.policy to is_private=true"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pure_v2_single_piece_torrent_is_not_treated_as_pending_magnet() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let cfg = BtNativeConfig {
+            resume_dir: dir.path().join("resume"),
+            download_dir: dir.path().join("downloads"),
+            listen_addr: "127.0.0.1:0".into(),
+            enable_utp: false,
+            enable_port_mapping: false,
+            ssrf_mitigation: false,
+            ..Default::default()
+        };
+        std::fs::create_dir_all(&cfg.resume_dir).unwrap();
+        std::fs::create_dir_all(&cfg.download_dir).unwrap();
+        let engine = NativeBtEngine::new(cfg, db, storage, EventBus::default()).unwrap();
+
+        // Construct a valid pure BEP-52 v2 single-piece torrent (no pieces_v1, no piece layers).
+        let file_leaf: Vec<u8> = sha2::Sha256::digest(b"hello pure v2").to_vec();
+        let mut leaf_meta = BTreeMap::new();
+        leaf_meta.insert(b"length".to_vec(), BencodeValue::Int(13));
+        leaf_meta.insert(b"pieces root".to_vec(), BencodeValue::Bytes(file_leaf));
+        let mut file_entry = BTreeMap::new();
+        file_entry.insert(b"".to_vec(), BencodeValue::Dict(leaf_meta));
+        let mut file_tree = BTreeMap::new();
+        file_tree.insert(b"hello.txt".to_vec(), BencodeValue::Dict(file_entry));
+
+        let mut info = BTreeMap::new();
+        info.insert(b"meta version".to_vec(), BencodeValue::Int(2));
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"hello.txt".to_vec()));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(b"file tree".to_vec(), BencodeValue::Dict(file_tree));
+
+        let mut root = BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(b"http://127.0.0.1:9999/announce".to_vec()),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let raw = BencodeValue::Dict(root).encode();
+
+        let parsed = TorrentMetainfo::from_bytes(&raw).unwrap();
+        assert!(parsed.pieces_v1.is_empty());
+        assert!(parsed.piece_layers.is_empty());
+        assert_eq!(parsed.total_piece_count(), 1);
+
+        // Must add cleanly even when bt-public-discovery is disabled (not rejected as magnet).
+        let added = engine
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::TorrentBytes(raw),
+                save_path: None,
+                category: None,
+                tags: vec![],
+                paused: true,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+            })
+            .await
+            .expect("pure v2 single-piece torrent must not be classified as magnet pending");
+        assert_eq!(added.state, TransferState::Paused);
     }
 }

@@ -67,6 +67,7 @@ pub struct AnnounceParams {
     pub listen_addr: String,
     pub announce_ipv4: Option<Ipv4Addr>,
     pub announce_ipv6: Option<Ipv6Addr>,
+    pub approved_private_trackers: Vec<String>,
 }
 
 impl Default for AnnounceParams {
@@ -90,6 +91,7 @@ impl Default for AnnounceParams {
             listen_addr: String::new(),
             announce_ipv4: None,
             announce_ipv6: None,
+            approved_private_trackers: Vec::new(),
         }
     }
 }
@@ -837,6 +839,10 @@ pub async fn announce_outcome_with_guard(
     proxy_url: Option<&str>,
     user_agent: &str,
 ) -> Result<AnnounceOutcome> {
+    crate::policy::check_strict_whitelist_url(
+        &params.announce_url,
+        &params.approved_private_trackers,
+    )?;
     if crate::PUBLIC_DISCOVERY_COMPILED
         && (params.is_private
             || crate::policy::looks_like_private_tracker_url(&params.announce_url))
@@ -913,7 +919,7 @@ async fn read_http_body_capped(mut resp: reqwest::Response, max_bytes: usize) ->
     let mut raw = Vec::with_capacity(initial_cap);
     while let Some(chunk) = resp.chunk().await.map_err(|e| MonarrError::Transfer {
         backend: "native_bt".into(),
-        message: e.to_string(),
+        message: redact_error_urls(&e.without_url().to_string()),
     })? {
         if raw.len().saturating_add(chunk.len()) > max_bytes {
             return Err(MonarrError::Transfer {
@@ -1054,8 +1060,9 @@ async fn announce_http(
         .map_err(|e| MonarrError::Transfer {
             backend: "native_bt".into(),
             message: format!(
-                "tracker announce failed ({}): {e}",
-                redact_url_secrets(&params.announce_url)
+                "tracker announce failed ({}): {}",
+                redact_url_secrets(&params.announce_url),
+                redact_error_urls(&e.without_url().to_string()),
             ),
         })?;
 
@@ -1937,6 +1944,7 @@ mod tests {
                 listen_addr: "[::]:6881".into(),
                 announce_ipv4: None,
                 announce_ipv6: Some("2606:4700:4700::1111".parse().unwrap()),
+                approved_private_trackers: Vec::new(),
             },
             Duration::from_secs(3),
             false,
@@ -1980,6 +1988,7 @@ mod tests {
                 listen_addr: "0.0.0.0:6881".into(),
                 announce_ipv4: None,
                 announce_ipv6: None,
+                approved_private_trackers: Vec::new(),
             },
             Duration::from_secs(3),
             false,
@@ -2481,6 +2490,62 @@ mod tests {
                 "https://t9.example/announce",
                 "https://t10.example/announce",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn announce_outcome_blocks_strict_whitelist_http_and_udp_and_redacts_reqwest_errors() {
+        let http = Client::builder().no_proxy().build().unwrap();
+        for url in [
+            "https://landof.tv./0123456789abcdef0123456789abcdef/announce",
+            "udp://landof.tv.:1337/announce",
+            "https://broadcasthe.net./announce?passkey=TOPSECRET",
+        ] {
+            let err = announce_outcome_with_guard(
+                &http,
+                &AnnounceParams {
+                    announce_url: url.to_string(),
+                    ..Default::default()
+                },
+                Duration::from_secs(2),
+                false,
+                None,
+                None,
+                "Monarr/0.1.0",
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected Policy error for {url}, got: {err:?}"
+            );
+        }
+
+        // Bind then immediately drop a loopback TCP listener to obtain a guaranteed closed port.
+        let closed_port = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let err = announce_outcome_with_guard(
+            &http,
+            &AnnounceParams {
+                announce_url: format!(
+                    "http://127.0.0.1:{closed_port}/0123456789abcdef0123456789abcdef/announce?passkey=SECRET99"
+                ),
+                ..Default::default()
+            },
+            Duration::from_secs(2),
+            false,
+            None,
+            None,
+            "Monarr/0.1.0",
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("0123456789abcdef") && !msg.contains("SECRET99"),
+            "reqwest transport error leaked passkey/secret: {msg}"
         );
     }
 }

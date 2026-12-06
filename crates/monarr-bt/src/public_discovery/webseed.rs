@@ -68,14 +68,57 @@ pub fn build_webseed_file_url(
     Ok(parsed.into())
 }
 
+async fn read_webseed_body_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(MonarrError::Transfer {
+                backend: "native_bt".into(),
+                message: format!("webseed response exceeds {max_bytes} bytes cap"),
+            });
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .map(|l| l.min(max_bytes))
+        .unwrap_or(0);
+    let mut raw = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        MonarrError::Network(format!(
+            "webseed body error: {}",
+            crate::tracker::redact_error_urls(&e.without_url().to_string())
+        ))
+    })? {
+        if raw.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(MonarrError::Transfer {
+                backend: "native_bt".into(),
+                message: format!("webseed response exceeds {max_bytes} bytes cap"),
+            });
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    Ok(raw)
+}
+
 async fn fetch_range_bytes(
     coord: &SwarmCoordinator,
     url: &str,
     start: u64,
     len: usize,
+    piece_len: usize,
 ) -> Result<Vec<u8>> {
     if len == 0 {
         return Ok(Vec::new());
+    }
+    if net_guard::non_empty_opt(coord.cfg.proxy_url.as_deref())
+        .is_some_and(net_guard::is_socks5_proxy)
+    {
+        return Err(MonarrError::Policy(
+            "BEP-19 WebSeed disabled under SOCKS5 proxy kill-switch".into(),
+        ));
     }
     let end = start + (len as u64) - 1;
     let resp = coord
@@ -85,7 +128,12 @@ async fn fetch_range_bytes(
         .timeout(Duration::from_secs(20))
         .send()
         .await
-        .map_err(|e| MonarrError::Network(format!("webseed GET failed: {e}")))?;
+        .map_err(|e| {
+            MonarrError::Network(format!(
+                "webseed GET failed: {}",
+                crate::tracker::redact_error_urls(&e.without_url().to_string())
+            ))
+        })?;
 
     let status = resp.status();
     if status != reqwest::StatusCode::PARTIAL_CONTENT && !status.is_success() {
@@ -94,15 +142,27 @@ async fn fetch_range_bytes(
             message: format!("webseed HTTP {status}"),
         });
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| MonarrError::Network(format!("webseed body error: {e}")))?;
+    let max_response_bytes = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        len
+    } else {
+        len.max(piece_len)
+    };
+    if status == reqwest::StatusCode::OK && start.saturating_add(len as u64) > max_response_bytes as u64
+    {
+        return Err(MonarrError::Transfer {
+            backend: "native_bt".into(),
+            message: format!(
+                "webseed 200 OK range {start}..{} exceeds cap {max_response_bytes}",
+                start.saturating_add(len as u64)
+            ),
+        });
+    }
+    let bytes = read_webseed_body_capped(resp, max_response_bytes).await?;
     if status == reqwest::StatusCode::PARTIAL_CONTENT && bytes.len() == len {
-        return Ok(bytes.to_vec());
+        return Ok(bytes);
     }
     // Some servers return 200 OK with the full file if small; extract exact slice when safe.
-    if status == reqwest::StatusCode::OK && bytes.len() as u64 >= start + len as u64 {
+    if status == reqwest::StatusCode::OK && bytes.len() as u64 >= start.saturating_add(len as u64) {
         let s = start as usize;
         return Ok(bytes[s..s + len].to_vec());
     }
@@ -129,6 +189,8 @@ pub async fn run_webseed_worker(
         || init_meta.is_private
         || coord.is_strict_private_mode()
         || init_meta.url_list.is_empty()
+        || net_guard::non_empty_opt(coord.cfg.proxy_url.as_deref())
+            .is_some_and(net_guard::is_socks5_proxy)
     {
         return;
     }
@@ -202,8 +264,14 @@ pub async fn run_webseed_worker(
                     meta.is_single_file,
                     coord.cfg.ssrf_mitigation,
                 )?;
-                let chunk =
-                    fetch_range_bytes(&coord, &file_url, slice.file_offset, slice.len).await?;
+                let chunk = fetch_range_bytes(
+                    &coord,
+                    &file_url,
+                    slice.file_offset,
+                    slice.len,
+                    piece_len,
+                )
+                .await?;
                 piece_buf.extend_from_slice(&chunk);
             }
             Ok(piece_buf)
@@ -251,7 +319,10 @@ pub async fn run_webseed_worker(
                 }
                 backoff_ms = (backoff_ms.saturating_mul(2)).min(15_000);
                 if backoff_ms >= 15_000 {
-                    warn!(url = %base_url, "BEP-19 webseed backing off repeatedly");
+                    warn!(
+                        url = %monarr_core::redact_url_secrets(&base_url),
+                        "BEP-19 webseed backing off repeatedly"
+                    );
                 }
             }
         }
@@ -305,5 +376,84 @@ mod tests {
             true,
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn webseed_refuses_socks5_proxy_and_caps_oversized_200_ok() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                // Stream a 256 KiB 200 OK body without Content-Length to test stream cap.
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                    .await;
+                let chunk = vec![0x5Au8; 16 * 1024];
+                for _ in 0..16 {
+                    if sock.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let make_coord = |proxy_url: Option<String>| {
+            let cfg = monarr_core::config::BtNativeConfig {
+                proxy_url,
+                ssrf_mitigation: false,
+                ..Default::default()
+            };
+            SwarmCoordinator::new(
+                cfg,
+                [0u8; 20],
+                reqwest::Client::builder().no_proxy().build().unwrap(),
+                crate::storage_io::DiskIoEngine::new(64 * 1024),
+                monarr_core::EventBus::default(),
+                Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+                Arc::new(crate::telemetry::BtTelemetryCounters::default()),
+                Arc::new(crate::dials::BtTuningDials::default()),
+                Arc::new(crate::swarm::BandwidthLimiter::new(0)),
+                Arc::new(crate::swarm::BandwidthLimiter::new(0)),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+        };
+
+        // 1. Under SOCKS5 proxy kill-switch, direct clearnet WebSeed must fail closed with 0 HTTP hits.
+        let coord_socks = make_coord(Some("socks5h://127.0.0.1:1080".into()));
+        let err_socks = fetch_range_bytes(
+            &coord_socks,
+            &format!("http://{addr}/file.bin"),
+            0,
+            16 * 1024,
+            16 * 1024,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_socks, MonarrError::Policy(_)));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 2. Without SOCKS5, oversized 200 OK stream is aborted at len.max(piece_len).
+        let coord_direct = make_coord(None);
+        let err_cap = fetch_range_bytes(
+            &coord_direct,
+            &format!("http://{addr}/file.bin"),
+            0,
+            16 * 1024,
+            16 * 1024,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_cap.to_string().contains("exceeds"),
+            "expected stream-cap error, got: {err_cap}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

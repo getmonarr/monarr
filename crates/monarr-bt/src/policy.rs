@@ -112,8 +112,8 @@ pub fn has_strict_whitelist_domain(meta: &TorrentMetainfo) -> bool {
 }
 
 fn host_matches_domain(host: &str, domain: &str) -> bool {
-    let h = host.trim().to_ascii_lowercase();
-    let d = domain.trim().to_ascii_lowercase();
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
     !d.is_empty() && (h == d || h.ends_with(&format!(".{d}")))
 }
 
@@ -172,30 +172,40 @@ pub fn check_public_discovery_quarantine(meta: &TorrentMetainfo) -> Result<()> {
     Ok(())
 }
 
+/// Fail-closed interlock preventing unapproved `native_bt` announces to a single tracker URL
+/// targeting a strict-whitelist private tracker domain.
+pub fn check_strict_whitelist_url(
+    raw_url: &str,
+    approved_private_trackers: &[String],
+) -> Result<()> {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return Ok(());
+    };
+    let Some(host) = parsed.host_str() else {
+        return Ok(());
+    };
+    for restricted in STRICT_WHITELIST_TRACKER_DOMAINS {
+        if host_matches_domain(host, restricted) {
+            let approved = approved_private_trackers
+                .iter()
+                .any(|a| host_matches_domain(host, a));
+            if !approved {
+                return Err(MonarrError::Policy(format!(
+                    "native_bt strict-whitelist interlock blocked unapproved tracker domain '{host}'; route via bt-external until staff whitelisting is granted"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fail-closed interlock preventing unapproved `native_bt` announces to strict-whitelist private trackers.
 pub fn check_strict_whitelist_interlock(
     meta: &TorrentMetainfo,
     approved_private_trackers: &[String],
 ) -> Result<()> {
     for raw_url in meta.all_announce_urls() {
-        let Ok(parsed) = url::Url::parse(&raw_url) else {
-            continue;
-        };
-        let Some(host) = parsed.host_str() else {
-            continue;
-        };
-        for restricted in STRICT_WHITELIST_TRACKER_DOMAINS {
-            if host_matches_domain(host, restricted) {
-                let approved = approved_private_trackers
-                    .iter()
-                    .any(|a| host_matches_domain(host, a) || host_matches_domain(a, restricted));
-                if !approved {
-                    return Err(MonarrError::Policy(format!(
-                        "native_bt strict-whitelist interlock blocked unapproved tracker domain '{host}'; route via bt-external until staff whitelisting is granted"
-                    )));
-                }
-            }
-        }
+        check_strict_whitelist_url(&raw_url, approved_private_trackers)?;
     }
     Ok(())
 }
@@ -434,5 +444,41 @@ mod tests {
             assert!(check_public_discovery_quarantine(&priv_meta).is_ok());
             assert!(check_public_discovery_quarantine(&passkey_meta).is_ok());
         }
+    }
+
+    #[test]
+    fn strict_whitelist_blocks_trailing_dot_fqdn_and_rejects_subdomain_approval() {
+        let mut meta = sample_torrent(0);
+        meta.is_private = false;
+        meta.announce = Some("https://landof.tv./abc123/announce".to_string());
+        meta.announce_list = vec![vec!["https://landof.tv./abc123/announce".to_string()]];
+        assert!(has_strict_whitelist_domain(&meta));
+        assert!(looks_like_private_tracker_url(
+            "https://landof.tv./abc123/announce"
+        ));
+        assert!(check_strict_whitelist_interlock(&meta, &[]).is_err());
+        // Approving a subdomain must NOT approve the parent restricted domain.
+        assert!(
+            check_strict_whitelist_interlock(&meta, &["sub.landof.tv".to_string()]).is_err()
+        );
+        assert!(check_strict_whitelist_interlock(&meta, &["landof.tv".to_string()]).is_ok());
+        assert!(check_strict_whitelist_interlock(&meta, &["landof.tv.".to_string()]).is_ok());
+
+        let mut btn = sample_torrent(1);
+        btn.announce = Some("https://broadcasthe.net./announce".to_string());
+        btn.announce_list = vec![];
+        assert!(has_strict_whitelist_domain(&btn));
+        assert!(check_strict_whitelist_interlock(&btn, &[]).is_err());
+        assert!(
+            check_strict_whitelist_interlock(&btn, &["tracker.broadcasthe.net".to_string()])
+                .is_err()
+        );
+
+        assert!(check_strict_whitelist_url("https://landof.tv./passkey/announce", &[]).is_err());
+        assert!(check_strict_whitelist_url("udp://landof.tv.:1337/announce", &[]).is_err());
+        assert!(
+            check_strict_whitelist_url("https://sub.landof.tv./announce", &["sub.landof.tv".into()])
+                .is_ok()
+        );
     }
 }

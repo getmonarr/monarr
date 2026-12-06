@@ -425,11 +425,17 @@ pub fn is_socks5_proxy(proxy_url: &str) -> bool {
 /// and optional interface binding or HTTP(S) proxy.
 pub fn build_tracker_http_client(cfg: &BtNativeConfig) -> Result<Client> {
     let ssrf = cfg.ssrf_mitigation;
+    let approved = cfg.approved_private_trackers.clone();
     let redirect_policy = RedirectPolicy::custom(move |attempt| {
         if attempt.previous().len() >= 5 {
             return attempt.error("too many tracker redirects");
         }
         if let Err(err) = validate_tracker_url(attempt.url().as_str(), ssrf) {
+            return attempt.error(err.to_string());
+        }
+        if let Err(err) =
+            crate::policy::check_strict_whitelist_url(attempt.url().as_str(), &approved)
+        {
             return attempt.error(err.to_string());
         }
         attempt.follow()
@@ -1091,6 +1097,39 @@ mod tests {
         assert_eq!(
             probe_complementary_global_ip(false, "[::]:6881", None, None, None, Some(global_v6)),
             Some(IpAddr::V6(global_v6))
+        );
+    }
+
+    #[tokio::test]
+    async fn tracker_http_client_blocks_redirect_to_strict_whitelist_domain() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: https://landof.tv./secretpasskey/announce\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = BtNativeConfig {
+            ssrf_mitigation: false,
+            approved_private_trackers: Vec::new(),
+            ..Default::default()
+        };
+        let client = build_tracker_http_client(&cfg).unwrap();
+        let err = client
+            .get(format!("http://{addr}/announce"))
+            .send()
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("strict-whitelist") || err.is_redirect(),
+            "expected strict-whitelist redirect block, got: {msg}"
         );
     }
 }

@@ -131,20 +131,41 @@ impl UtpHeader {
     }
 }
 
-/// 120-slot 1-second ring buffer tracking 2-minute sliding minimum base delay (480 bytes).
+/// RFC 6817 signed 32-bit wrapping less-than comparison for modular microsecond timestamps.
+#[inline]
+fn delay_lt(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) < 0
+}
+
+/// Compute BEP-29 `timestamp_difference_microseconds`, avoiding the `0` ("unset") sentinel
+/// when a valid remote timestamp was observed.
+#[inline]
+fn compute_timestamp_diff_us(now_us: u32, remote_ts_us: u32) -> u32 {
+    let diff = now_us.wrapping_sub(remote_ts_us);
+    if diff == 0 {
+        1
+    } else {
+        diff
+    }
+}
+
+/// 120-slot 1-second ring buffer tracking 2-minute sliding minimum base delay
+/// using RFC 6817 signed 32-bit wrapping arithmetic relative to a per-connection anchor.
 #[derive(Debug, Clone)]
 pub struct BaseDelayHistory {
-    slots: [u32; BASE_DELAY_SLOTS],
+    slots: [Option<i32>; BASE_DELAY_SLOTS],
     idx: usize,
     last_shift_sec: u64,
+    delay_base_ref: Option<u32>,
 }
 
 impl BaseDelayHistory {
     pub fn new() -> Self {
         Self {
-            slots: [u32::MAX; BASE_DELAY_SLOTS],
+            slots: [None; BASE_DELAY_SLOTS],
             idx: 0,
             last_shift_sec: 0,
+            delay_base_ref: None,
         }
     }
 
@@ -156,22 +177,53 @@ impl BaseDelayHistory {
             let advance = (now_secs - self.last_shift_sec).min(BASE_DELAY_SLOTS as u64) as usize;
             for _ in 0..advance {
                 self.idx = (self.idx + 1) % BASE_DELAY_SLOTS;
-                self.slots[self.idx] = u32::MAX;
+                self.slots[self.idx] = None;
             }
             self.last_shift_sec = now_secs;
+            if let Some(min_rel) = self.slots.iter().flatten().copied().min() {
+                if min_rel.abs() > 100_000_000 {
+                    if let Some(anchor) = self.delay_base_ref {
+                        self.delay_base_ref = Some(anchor.wrapping_add(min_rel as u32));
+                        for slot in self.slots.iter_mut().flatten() {
+                            *slot = slot.wrapping_sub(min_rel);
+                        }
+                    }
+                }
+            } else {
+                self.delay_base_ref = None;
+            }
         }
-        if delay_us < self.slots[self.idx] {
-            self.slots[self.idx] = delay_us;
+        let anchor = *self.delay_base_ref.get_or_insert(delay_us);
+        let rel = delay_us.wrapping_sub(anchor) as i32;
+        match self.slots[self.idx] {
+            None => self.slots[self.idx] = Some(rel),
+            Some(cur_rel) => {
+                let cur_abs = anchor.wrapping_add(cur_rel as u32);
+                if delay_lt(delay_us, cur_abs) {
+                    self.slots[self.idx] = Some(rel);
+                }
+            }
         }
     }
 
+    pub fn base_delay_opt(&self) -> Option<u32> {
+        let anchor = self.delay_base_ref?;
+        let min_rel = self.slots.iter().flatten().copied().min()?;
+        Some(anchor.wrapping_add(min_rel as u32))
+    }
+
     pub fn base_delay(&self) -> u32 {
-        let m = self.slots.iter().copied().min().unwrap_or(u32::MAX);
-        if m == u32::MAX {
-            0
-        } else {
-            m
+        self.base_delay_opt().unwrap_or(0)
+    }
+
+    pub fn queuing_delay_us(&self, delay_us: u32) -> u32 {
+        if delay_us == 0 {
+            return 0;
         }
+        let Some(base) = self.base_delay_opt() else {
+            return 0;
+        };
+        (delay_us.wrapping_sub(base) as i32).max(0) as u32
     }
 }
 
@@ -209,8 +261,7 @@ impl LedbatController {
             return;
         }
         self.base_delays.record(now_secs, timestamp_diff_us);
-        let base = self.base_delays.base_delay();
-        let our_delay = timestamp_diff_us.saturating_sub(base) as f64;
+        let our_delay = self.base_delays.queuing_delay_us(timestamp_diff_us) as f64;
         let off_target = ((CCONTROL_TARGET_US - our_delay) / CCONTROL_TARGET_US).clamp(-1.0, 1.0);
         let max_cwnd = max_conn_window.max(UTP_MTU * 2) as f64;
         let cur_cwnd = (self.cwnd.max(MIN_WINDOW_SIZE)) as f64;
@@ -258,6 +309,10 @@ impl UtpBufferBudget {
 
     pub fn cap_bytes(&self) -> usize {
         self.cap
+    }
+
+    pub fn remaining_bytes(&self) -> usize {
+        self.cap.saturating_sub(self.used.load(Ordering::Relaxed))
     }
 
     pub fn try_reserve(&self, bytes: usize) -> bool {
@@ -337,6 +392,7 @@ struct UtpInner {
     dup_acks: u32,
     last_ack_nr: u16,
     recv_reorder: BTreeMap<u16, Vec<u8>>,
+    reorder_bytes: usize,
     recv_buf: VecDeque<u8>,
     reserved_budget_bytes: usize,
     read_waker: Option<Waker>,
@@ -352,6 +408,14 @@ impl UtpInner {
             self.reserved_budget_bytes -= rel;
             budget.release(rel);
         }
+    }
+
+    fn advertised_wnd_size(&self, budget: &UtpBufferBudget) -> u32 {
+        let conn_recv_cap = budget.current_conn_window();
+        let buffered = self.recv_buf.len().saturating_add(self.reorder_bytes);
+        let conn_avail = conn_recv_cap.saturating_sub(buffered);
+        let global_rem = budget.remaining_bytes();
+        conn_avail.min(global_rem).min(u32::MAX as usize) as u32
     }
 }
 
@@ -374,11 +438,12 @@ impl Drop for UtpStream {
             if !g.fin_sent && !g.closed {
                 g.fin_sent = true;
             }
-            let rx_bytes = g.recv_buf.len() + g.recv_reorder.values().map(Vec::len).sum::<usize>();
+            let rx_bytes = g.recv_buf.len().saturating_add(g.reorder_bytes);
             let rel = rx_bytes.min(g.reserved_budget_bytes);
             g.reserved_budget_bytes = g.reserved_budget_bytes.saturating_sub(rel);
             g.recv_buf.clear();
             g.recv_reorder.clear();
+            g.reorder_bytes = 0;
             if rel > 0 {
                 self.budget.release(rel);
             }
@@ -571,6 +636,7 @@ impl UtpMux {
             dup_acks: 0,
             last_ack_nr: 0,
             recv_reorder: BTreeMap::new(),
+            reorder_bytes: 0,
             recv_buf: VecDeque::new(),
             reserved_budget_bytes: 0,
             read_waker: None,
@@ -680,7 +746,7 @@ impl UtpMux {
                     }
                     let seq_nr: u16 = rand::thread_rng().gen_range(1000..=30000);
                     let now_us = self.now_us();
-                    let diff_us = now_us.wrapping_sub(hdr.timestamp_us);
+                    let diff_us = compute_timestamp_diff_us(now_us, hdr.timestamp_us);
                     let inner = Arc::new(Mutex::new(UtpInner {
                         peer_addr,
                         send_id,
@@ -700,6 +766,7 @@ impl UtpMux {
                         dup_acks: 0,
                         last_ack_nr: 0,
                         recv_reorder: BTreeMap::new(),
+                        reorder_bytes: 0,
                         recv_buf: VecDeque::new(),
                         reserved_budget_bytes: 0,
                         read_waker: None,
@@ -844,8 +911,12 @@ impl UtpMux {
                                 extension: 0,
                                 connection_id: g.send_id,
                                 timestamp_us: now_us,
-                                timestamp_diff_us: now_us.wrapping_sub(g.last_remote_ts_us),
-                                wnd_size: self.budget.current_conn_window() as u32,
+                                timestamp_diff_us: if g.last_remote_ts_us == 0 {
+                                    0
+                                } else {
+                                    compute_timestamp_diff_us(now_us, g.last_remote_ts_us)
+                                },
+                                wnd_size: g.advertised_wnd_size(&self.budget),
                                 seq_nr: next_seq,
                                 ack_nr: g.ack_nr,
                             }
@@ -861,42 +932,64 @@ impl UtpMux {
             }
 
             // Process incoming DATA / FIN
+            let mut budget_exhausted = false;
             if matches!(hdr.pkt_type, UtpPacketType::Data | UtpPacketType::Fin) {
                 let expected = g.ack_nr.wrapping_add(1);
                 if hdr.seq_nr == expected {
-                    if !payload.is_empty() && self.budget.try_reserve(payload.len()) {
-                        g.reserved_budget_bytes =
-                            g.reserved_budget_bytes.saturating_add(payload.len());
-                        g.recv_buf.extend(payload);
-                    }
-                    g.ack_nr = hdr.seq_nr;
-                    loop {
-                        let next_s = g.ack_nr.wrapping_add(1);
-                        if let Some(chunk) = g.recv_reorder.remove(&next_s) {
-                            g.recv_buf.extend(chunk);
-                            g.ack_nr = next_s;
+                    if !payload.is_empty() {
+                        if self.budget.try_reserve(payload.len()) {
+                            g.reserved_budget_bytes =
+                                g.reserved_budget_bytes.saturating_add(payload.len());
+                            g.recv_buf.extend(payload);
+                            g.ack_nr = hdr.seq_nr;
                         } else {
-                            break;
+                            // Never advance ack_nr when budget reservation fails: drop silently
+                            // and advertise wnd_size = 0 so the peer retransmits once freed.
+                            budget_exhausted = true;
                         }
+                    } else {
+                        g.ack_nr = hdr.seq_nr;
                     }
-                    if hdr.pkt_type == UtpPacketType::Fin {
-                        g.fin_received = true;
-                    }
-                    if let Some(w) = g.read_waker.take() {
-                        w.wake();
+                    if !budget_exhausted {
+                        loop {
+                            let next_s = g.ack_nr.wrapping_add(1);
+                            if let Some(chunk) = g.recv_reorder.remove(&next_s) {
+                                g.reorder_bytes = g.reorder_bytes.saturating_sub(chunk.len());
+                                g.recv_buf.extend(chunk);
+                                g.ack_nr = next_s;
+                            } else {
+                                break;
+                            }
+                        }
+                        if hdr.pkt_type == UtpPacketType::Fin {
+                            g.fin_received = true;
+                        }
+                        if let Some(w) = g.read_waker.take() {
+                            w.wake();
+                        }
                     }
                 } else if seq_gt(hdr.seq_nr, expected)
                     && !g.recv_reorder.contains_key(&hdr.seq_nr)
                     && !payload.is_empty()
-                    && self.budget.try_reserve(payload.len())
                 {
-                    g.reserved_budget_bytes = g.reserved_budget_bytes.saturating_add(payload.len());
-                    g.recv_reorder.insert(hdr.seq_nr, payload.to_vec());
+                    if self.budget.try_reserve(payload.len()) {
+                        g.reserved_budget_bytes =
+                            g.reserved_budget_bytes.saturating_add(payload.len());
+                        g.reorder_bytes = g.reorder_bytes.saturating_add(payload.len());
+                        g.recv_reorder.insert(hdr.seq_nr, payload.to_vec());
+                    } else {
+                        budget_exhausted = true;
+                    }
                 }
                 send_ack = true;
             }
 
             if send_ack {
+                let advertised_wnd = if budget_exhausted {
+                    0
+                } else {
+                    g.advertised_wnd_size(&self.budget)
+                };
                 ack_hdr = Some((
                     g.peer_addr,
                     UtpHeader {
@@ -904,8 +997,8 @@ impl UtpMux {
                         extension: 0,
                         connection_id: g.send_id,
                         timestamp_us: now_us,
-                        timestamp_diff_us: now_us.wrapping_sub(hdr.timestamp_us),
-                        wnd_size: self.budget.current_conn_window() as u32,
+                        timestamp_diff_us: compute_timestamp_diff_us(now_us, hdr.timestamp_us),
+                        wnd_size: advertised_wnd,
                         seq_nr: g.seq_nr,
                         ack_nr: g.ack_nr,
                     },
@@ -973,6 +1066,7 @@ impl UtpMux {
                 let send_id = g.send_id;
                 let ack_nr = g.ack_nr;
                 let last_remote_ts = g.last_remote_ts_us;
+                let advertised_wnd = g.advertised_wnd_size(&self.budget);
                 if let Some(pkt) = g.unacked.get_mut(&seq) {
                     if pkt.retransmits >= 6 {
                         g.closed = true;
@@ -987,8 +1081,12 @@ impl UtpMux {
                         extension: 0,
                         connection_id: send_id,
                         timestamp_us: now_us,
-                        timestamp_diff_us: now_us.wrapping_sub(last_remote_ts),
-                        wnd_size: self.budget.current_conn_window() as u32,
+                        timestamp_diff_us: if last_remote_ts == 0 {
+                            0
+                        } else {
+                            compute_timestamp_diff_us(now_us, last_remote_ts)
+                        },
+                        wnd_size: advertised_wnd,
                         seq_nr: seq,
                         ack_nr,
                     }
@@ -1022,8 +1120,12 @@ impl UtpMux {
                     extension: 0,
                     connection_id: g.send_id,
                     timestamp_us: now_us,
-                    timestamp_diff_us: now_us.wrapping_sub(g.last_remote_ts_us),
-                    wnd_size: self.budget.current_conn_window() as u32,
+                    timestamp_diff_us: if g.last_remote_ts_us == 0 {
+                        0
+                    } else {
+                        compute_timestamp_diff_us(now_us, g.last_remote_ts_us)
+                    },
+                    wnd_size: g.advertised_wnd_size(&self.budget),
                     seq_nr: seq,
                     ack_nr: g.ack_nr,
                 }
@@ -1050,8 +1152,12 @@ impl UtpMux {
                     extension: 0,
                     connection_id: g.send_id,
                     timestamp_us: now_us,
-                    timestamp_diff_us: now_us.wrapping_sub(g.last_remote_ts_us),
-                    wnd_size: self.budget.current_conn_window() as u32,
+                    timestamp_diff_us: if g.last_remote_ts_us == 0 {
+                        0
+                    } else {
+                        compute_timestamp_diff_us(now_us, g.last_remote_ts_us)
+                    },
+                    wnd_size: g.advertised_wnd_size(&self.budget),
                     seq_nr: seq,
                     ack_nr: g.ack_nr,
                 }
@@ -1176,6 +1282,143 @@ mod tests {
         srv_task.await.unwrap();
 
         assert!(srv_mux.dht_crosstalk_blocked_count() >= 1);
+        cancel.cancel();
+    }
+
+    #[test]
+    fn ledbat_handles_32bit_timestamp_diff_wraparound_without_cwnd_collapse() {
+        let mut lb = LedbatController::new();
+        let initial = lb.cwnd;
+
+        // Clock offset straddling u32::MAX -> 0 boundary.
+        lb.on_ack(1, 1200, 0xFFFF_FF00, 64 * 1024);
+        assert_eq!(lb.base_delays.queuing_delay_us(0xFFFF_FF00), 0);
+        let cwnd1 = lb.cwnd;
+        assert!(cwnd1 > initial);
+
+        // +512 us queuing delay wraps across 0.
+        lb.on_ack(1, 1200, 0x0000_0100, 64 * 1024);
+        let q2 = lb.base_delays.queuing_delay_us(0x0000_0100);
+        assert_eq!(q2, 512, "wrapped queuing delay must be 512us, got {q2}");
+        let cwnd2 = lb.cwnd;
+        assert!(
+            cwnd2 > cwnd1,
+            "cwnd must grow under 512us queuing delay across u32 wrap, not collapse"
+        );
+
+        // -128 us lower delay than initial anchor lowers base_delay properly.
+        lb.on_ack(1, 1200, 0xFFFF_FE80, 64 * 1024);
+        assert_eq!(lb.base_delays.base_delay(), 0xFFFF_FE80);
+        assert_eq!(lb.base_delays.queuing_delay_us(0xFFFF_FE80), 0);
+        assert_eq!(lb.base_delays.queuing_delay_us(0x0000_0100), 640);
+        assert!(
+            lb.cwnd > cwnd2,
+            "cwnd must continue growing on lower delay sample"
+        );
+    }
+
+    #[tokio::test]
+    async fn utp_budget_exhaustion_does_not_advance_ack_and_advertises_zero_window() {
+        let cancel = CancellationToken::new();
+        let (mux, _accept_rx, _mux_addr) =
+            UtpMux::bind("127.0.0.1:0".parse().unwrap(), 16, cancel.clone())
+                .await
+                .unwrap();
+
+        let peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+
+        let inner = Arc::new(Mutex::new(UtpInner {
+            peer_addr,
+            send_id: 42,
+            recv_id: 43,
+            connected: true,
+            fin_sent: false,
+            fin_received: false,
+            closed: false,
+            seq_nr: 10,
+            ack_nr: 100,
+            last_remote_ts_us: 0,
+            remote_wnd: 64 * 1024,
+            ledbat: LedbatController::new(),
+            send_pending: VecDeque::new(),
+            unacked: BTreeMap::new(),
+            unacked_bytes: 0,
+            dup_acks: 0,
+            last_ack_nr: 0,
+            recv_reorder: BTreeMap::new(),
+            reorder_bytes: 0,
+            recv_buf: VecDeque::new(),
+            reserved_budget_bytes: 0,
+            read_waker: None,
+            write_waker: None,
+            connect_notify: None,
+            last_rx_at: Instant::now(),
+        }));
+
+        // Exhaust 100% of the global UtpBufferBudget.
+        let full_cap = mux.budget.cap_bytes();
+        assert!(mux.budget.try_reserve(full_cap));
+        assert_eq!(mux.budget.remaining_bytes(), 0);
+
+        let pkt_hdr = UtpHeader {
+            pkt_type: UtpPacketType::Data,
+            extension: 0,
+            connection_id: 43,
+            timestamp_us: 123_456,
+            timestamp_diff_us: 0,
+            wnd_size: 64 * 1024,
+            seq_nr: 101,
+            ack_nr: 9,
+        };
+        let payload = b"critical-stream-bytes";
+        mux.process_packet(&inner, &pkt_hdr, None, payload).await;
+
+        {
+            let g = inner.lock().unwrap();
+            assert_eq!(
+                g.ack_nr, 100,
+                "ack_nr MUST NOT advance when UtpBufferBudget::try_reserve fails"
+            );
+            assert!(g.recv_buf.is_empty());
+        }
+
+        // Verify emitted ST_STATE ACK carries unchanged ack_nr=100 and wnd_size=0.
+        let mut ack_buf = [0u8; 64];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), peer_sock.recv_from(&mut ack_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (ack_hdr, _, _) = UtpHeader::decode(&ack_buf[..n]).unwrap();
+        assert_eq!(ack_hdr.pkt_type, UtpPacketType::State);
+        assert_eq!(ack_hdr.ack_nr, 100);
+        assert_eq!(ack_hdr.wnd_size, 0);
+
+        // Once global budget frees, retransmitting seq_nr=101 delivers byte-exact and opens window.
+        mux.budget.release(full_cap);
+        mux.process_packet(&inner, &pkt_hdr, None, payload).await;
+        {
+            let g = inner.lock().unwrap();
+            assert_eq!(g.ack_nr, 101);
+            let received: Vec<u8> = g.recv_buf.iter().copied().collect();
+            assert_eq!(received, payload);
+            assert_eq!(
+                g.advertised_wnd_size(&mux.budget) as usize,
+                mux.budget.current_conn_window() - payload.len()
+            );
+        }
+        let (n2, _) =
+            tokio::time::timeout(Duration::from_secs(1), peer_sock.recv_from(&mut ack_buf))
+                .await
+                .unwrap()
+                .unwrap();
+        let (ack_hdr2, _, _) = UtpHeader::decode(&ack_buf[..n2]).unwrap();
+        assert_eq!(ack_hdr2.ack_nr, 101);
+        assert_eq!(
+            ack_hdr2.wnd_size as usize,
+            mux.budget.current_conn_window() - payload.len()
+        );
+
         cancel.cancel();
     }
 }

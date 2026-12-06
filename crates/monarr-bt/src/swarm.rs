@@ -20,9 +20,9 @@ use crate::pex::{
 #[cfg(feature = "bt-public-discovery")]
 use crate::piece_picker::compute_piece_priorities;
 use crate::piece_picker::{BlockOutcome, PiecePicker};
-#[cfg(feature = "bt-public-discovery")]
-use crate::policy::check_strict_whitelist_interlock;
-use crate::policy::{check_public_discovery_quarantine, SwarmPolicy};
+use crate::policy::{
+    check_public_discovery_quarantine, check_strict_whitelist_interlock, SwarmPolicy,
+};
 #[cfg(feature = "bt-public-discovery")]
 use crate::resume::save_torrent_bytes;
 use crate::resume::{save_compact_state, CompactTorrentState};
@@ -1219,6 +1219,9 @@ impl SwarmCoordinator {
     pub fn start_lsd(&self) -> bool {
         if self.strict_private_mode.load(Ordering::SeqCst)
             || self.cfg.private_tracker_mode == PrivateTrackerMode::AlwaysStrict
+            || !self.cfg.enable_lsd_public
+            || crate::net_guard::non_empty_opt(self.cfg.proxy_url.as_deref()).is_some()
+            || crate::net_guard::non_empty_opt(self.cfg.bind_interface.as_deref()).is_some()
         {
             if let Ok(mut guard) = self.lsd_cancel.lock() {
                 if let Some(tok) = guard.take() {
@@ -1243,11 +1246,15 @@ impl SwarmCoordinator {
                 Arc::clone(&self.strict_private_mode),
                 Arc::clone(&self.entries),
                 self.effective_listen_port(),
+                self.cfg.enable_lsd_public,
+                self.cfg.bind_interface.as_deref(),
+                self.cfg.proxy_url.as_deref(),
             ) {
-                Ok(()) => {
+                Ok(true) => {
                     *guard = Some(tok);
                     true
                 }
+                Ok(false) => false,
                 Err(e) => {
                     warn!(error = %e, "failed to start public LSD discovery");
                     false
@@ -1734,6 +1741,13 @@ impl SwarmCoordinator {
         }
 
         let meta = entry.metainfo_arc();
+        if let Err(e) = check_strict_whitelist_interlock(&meta, &self.cfg.approved_private_trackers)
+        {
+            self.telemetry
+                .strict_whitelist_blocks
+                .fetch_add(1, Ordering::Relaxed);
+            return Some(format!("error: {e}"));
+        }
         if let Err(e) = check_public_discovery_quarantine(&meta) {
             self.telemetry
                 .strict_whitelist_blocks
@@ -1748,6 +1762,9 @@ impl SwarmCoordinator {
         let left = meta
             .total_size
             .saturating_sub(entry.downloaded_bytes.load(Ordering::Relaxed));
+        if event == AnnounceEvent::Completed && left > 0 {
+            return None;
+        }
         let is_seeding = entry.current_state() == TransferState::Seeding || left == 0;
 
         let (prepared, start_tier, prev_active_url, prev_started, prev_failed_rounds, live_urls) = {
@@ -1976,6 +1993,7 @@ impl SwarmCoordinator {
                 listen_addr: self.cfg.listen_addr.clone(),
                 announce_ipv4: self.cfg.announce_ipv4,
                 announce_ipv6: self.cfg.announce_ipv6,
+                approved_private_trackers: self.cfg.approved_private_trackers.clone(),
             };
             let ann_res = if let Some(tok) = cancel_tok {
                 tokio::select! {
@@ -2214,6 +2232,7 @@ impl SwarmCoordinator {
             listen_addr: self.cfg.listen_addr.clone(),
             announce_ipv4: self.cfg.announce_ipv4,
             announce_ipv6: self.cfg.announce_ipv6,
+            approved_private_trackers: self.cfg.approved_private_trackers.clone(),
         };
         match announce_outcome_with_guard(
             &self.http,
@@ -2397,6 +2416,8 @@ impl SwarmCoordinator {
                 && !entry.policy().is_private
                 && !coord.is_strict_private_mode()
                 && !entry.metainfo_arc().url_list.is_empty()
+                && !crate::net_guard::non_empty_opt(coord.cfg.proxy_url.as_deref())
+                    .is_some_and(crate::net_guard::is_socks5_proxy)
             {
                 let ws_coord = coord.clone();
                 let ws_entry = Arc::clone(&entry);
@@ -2477,6 +2498,12 @@ impl SwarmCoordinator {
                         }
                     }
                     _ = announce_ticker.tick() => {
+                        if matches!(
+                            entry.current_state(),
+                            TransferState::Error | TransferState::Paused
+                        ) {
+                            break;
+                        }
                         let due_ev = {
                             let tr_due = entry
                                 .tracker
@@ -3313,6 +3340,25 @@ impl SwarmCoordinator {
         {
             return;
         }
+        let existing_offer: Option<u32> = entry
+            .super_seed_offered
+            .lock()
+            .ok()
+            .and_then(|offered| offered.get(&peer_key).copied());
+        if let Some(existing) = existing_offer {
+            let propagated = entry
+                .peers
+                .lock()
+                .map(|peers| {
+                    peers
+                        .values()
+                        .any(|p| p.key != peer_key && p.peer_bf.has(existing))
+                })
+                .unwrap_or(false);
+            if !propagated {
+                return;
+            }
+        }
         let offered_piece: Option<u32> = {
             let Ok(pk) = entry.picker.lock() else {
                 return;
@@ -3320,15 +3366,8 @@ impl SwarmCoordinator {
             let Ok(mut offered) = entry.super_seed_offered.lock() else {
                 return;
             };
-            if let Some(&existing) = offered.get(&peer_key) {
-                if let Ok(peers) = entry.peers.lock() {
-                    let propagated = peers
-                        .values()
-                        .any(|p| p.key != peer_key && p.peer_bf.has(existing));
-                    if !propagated {
-                        return;
-                    }
-                }
+            if offered.get(&peer_key).copied() != existing_offer {
+                return;
             }
             let already_offered: HashSet<u32> = offered.values().copied().collect();
             let avail = pk.piece_availability();
@@ -3541,7 +3580,7 @@ impl SwarmCoordinator {
         let (tx, mut rx) = mpsc::channel::<OutboundWireItem>(tx_cap);
         let meta = entry.metainfo_arc();
         let policy = entry.policy();
-        let mut piece_count = meta.pieces_v1.len();
+        let mut piece_count = meta.total_piece_count();
         let mut waiting_for_metadata = piece_count == 0;
 
         if !waiting_for_metadata {
@@ -4794,6 +4833,7 @@ impl SwarmCoordinator {
                 reason_msg,
             );
             entry.metadata_ready_notify.notify_waiters();
+            self.stop_swarm_detached(entry, false);
             return;
         }
 
@@ -5517,11 +5557,11 @@ impl SwarmCoordinator {
         }
         let meta = entry.metainfo_arc();
         let save_path = entry.save_path_buf();
-        let verified_bytes = entry
+        let (verified_bytes, fully_complete) = entry
             .picker
             .lock()
-            .map(|pk| pk.verified_bytes())
-            .unwrap_or(meta.total_size);
+            .map(|pk| (pk.verified_bytes(), pk.is_complete()))
+            .unwrap_or((meta.total_size, false));
         entry
             .downloaded_bytes
             .store(verified_bytes, Ordering::Relaxed);
@@ -5548,9 +5588,11 @@ impl SwarmCoordinator {
             }
         }
 
-        let _ = self
-            .announce_event(entry, AnnounceEvent::Completed, true)
-            .await;
+        if fully_complete && verified_bytes >= meta.total_size {
+            let _ = self
+                .announce_event(entry, AnnounceEvent::Completed, true)
+                .await;
+        }
         let resume_dir = self.cfg.resume_dir.clone();
         let snapshot = entry.to_compact_state();
         let _ =
@@ -7092,5 +7134,424 @@ mod tests {
         coord.begin_shutdown();
         SwarmCoordinator::cancel_swarm_and_peers(&entry);
         coord.drain_detached_stops(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn super_seed_offer_no_ab_ba_deadlock_under_concurrent_have_and_offer() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = Arc::new(dummy_runtime_entry(dir.path()));
+        entry.super_seeding.store(true, Ordering::Relaxed);
+        *entry.state.lock().unwrap() = TransferState::Seeding;
+        {
+            let mut pk = entry.picker.lock().unwrap();
+            pk.commit_verified_piece(0);
+        }
+        let mut txs = Vec::new();
+        {
+            let mut peers = entry.peers.lock().unwrap();
+            for key in 1..=4u64 {
+                let (tx, _rx) = tokio::sync::mpsc::channel(64);
+                txs.push((key, tx.clone()));
+                peers.insert(
+                    key,
+                    PeerHandle {
+                        key,
+                        addr: format!("198.51.100.{key}:6881").parse().unwrap(),
+                        client: "peer".into(),
+                        connection_label: "tcp".into(),
+                        peer_bf: Bitfield::new(1),
+                        am_choking: false,
+                        am_interested: false,
+                        peer_choking: false,
+                        peer_interested: true,
+                        downloaded_from_peer: Arc::new(AtomicU64::new(0)),
+                        uploaded_to_peer: 0,
+                        dl_meter: Arc::new(RateMeter::new()),
+                        ul_meter: Arc::new(RateMeter::new()),
+                        peer_reqq: Arc::new(AtomicU32::new(64)),
+                        peer_ut_pex_id: Arc::new(AtomicU8::new(0)),
+                        peer_ut_metadata_id: Arc::new(AtomicU8::new(0)),
+                        last_block_rx_ms: Arc::new(AtomicU64::new(0)),
+                        connected_at_ms: 0,
+                        is_inbound: false,
+                        connect_rtt_ms: None,
+                        have_rx_count: Arc::new(AtomicU64::new(0)),
+                        pending_uploads: Arc::new(Mutex::new(HashMap::new())),
+                        tx,
+                        cancel: CancellationToken::new(),
+                    },
+                );
+            }
+        }
+        let coord = SwarmCoordinator::new(
+            BtNativeConfig {
+                resume_dir: dir.path().to_path_buf(),
+                ..Default::default()
+            },
+            [0u8; 20],
+            Client::builder().no_proxy().build().unwrap(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let done = tokio::time::timeout(Duration::from_secs(3), async move {
+            let mut handles = Vec::new();
+            for (key, tx) in txs {
+                let c = coord.clone();
+                let e = Arc::clone(&entry);
+                handles.push(tokio::task::spawn_blocking(move || {
+                    for i in 0..400usize {
+                        c.maybe_send_super_seed_offer(&e, key, &tx);
+                        // Concurrent Order B (peers -> picker), matching PeerMessage::Have / update_peer_bitfield.
+                        if let Ok(mut peers) = e.peers.lock() {
+                            if let Some(p) = peers.get_mut(&key) {
+                                if i % 2 == 0 {
+                                    p.peer_bf.set(0);
+                                }
+                            }
+                            if let Ok(mut pk) = e.picker.lock() {
+                                pk.on_peer_have(0);
+                            }
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.await.unwrap();
+            }
+        })
+        .await;
+        assert!(done.is_ok(), "AB-BA deadlock detected in super-seeding");
+    }
+
+    #[tokio::test]
+    async fn partial_file_completion_gates_completed_event_strictly_on_left_zero() {
+        use crate::bencode::BencodeValue;
+        use sha1::{Digest, Sha1};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trk_addr = listener.local_addr().unwrap();
+        let observed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_c = Arc::clone(&observed);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if let Some(first_line) = req.lines().next() {
+                    observed_c.lock().unwrap().push(first_line.to_string());
+                }
+                let body = b"d8:intervali1800e5:peers0:e";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let piece0 = vec![0x11u8; 16_384];
+        let piece1 = vec![0x22u8; 16_384];
+        let mut pieces_hash = Vec::new();
+        pieces_hash.extend_from_slice(&Sha1::digest(&piece0));
+        pieces_hash.extend_from_slice(&Sha1::digest(&piece1));
+
+        let mut f1 = BTreeMap::new();
+        f1.insert(b"length".to_vec(), BencodeValue::Int(16_384));
+        f1.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(b"file1.bin".to_vec())]),
+        );
+        let mut f2 = BTreeMap::new();
+        f2.insert(b"length".to_vec(), BencodeValue::Int(16_384));
+        f2.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(b"file2.bin".to_vec())]),
+        );
+        let mut info = BTreeMap::new();
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"pack".to_vec()));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces_hash));
+        info.insert(
+            b"private".to_vec(),
+            BencodeValue::Int(if crate::PUBLIC_DISCOVERY_COMPILED {
+                0
+            } else {
+                1
+            }),
+        );
+        info.insert(
+            b"files".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Dict(f1), BencodeValue::Dict(f2)]),
+        );
+        let mut root = BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(format!("http://{trk_addr}/announce").into_bytes()),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let meta = TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+
+        let cfg = BtNativeConfig {
+            resume_dir: dir.path().to_path_buf(),
+            ssrf_mitigation: false,
+            fsync_on_complete: false,
+            ..Default::default()
+        };
+        let policy = SwarmPolicy::derive(&meta, &cfg);
+        let entry = Arc::new(TorrentRuntimeEntry::new(
+            meta,
+            policy,
+            dir.path().to_path_buf(),
+            None,
+            vec![],
+            TransferState::Downloading,
+            Bitfield::new(2),
+            0,
+            0,
+            0,
+            None,
+            Utc::now(),
+            None,
+            0,
+            0,
+            false,
+        ));
+        // Mark file 2 (piece 1) as DoNotDownload.
+        entry.picker.lock().unwrap().set_piece_priorities(vec![1, 0]);
+
+        let coord = SwarmCoordinator::new(
+            cfg,
+            *b"-MN0100-123456789012",
+            Client::builder().no_proxy().build().unwrap(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // Initial started announce.
+        let _ = coord
+            .announce_event(&entry, AnnounceEvent::Started, true)
+            .await;
+
+        // Finish piece 0 (file 1): wanted_complete == true, is_complete == false -> 0 event=completed!
+        let epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
+        coord
+            .finish_piece_write(&entry, 0, 16_384, vec![], epoch, Ok(()))
+            .await;
+        assert_eq!(entry.current_state(), TransferState::Seeding);
+        assert_eq!(entry.downloaded_bytes.load(Ordering::Relaxed), 16_384);
+        {
+            let reqs = observed.lock().unwrap();
+            assert!(
+                !reqs.iter().any(|r| r.contains("event=completed")),
+                "partial-file completion must NOT send event=completed; got: {reqs:?}"
+            );
+        }
+
+        // Re-enable file 2 (piece 1), resume downloading, and finish piece 1 -> exactly 1 event=completed&left=0!
+        entry.picker.lock().unwrap().set_piece_priorities(vec![1, 1]);
+        *entry.state.lock().unwrap() = TransferState::Downloading;
+        coord
+            .finish_piece_write(&entry, 1, 16_384, vec![], epoch, Ok(()))
+            .await;
+        assert_eq!(entry.current_state(), TransferState::Seeding);
+        assert_eq!(entry.downloaded_bytes.load(Ordering::Relaxed), 32_768);
+        {
+            let reqs = observed.lock().unwrap();
+            let completed: Vec<&String> = reqs
+                .iter()
+                .filter(|r| r.contains("event=completed"))
+                .collect();
+            assert_eq!(
+                completed.len(),
+                1,
+                "expected exactly 1 event=completed after 100% completion, got: {reqs:?}"
+            );
+            assert!(
+                completed[0].contains("left=0"),
+                "event=completed must report left=0, got: {}",
+                completed[0]
+            );
+        }
+    }
+
+    #[test]
+    fn start_lsd_respects_enable_flag_and_vpn_proxy_kill_switches() {
+        let mk = |enable_lsd_public: bool,
+                  proxy_url: Option<&str>,
+                  bind_interface: Option<&str>| {
+            let cfg = BtNativeConfig {
+                private_tracker_mode: PrivateTrackerMode::PublicAllowed,
+                enable_lsd_public,
+                proxy_url: proxy_url.map(ToString::to_string),
+                bind_interface: bind_interface.map(ToString::to_string),
+                ..Default::default()
+            };
+            SwarmCoordinator::new(
+                cfg,
+                [0u8; 20],
+                Client::builder().no_proxy().build().unwrap(),
+                DiskIoEngine::new(64 * 1024),
+                EventBus::default(),
+                Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+                Arc::new(BtTelemetryCounters::default()),
+                Arc::new(BtTuningDials::default()),
+                Arc::new(BandwidthLimiter::new(0)),
+                Arc::new(BandwidthLimiter::new(0)),
+                Arc::new(AtomicBool::new(false)),
+            )
+        };
+        assert!(!mk(false, None, None).start_lsd());
+        assert!(!mk(true, Some("socks5h://127.0.0.1:1080"), None).start_lsd());
+        assert!(!mk(true, None, Some("wg0")).start_lsd());
+    }
+
+    #[cfg(feature = "bt-public-discovery")]
+    #[tokio::test]
+    async fn bep9_resolution_to_private_stops_swarm_and_disconnects_peers() {
+        use crate::bencode::BencodeValue;
+        use crate::public_discovery::metadata_exchange::{MetadataAssembler, METADATA_PIECE_SIZE};
+        use sha1::{Digest, Sha1};
+
+        let dir = tempfile::tempdir().unwrap();
+        // Build raw private=1 info dict.
+        let mut info = BTreeMap::new();
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"priv.bin".to_vec()));
+        info.insert(b"length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(
+            b"pieces".to_vec(),
+            BencodeValue::Bytes(Sha1::digest(vec![0xAAu8; 16_384]).to_vec()),
+        );
+        info.insert(b"private".to_vec(), BencodeValue::Int(1));
+        let raw_info = BencodeValue::Dict(info).encode();
+        let hash_v1: [u8; 20] = Sha1::digest(&raw_info).into();
+
+        // Start with magnet placeholder entry.
+        let mut placeholder = crate::parse_magnet_uri(&format!(
+            "magnet:?xt=urn:btih:{}",
+            hex::encode(hash_v1)
+        ))
+        .unwrap()
+        .0;
+        placeholder.is_private = false;
+        let cfg = BtNativeConfig {
+            resume_dir: dir.path().to_path_buf(),
+            private_tracker_mode: PrivateTrackerMode::PublicAllowed,
+            ..Default::default()
+        };
+        let policy = SwarmPolicy::derive_with_strict(&placeholder, &cfg, false);
+        let entry = Arc::new(TorrentRuntimeEntry::new(
+            placeholder,
+            policy,
+            dir.path().to_path_buf(),
+            None,
+            vec![],
+            TransferState::FetchingMetadata,
+            Bitfield::new(0),
+            0,
+            0,
+            0,
+            None,
+            Utc::now(),
+            None,
+            0,
+            0,
+            false,
+        ));
+        let swarm_tok = CancellationToken::new();
+        *entry.swarm_cancel.lock().unwrap() = Some(swarm_tok.clone());
+        let peer_tok = swarm_tok.child_token();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        entry.peers.lock().unwrap().insert(
+            1,
+            PeerHandle {
+                key: 1,
+                addr: "198.51.100.99:6881".parse().unwrap(),
+                client: "peer".into(),
+                connection_label: "tcp".into(),
+                peer_bf: Bitfield::new(0),
+                am_choking: true,
+                am_interested: false,
+                peer_choking: true,
+                peer_interested: false,
+                downloaded_from_peer: Arc::new(AtomicU64::new(0)),
+                uploaded_to_peer: 0,
+                dl_meter: Arc::new(RateMeter::new()),
+                ul_meter: Arc::new(RateMeter::new()),
+                peer_reqq: Arc::new(AtomicU32::new(64)),
+                peer_ut_pex_id: Arc::new(AtomicU8::new(0)),
+                peer_ut_metadata_id: Arc::new(AtomicU8::new(1)),
+                last_block_rx_ms: Arc::new(AtomicU64::new(0)),
+                connected_at_ms: 0,
+                is_inbound: false,
+                connect_rtt_ms: None,
+                have_rx_count: Arc::new(AtomicU64::new(0)),
+                pending_uploads: Arc::new(Mutex::new(HashMap::new())),
+                tx,
+                cancel: peer_tok.clone(),
+            },
+        );
+        *entry.metadata_fetch.lock().unwrap() = Some(MetadataFetchState {
+            assembler: MetadataAssembler::new(hash_v1),
+            trackers: vec!["http://tracker.example/announce".into()],
+            in_flight: HashMap::new(),
+            rejected_by: HashMap::new(),
+            started_at: Instant::now(),
+            reset_count: 0,
+            _permit: None,
+        });
+
+        let coord = SwarmCoordinator::new(
+            cfg,
+            *b"-MN0100-123456789012",
+            Client::builder().no_proxy().build().unwrap(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        assert!(raw_info.len() <= METADATA_PIECE_SIZE);
+        coord
+            .handle_ut_metadata_data(
+                &entry,
+                1,
+                "198.51.100.99:6881".parse().unwrap(),
+                0,
+                raw_info.len(),
+                raw_info,
+            )
+            .await;
+
+        assert_eq!(entry.current_state(), TransferState::Error);
+        assert!(
+            swarm_tok.is_cancelled(),
+            "BEP-9 resolution to private=1 must stop the swarm"
+        );
+        assert!(
+            peer_tok.is_cancelled(),
+            "BEP-9 resolution to private=1 must disconnect active peers"
+        );
+        assert_eq!(coord.telemetry.bep9_private_drops.load(Ordering::Relaxed), 1);
     }
 }

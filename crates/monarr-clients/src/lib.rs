@@ -2247,8 +2247,30 @@ impl TransferRouter {
                     if let Ok(parsed) = url::Url::parse(&url) {
                         if let Some(host) = parsed.host_str() {
                             if is_strict_whitelist_tracker_domain(host) {
-                                return Some(host.to_ascii_lowercase());
+                                return Some(host.trim().trim_end_matches('.').to_ascii_lowercase());
                             }
+                        }
+                    }
+                }
+            }
+        }
+        if let TransferSource::Magnet(uri) = &req.source {
+            if let Ok(parsed_magnet) = url::Url::parse(uri.trim()) {
+                for (k, v) in parsed_magnet.query_pairs() {
+                    if !k.eq_ignore_ascii_case("tr") {
+                        continue;
+                    }
+                    let trimmed = v.trim();
+                    if let Ok(tr_url) = url::Url::parse(trimmed) {
+                        if let Some(host) = tr_url.host_str() {
+                            if is_strict_whitelist_tracker_domain(host) {
+                                return Some(host.trim().trim_end_matches('.').to_ascii_lowercase());
+                            }
+                        }
+                    } else {
+                        let lower = trimmed.to_ascii_lowercase();
+                        if STRICT_WHITELIST_TRACKERS.iter().any(|r| lower.contains(r)) {
+                            return Some(lower);
                         }
                     }
                 }
@@ -6053,5 +6075,41 @@ mod tests {
         assert!(matches!(policy_err, MonarrError::Policy(_)));
         assert_eq!(qbit1.set_calls.load(AtomicOrdering::SeqCst), 3);
         assert_eq!(native.set_calls.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[test]
+    fn transfer_router_detects_strict_whitelist_magnet_tr_params() {
+        let req_btn = AddTransferRequest {
+            source: TransferSource::Magnet(
+                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=https%3A%2F%2Flandof.tv.%2Fpasskey%2Fannounce"
+                    .to_string(),
+            ),
+            save_path: None,
+            category: None,
+            tags: vec![],
+            paused: false,
+            skip_hash_check: false,
+            preferred_backend: None,
+            tracker_hint: None,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+        };
+        assert_eq!(
+            TransferRouter::is_strict_whitelist_request(&req_btn).as_deref(),
+            Some("landof.tv")
+        );
+
+        let req_pub = AddTransferRequest {
+            source: TransferSource::Magnet(
+                "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=https%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"
+                    .to_string(),
+            ),
+            ..req_btn
+        };
+        assert_eq!(TransferRouter::is_strict_whitelist_request(&req_pub), None);
     }
 }

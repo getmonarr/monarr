@@ -145,6 +145,7 @@ pub struct PiecePicker {
     piece_length_hint: usize,
     known_min_avail: u32,
     unopened_avail_hist: Vec<u32>,
+    unopened_prio_counts: [u32; 9],
     min_unopened_avail: u32,
     remaining_bytes: u64,
     cursor: usize,
@@ -194,6 +195,7 @@ impl PiecePicker {
             piece_length_hint,
             known_min_avail: 1,
             unopened_avail_hist: vec![unopened_count],
+            unopened_prio_counts: [0; 9],
             min_unopened_avail: 0,
             remaining_bytes,
             cursor,
@@ -295,16 +297,15 @@ impl PiecePicker {
 
         self.unopened_avail_hist.clear();
         self.unopened_avail_hist.push(0);
+        self.unopened_prio_counts = [0; 9];
         self.min_unopened_avail = 0;
         self.known_min_avail = 1;
         for i in 0..self.availability.len() {
             let p = i as u32;
             let avail = self.availability[i];
-            if self.piece_priorities.get(i).copied().unwrap_or(1) > 0
-                && !self.have.has(p)
-                && !self.in_flight.contains_key(&p)
-            {
-                self.hist_inc(avail);
+            let prio = self.piece_priorities.get(i).copied().unwrap_or(1);
+            if prio > 0 && !self.have.has(p) && !self.in_flight.contains_key(&p) {
+                self.unopened_add(avail, prio);
             }
         }
         self.sync_min_unopened_avail();
@@ -380,6 +381,35 @@ impl PiecePicker {
         if let Some(slot) = self.unopened_avail_hist.get_mut(idx) {
             *slot = slot.saturating_sub(1);
         }
+    }
+
+    fn prio_slot(prio: u8) -> usize {
+        (prio as usize).min(8)
+    }
+
+    fn unopened_add(&mut self, avail: u32, prio: u8) {
+        self.hist_inc(avail);
+        if avail > 0 && prio > 0 {
+            let slot = Self::prio_slot(prio);
+            self.unopened_prio_counts[slot] = self.unopened_prio_counts[slot].saturating_add(1);
+        }
+    }
+
+    fn unopened_remove(&mut self, avail: u32, prio: u8) {
+        self.hist_dec(avail);
+        if avail > 0 && prio > 0 {
+            let slot = Self::prio_slot(prio);
+            self.unopened_prio_counts[slot] = self.unopened_prio_counts[slot].saturating_sub(1);
+        }
+    }
+
+    fn max_unopened_prio(&self) -> u8 {
+        for p in (1..=8).rev() {
+            if self.unopened_prio_counts[p] > 0 {
+                return p as u8;
+            }
+        }
+        0
     }
 
     fn sync_min_unopened_avail(&mut self) -> u32 {
@@ -478,13 +508,14 @@ impl PiecePicker {
                 let old_avail = self.availability[idx];
                 let new_avail = old_avail.saturating_add(1);
                 self.availability[idx] = new_avail;
+                let prio = self.piece_priorities.get(idx).copied().unwrap_or(1);
                 if new_avail != old_avail
-                    && self.piece_priorities.get(idx).copied().unwrap_or(1) > 0
+                    && prio > 0
                     && !self.have.has(p)
                     && !self.in_flight.contains_key(&p)
                 {
-                    self.hist_dec(old_avail);
-                    self.hist_inc(new_avail);
+                    self.unopened_remove(old_avail, prio);
+                    self.unopened_add(new_avail, prio);
                 }
             }
         }
@@ -496,13 +527,14 @@ impl PiecePicker {
             let old_avail = self.availability[idx];
             let new_avail = old_avail.saturating_add(1);
             self.availability[idx] = new_avail;
+            let prio = self.piece_priorities.get(idx).copied().unwrap_or(1);
             if new_avail != old_avail
-                && self.piece_priorities.get(idx).copied().unwrap_or(1) > 0
+                && prio > 0
                 && !self.have.has(index)
                 && !self.in_flight.contains_key(&index)
             {
-                self.hist_dec(old_avail);
-                self.hist_inc(new_avail);
+                self.unopened_remove(old_avail, prio);
+                self.unopened_add(new_avail, prio);
             }
         }
     }
@@ -514,13 +546,14 @@ impl PiecePicker {
                 let old_avail = self.availability[idx];
                 let new_avail = old_avail.saturating_sub(1);
                 self.availability[idx] = new_avail;
+                let prio = self.piece_priorities.get(idx).copied().unwrap_or(1);
                 if new_avail != old_avail
-                    && self.piece_priorities.get(idx).copied().unwrap_or(1) > 0
+                    && prio > 0
                     && !self.have.has(p)
                     && !self.in_flight.contains_key(&p)
                 {
-                    self.hist_dec(old_avail);
-                    self.hist_inc(new_avail);
+                    self.unopened_remove(old_avail, prio);
+                    self.unopened_add(new_avail, prio);
                 }
             }
         }
@@ -778,6 +811,10 @@ impl PiecePicker {
             for idx in dead_idxs {
                 if let Some(piece) = self.in_flight.remove(&idx) {
                     self.release_piece_buf(piece.data);
+                    let prio = self.piece_priorities.get(idx as usize).copied().unwrap_or(1);
+                    if prio > 0 && !self.have.has(idx) {
+                        self.unopened_add(0, prio);
+                    }
                 }
             }
         }
@@ -860,6 +897,7 @@ impl PiecePicker {
             if exact_min == 0 {
                 break;
             }
+            let max_unopened_prio = self.max_unopened_prio();
             let mut best_prio = 0u8;
             let mut best_avail = u32::MAX;
             let mut picks: Vec<u32> = Vec::with_capacity(pieces_want);
@@ -914,7 +952,10 @@ impl PiecePicker {
                     {
                         picks.push(piece_idx);
                     }
-                    if best_prio <= 1 && best_avail <= exact_min && picks.len() >= pieces_want {
+                    if best_prio >= max_unopened_prio
+                        && best_avail <= exact_min
+                        && picks.len() >= pieces_want
+                    {
                         break;
                     }
                 }
@@ -964,8 +1005,13 @@ impl PiecePicker {
                     }
                 }
                 self.cursor = (next_idx as usize + 1) % n_pieces;
+                let next_prio = self
+                    .piece_priorities
+                    .get(next_idx as usize)
+                    .copied()
+                    .unwrap_or(1);
                 if let Some(&av) = self.availability.get(next_idx as usize) {
-                    self.hist_dec(av);
+                    self.unopened_remove(av, next_prio);
                 }
                 if piece_sz == 0 {
                     self.have.set(next_idx);
@@ -1391,7 +1437,7 @@ impl PiecePicker {
                 .unwrap_or(1);
             if !was_in_flight && prio > 0 {
                 if let Some(&av) = self.availability.get(index as usize) {
-                    self.hist_dec(av);
+                    self.unopened_remove(av, prio);
                 }
             }
             if prio > 0 {
@@ -1410,17 +1456,14 @@ impl PiecePicker {
         } else {
             false
         };
-        if was_in_flight
-            && !self.have.has(index)
-            && self
-                .piece_priorities
-                .get(index as usize)
-                .copied()
-                .unwrap_or(1)
-                > 0
-        {
+        let prio = self
+            .piece_priorities
+            .get(index as usize)
+            .copied()
+            .unwrap_or(1);
+        if was_in_flight && !self.have.has(index) && prio > 0 {
             if let Some(&av) = self.availability.get(index as usize) {
-                self.hist_inc(av);
+                self.unopened_add(av, prio);
             }
         }
     }
@@ -2410,6 +2453,39 @@ mod tests {
         assert!(
             delta < n as u64,
             "expected early break on exact_min=3, scanned {delta}"
+        );
+    }
+
+    #[test]
+    fn rarest_first_never_skips_high_priority_or_bep47_probe_due_to_early_exit() {
+        let n = 64usize;
+        let map = dummy_map(n, 16_384, n as u64 * 16_384);
+        let mut picker = PiecePicker::new(Bitfield::new(n), &map);
+        let full = Bitfield::full(n);
+        picker.on_peer_bitfield(&full);
+
+        // Set piece 0 to prio 8 (BEP-47 padding probe / first-last) and cursor away from 0.
+        let mut prios = vec![1u8; n];
+        prios[0] = 8;
+        prios[5] = 6;
+        picker.set_piece_priorities(prios);
+        picker.cursor = 10;
+
+        let now = Instant::now();
+        let first = picker.next_requests(1, &full, 1, now);
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            first[0].index, 0,
+            "prio 8 piece must be picked before cursor=10 prio 1 pieces"
+        );
+
+        // Next pick must select prio 6 (piece 5) before prio 1 pieces.
+        picker.cursor = 20;
+        let second = picker.next_requests(2, &full, 1, now);
+        assert_eq!(second.len(), 1);
+        assert_eq!(
+            second[0].index, 5,
+            "prio 6 piece must be picked before cursor=20 prio 1 pieces"
         );
     }
 }
