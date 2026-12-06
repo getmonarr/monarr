@@ -203,8 +203,11 @@ impl BtOpsStore {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         db.with_conn(move |conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
             let now = Utc::now().to_rfc3339();
-            conn.execute(
+            tx.execute(
                 "INSERT INTO bt_categories (name, save_path, updated_at)
                  VALUES (?1, ?2, ?3)
                  ON CONFLICT(name) DO UPDATE SET
@@ -215,14 +218,16 @@ impl BtOpsStore {
             .map_err(|e| MonarrError::Database(e.to_string()))?;
 
             let mut dl_paths =
-                load_kv_json::<BTreeMap<String, String>>(conn, KV_CAT_DOWNLOAD_PATHS_KEY)?
+                load_kv_json::<BTreeMap<String, String>>(&tx, KV_CAT_DOWNLOAD_PATHS_KEY)?
                     .unwrap_or_default();
             if let Some(ref dlp) = dl_owned {
                 dl_paths.insert(name_owned.clone(), dlp.clone());
             } else {
                 dl_paths.remove(&name_owned);
             }
-            save_kv_json(conn, KV_CAT_DOWNLOAD_PATHS_KEY, &dl_paths)?;
+            save_kv_json(&tx, KV_CAT_DOWNLOAD_PATHS_KEY, &dl_paths)?;
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(BtCategoryRecord {
                 name: name_owned,
                 save_path: save_owned,
@@ -243,17 +248,27 @@ impl BtOpsStore {
             return Ok(0);
         }
         db.with_conn(move |conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
             let mut removed = 0usize;
             let mut dl_paths =
-                load_kv_json::<BTreeMap<String, String>>(conn, KV_CAT_DOWNLOAD_PATHS_KEY)?
+                load_kv_json::<BTreeMap<String, String>>(&tx, KV_CAT_DOWNLOAD_PATHS_KEY)?
                     .unwrap_or_default();
-            for name in &names_owned {
-                removed += conn
-                    .execute("DELETE FROM bt_categories WHERE name = ?1", params![name])
+            {
+                let mut stmt = tx
+                    .prepare("DELETE FROM bt_categories WHERE name = ?1")
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                dl_paths.remove(name);
+                for name in &names_owned {
+                    removed += stmt
+                        .execute(params![name])
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    dl_paths.remove(name);
+                }
             }
-            save_kv_json(conn, KV_CAT_DOWNLOAD_PATHS_KEY, &dl_paths)?;
+            save_kv_json(&tx, KV_CAT_DOWNLOAD_PATHS_KEY, &dl_paths)?;
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(removed)
         })
         .await
@@ -291,14 +306,21 @@ impl BtOpsStore {
             return Ok(());
         }
         db.with_conn(move |conn| {
-            let now = Utc::now().to_rfc3339();
-            for tag in &cleaned {
-                conn.execute(
-                    "INSERT OR IGNORE INTO bt_tags (tag, created_at) VALUES (?1, ?2)",
-                    params![tag, now],
-                )
+            let tx = conn
+                .transaction()
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let now = Utc::now().to_rfc3339();
+            {
+                let mut stmt = tx
+                    .prepare("INSERT OR IGNORE INTO bt_tags (tag, created_at) VALUES (?1, ?2)")
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for tag in &cleaned {
+                    stmt.execute(params![tag, now])
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
             }
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(())
         })
         .await
@@ -314,12 +336,22 @@ impl BtOpsStore {
             return Ok(0);
         }
         db.with_conn(move |conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
             let mut deleted = 0usize;
-            for tag in &cleaned {
-                deleted += conn
-                    .execute("DELETE FROM bt_tags WHERE tag = ?1", params![tag])
+            {
+                let mut stmt = tx
+                    .prepare("DELETE FROM bt_tags WHERE tag = ?1")
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for tag in &cleaned {
+                    deleted += stmt
+                        .execute(params![tag])
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
             }
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(deleted)
         })
         .await
@@ -370,17 +402,22 @@ impl BtOpsStore {
         let tags_for_registry = info.tags.clone();
 
         db.with_conn(move |conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
             let now = Utc::now().to_rfc3339();
-            for tag in &tags_for_registry {
-                let t = tag.trim();
-                if !t.is_empty() {
-                    let _ = conn.execute(
-                        "INSERT OR IGNORE INTO bt_tags (tag, created_at) VALUES (?1, ?2)",
-                        params![t, now],
-                    );
+            if !tags_for_registry.is_empty() {
+                let mut tag_stmt = tx
+                    .prepare("INSERT OR IGNORE INTO bt_tags (tag, created_at) VALUES (?1, ?2)")
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for tag in &tags_for_registry {
+                    let t = tag.trim();
+                    if !t.is_empty() {
+                        let _ = tag_stmt.execute(params![t, now]);
+                    }
                 }
             }
-            conn.execute(
+            tx.execute(
                 "UPDATE transfers
                  SET tags_json = ?2,
                      info_hash_v2 = ?3,
@@ -404,7 +441,44 @@ impl BtOpsStore {
                 ],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(())
+        })
+        .await
+    }
+
+    /// Batch-update `queue_position` for many torrents inside a single SQLite transaction
+    /// (1 `fsync` under `PRAGMA synchronous=FULL` instead of N autocommit fsyncs).
+    pub async fn batch_sync_queue_positions(
+        db: &Database,
+        updates: &[(String, u32)],
+    ) -> Result<usize> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let rows: Vec<(String, i64)> = updates
+            .iter()
+            .map(|(h, pos)| (h.to_ascii_lowercase(), i64::from(*pos)))
+            .collect();
+        db.with_conn(move |conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut updated = 0usize;
+            {
+                let mut stmt = tx
+                    .prepare("UPDATE transfers SET queue_position = ?2 WHERE info_hash = ?1")
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for (hash, pos) in &rows {
+                    updated += stmt
+                        .execute(params![hash, pos])
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
+            }
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(updated)
         })
         .await
     }
@@ -505,7 +579,11 @@ pub struct QueuePlanDecision {
 }
 
 /// Pure deterministic queue admission planner honoring `max_active_downloads`,
-/// `max_active_seeds`, `max_active_torrents`, `force_start`, and `dont_count_slow_torrents`.
+/// `max_active_uploads`, `max_active_seeds`, `max_active_torrents`, `force_start`,
+/// and `dont_count_slow_torrents`.
+///
+/// Download slots are allocated FIRST up to `max_active_downloads.min(max_active_torrents)`
+/// so active seeds can never starve newly queued downloads.
 pub fn plan_queue_rebalance(
     cfg: &BtQueueConfig,
     candidates: &[QueueCandidate],
@@ -522,51 +600,78 @@ pub fn plan_queue_rebalance(
         };
     }
 
-    let mut ordered: Vec<&QueueCandidate> = candidates
-        .iter()
-        .filter(|c| c.is_queued_or_active)
-        .collect();
-    ordered.sort_by_key(|c| (c.queue_position, c.info_hash.as_str()));
+    let mut downloads: Vec<&QueueCandidate> = Vec::new();
+    let mut seeds: Vec<&QueueCandidate> = Vec::new();
+    for c in candidates.iter().filter(|c| c.is_queued_or_active) {
+        if c.is_completed {
+            seeds.push(c);
+        } else {
+            downloads.push(c);
+        }
+    }
+    downloads.sort_by_key(|c| (c.queue_position, c.info_hash.as_str()));
+    seeds.sort_by_key(|c| (c.queue_position, c.info_hash.as_str()));
 
     let dl_thresh_bps = cfg.slow_torrent_dl_rate_threshold_kib.saturating_mul(1024);
     let ul_thresh_bps = cfg.slow_torrent_ul_rate_threshold_kib.saturating_mul(1024);
 
+    let max_dl = cfg.max_active_downloads.min(cfg.max_active_torrents);
     let mut active_dl = 0usize;
-    let mut active_seed = 0usize;
+    let mut active_seed_total = 0usize;
+    let mut active_uploads = 0usize;
     let mut active_total = 0usize;
     let mut to_queue = Vec::new();
     let mut to_activate = Vec::new();
 
-    for c in ordered {
+    // Pass 1: Allocate download slots first so seeds can never starve downloads.
+    for c in downloads {
         if c.force_start {
-            to_activate.push((c.info_hash.clone(), c.is_completed));
+            to_activate.push((c.info_hash.clone(), false));
             continue;
         }
         let is_slow = cfg.dont_count_slow_torrents
             && c.inactive_secs >= cfg.slow_torrent_inactive_timer_secs
-            && ((!c.is_completed && c.dl_rate_bps < dl_thresh_bps)
-                || (c.is_completed && c.ul_rate_bps < ul_thresh_bps));
-
+            && c.dl_rate_bps < dl_thresh_bps;
         if is_slow {
-            to_activate.push((c.info_hash.clone(), c.is_completed));
+            to_activate.push((c.info_hash.clone(), false));
             continue;
         }
-
-        let fits_total = active_total < cfg.max_active_torrents;
-        let fits_kind = if c.is_completed {
-            active_seed < cfg.max_active_seeds
-        } else {
-            active_dl < cfg.max_active_downloads
-        };
-
-        if fits_total && fits_kind {
+        if active_dl < max_dl && active_total < cfg.max_active_torrents {
+            active_dl += 1;
             active_total += 1;
-            if c.is_completed {
-                active_seed += 1;
+            to_activate.push((c.info_hash.clone(), false));
+        } else {
+            to_queue.push(c.info_hash.clone());
+        }
+    }
+
+    // Pass 2: Fill remaining capacity with seeds, honoring max_active_seeds,
+    // max_active_uploads (non-slow uploaders), and remaining max_active_torrents.
+    for c in seeds {
+        if c.force_start {
+            to_activate.push((c.info_hash.clone(), true));
+            continue;
+        }
+        let is_slow = cfg.dont_count_slow_torrents
+            && c.inactive_secs >= cfg.slow_torrent_inactive_timer_secs
+            && c.ul_rate_bps < ul_thresh_bps;
+        if is_slow {
+            if active_seed_total < cfg.max_active_seeds {
+                active_seed_total += 1;
+                to_activate.push((c.info_hash.clone(), true));
             } else {
-                active_dl += 1;
+                to_queue.push(c.info_hash.clone());
             }
-            to_activate.push((c.info_hash.clone(), c.is_completed));
+            continue;
+        }
+        if active_total < cfg.max_active_torrents
+            && active_seed_total < cfg.max_active_seeds
+            && active_uploads < cfg.max_active_uploads
+        {
+            active_total += 1;
+            active_seed_total += 1;
+            active_uploads += 1;
+            to_activate.push((c.info_hash.clone(), true));
         } else {
             to_queue.push(c.info_hash.clone());
         }
@@ -682,5 +787,142 @@ mod tests {
                 ("d_forced".into(), false)
             ]
         );
+    }
+
+    #[test]
+    fn queue_planner_allocates_downloads_before_250_active_seeds_and_honors_max_active_uploads() {
+        // Scenario 1: 250 active seeds (qpos 1..=250) + 1 new download (qpos 251).
+        // Download must NEVER be starved; seed #250 is queued to keep active_total <= 250.
+        let cfg = BtQueueConfig {
+            queueing_enabled: true,
+            max_active_downloads: 5,
+            max_active_uploads: 250,
+            max_active_seeds: 250,
+            max_active_torrents: 250,
+            dont_count_slow_torrents: false,
+            ..Default::default()
+        };
+        let mut cands: Vec<QueueCandidate> = (1..=250u32)
+            .map(|i| QueueCandidate {
+                info_hash: format!("seed_{i:03}"),
+                queue_position: i,
+                force_start: false,
+                is_completed: true,
+                is_queued_or_active: true,
+                dl_rate_bps: 0,
+                ul_rate_bps: 100_000,
+                inactive_secs: 0,
+            })
+            .collect();
+        cands.push(QueueCandidate {
+            info_hash: "dl_new".into(),
+            queue_position: 251,
+            force_start: false,
+            is_completed: false,
+            is_queued_or_active: true,
+            dl_rate_bps: 0,
+            ul_rate_bps: 0,
+            inactive_secs: 0,
+        });
+
+        let plan = plan_queue_rebalance(&cfg, &cands);
+        assert!(
+            plan.to_activate
+                .iter()
+                .any(|(h, is_done)| h == "dl_new" && !is_done),
+            "new download must be activated ahead of seeds"
+        );
+        assert_eq!(plan.to_activate.len(), 250);
+        assert_eq!(plan.to_queue, vec!["seed_250".to_string()]);
+
+        // Scenario 2: max_active_uploads = 20 caps actively uploading seeds even when max_active_seeds = 250.
+        let cfg_ul = BtQueueConfig {
+            queueing_enabled: true,
+            max_active_downloads: 5,
+            max_active_uploads: 20,
+            max_active_seeds: 250,
+            max_active_torrents: 250,
+            dont_count_slow_torrents: false,
+            ..Default::default()
+        };
+        let plan_ul = plan_queue_rebalance(&cfg_ul, &cands);
+        assert!(plan_ul
+            .to_activate
+            .iter()
+            .any(|(h, is_done)| h == "dl_new" && !is_done));
+        let active_seeds = plan_ul.to_activate.iter().filter(|(_, done)| *done).count();
+        assert_eq!(active_seeds, 20, "must enforce max_active_uploads");
+        assert_eq!(plan_ul.to_queue.len(), 230);
+    }
+
+    #[tokio::test]
+    async fn batch_sync_queue_positions_1000_torrents_on_disk_full_sync_under_50ms() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("monarr-queue-bench.db");
+        let db = Database::open(&db_path).unwrap();
+
+        // Seed 1,000 transfer rows in one transaction.
+        let hashes: Vec<String> = (0..1000u32).map(|i| format!("{i:040x}")).collect();
+        let hashes_seed = hashes.clone();
+        db.with_conn(move |conn| {
+            let sync_mode: i64 = conn
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(sync_mode, 2, "expected PRAGMA synchronous=FULL (2)");
+
+            let tx = conn
+                .transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let now = Utc::now().to_rfc3339();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO transfers (
+                            info_hash, name, backend, state, total_bytes, downloaded_bytes,
+                            uploaded_bytes, save_path, added_at, updated_at, queue_position
+                         ) VALUES (?1, ?2, 'native_bt', 'seeding', 1024, 1024, 0, '/dl', ?3, ?3, ?4)",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for (idx, h) in hashes_seed.iter().enumerate() {
+                    stmt.execute(params![h, format!("t-{idx}"), now, idx as i64])
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
+            }
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // Reverse all 1,000 queue positions in a single batched transaction.
+        let updates: Vec<(String, u32)> = hashes
+            .iter()
+            .enumerate()
+            .map(|(i, h)| (h.clone(), (1000 - i) as u32))
+            .collect();
+
+        let started = std::time::Instant::now();
+        let updated = BtOpsStore::batch_sync_queue_positions(&db, &updates)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(updated, 1000);
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "1,000-row single-tx batch_sync_queue_positions took {elapsed:?} (expected < 50ms)"
+        );
+
+        let first = BtOpsStore::load_transfer_ops_columns(&db, &hashes[0])
+            .await
+            .unwrap()
+            .unwrap();
+        let last = BtOpsStore::load_transfer_ops_columns(&db, &hashes[999])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.queue_position, Some(1000));
+        assert_eq!(last.queue_position, Some(1));
     }
 }

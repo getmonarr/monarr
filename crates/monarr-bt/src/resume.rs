@@ -18,11 +18,71 @@ fn default_schema_version() -> u32 {
     COMPACT_STATE_SCHEMA_VERSION
 }
 
+mod file_renames_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    pub fn serialize<S>(
+        map: &BTreeMap<usize, PathBuf>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let as_str: BTreeMap<String, &PathBuf> =
+            map.iter().map(|(k, v)| (k.to_string(), v)).collect();
+        as_str.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> std::result::Result<BTreeMap<usize, PathBuf>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = BTreeMap::<String, PathBuf>::deserialize(deserializer)?;
+        let mut out = BTreeMap::new();
+        for (k, v) in raw {
+            let idx = k.parse::<usize>().map_err(serde::de::Error::custom)?;
+            out.insert(idx, v);
+        }
+        Ok(out)
+    }
+}
+
+/// Fastresume schema extensions (P1-6): serialized inline in the compact state JSON envelope
+/// (`#[serde(flatten)]`) so legacy JSON files deserialize cleanly with empty defaults while
+/// preserving source compatibility for existing `CompactTorrentState` struct literals.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastresumeExtras {
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "file_renames_serde"
+    )]
+    pub file_renames: BTreeMap<usize, PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_name_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_fingerprints: Vec<(u64, i64)>,
+}
+
+impl FastresumeExtras {
+    pub fn is_empty(&self) -> bool {
+        self.file_renames.is_empty()
+            && self.root_name_override.is_none()
+            && self.file_fingerprints.is_empty()
+    }
+}
+
 #[derive(Serialize)]
 struct CompactStateEnvelopeRef<'a> {
     schema_version: u32,
     #[serde(flatten)]
     state: &'a CompactTorrentState,
+    #[serde(flatten)]
+    extras: &'a FastresumeExtras,
 }
 
 #[derive(Deserialize)]
@@ -31,11 +91,14 @@ struct CompactStateEnvelopeOwned {
     schema_version: u32,
     #[serde(flatten)]
     state: CompactTorrentState,
+    #[serde(flatten, default)]
+    extras: FastresumeExtras,
 }
 
 #[derive(Debug, Default)]
 pub struct ResumeLoadReport {
     pub states: Vec<(TorrentMetainfo, CompactTorrentState)>,
+    pub extras_by_hash: BTreeMap<String, FastresumeExtras>,
     pub quarantined_paths: Vec<PathBuf>,
     pub recoverable_hashes: Vec<String>,
 }
@@ -297,6 +360,16 @@ pub fn save_torrent_bytes(resume_dir: &Path, info_hash: &str, raw: &[u8]) -> Res
 }
 
 pub fn save_compact_state(resume_dir: &Path, state: &CompactTorrentState) -> Result<()> {
+    save_compact_state_with_extras(resume_dir, state, &FastresumeExtras::default())
+}
+
+/// Persist compact torrent state together with inline `FastresumeExtras` (`file_renames`,
+/// `root_name_override`, `file_fingerprints`) atomically at `0o600`.
+pub fn save_compact_state_with_extras(
+    resume_dir: &Path,
+    state: &CompactTorrentState,
+    extras: &FastresumeExtras,
+) -> Result<()> {
     let hash = validate_info_hash_hex(&state.info_hash)?;
     let target = checked_state_file_path(resume_dir, &hash)?;
     create_dir_all_0700(resume_dir)?;
@@ -316,11 +389,57 @@ pub fn save_compact_state(resume_dir: &Path, state: &CompactTorrentState) -> Res
     let envelope = CompactStateEnvelopeRef {
         schema_version: COMPACT_STATE_SCHEMA_VERSION,
         state: to_write,
+        extras,
     };
     let data =
         serde_json::to_vec_pretty(&envelope).map_err(|e| MonarrError::Internal(e.to_string()))?;
     write_file_atomic_0600_with_sync(&target, &data, true)?;
     Ok(())
+}
+
+/// Load `FastresumeExtras` from an existing persisted `{hash}.json` compact state file.
+pub fn load_compact_state_extras(resume_dir: &Path, info_hash: &str) -> Result<FastresumeExtras> {
+    let target = checked_state_file_path(resume_dir, info_hash)?;
+    if !target.exists() {
+        return Ok(FastresumeExtras::default());
+    }
+    let raw = std::fs::read(&target)?;
+    let env = serde_json::from_slice::<CompactStateEnvelopeOwned>(&raw)
+        .map_err(|e| MonarrError::Parse(format!("corrupt compact resume JSON: {e}")))?;
+    Ok(env.extras)
+}
+
+/// Compute O(F) metadata-only `(file_size_bytes, mtime_unix_secs)` fastresume fingerprints
+/// without reading any file contents. Missing or unreadable files record `(0, 0)`.
+pub fn compute_file_fingerprints(paths: &[PathBuf]) -> Vec<(u64, i64)> {
+    paths
+        .iter()
+        .map(|p| match std::fs::metadata(p) {
+            Ok(meta) if meta.is_file() => {
+                let mtime_secs = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+                    .unwrap_or(0);
+                (meta.len(), mtime_secs)
+            }
+            _ => (0, 0),
+        })
+        .collect()
+}
+
+/// Verify on-disk file sizes and modification timestamps against saved fastresume fingerprints.
+/// Returns `true` when `expected` is empty (legacy resume files) or every file matches.
+pub fn verify_file_fingerprints(paths: &[PathBuf], expected: &[(u64, i64)]) -> bool {
+    if expected.is_empty() {
+        return true;
+    }
+    if paths.len() != expected.len() {
+        return false;
+    }
+    let actual = compute_file_fingerprints(paths);
+    actual == expected
 }
 
 pub fn delete_compact_state(resume_dir: &Path, info_hash: &str) {
@@ -335,6 +454,7 @@ pub fn delete_compact_state(resume_dir: &Path, info_hash: &str) {
 /// files to `*.corrupt` instead of aborting startup for healthy torrents.
 pub fn load_all_states_detailed(resume_dir: &Path) -> Result<ResumeLoadReport> {
     let mut loaded: BTreeMap<String, (TorrentMetainfo, CompactTorrentState)> = BTreeMap::new();
+    let mut extras_by_hash: BTreeMap<String, FastresumeExtras> = BTreeMap::new();
     let mut quarantined_paths = Vec::new();
     let mut recoverable_hashes = Vec::new();
     let dir = state_dir(resume_dir);
@@ -369,9 +489,9 @@ pub fn load_all_states_detailed(resume_dir: &Path) -> Result<ResumeLoadReport> {
                     }
                     let hash =
                         validate_info_hash_hex(&env.state.info_hash).map_err(|e| e.to_string())?;
-                    Ok((hash, env.state))
+                    Ok((hash, env.state, env.extras))
                 });
-            let (hash, st) = match parsed {
+            let (hash, st, extras) = match parsed {
                 Ok(v) => v,
                 Err(reason) => {
                     error!(
@@ -423,6 +543,9 @@ pub fn load_all_states_detailed(resume_dir: &Path) -> Result<ResumeLoadReport> {
             } else {
                 continue;
             };
+            if !extras.is_empty() {
+                extras_by_hash.insert(hash.clone(), extras);
+            }
             loaded.insert(hash, (meta, st));
         }
     }
@@ -500,6 +623,7 @@ pub fn load_all_states_detailed(resume_dir: &Path) -> Result<ResumeLoadReport> {
 
     Ok(ResumeLoadReport {
         states: loaded.into_values().collect(),
+        extras_by_hash,
         quarantined_paths,
         recoverable_hashes,
     })
@@ -871,5 +995,63 @@ mod tests {
         assert_eq!(report.states.len(), 1);
         assert_eq!(report.states[0].0.info_hash_v1_hex, meta1.info_hash_v1_hex);
         assert_eq!(report.quarantined_paths.len(), 1);
+    }
+
+    #[test]
+    fn fastresume_extras_roundtrip_and_fingerprint_validation() {
+        let dir = tempdir().unwrap();
+        let (raw, meta) = make_test_torrent("renamed-pack.iso");
+        save_torrent_bytes(dir.path(), &meta.info_hash_v1_hex, &raw).unwrap();
+
+        let data_file = dir.path().join("media.mkv");
+        std::fs::write(&data_file, vec![0x5Au8; 4096]).unwrap();
+        let fps = compute_file_fingerprints(std::slice::from_ref(&data_file));
+        assert_eq!(fps.len(), 1);
+        assert_eq!(fps[0].0, 4096);
+        assert!(verify_file_fingerprints(
+            std::slice::from_ref(&data_file),
+            &fps
+        ));
+
+        let mut renames = BTreeMap::new();
+        renames.insert(0usize, PathBuf::from("Season 01/Episode 01.mkv"));
+        let extras = FastresumeExtras {
+            file_renames: renames,
+            root_name_override: Some("Show.S01.Renamed".into()),
+            file_fingerprints: fps.clone(),
+        };
+
+        let st = make_compact_state(&meta.info_hash_v1_hex, dir.path().to_path_buf());
+        save_compact_state_with_extras(dir.path(), &st, &extras).unwrap();
+
+        // Top-level JSON keys match the flattened schema directly.
+        let json_raw =
+            std::fs::read_to_string(state_file_path(dir.path(), &meta.info_hash_v1_hex)).unwrap();
+        assert!(json_raw.contains("\"file_renames\""));
+        assert!(json_raw.contains("\"root_name_override\""));
+        assert!(json_raw.contains("\"file_fingerprints\""));
+
+        let loaded_extras = load_compact_state_extras(dir.path(), &meta.info_hash_v1_hex).unwrap();
+        assert_eq!(loaded_extras, extras);
+
+        let report = load_all_states_detailed(dir.path()).unwrap();
+        assert_eq!(report.states.len(), 1);
+        assert_eq!(
+            report.extras_by_hash.get(&meta.info_hash_v1_hex),
+            Some(&extras)
+        );
+
+        // Offline truncation invalidates fastresume fingerprint.
+        std::fs::write(&data_file, vec![0x5Au8; 1024]).unwrap();
+        assert!(!verify_file_fingerprints(
+            std::slice::from_ref(&data_file),
+            &fps
+        ));
+        // Offline deletion also invalidates fastresume fingerprint.
+        std::fs::remove_file(&data_file).unwrap();
+        assert!(!verify_file_fingerprints(
+            std::slice::from_ref(&data_file),
+            &fps
+        ));
     }
 }

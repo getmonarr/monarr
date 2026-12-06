@@ -7,19 +7,94 @@ use bytes::Bytes;
 use monarr_core::{MonarrError, Result, TransferContentLayout, TransferFilePriority};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 const DEFAULT_CACHE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_OPEN_FILES: usize = 192;
+const MIN_OPEN_FILES: usize = 64;
+const DEFAULT_OPEN_FILES: usize = 256;
+const MAX_OPEN_FILES_CAP: usize = 1024;
 const WRITE_QUEUE_MAX_BYTES: usize = 96 * 1024 * 1024;
 const WRITE_WORKERS: usize = 8;
 const READ_AHEAD_BYTES: usize = 256 * 1024;
+const BLOCK_CACHE_SHARDS: usize = 16;
+const MOUNT_SPACE_CACHE_TTL: Duration = Duration::from_secs(15);
+const MOUNT_SPACE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const VERIFICATION_CANCELLED_MSG: &str = "bitfield verification cancelled";
+
+/// Returns `true` when `err` indicates `verify_bitfield_with_partfile_cancellable` was
+/// aborted early because its `CancellationToken` was triggered.
+pub fn is_verification_cancelled_error(err: &MonarrError) -> bool {
+    matches!(
+        err,
+        MonarrError::Transfer { backend, message }
+            if backend == "native_bt" && message == VERIFICATION_CANCELLED_MSG
+    )
+}
+
+/// Strategy for preallocating torrent files on disk before piece writes begin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreallocationMode {
+    /// Create 0-byte sparse files without reserving extents (optimal on ZFS/Btrfs CoW).
+    #[default]
+    Sparse,
+    /// Reserve contiguous extents via `fallocate` when supported, falling back safely to sparse
+    /// on unsupported filesystems (`ENOTSUP`/`EOPNOTSUPP`/`ENOSYS`).
+    Fallocate,
+    /// Automatically choose `Fallocate` on non-CoW filesystems (ext4/XFS) and `Sparse` on CoW
+    /// filesystems (ZFS/Btrfs) or platforms without `fallocate`.
+    Auto,
+}
+
+impl PreallocationMode {
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Sparse => 0,
+            Self::Fallocate => 1,
+            Self::Auto => 2,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Fallocate,
+            2 => Self::Auto,
+            _ => Self::Sparse,
+        }
+    }
+}
+
+/// Detect a safe `FileHandlePool` FD capacity from the process open-file limit (`rlimit / 4`,
+/// clamped to `64..=1024`), falling back to `256` when limits are unavailable.
+pub fn recommended_file_pool_capacity() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/proc/self/limits") {
+            for line in raw.lines() {
+                if let Some(rest) = line.strip_prefix("Max open files") {
+                    if let Some(soft_tok) = rest.split_whitespace().next() {
+                        if soft_tok.eq_ignore_ascii_case("unlimited") {
+                            return MAX_OPEN_FILES_CAP;
+                        }
+                        if let Ok(soft) = soft_tok.parse::<u64>() {
+                            let quarter = (soft / 4).min(usize::MAX as u64) as usize;
+                            return quarter.clamp(MIN_OPEN_FILES, MAX_OPEN_FILES_CAP);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    DEFAULT_OPEN_FILES
+}
 
 /// Returns `true` when `err` represents a piece that failed hash verification: bytes a peer
 /// sent that do not match the torrent (as opposed to a local disk error or a defect in the
@@ -117,7 +192,7 @@ pub fn probe_storage_writable(save_root: &Path, need_bytes: u64) -> Result<()> {
     };
     let _ = std::fs::remove_file(&probe);
     write_res?;
-    let avail = available_disk_bytes(save_root)?;
+    let avail = available_disk_bytes_uncached(save_root)?;
     if avail < need_bytes {
         return Err(MonarrError::Io(std::io::Error::new(
             std::io::ErrorKind::StorageFull,
@@ -263,6 +338,7 @@ pub struct V2PieceSlot {
 #[derive(Debug, Clone)]
 pub struct PieceMap {
     pub save_root: PathBuf,
+    canonical_save_root: Arc<OnceLock<PathBuf>>,
     pub files: Vec<MappedFile>,
     pub total_size: u64,
     pub piece_length: u64,
@@ -335,8 +411,18 @@ impl PieceMap {
         } else {
             meta.pieces_v1.len()
         };
+        let canonical_save_root = Arc::new(OnceLock::new());
+        let root_probe = if save_path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            save_path
+        };
+        if let Ok(canon) = std::fs::canonicalize(root_probe) {
+            let _ = canonical_save_root.set(canon);
+        }
         Self {
             save_root: save_path.to_path_buf(),
+            canonical_save_root,
             files,
             total_size: meta.total_size,
             piece_length,
@@ -345,6 +431,23 @@ impl PieceMap {
             v2_pieces,
             is_pure_v2,
         }
+    }
+
+    /// Returns the cached canonicalized `save_root` path, lazily computing it once `save_root` exists.
+    pub fn canonical_save_root(&self) -> Option<&Path> {
+        if let Some(p) = self.canonical_save_root.get() {
+            return Some(p.as_path());
+        }
+        let root_probe = if self.save_root.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            self.save_root.as_path()
+        };
+        if let Ok(canon) = std::fs::canonicalize(root_probe) {
+            let _ = self.canonical_save_root.set(canon);
+            return self.canonical_save_root.get().map(PathBuf::as_path);
+        }
+        None
     }
 
     pub fn piece_size(&self, index: u32) -> Option<usize> {
@@ -548,18 +651,27 @@ impl PieceMap {
                 self.total_size
             )));
         }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
         let mut slices = Vec::new();
         let mut cursor = global_offset;
         let mut remaining = len;
-        for f in &self.files {
+        let start_idx = self
+            .files
+            .partition_point(|f| f.start_offset.saturating_add(f.length) <= cursor);
+        for f in &self.files[start_idx..] {
             if remaining == 0 {
                 break;
             }
             if f.length == 0 {
                 continue;
             }
-            let f_end = f.start_offset + f.length;
-            if cursor >= f_end || cursor + (remaining as u64) <= f.start_offset {
+            if f.start_offset >= end {
+                break;
+            }
+            let f_end = f.start_offset.saturating_add(f.length);
+            if cursor >= f_end {
                 continue;
             }
             let file_offset = cursor - f.start_offset;
@@ -600,109 +712,486 @@ pub struct DiskCacheStats {
     pub misses: u64,
 }
 
+/// Pure-safe (`#![forbid(unsafe_code)]`) O(1) index-linked LRU map backed by a dense Vec arena.
 #[derive(Debug)]
-struct CacheEntry {
-    data: Bytes,
-    last_tick: u64,
+struct LruEntry<K, V> {
+    key: K,
+    value: V,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
 #[derive(Debug)]
-struct BlockCache {
-    max_bytes: usize,
+struct LruMap<K, V> {
+    index: HashMap<K, usize>,
+    nodes: Vec<Option<LruEntry<K, V>>>,
+    free_list: Vec<usize>,
+    head: Option<usize>, // MRU
+    tail: Option<usize>, // LRU
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> LruMap<K, V> {
+    fn new() -> Self {
+        Self {
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free_list: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
+        self.index.contains_key(key)
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = match self.nodes.get(idx).and_then(Option::as_ref) {
+            Some(node) => (node.prev, node.next),
+            None => return,
+        };
+        if let Some(p) = prev {
+            if let Some(p_node) = self.nodes.get_mut(p).and_then(Option::as_mut) {
+                p_node.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            if let Some(n_node) = self.nodes.get_mut(n).and_then(Option::as_mut) {
+                n_node.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+        if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
+            node.prev = None;
+            node.next = None;
+        }
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
+            node.prev = None;
+            node.next = old_head;
+        }
+        if let Some(h) = old_head {
+            if let Some(h_node) = self.nodes.get_mut(h).and_then(Option::as_mut) {
+                h_node.prev = Some(idx);
+            }
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        self.push_front(idx);
+    }
+
+    fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
+        let idx = *self.index.get(key)?;
+        self.move_to_front(idx);
+        self.nodes
+            .get_mut(idx)
+            .and_then(Option::as_mut)
+            .map(|n| &mut n.value)
+    }
+
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        if let Some(&idx) = self.index.get(&key) {
+            let old = self
+                .nodes
+                .get_mut(idx)
+                .and_then(Option::as_mut)
+                .map(|n| std::mem::replace(&mut n.value, value));
+            self.move_to_front(idx);
+            return old;
+        }
+        let entry = LruEntry {
+            key: key.clone(),
+            value,
+            prev: None,
+            next: None,
+        };
+        let idx = if let Some(slot) = self.free_list.pop() {
+            if let Some(cell) = self.nodes.get_mut(slot) {
+                *cell = Some(entry);
+            }
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(entry));
+            slot
+        };
+        self.index.insert(key, idx);
+        self.push_front(idx);
+        None
+    }
+
+    fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
+        let idx = self.index.remove(key)?;
+        self.unlink(idx);
+        let entry = self.nodes.get_mut(idx).and_then(Option::take)?;
+        self.free_list.push(idx);
+        self.maybe_compact();
+        Some(entry.value)
+    }
+
+    fn pop_lru(&mut self) -> Option<(K, V)> {
+        let idx = self.tail?;
+        self.unlink(idx);
+        let entry = self.nodes.get_mut(idx).and_then(Option::take)?;
+        self.index.remove(&entry.key);
+        self.free_list.push(idx);
+        self.maybe_compact();
+        Some((entry.key, entry.value))
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.index.is_empty() {
+            self.nodes.clear();
+            self.free_list.clear();
+            self.head = None;
+            self.tail = None;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct BlockCacheShard {
     used_bytes: usize,
     hits: u64,
     misses: u64,
-    tick: u64,
-    entries: HashMap<CacheKey, CacheEntry>,
+    lru: LruMap<CacheKey, Bytes>,
+    /// Secondary index mapping `(info_hash, piece)` -> cached block keys in this shard
+    /// so verified-piece write invalidation is O(1) when absent and O(blocks_in_piece) when present.
+    piece_keys: HashMap<([u8; 20], u32), Vec<CacheKey>>,
 }
 
-impl BlockCache {
-    fn new(max_bytes: usize) -> Self {
+impl BlockCacheShard {
+    fn new() -> Self {
         Self {
-            max_bytes,
             used_bytes: 0,
             hits: 0,
             misses: 0,
-            tick: 0,
-            entries: HashMap::new(),
+            lru: LruMap::new(),
+            piece_keys: HashMap::new(),
         }
     }
 
     fn get(&mut self, key: &CacheKey) -> Option<Bytes> {
-        if let Some(entry) = self.entries.get_mut(key) {
-            self.tick = self.tick.wrapping_add(1);
-            entry.last_tick = self.tick;
+        if let Some(data) = self.lru.get_mut(key) {
             self.hits = self.hits.saturating_add(1);
-            Some(entry.data.clone())
+            Some(data.clone())
         } else {
             self.misses = self.misses.saturating_add(1);
             None
         }
     }
 
-    fn insert(&mut self, key: CacheKey, data: Bytes) {
+    /// Insert `data` into this shard and return `(added_bytes, removed_bytes)` delta.
+    fn insert(&mut self, key: CacheKey, data: Bytes) -> (usize, usize) {
         let sz = data.len();
-        if sz == 0 || sz > self.max_bytes {
+        if let Some(old) = self.lru.insert(key, data) {
+            let old_sz = old.len();
+            self.used_bytes = self.used_bytes.saturating_sub(old_sz).saturating_add(sz);
+            (sz, old_sz)
+        } else {
+            self.piece_keys
+                .entry((key.info_hash, key.piece))
+                .or_default()
+                .push(key);
+            self.used_bytes = self.used_bytes.saturating_add(sz);
+            (sz, 0)
+        }
+    }
+
+    fn pop_lru_bytes(&mut self) -> Option<usize> {
+        let (k, data) = self.lru.pop_lru()?;
+        let sz = data.len();
+        self.used_bytes = self.used_bytes.saturating_sub(sz);
+        self.detach_piece_key(&k);
+        Some(sz)
+    }
+
+    fn detach_piece_key(&mut self, key: &CacheKey) {
+        let pk = (key.info_hash, key.piece);
+        let remove_entry = if let Some(list) = self.piece_keys.get_mut(&pk) {
+            if let Some(pos) = list.iter().position(|existing| existing == key) {
+                list.swap_remove(pos);
+            }
+            list.is_empty()
+        } else {
+            false
+        };
+        if remove_entry {
+            self.piece_keys.remove(&pk);
+        }
+    }
+
+    /// Remove all cached blocks belonging to `(info_hash, piece)` and return freed bytes.
+    fn invalidate_piece(&mut self, info_hash: &[u8; 20], piece: u32) -> usize {
+        let Some(keys) = self.piece_keys.remove(&(*info_hash, piece)) else {
+            return 0;
+        };
+        let mut freed = 0usize;
+        for k in keys {
+            if let Some(data) = self.lru.remove(&k) {
+                let sz = data.len();
+                self.used_bytes = self.used_bytes.saturating_sub(sz);
+                freed = freed.saturating_add(sz);
+            }
+        }
+        freed
+    }
+
+    /// Remove all cached blocks belonging to `info_hash` and return freed bytes.
+    fn invalidate_info_hash(&mut self, info_hash: &[u8; 20]) -> usize {
+        let matching_pieces: Vec<u32> = self
+            .piece_keys
+            .keys()
+            .filter_map(|(h, p)| if h == info_hash { Some(*p) } else { None })
+            .collect();
+        let mut freed = 0usize;
+        for p in matching_pieces {
+            freed = freed.saturating_add(self.invalidate_piece(info_hash, p));
+        }
+        freed
+    }
+
+    fn shrink_if_sparse(&mut self) {
+        if self.lru.index.capacity() > self.lru.len().saturating_mul(2).max(16) {
+            self.lru.index.shrink_to_fit();
+        }
+        if self.piece_keys.capacity() > self.piece_keys.len().saturating_mul(2).max(16) {
+            self.piece_keys.shrink_to_fit();
+        }
+    }
+}
+
+/// 16-way sharded O(1) LRU block cache keyed by `info_hash[0] & 0x0F`.
+#[derive(Debug)]
+struct ShardedBlockCache {
+    shards: [Mutex<BlockCacheShard>; BLOCK_CACHE_SHARDS],
+    max_bytes: AtomicUsize,
+    used_bytes: AtomicUsize,
+    evict_cursor: AtomicUsize,
+}
+
+impl ShardedBlockCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(BlockCacheShard::new())),
+            max_bytes: AtomicUsize::new(max_bytes.max(64 * 1024)),
+            used_bytes: AtomicUsize::new(0),
+            evict_cursor: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn shard_index(info_hash: &[u8; 20]) -> usize {
+        (info_hash[0] as usize) & (BLOCK_CACHE_SHARDS - 1)
+    }
+
+    fn get(&self, key: &CacheKey) -> Option<Bytes> {
+        let idx = Self::shard_index(&key.info_hash);
+        self.shards[idx].lock().ok()?.get(key)
+    }
+
+    fn insert(&self, key: CacheKey, data: Bytes) {
+        let sz = data.len();
+        let max_b = self.max_bytes.load(Ordering::Relaxed);
+        if sz == 0 || sz > max_b {
             return;
         }
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        if let Some(old) = self.entries.insert(
-            key,
-            CacheEntry {
-                data,
-                last_tick: tick,
-            },
-        ) {
-            self.used_bytes = self.used_bytes.saturating_sub(old.data.len());
+        let idx = Self::shard_index(&key.info_hash);
+        let fair_share = (max_b / BLOCK_CACHE_SHARDS).max(sz);
+        if let Ok(mut shard) = self.shards[idx].lock() {
+            let (added, replaced) = shard.insert(key, data);
+            self.adjust_used_bytes(added, replaced);
+            // Fast O(1) local eviction while this shard exceeds its fair share and global cache is full.
+            while self.used_bytes.load(Ordering::Relaxed) > max_b
+                && shard.used_bytes > fair_share
+                && shard.lru.len() > 1
+            {
+                let Some(freed) = shard.pop_lru_bytes() else {
+                    break;
+                };
+                self.sub_used_bytes(freed);
+            }
         }
-        self.used_bytes = self.used_bytes.saturating_add(sz);
-        while self.used_bytes > self.max_bytes {
-            let Some(evict_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.last_tick)
-                .map(|(k, _)| *k)
-            else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&evict_key) {
-                self.used_bytes = self.used_bytes.saturating_sub(removed.data.len());
+        if self.used_bytes.load(Ordering::Relaxed) > max_b {
+            self.evict_global_down_to(max_b);
+        }
+    }
+
+    /// Zero-copy read-ahead batch insertion: slices `ra` into `step`-byte `Bytes` views under
+    /// a single shard lock acquisition (zero extra heap allocations or copies).
+    fn insert_read_ahead(
+        &self,
+        info_hash: [u8; 20],
+        piece: u32,
+        begin: u32,
+        ra: &Bytes,
+        step: usize,
+    ) {
+        let ra_len = ra.len();
+        let max_b = self.max_bytes.load(Ordering::Relaxed);
+        if ra_len == 0 || step == 0 || max_b == 0 {
+            return;
+        }
+        let idx = Self::shard_index(&info_hash);
+        if let Ok(mut shard) = self.shards[idx].lock() {
+            let mut off = 0usize;
+            while off < ra_len {
+                let take = step.min(ra_len - off);
+                if take <= max_b {
+                    let k = CacheKey {
+                        info_hash,
+                        piece,
+                        begin: begin.saturating_add(off as u32),
+                        len: take as u32,
+                    };
+                    let (added, replaced) = shard.insert(k, ra.slice(off..off + take));
+                    self.adjust_used_bytes(added, replaced);
+                }
+                off += take;
+            }
+            let fair_share = (max_b / BLOCK_CACHE_SHARDS).max(ra_len);
+            while self.used_bytes.load(Ordering::Relaxed) > max_b
+                && shard.used_bytes > fair_share
+                && shard.lru.len() > 1
+            {
+                let Some(freed) = shard.pop_lru_bytes() else {
+                    break;
+                };
+                self.sub_used_bytes(freed);
+            }
+        }
+        if self.used_bytes.load(Ordering::Relaxed) > max_b {
+            self.evict_global_down_to(max_b);
+        }
+    }
+
+    fn invalidate_piece(&self, info_hash: &[u8; 20], piece: u32) {
+        let idx = Self::shard_index(info_hash);
+        if let Ok(mut shard) = self.shards[idx].lock() {
+            let freed = shard.invalidate_piece(info_hash, piece);
+            self.sub_used_bytes(freed);
+        }
+    }
+
+    fn invalidate_info_hash(&self, info_hash: &[u8; 20]) {
+        let idx = Self::shard_index(info_hash);
+        if let Ok(mut shard) = self.shards[idx].lock() {
+            let freed = shard.invalidate_info_hash(info_hash);
+            self.sub_used_bytes(freed);
+        }
+    }
+
+    fn set_max_bytes(&self, new_max: usize) {
+        let clamped = new_max.max(64 * 1024);
+        self.max_bytes.store(clamped, Ordering::Relaxed);
+        self.evict_global_down_to(clamped);
+        for s in &self.shards {
+            if let Ok(mut shard) = s.lock() {
+                shard.shrink_if_sparse();
             }
         }
     }
 
-    fn invalidate_info_hash(&mut self, info_hash: &[u8; 20]) {
-        self.entries.retain(|k, _| &k.info_hash != info_hash);
-        self.used_bytes = self.entries.values().map(|e| e.data.len()).sum();
-    }
-
-    fn set_max_bytes(&mut self, new_max: usize) {
-        self.max_bytes = new_max.max(64 * 1024);
-        while self.used_bytes > self.max_bytes {
-            let Some(evict_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.last_tick)
-                .map(|(k, _)| *k)
-            else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&evict_key) {
-                self.used_bytes = self.used_bytes.saturating_sub(removed.data.len());
+    fn stats(&self) -> DiskCacheStats {
+        let mut used = 0usize;
+        let mut entry_count = 0usize;
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        for s in &self.shards {
+            if let Ok(shard) = s.lock() {
+                used = used.saturating_add(shard.used_bytes);
+                entry_count = entry_count.saturating_add(shard.lru.len());
+                hits = hits.saturating_add(shard.hits);
+                misses = misses.saturating_add(shard.misses);
             }
         }
-        if self.entries.capacity() > self.entries.len().saturating_mul(2).max(16) {
-            self.entries.shrink_to_fit();
+        DiskCacheStats {
+            max_bytes: self.max_bytes.load(Ordering::Relaxed),
+            used_bytes: used,
+            entry_count,
+            hits,
+            misses,
         }
+    }
+
+    fn evict_global_down_to(&self, limit: usize) {
+        let mut empty_streak = 0usize;
+        while self.used_bytes.load(Ordering::Relaxed) > limit && empty_streak < BLOCK_CACHE_SHARDS {
+            let idx = self.evict_cursor.fetch_add(1, Ordering::Relaxed) & (BLOCK_CACHE_SHARDS - 1);
+            let mut freed_any = false;
+            if let Ok(mut shard) = self.shards[idx].lock() {
+                if let Some(freed) = shard.pop_lru_bytes() {
+                    self.sub_used_bytes(freed);
+                    freed_any = true;
+                }
+            }
+            if freed_any {
+                empty_streak = 0;
+            } else {
+                empty_streak += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn adjust_used_bytes(&self, added: usize, removed: usize) {
+        if added >= removed {
+            let diff = added - removed;
+            if diff > 0 {
+                self.used_bytes.fetch_add(diff, Ordering::Relaxed);
+            }
+        } else {
+            self.sub_used_bytes(removed - added);
+        }
+    }
+
+    #[inline]
+    fn sub_used_bytes(&self, freed: usize) {
+        if freed == 0 {
+            return;
+        }
+        let _ = self
+            .used_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(freed))
+            });
     }
 }
 
 #[derive(Debug)]
 struct FilePoolInner {
     max_open: usize,
-    tick: u64,
-    handles: HashMap<PathBuf, (Arc<File>, u64, bool)>,
+    handles: LruMap<PathBuf, (Arc<File>, bool)>,
 }
 
 #[derive(Debug)]
@@ -836,44 +1325,48 @@ impl FileHandlePool {
         Self {
             inner: Mutex::new(FilePoolInner {
                 max_open: max_open.max(4),
-                tick: 0,
-                handles: HashMap::new(),
+                handles: LruMap::new(),
             }),
             cow_lock: Mutex::new(()),
             counters,
         }
     }
 
+    fn max_open(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|g| g.max_open)
+            .unwrap_or(DEFAULT_OPEN_FILES)
+    }
+
     fn insert_handle(&self, path: &Path, arc_file: Arc<File>, writable: bool) {
         if let Ok(mut g) = self.inner.lock() {
-            if g.handles.len() >= g.max_open && !g.handles.contains_key(path) {
-                if let Some(evict) = g
-                    .handles
-                    .iter()
-                    .min_by_key(|(_, (_, t, _))| *t)
-                    .map(|(p, _)| p.clone())
-                {
-                    g.handles.remove(&evict);
+            if !g.handles.contains_key(path) {
+                while g.handles.len() >= g.max_open {
+                    if g.handles.pop_lru().is_none() {
+                        break;
+                    }
                 }
             }
-            g.tick = g.tick.wrapping_add(1);
-            let tick = g.tick;
-            g.handles
-                .insert(path.to_path_buf(), (arc_file, tick, writable));
+            g.handles.insert(path.to_path_buf(), (arc_file, writable));
         }
     }
 
-    fn get_or_open(&self, save_root: &Path, path: &Path, need_write: bool) -> Result<Arc<File>> {
+    fn get_or_open_with_canon(
+        &self,
+        save_root: &Path,
+        canon_save_root: Option<&Path>,
+        path: &Path,
+        need_write: bool,
+    ) -> Result<Arc<File>> {
         if let Ok(mut g) = self.inner.lock() {
             let mut evict_hardlinked = false;
             let mut hit: Option<Arc<File>> = None;
-            let next_tick = g.tick.wrapping_add(1);
-            if let Some((file, last_tick, writable)) = g.handles.get_mut(path) {
+            if let Some((file, writable)) = g.handles.get_mut(path) {
                 if !need_write || *writable {
                     if need_write && file_is_hardlinked(file) {
                         evict_hardlinked = true;
                     } else {
-                        *last_tick = next_tick;
                         hit = Some(Arc::clone(file));
                     }
                 }
@@ -881,7 +1374,6 @@ impl FileHandlePool {
             if evict_hardlinked {
                 g.handles.remove(path);
             } else if let Some(cloned) = hit {
-                g.tick = next_tick;
                 if let Some(ref c) = self.counters {
                     c.file_pool_hits.fetch_add(1, Ordering::Relaxed);
                 }
@@ -892,7 +1384,7 @@ impl FileHandlePool {
         if let Some(ref c) = self.counters {
             c.file_pool_misses.fetch_add(1, Ordering::Relaxed);
         }
-        ensure_no_symlink_escape(save_root, path)?;
+        ensure_no_symlink_escape_with_canon(save_root, canon_save_root, path)?;
         if need_write {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -904,23 +1396,20 @@ impl FileHandlePool {
                 .cow_lock
                 .lock()
                 .map_err(|_| MonarrError::Internal("file pool cow lock poisoned".into()))?;
-            ensure_no_symlink_escape(save_root, path)?;
+            ensure_no_symlink_escape_with_canon(save_root, canon_save_root, path)?;
             let broke = break_hardlink_cow(path)?;
             if broke {
                 if let Ok(mut g) = self.inner.lock() {
                     g.handles.remove(path);
                 }
             } else if let Ok(mut g) = self.inner.lock() {
-                let next_tick = g.tick.wrapping_add(1);
                 let mut hit: Option<Arc<File>> = None;
-                if let Some((file, last_tick, writable)) = g.handles.get_mut(path) {
+                if let Some((file, writable)) = g.handles.get_mut(path) {
                     if *writable && !file_is_hardlinked(file) {
-                        *last_tick = next_tick;
                         hit = Some(Arc::clone(file));
                     }
                 }
                 if let Some(cloned) = hit {
-                    g.tick = next_tick;
                     return Ok(cloned);
                 }
             }
@@ -977,13 +1466,56 @@ fn write_all_at_file(file: &File, offset: u64, buf: &[u8]) -> std::io::Result<()
     }
 }
 
-/// Reusable bounded pool of full-piece byte buffers to avoid `musl` `>= 128 KiB`
+/// Size-classed reusable bounded pool of full-piece byte buffers to avoid `musl` `>= 128 KiB`
 /// `mmap`/`munmap` page-fault and TLB-shootdown churn on every completed piece.
+///
+/// Buffers are grouped by exact piece size (`BTreeMap<usize, Vec<Vec<u8>>>`) with LRU eviction of
+/// unused size classes so 4 MiB–16 MiB piece buffers reuse reliably under a bounded byte cap.
 #[derive(Debug)]
-pub struct PieceBufferPool {
-    state: Mutex<(Vec<Vec<u8>>, usize)>,
+struct PieceBufferPoolInner {
+    buckets: BTreeMap<usize, Vec<Vec<u8>>>,
+    /// Ordered from least-recently-used size class (front) to most-recently-used (back).
+    class_lru: Vec<usize>,
+    total_count: usize,
+    total_bytes: usize,
     max_pooled: usize,
     max_pooled_bytes: usize,
+}
+
+impl PieceBufferPoolInner {
+    fn touch_class(&mut self, sz: usize) {
+        if let Some(pos) = self.class_lru.iter().position(|&s| s == sz) {
+            self.class_lru.remove(pos);
+        }
+        self.class_lru.push(sz);
+    }
+
+    fn evict_one_other_class(&mut self, avoid_size: Option<usize>) -> bool {
+        let victim_pos = self.class_lru.iter().position(|&s| {
+            Some(s) != avoid_size && self.buckets.get(&s).is_some_and(|v| !v.is_empty())
+        });
+        let Some(pos) = victim_pos else {
+            return false;
+        };
+        let victim_sz = self.class_lru[pos];
+        if let Some(bucket) = self.buckets.get_mut(&victim_sz) {
+            if let Some(removed) = bucket.pop() {
+                self.total_count = self.total_count.saturating_sub(1);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+                if bucket.is_empty() {
+                    self.buckets.remove(&victim_sz);
+                    self.class_lru.remove(pos);
+                }
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Debug)]
+pub struct PieceBufferPool {
+    state: Mutex<PieceBufferPoolInner>,
 }
 
 impl Default for PieceBufferPool {
@@ -999,18 +1531,45 @@ impl PieceBufferPool {
 
     pub fn with_byte_cap(max_pooled: usize, max_pooled_bytes: usize) -> Self {
         Self {
-            state: Mutex::new((Vec::with_capacity(max_pooled.min(64)), 0)),
-            max_pooled,
-            max_pooled_bytes,
+            state: Mutex::new(PieceBufferPoolInner {
+                buckets: BTreeMap::new(),
+                class_lru: Vec::new(),
+                total_count: 0,
+                total_bytes: 0,
+                max_pooled,
+                max_pooled_bytes,
+            }),
         }
+    }
+
+    /// Shared global size-classed piece buffer pool sized for 4 MiB–16 MiB private-tracker pieces
+    /// (default 32 buffers / 48 MiB byte cap).
+    pub fn global() -> &'static Arc<Self> {
+        static GLOBAL_POOL: OnceLock<Arc<PieceBufferPool>> = OnceLock::new();
+        GLOBAL_POOL.get_or_init(|| Arc::new(Self::with_byte_cap(32, 48 * 1024 * 1024)))
     }
 
     pub fn acquire(&self, len: usize) -> Vec<u8> {
         if len > 0 {
             if let Ok(mut g) = self.state.lock() {
-                if let Some(pos) = g.0.iter().rposition(|b| b.len() == len) {
-                    let buf = g.0.swap_remove(pos);
-                    g.1 = g.1.saturating_sub(buf.len());
+                let popped = if let Some(bucket) = g.buckets.get_mut(&len) {
+                    let b = bucket.pop();
+                    let now_empty = bucket.is_empty();
+                    if now_empty {
+                        g.buckets.remove(&len);
+                        if let Some(pos) = g.class_lru.iter().position(|&s| s == len) {
+                            g.class_lru.remove(pos);
+                        }
+                    } else {
+                        g.touch_class(len);
+                    }
+                    b
+                } else {
+                    None
+                };
+                if let Some(buf) = popped {
+                    g.total_count = g.total_count.saturating_sub(1);
+                    g.total_bytes = g.total_bytes.saturating_sub(buf.len());
                     return buf;
                 }
             }
@@ -1019,31 +1578,60 @@ impl PieceBufferPool {
     }
 
     pub fn release(&self, buf: Vec<u8>) {
-        if buf.is_empty() || self.max_pooled == 0 || self.max_pooled_bytes == 0 {
+        let sz = buf.len();
+        if sz == 0 {
             return;
         }
         if let Ok(mut g) = self.state.lock() {
-            if g.0.len() < self.max_pooled && g.1.saturating_add(buf.len()) <= self.max_pooled_bytes
+            if g.max_pooled == 0 || sz > g.max_pooled_bytes {
+                return;
+            }
+            // Evict least-recently-used *other* size classes if needed to make room for an active
+            // piece size class without churning buffers of the same size class.
+            while g.total_count >= g.max_pooled
+                || g.total_bytes.saturating_add(sz) > g.max_pooled_bytes
             {
-                g.1 = g.1.saturating_add(buf.len());
-                g.0.push(buf);
+                if !g.evict_one_other_class(Some(sz)) {
+                    return;
+                }
+            }
+            g.total_count = g.total_count.saturating_add(1);
+            g.total_bytes = g.total_bytes.saturating_add(sz);
+            g.buckets.entry(sz).or_default().push(buf);
+            g.touch_class(sz);
+        }
+    }
+
+    pub fn set_max_pooled_bytes(&self, new_max_bytes: usize) {
+        if let Ok(mut g) = self.state.lock() {
+            g.max_pooled_bytes = new_max_bytes;
+            while g.total_bytes > g.max_pooled_bytes {
+                if !g.evict_one_other_class(None) {
+                    break;
+                }
             }
         }
     }
 
+    pub fn max_pooled_bytes(&self) -> usize {
+        self.state.lock().map(|g| g.max_pooled_bytes).unwrap_or(0)
+    }
+
     pub fn clear(&self) {
         if let Ok(mut g) = self.state.lock() {
-            g.0.clear();
-            g.1 = 0;
+            g.buckets.clear();
+            g.class_lru.clear();
+            g.total_count = 0;
+            g.total_bytes = 0;
         }
     }
 
     pub fn len(&self) -> usize {
-        self.state.lock().map(|g| g.0.len()).unwrap_or(0)
+        self.state.lock().map(|g| g.total_count).unwrap_or(0)
     }
 
     pub fn pooled_bytes(&self) -> usize {
-        self.state.lock().map(|g| g.1).unwrap_or(0)
+        self.state.lock().map(|g| g.total_bytes).unwrap_or(0)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1051,7 +1639,53 @@ impl PieceBufferPool {
     }
 }
 
-pub fn available_disk_bytes(path: &Path) -> Result<u64> {
+/// Safe `fallocate` helper: reserves contiguous extents on supported filesystems (ext4/XFS)
+/// and falls back cleanly to sparse allocation (`Ok(false)`) on unsupported filesystems/OSes
+/// (`ENOTSUP`/`EOPNOTSUPP`/`ENOSYS`/`EINVAL`) while propagating hard disk errors (`ENOSPC`/`EDQUOT`).
+pub fn fallocate_file(file: &File, len: u64, mode: PreallocationMode) -> std::io::Result<bool> {
+    if len == 0 || matches!(mode, PreallocationMode::Sparse) {
+        return Ok(false);
+    }
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    {
+        if matches!(mode, PreallocationMode::Auto) && is_cow_or_virtual_fs(file) {
+            return Ok(false);
+        }
+        match rustix::fs::fallocate(file, rustix::fs::FallocateFlags::empty(), 0, len) {
+            Ok(()) => Ok(true),
+            Err(e)
+                if e == rustix::io::Errno::OPNOTSUPP
+                    || e == rustix::io::Errno::NOSYS
+                    || e == rustix::io::Errno::INVAL =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(std::io::Error::from_raw_os_error(e.raw_os_error())),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+    {
+        let _ = file;
+        Ok(false)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+fn is_cow_or_virtual_fs(file: &File) -> bool {
+    // Btrfs (0x9123683E), ZFS (0x2FC12FC1), tmpfs (0x01021994), FUSE (0x65735546).
+    const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
+    const ZFS_SUPER_MAGIC: u64 = 0x2FC1_2FC1;
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
+    match rustix::fs::fstatfs(file) {
+        Ok(st) => {
+            let magic = st.f_type as u64;
+            matches!(magic, BTRFS_SUPER_MAGIC | ZFS_SUPER_MAGIC | TMPFS_MAGIC)
+        }
+        Err(_) => false,
+    }
+}
+
+fn statvfs_available_bytes_direct(path: &Path) -> Result<u64> {
     let mut probe = path;
     while !probe.exists() {
         let Some(parent) = probe.parent() else {
@@ -1065,41 +1699,290 @@ pub fn available_disk_bytes(path: &Path) -> Result<u64> {
             path.display()
         )));
     }
-    let out = std::process::Command::new("df")
-        .arg("-Pk")
-        .arg(probe)
-        .output()
-        .map_err(|e| MonarrError::Storage(format!("df -Pk failed: {e}")))?;
-    if !out.status.success() {
-        return Err(MonarrError::Storage(format!(
-            "df -Pk exited {} for '{}'",
-            out.status,
-            probe.display()
-        )));
+    #[cfg(unix)]
+    {
+        let st = rustix::fs::statvfs(probe)
+            .map_err(|e| MonarrError::Io(std::io::Error::from_raw_os_error(e.raw_os_error())))?;
+        let block_size = if st.f_frsize > 0 {
+            st.f_frsize as u128
+        } else {
+            st.f_bsize as u128
+        };
+        let avail = (st.f_bavail as u128).saturating_mul(block_size);
+        Ok(u64::try_from(avail).unwrap_or(u64::MAX))
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let data_line = stdout
-        .lines()
-        .skip(1)
-        .filter(|l| !l.trim().is_empty())
-        .last()
-        .ok_or_else(|| MonarrError::Storage("unexpected empty df -Pk output".into()))?;
-    let cols: Vec<&str> = data_line.split_whitespace().collect();
-    if cols.len() < 4 {
-        return Err(MonarrError::Storage(format!(
-            "unexpected df -Pk columns: {data_line}"
-        )));
+    #[cfg(not(unix))]
+    {
+        let _ = probe;
+        Err(MonarrError::Storage(
+            "statvfs is unsupported on this platform".into(),
+        ))
     }
-    let avail_kib: u64 = cols[3]
-        .parse()
-        .map_err(|e| MonarrError::Storage(format!("invalid df -Pk available column: {e}")))?;
-    Ok(avail_kib.saturating_mul(1024))
+}
+
+#[derive(Debug, Clone)]
+enum MountProbeResult {
+    Ok(u64),
+    Err(String, Option<std::io::ErrorKind>),
+}
+
+impl MountProbeResult {
+    fn from_result(res: &Result<u64>) -> Self {
+        match res {
+            Ok(v) => Self::Ok(*v),
+            Err(MonarrError::Io(e)) => Self::Err(e.to_string(), Some(e.kind())),
+            Err(e) => Self::Err(e.to_string(), None),
+        }
+    }
+
+    fn to_result(&self) -> Result<u64> {
+        match self {
+            Self::Ok(v) => Ok(*v),
+            Self::Err(msg, Some(kind)) => {
+                Err(MonarrError::Io(std::io::Error::new(*kind, msg.clone())))
+            }
+            Self::Err(msg, None) => Err(MonarrError::Storage(msg.clone())),
+        }
+    }
+}
+
+struct InFlightProbe {
+    result: Mutex<Option<MountProbeResult>>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct MountCacheSlot {
+    cached: Option<(u64, Instant)>,
+    in_flight: Option<Arc<InFlightProbe>>,
+}
+
+/// 15-second single-flight per-mount free-space cache backed by pure-safe `rustix::fs::statvfs`.
+///
+/// Guarantees:
+/// - Zero subprocess forks (`df -Pk` removed).
+/// - Paths with spaces, quotes, or unicode work natively.
+/// - At most ONE in-flight probe per mount key; concurrent callers share the in-flight probe and
+///   time out cleanly after `probe_timeout` so a hung NFS/SMB NAS mount never exhausts the Tokio
+///   blocking thread pool or blocks healthy sibling mounts.
+pub struct MountSpaceCache {
+    ttl: Duration,
+    probe_timeout: Duration,
+    entries: Mutex<HashMap<PathBuf, MountCacheSlot>>,
+}
+
+impl MountSpaceCache {
+    pub fn new(ttl: Duration, probe_timeout: Duration) -> Self {
+        Self {
+            ttl,
+            probe_timeout,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn available_bytes(&self, path: &Path) -> Result<u64> {
+        self.available_bytes_with_probe(path, statvfs_available_bytes_direct)
+    }
+
+    /// Force an uncached `statvfs` probe and update the cached value on success.
+    pub fn probe_fresh(&self, path: &Path) -> Result<u64> {
+        let res = statvfs_available_bytes_direct(path);
+        if let Ok(bytes) = res {
+            if let Ok(mut map) = self.entries.lock() {
+                let slot = map.entry(path.to_path_buf()).or_default();
+                slot.cached = Some((bytes, Instant::now()));
+            }
+        }
+        res
+    }
+
+    pub fn invalidate(&self, path: &Path) {
+        if let Ok(mut map) = self.entries.lock() {
+            if let Some(slot) = map.get_mut(path) {
+                slot.cached = None;
+            }
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut map) = self.entries.lock() {
+            map.clear();
+        }
+    }
+
+    fn available_bytes_with_probe<F>(&self, path: &Path, probe_fn: F) -> Result<u64>
+    where
+        F: FnOnce(&Path) -> Result<u64>,
+    {
+        let key = path.to_path_buf();
+        let existing_flight: Option<Arc<InFlightProbe>>;
+        let our_flight: Option<Arc<InFlightProbe>>;
+        {
+            let mut map = self
+                .entries
+                .lock()
+                .map_err(|_| MonarrError::Internal("mount space cache lock poisoned".into()))?;
+            let slot = map.entry(key.clone()).or_default();
+            if let Some((bytes, fetched_at)) = slot.cached {
+                if fetched_at.elapsed() < self.ttl {
+                    return Ok(bytes);
+                }
+            }
+            if let Some(ref flight) = slot.in_flight {
+                existing_flight = Some(Arc::clone(flight));
+                our_flight = None;
+            } else {
+                let flight = Arc::new(InFlightProbe {
+                    result: Mutex::new(None),
+                    cv: Condvar::new(),
+                });
+                slot.in_flight = Some(Arc::clone(&flight));
+                existing_flight = None;
+                our_flight = Some(flight);
+            }
+        }
+
+        if let Some(flight) = existing_flight {
+            let Ok(mut guard) = flight.result.lock() else {
+                return Err(MonarrError::Internal(
+                    "mount probe wait lock poisoned".into(),
+                ));
+            };
+            let deadline = Instant::now() + self.probe_timeout;
+            while guard.is_none() {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(MonarrError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "mount space probe timed out waiting on hung mount '{}'",
+                            path.display()
+                        ),
+                    )));
+                };
+                match flight.cv.wait_timeout(guard, rem) {
+                    Ok((g, timeout_res)) => {
+                        guard = g;
+                        if timeout_res.timed_out() && guard.is_none() {
+                            return Err(MonarrError::Io(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                format!(
+                                    "mount space probe timed out waiting on hung mount '{}'",
+                                    path.display()
+                                ),
+                            )));
+                        }
+                    }
+                    Err(_) => {
+                        return Err(MonarrError::Internal("mount probe condvar poisoned".into()));
+                    }
+                }
+            }
+            return match guard.as_ref() {
+                Some(r) => r.to_result(),
+                None => Err(MonarrError::Storage(
+                    "mount probe returned no result".into(),
+                )),
+            };
+        }
+
+        // We own the single-flight probe for `key`. Ensure cleanup even on early return.
+        struct FlightGuard<'a> {
+            cache: &'a MountSpaceCache,
+            key: PathBuf,
+            flight: Arc<InFlightProbe>,
+            completed: bool,
+        }
+        impl Drop for FlightGuard<'_> {
+            fn drop(&mut self) {
+                if !self.completed {
+                    if let Ok(mut map) = self.cache.entries.lock() {
+                        if let Some(slot) = map.get_mut(&self.key) {
+                            if slot
+                                .in_flight
+                                .as_ref()
+                                .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
+                            {
+                                slot.in_flight = None;
+                            }
+                        }
+                    }
+                    if let Ok(mut g) = self.flight.result.lock() {
+                        if g.is_none() {
+                            *g = Some(MountProbeResult::Err(
+                                "mount space probe aborted".into(),
+                                None,
+                            ));
+                        }
+                    }
+                    self.flight.cv.notify_all();
+                }
+            }
+        }
+
+        let Some(flight) = our_flight else {
+            return Err(MonarrError::Internal("missing single-flight slot".into()));
+        };
+        let mut guard = FlightGuard {
+            cache: self,
+            key: key.clone(),
+            flight: Arc::clone(&flight),
+            completed: false,
+        };
+
+        let res = probe_fn(path);
+        let probe_res = MountProbeResult::from_result(&res);
+
+        if let Ok(mut map) = self.entries.lock() {
+            let slot = map.entry(key).or_default();
+            if let Ok(bytes) = res {
+                slot.cached = Some((bytes, Instant::now()));
+            }
+            if slot
+                .in_flight
+                .as_ref()
+                .is_some_and(|f| Arc::ptr_eq(f, &flight))
+            {
+                slot.in_flight = None;
+            }
+        }
+        if let Ok(mut r) = flight.result.lock() {
+            *r = Some(probe_res);
+        }
+        flight.cv.notify_all();
+        guard.completed = true;
+        res
+    }
+}
+
+/// Returns the process-wide 15s single-flight `MountSpaceCache`.
+pub fn global_mount_space_cache() -> &'static MountSpaceCache {
+    static CACHE: OnceLock<MountSpaceCache> = OnceLock::new();
+    CACHE.get_or_init(|| MountSpaceCache::new(MOUNT_SPACE_CACHE_TTL, MOUNT_SPACE_PROBE_TIMEOUT))
+}
+
+/// Query free disk bytes using pure-safe `rustix::fs::statvfs` backed by a 15-second
+/// single-flight per-mount cache (zero subprocesses, safe on paths with spaces, isolates hung mounts).
+pub fn available_disk_bytes(path: &Path) -> Result<u64> {
+    global_mount_space_cache().available_bytes(path)
+}
+
+/// Uncached pure-safe `rustix::fs::statvfs` free-space probe (updates the global cache on success).
+pub fn available_disk_bytes_uncached(path: &Path) -> Result<u64> {
+    global_mount_space_cache().probe_fresh(path)
 }
 
 /// Reject any torrent file or parent directory path that escapes `save_root` via
 /// path traversal (`..`) or a pre-existing symlink strictly inside `save_root`.
 /// Ancestor symlinks *above* `save_root` (e.g. macOS `/var -> /private/var`) are allowed.
 pub fn ensure_no_symlink_escape(save_root: &Path, target: &Path) -> Result<()> {
+    ensure_no_symlink_escape_with_canon(save_root, None, target)
+}
+
+fn ensure_no_symlink_escape_with_canon(
+    save_root: &Path,
+    cached_canon_root: Option<&Path>,
+    target: &Path,
+) -> Result<()> {
     let rel = target.strip_prefix(save_root).map_err(|_| {
         MonarrError::Storage(format!(
             "symlink escape guard: target '{}' is outside save_root '{}'",
@@ -1150,16 +2033,27 @@ pub fn ensure_no_symlink_escape(save_root: &Path, target: &Path) -> Result<()> {
     }
 
     if let Some(existing) = deepest_existing {
-        let root_probe = if save_root.as_os_str().is_empty() {
-            Path::new(".")
+        let owned_canon_root;
+        let canon_root_opt = if let Some(cached) = cached_canon_root {
+            Some(cached)
         } else {
-            save_root
+            let root_probe = if save_root.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                save_root
+            };
+            match std::fs::canonicalize(root_probe) {
+                Ok(p) => {
+                    owned_canon_root = p;
+                    Some(owned_canon_root.as_path())
+                }
+                Err(_) => None,
+            }
         };
-        if let (Ok(canon_root), Ok(canon_existing)) = (
-            std::fs::canonicalize(root_probe),
-            std::fs::canonicalize(&existing),
-        ) {
-            if !canon_existing.starts_with(&canon_root) {
+        if let (Some(canon_root), Ok(canon_existing)) =
+            (canon_root_opt, std::fs::canonicalize(&existing))
+        {
+            if !canon_existing.starts_with(canon_root) {
                 return Err(MonarrError::Storage(format!(
                     "canonical path '{}' escapes save_root '{}'",
                     canon_existing.display(),
@@ -1174,11 +2068,13 @@ pub fn ensure_no_symlink_escape(save_root: &Path, target: &Path) -> Result<()> {
 
 #[derive(Clone)]
 pub struct DiskIoEngine {
-    cache: Arc<Mutex<BlockCache>>,
+    cache: Arc<ShardedBlockCache>,
     pool: Arc<FileHandlePool>,
+    piece_buf_pool: Arc<PieceBufferPool>,
     write_byte_sem: Arc<Semaphore>,
     write_worker_sem: Arc<Semaphore>,
     write_queue_max_bytes: usize,
+    preallocation_mode: Arc<AtomicU8>,
 }
 
 impl Default for DiskIoEngine {
@@ -1189,11 +2085,21 @@ impl Default for DiskIoEngine {
 
 impl DiskIoEngine {
     pub fn new(max_cache_bytes: usize) -> Self {
-        Self::build(max_cache_bytes, WRITE_QUEUE_MAX_BYTES, None)
+        Self::build(
+            max_cache_bytes,
+            WRITE_QUEUE_MAX_BYTES,
+            recommended_file_pool_capacity(),
+            None,
+        )
     }
 
     pub fn with_counters(max_cache_bytes: usize, counters: Arc<BtTelemetryCounters>) -> Self {
-        Self::build(max_cache_bytes, WRITE_QUEUE_MAX_BYTES, Some(counters))
+        Self::build(
+            max_cache_bytes,
+            WRITE_QUEUE_MAX_BYTES,
+            recommended_file_pool_capacity(),
+            Some(counters),
+        )
     }
 
     pub fn with_counters_and_limits(
@@ -1201,22 +2107,64 @@ impl DiskIoEngine {
         write_queue_max_bytes: usize,
         counters: Arc<BtTelemetryCounters>,
     ) -> Self {
-        Self::build(max_cache_bytes, write_queue_max_bytes, Some(counters))
+        Self::build(
+            max_cache_bytes,
+            write_queue_max_bytes,
+            recommended_file_pool_capacity(),
+            Some(counters),
+        )
+    }
+
+    pub fn with_file_pool_capacity(
+        max_cache_bytes: usize,
+        write_queue_max_bytes: usize,
+        max_open_files: usize,
+        counters: Option<Arc<BtTelemetryCounters>>,
+    ) -> Self {
+        Self::build(
+            max_cache_bytes,
+            write_queue_max_bytes,
+            max_open_files.clamp(MIN_OPEN_FILES, MAX_OPEN_FILES_CAP),
+            counters,
+        )
     }
 
     fn build(
         max_cache_bytes: usize,
         write_queue_max_bytes: usize,
+        max_open_files: usize,
         counters: Option<Arc<BtTelemetryCounters>>,
     ) -> Self {
         let write_max = write_queue_max_bytes.max(4 * 1024 * 1024);
+        let pool_bytes = (write_max / 2).max(32 * 1024 * 1024);
         Self {
-            cache: Arc::new(Mutex::new(BlockCache::new(max_cache_bytes.max(64 * 1024)))),
-            pool: Arc::new(FileHandlePool::new(MAX_OPEN_FILES, counters)),
+            cache: Arc::new(ShardedBlockCache::new(max_cache_bytes.max(64 * 1024))),
+            pool: Arc::new(FileHandlePool::new(max_open_files, counters)),
+            piece_buf_pool: Arc::new(PieceBufferPool::with_byte_cap(32, pool_bytes)),
             write_byte_sem: Arc::new(Semaphore::new(write_max)),
             write_worker_sem: Arc::new(Semaphore::new(WRITE_WORKERS)),
             write_queue_max_bytes: write_max,
+            preallocation_mode: Arc::new(AtomicU8::new(PreallocationMode::Sparse.to_u8())),
         }
+    }
+
+    /// Global size-classed piece buffer pool owned by this `DiskIoEngine` (supports 4 MiB–16 MiB
+    /// piece buffer reuse across torrents).
+    pub fn piece_buffer_pool(&self) -> Arc<PieceBufferPool> {
+        Arc::clone(&self.piece_buf_pool)
+    }
+
+    pub fn file_pool_capacity(&self) -> usize {
+        self.pool.max_open()
+    }
+
+    pub fn set_preallocation_mode(&self, mode: PreallocationMode) {
+        self.preallocation_mode
+            .store(mode.to_u8(), Ordering::Relaxed);
+    }
+
+    pub fn preallocation_mode(&self) -> PreallocationMode {
+        PreallocationMode::from_u8(self.preallocation_mode.load(Ordering::Relaxed))
     }
 
     pub fn write_queue_max_bytes(&self) -> usize {
@@ -1241,7 +2189,19 @@ impl DiskIoEngine {
         map: Arc<PieceMap>,
         file_priorities: Vec<TransferFilePriority>,
     ) -> Result<()> {
+        let mode = self.preallocation_mode();
+        self.preallocate_files_with_mode(map, file_priorities, mode)
+            .await
+    }
+
+    pub async fn preallocate_files_with_mode(
+        &self,
+        map: Arc<PieceMap>,
+        file_priorities: Vec<TransferFilePriority>,
+        mode: PreallocationMode,
+    ) -> Result<()> {
         tokio::task::spawn_blocking(move || -> Result<()> {
+            let canon_root = map.canonical_save_root().map(Path::to_path_buf);
             for f in &map.files {
                 if f.is_padding
                     || file_priorities.get(f.file_idx).copied()
@@ -1249,11 +2209,21 @@ impl DiskIoEngine {
                 {
                     continue;
                 }
-                ensure_no_symlink_escape(&map.save_root, &f.path)?;
+                ensure_no_symlink_escape_with_canon(
+                    &map.save_root,
+                    canon_root.as_deref(),
+                    &f.path,
+                )?;
                 if let Some(parent) = f.path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                let _handle = open_file_nofollow(&f.path, true)?;
+                let handle = open_file_nofollow(&f.path, true)?;
+                if f.length > 0 && !matches!(mode, PreallocationMode::Sparse) {
+                    let current_len = handle.metadata().map(|m| m.len()).unwrap_or(0);
+                    if current_len < f.length {
+                        let _ = fallocate_file(&handle, f.length, mode)?;
+                    }
+                }
             }
             Ok(())
         })
@@ -1265,11 +2235,16 @@ impl DiskIoEngine {
     /// durability on ext4/XFS before completion is announced or persisted.
     pub async fn sync_torrent_files(&self, map: Arc<PieceMap>) -> Result<()> {
         tokio::task::spawn_blocking(move || -> Result<()> {
+            let canon_root = map.canonical_save_root().map(Path::to_path_buf);
             for f in &map.files {
                 if f.is_padding {
                     continue;
                 }
-                ensure_no_symlink_escape(&map.save_root, &f.path)?;
+                ensure_no_symlink_escape_with_canon(
+                    &map.save_root,
+                    canon_root.as_deref(),
+                    &f.path,
+                )?;
                 if !f.path.exists() {
                     continue;
                 }
@@ -1287,38 +2262,19 @@ impl DiskIoEngine {
     /// LRU entries down to `new_max_bytes` (clamped at 256 KiB floor) on memory pressure.
     pub fn set_cache_limit_bytes(&self, new_max_bytes: usize) {
         let clamped = new_max_bytes.max(256 * 1024);
-        if let Ok(mut cache) = self.cache.lock() {
-            if cache.max_bytes != clamped {
-                cache.set_max_bytes(clamped);
-            }
+        if self.cache.max_bytes.load(Ordering::Relaxed) != clamped {
+            self.cache.set_max_bytes(clamped);
         }
     }
 
     pub fn cache_stats(&self) -> DiskCacheStats {
-        let Ok(g) = self.cache.lock() else {
-            return DiskCacheStats {
-                max_bytes: 0,
-                used_bytes: 0,
-                entry_count: 0,
-                hits: 0,
-                misses: 0,
-            };
-        };
-        DiskCacheStats {
-            max_bytes: g.max_bytes,
-            used_bytes: g.used_bytes,
-            entry_count: g.entries.len(),
-            hits: g.hits,
-            misses: g.misses,
-        }
+        self.cache.stats()
     }
 
     /// Evict cached blocks and open OS file handles for a deleted or recycled torrent
     /// so subsequent re-downloads cannot write into unlinked inodes or read stale cache blocks.
     pub fn invalidate_torrent(&self, info_hash: &[u8; 20], paths: &[PathBuf]) {
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.invalidate_info_hash(info_hash);
-        }
+        self.cache.invalidate_info_hash(info_hash);
         self.pool.evict_paths(paths);
     }
 
@@ -1363,13 +2319,10 @@ impl DiskIoEngine {
             begin,
             len,
         };
-        if let Ok(mut guard) = self.cache.lock() {
-            if let Some(hit) = guard.get(&key) {
-                return Ok(hit);
-            }
+        if let Some(hit) = self.cache.get(&key) {
+            return Ok(hit);
         }
 
-        let full_piece_slices = map.map_piece_slice(piece, 0, piece_sz)?;
         let slices = map.map_piece_slice(piece, begin, len as usize)?;
         let cache = Arc::clone(&self.cache);
         let pool = Arc::clone(&self.pool);
@@ -1383,7 +2336,8 @@ impl DiskIoEngine {
         let is_padding =
             |file_idx: usize| -> bool { map.files.get(file_idx).is_some_and(|mf| mf.is_padding) };
 
-        // Compute bounded single-file sequential read-ahead inside current piece & file bounds.
+        // Compute bounded single-file sequential read-ahead inside current piece & file bounds
+        // using O(1) direct index lookup in `map.files`.
         let single_file_ra = if slices.len() == 1
             && len == BLOCK_SIZE
             && !is_padding(slices[0].file_idx)
@@ -1391,8 +2345,13 @@ impl DiskIoEngine {
         {
             let s = &slices[0];
             map.files
-                .iter()
-                .find(|mf| mf.file_idx == s.file_idx && s.file_offset < mf.length)
+                .get(s.file_idx)
+                .filter(|mf| mf.file_idx == s.file_idx && s.file_offset < mf.length)
+                .or_else(|| {
+                    map.files
+                        .iter()
+                        .find(|mf| mf.file_idx == s.file_idx && s.file_offset < mf.length)
+                })
                 .map(|mf| {
                     let file_rem = (mf.length - s.file_offset) as usize;
                     let piece_rem = piece_sz.saturating_sub(begin as usize);
@@ -1406,32 +2365,28 @@ impl DiskIoEngine {
         };
 
         tokio::task::spawn_blocking(move || -> Result<Bytes> {
+            let canon_root = map.canonical_save_root().map(Path::to_path_buf);
             if let Some(ra_len) = single_file_ra {
                 let s = &slices[0];
-                let file = pool.get_or_open(&map.save_root, &s.path, false)?;
+                let file = pool.get_or_open_with_canon(
+                    &map.save_root,
+                    canon_root.as_deref(),
+                    &s.path,
+                    false,
+                )?;
                 let mut ra_buf = vec![0u8; ra_len];
                 read_exact_at_file(&file, s.file_offset, &mut ra_buf)?;
-                let requested = Bytes::copy_from_slice(&ra_buf[..len as usize]);
-                if let Ok(mut guard) = cache.lock() {
-                    let mut off = 0usize;
-                    let step = BLOCK_SIZE as usize;
-                    while off < ra_len {
-                        let take = step.min(ra_len - off);
-                        let k = CacheKey {
-                            info_hash,
-                            piece,
-                            begin: begin.saturating_add(off as u32),
-                            len: take as u32,
-                        };
-                        guard.insert(k, Bytes::copy_from_slice(&ra_buf[off..off + take]));
-                        off += take;
-                    }
-                }
+                // Zero-copy read-ahead: one buffer ownership transfer into `Bytes`, sliced into
+                // 16 KiB views without extra heap allocations or memcpy.
+                let ra = Bytes::from(ra_buf);
+                let requested = ra.slice(..len as usize);
+                cache.insert_read_ahead(info_hash, piece, begin, &ra, BLOCK_SIZE as usize);
                 return Ok(requested);
             }
 
             let mut out = vec![0u8; len as usize];
             let mut pos = 0usize;
+            let mut full_piece_slices: Option<Vec<FileSlice>> = None;
             for slice in slices {
                 if map
                     .files
@@ -1448,7 +2403,21 @@ impl DiskIoEngine {
                     == Some(TransferFilePriority::DoNotDownload);
                 if skipped && !slice.path.exists() {
                     if let Some((ref pf_store, ref pf_hash)) = partfile {
-                        let slice_base_off = full_piece_slices
+                        let fps = match full_piece_slices.as_ref() {
+                            Some(existing) => existing,
+                            None => {
+                                full_piece_slices = Some(map.map_piece_slice(piece, 0, piece_sz)?);
+                                match full_piece_slices.as_ref() {
+                                    Some(existing) => existing,
+                                    None => {
+                                        return Err(MonarrError::Storage(
+                                            "failed to map full piece slices".into(),
+                                        ));
+                                    }
+                                }
+                            }
+                        };
+                        let slice_base_off = fps
                             .iter()
                             .find(|fs| fs.file_idx == slice.file_idx)
                             .map(|fs| fs.file_offset)
@@ -1472,14 +2441,17 @@ impl DiskIoEngine {
                         slice.file_idx
                     )));
                 }
-                let file = pool.get_or_open(&map.save_root, &slice.path, false)?;
+                let file = pool.get_or_open_with_canon(
+                    &map.save_root,
+                    canon_root.as_deref(),
+                    &slice.path,
+                    false,
+                )?;
                 read_exact_at_file(&file, slice.file_offset, &mut out[pos..pos + slice.len])?;
                 pos += slice.len;
             }
             let bytes = Bytes::from(out);
-            if let Ok(mut guard) = cache.lock() {
-                guard.insert(key, bytes.clone());
-            }
+            cache.insert(key, bytes.clone());
             Ok(bytes)
         })
         .await
@@ -1534,7 +2506,7 @@ impl DiskIoEngine {
     #[allow(clippy::too_many_arguments)]
     pub async fn write_verified_piece_with_partfile(
         &self,
-        _info_hash: [u8; 20],
+        info_hash: [u8; 20],
         map: Arc<PieceMap>,
         piece: u32,
         data: Vec<u8>,
@@ -1596,6 +2568,7 @@ impl DiskIoEngine {
             }
             return self
                 .commit_verified_piece_slices(
+                    info_hash,
                     d,
                     map,
                     piece,
@@ -1628,6 +2601,7 @@ impl DiskIoEngine {
             }
             return self
                 .commit_verified_piece_slices(
+                    info_hash,
                     d,
                     map,
                     piece,
@@ -1643,6 +2617,7 @@ impl DiskIoEngine {
     #[allow(clippy::too_many_arguments)]
     async fn commit_verified_piece_slices(
         &self,
+        info_hash: [u8; 20],
         data: Vec<u8>,
         map: Arc<PieceMap>,
         piece: u32,
@@ -1681,6 +2656,7 @@ impl DiskIoEngine {
         }
 
         let pool = Arc::clone(&self.pool);
+        let cache = Arc::clone(&self.cache);
 
         tokio::task::spawn_blocking(move || -> Result<()> {
             let del_read = delete_gate.as_ref().and_then(|g| g.read().ok());
@@ -1691,6 +2667,7 @@ impl DiskIoEngine {
                 }
                 return Ok(());
             }
+            let canon_root = map.canonical_save_root().map(Path::to_path_buf);
             let res = (|| -> Result<()> {
                 let slices = map.map_piece_slice(piece, 0, data.len())?;
 
@@ -1740,11 +2717,18 @@ impl DiskIoEngine {
                             )?;
                         }
                     } else {
-                        let file = pool.get_or_open(&map.save_root, &slice.path, true)?;
+                        let file = pool.get_or_open_with_canon(
+                            &map.save_root,
+                            canon_root.as_deref(),
+                            &slice.path,
+                            true,
+                        )?;
                         write_all_at_file(&file, slice.file_offset, &data[pos..pos + slice.len])?;
                     }
                     pos += slice.len;
                 }
+                // Invalidate any stale cached blocks for this `(info_hash, piece)` after writing.
+                cache.invalidate_piece(&info_hash, piece);
                 Ok(())
             })();
             drop(del_read);
@@ -1767,46 +2751,104 @@ impl DiskIoEngine {
         file_priorities: Option<Vec<TransferFilePriority>>,
         partfile: Option<(Arc<PartfileStore>, String)>,
     ) -> Result<Bitfield> {
+        let cancel = CancellationToken::new();
+        self.verify_bitfield_with_partfile_cancellable(
+            map,
+            file_priorities,
+            partfile,
+            &cancel,
+            None,
+        )
+        .await
+    }
+
+    /// Verify on-disk piece hashes with cooperative cancellation (`cancel`), optional scanned-piece
+    /// `progress` counter, single reused piece buffer for BEP-52 v2 torrents, and O(1) 1-FD LRU
+    /// eviction (instead of bulk `.clear()`).
+    pub async fn verify_bitfield_with_partfile_cancellable(
+        &self,
+        map: Arc<PieceMap>,
+        file_priorities: Option<Vec<TransferFilePriority>>,
+        partfile: Option<(Arc<PartfileStore>, String)>,
+        cancel: &CancellationToken,
+        progress: Option<&Arc<AtomicU64>>,
+    ) -> Result<Bitfield> {
+        const RECHECK_MAX_OPEN_FILES: usize = 64;
+        let cancel_token = cancel.clone();
+        let progress_counter = progress.cloned();
         tokio::task::spawn_blocking(move || -> Result<Bitfield> {
             let mut bf = Bitfield::new(map.piece_count);
             if map.piece_count == 0 || map.total_size == 0 {
                 return Ok(bf);
             }
+            let canon_root = map.canonical_save_root().map(Path::to_path_buf);
             let mut buf = vec![0u8; 64 * 1024];
-            let mut open_files: HashMap<PathBuf, Option<File>> = HashMap::new();
+            let mut v2_piece_buf: Vec<u8> = if map.is_pure_v2 {
+                Vec::with_capacity(map.piece_length.min(16 * 1024 * 1024) as usize)
+            } else {
+                Vec::new()
+            };
+            let mut open_files: LruMap<PathBuf, Option<File>> = LruMap::new();
             for idx in 0..map.piece_count {
+                if cancel_token.is_cancelled() {
+                    return Err(MonarrError::Transfer {
+                        backend: "native_bt".into(),
+                        message: VERIFICATION_CANCELLED_MSG.into(),
+                    });
+                }
                 let piece_idx = idx as u32;
                 let Some(piece_sz) = map.piece_size(piece_idx) else {
+                    if let Some(ref p) = progress_counter {
+                        p.store((idx + 1) as u64, Ordering::Relaxed);
+                    }
                     continue;
                 };
                 let Ok(slices) = map.map_piece_slice(piece_idx, 0, piece_sz) else {
+                    if let Some(ref p) = progress_counter {
+                        p.store((idx + 1) as u64, Ordering::Relaxed);
+                    }
                     continue;
                 };
 
                 if map.is_pure_v2 {
                     let Some(expected_v2) = map.expected_v2_hash(piece_idx) else {
+                        if let Some(ref p) = progress_counter {
+                            p.store((idx + 1) as u64, Ordering::Relaxed);
+                        }
                         continue;
                     };
-                    let mut piece_buf = vec![0u8; piece_sz];
+                    v2_piece_buf.resize(piece_sz, 0);
                     let mut pos = 0usize;
                     let mut ok = true;
                     for slice in slices {
+                        if cancel_token.is_cancelled() {
+                            return Err(MonarrError::Transfer {
+                                backend: "native_bt".into(),
+                                message: VERIFICATION_CANCELLED_MSG.into(),
+                            });
+                        }
                         if map
                             .files
                             .get(slice.file_idx)
                             .is_some_and(|mf| mf.is_padding)
                         {
-                            piece_buf[pos..pos + slice.len].fill(0);
+                            v2_piece_buf[pos..pos + slice.len].fill(0);
                             pos += slice.len;
                             continue;
                         }
                         if !open_files.contains_key(&slice.path) {
-                            if ensure_no_symlink_escape(&map.save_root, &slice.path).is_err() {
+                            if ensure_no_symlink_escape_with_canon(
+                                &map.save_root,
+                                canon_root.as_deref(),
+                                &slice.path,
+                            )
+                            .is_err()
+                            {
                                 ok = false;
                                 break;
                             }
-                            if open_files.len() >= 64 {
-                                open_files.clear();
+                            if open_files.len() >= RECHECK_MAX_OPEN_FILES {
+                                let _ = open_files.pop_lru();
                             }
                             open_files.insert(
                                 slice.path.clone(),
@@ -1818,7 +2860,8 @@ impl DiskIoEngine {
                             break;
                         };
                         if f.seek(SeekFrom::Start(slice.file_offset)).is_err()
-                            || f.read_exact(&mut piece_buf[pos..pos + slice.len]).is_err()
+                            || f.read_exact(&mut v2_piece_buf[pos..pos + slice.len])
+                                .is_err()
                         {
                             ok = false;
                             break;
@@ -1826,23 +2869,38 @@ impl DiskIoEngine {
                         pos += slice.len;
                     }
                     let got_v2 = if map.is_single_piece_v2_file(piece_idx) {
-                        compute_single_piece_file_merkle_root(&piece_buf)
+                        compute_single_piece_file_merkle_root(&v2_piece_buf[..piece_sz])
                     } else {
-                        compute_piece_merkle_root(&piece_buf, map.piece_length as usize)
+                        compute_piece_merkle_root(
+                            &v2_piece_buf[..piece_sz],
+                            map.piece_length as usize,
+                        )
                     };
                     if ok && got_v2 == expected_v2 {
                         bf.set(piece_idx);
+                    }
+                    if let Some(ref p) = progress_counter {
+                        p.store((idx + 1) as u64, Ordering::Relaxed);
                     }
                     continue;
                 }
 
                 let Some(expected) = map.expected_hash(piece_idx) else {
+                    if let Some(ref p) = progress_counter {
+                        p.store((idx + 1) as u64, Ordering::Relaxed);
+                    }
                     continue;
                 };
                 let mut hasher = Sha1::new();
                 let mut ok = true;
                 static ZERO_BUF: [u8; 64 * 1024] = [0u8; 64 * 1024];
                 for slice in slices {
+                    if cancel_token.is_cancelled() {
+                        return Err(MonarrError::Transfer {
+                            backend: "native_bt".into(),
+                            message: VERIFICATION_CANCELLED_MSG.into(),
+                        });
+                    }
                     if map
                         .files
                         .get(slice.file_idx)
@@ -1877,12 +2935,18 @@ impl DiskIoEngine {
                         break;
                     }
                     if !open_files.contains_key(&slice.path) {
-                        if ensure_no_symlink_escape(&map.save_root, &slice.path).is_err() {
+                        if ensure_no_symlink_escape_with_canon(
+                            &map.save_root,
+                            canon_root.as_deref(),
+                            &slice.path,
+                        )
+                        .is_err()
+                        {
                             ok = false;
                             break;
                         }
-                        if open_files.len() >= 64 {
-                            open_files.clear();
+                        if open_files.len() >= RECHECK_MAX_OPEN_FILES {
+                            let _ = open_files.pop_lru();
                         }
                         open_files.insert(
                             slice.path.clone(),
@@ -1899,6 +2963,12 @@ impl DiskIoEngine {
                     }
                     let mut rem = slice.len;
                     while rem > 0 {
+                        if cancel_token.is_cancelled() {
+                            return Err(MonarrError::Transfer {
+                                backend: "native_bt".into(),
+                                message: VERIFICATION_CANCELLED_MSG.into(),
+                            });
+                        }
                         let chunk = rem.min(buf.len());
                         if f.read_exact(&mut buf[..chunk]).is_err() {
                             ok = false;
@@ -1913,6 +2983,9 @@ impl DiskIoEngine {
                 }
                 if ok && hasher.finalize().as_slice() == expected {
                     bf.set(piece_idx);
+                }
+                if let Some(ref p) = progress_counter {
+                    p.store((idx + 1) as u64, Ordering::Relaxed);
                 }
             }
             Ok(bf)
@@ -2764,5 +3837,328 @@ mod tests {
             "O_NOFOLLOW write open must reject symlink"
         );
         assert_eq!(std::fs::read(&real).unwrap(), b"hello");
+    }
+
+    #[tokio::test]
+    async fn sharded_block_cache_o1_eviction_16384_entries_write_invalidation_and_zero_copy_ra() {
+        // 1. O(1) eviction at 16,384 entries across 16 shards.
+        let cache = ShardedBlockCache::new(16_384 * 64);
+        let payload = Bytes::from_static(&[0xABu8; 64]);
+        for i in 0..16_384u32 {
+            let mut ih = [0u8; 20];
+            ih[0] = (i & 0x0F) as u8;
+            cache.insert(
+                CacheKey {
+                    info_hash: ih,
+                    piece: i,
+                    begin: 0,
+                    len: 64,
+                },
+                payload.clone(),
+            );
+        }
+        assert_eq!(cache.stats().entry_count, 16_384);
+
+        // Trigger 4,096 O(1) evictions at full 16,384 capacity; must finish in milliseconds (not O(N^2)).
+        let start = Instant::now();
+        for i in 16_384..20_480u32 {
+            let mut ih = [0u8; 20];
+            ih[0] = (i & 0x0F) as u8;
+            cache.insert(
+                CacheKey {
+                    info_hash: ih,
+                    piece: i,
+                    begin: 0,
+                    len: 64,
+                },
+                payload.clone(),
+            );
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "O(1) eviction of 4,096 entries at 16,384 cap took {elapsed:?}"
+        );
+        assert!(cache.stats().used_bytes <= 16_384 * 64);
+
+        // 2. Zero-copy read-ahead slices share the same underlying contiguous allocation,
+        //    and verified piece write invalidates stale cached blocks for `(info_hash, piece)`.
+        let dir = tempdir().unwrap();
+        let data_v1: Vec<u8> = (0..(256 * 1024usize)).map(|i| (i % 251) as u8).collect();
+        let data_v2: Vec<u8> = (0..(256 * 1024usize))
+            .map(|i| ((i + 77) % 251) as u8)
+            .collect();
+        let meta_v1 =
+            make_multifile_metainfo(&data_v1[..128 * 1024], &data_v1[128 * 1024..], 262_144);
+        let map_v1 = Arc::new(PieceMap::from_metainfo(&meta_v1, dir.path()));
+        let disk = DiskIoEngine::new(2 * 1024 * 1024);
+
+        disk.write_verified_piece(
+            meta_v1.info_hash_v1,
+            Arc::clone(&map_v1),
+            0,
+            data_v1.clone(),
+        )
+        .await
+        .unwrap();
+
+        let blk0 = disk
+            .read_block(meta_v1.info_hash_v1, Arc::clone(&map_v1), 0, 0, 16_384)
+            .await
+            .unwrap();
+        let blk1 = disk
+            .read_block(meta_v1.info_hash_v1, Arc::clone(&map_v1), 0, 16_384, 16_384)
+            .await
+            .unwrap();
+        // Zero-copy invariant: blk1 points exactly 16,384 bytes after blk0 in the same read-ahead buffer.
+        assert_eq!(
+            blk1.as_ptr() as usize - blk0.as_ptr() as usize,
+            16_384,
+            "read-ahead slices must be zero-copy views into the same Bytes allocation"
+        );
+        assert_eq!(blk0.as_ref(), &data_v1[..16_384]);
+
+        // Overwrite the same `(info_hash, piece)` with updated verified bytes (using matching map hash).
+        let mut meta_v2 =
+            make_multifile_metainfo(&data_v2[..128 * 1024], &data_v2[128 * 1024..], 262_144);
+        meta_v2.info_hash_v1 = meta_v1.info_hash_v1;
+        let map_v2 = Arc::new(PieceMap::from_metainfo(&meta_v2, dir.path()));
+        disk.write_verified_piece(
+            meta_v1.info_hash_v1,
+            Arc::clone(&map_v2),
+            0,
+            data_v2.clone(),
+        )
+        .await
+        .unwrap();
+
+        // Next read MUST miss stale cache and serve the freshly written bytes.
+        let fresh = disk
+            .read_block(meta_v1.info_hash_v1, Arc::clone(&map_v2), 0, 0, 16_384)
+            .await
+            .unwrap();
+        assert_eq!(
+            fresh.as_ref(),
+            &data_v2[..16_384],
+            "verified piece write must invalidate stale BlockCache entries for (info_hash, piece)"
+        );
+    }
+
+    #[test]
+    fn available_disk_bytes_handles_paths_with_spaces_and_isolates_hung_mounts() {
+        let dir = tempdir().unwrap();
+        let spaced = dir
+            .path()
+            .join("my nas mount with spaces/sub folder (2026)");
+        std::fs::create_dir_all(&spaced).unwrap();
+
+        // Works on existing and non-existing leaf inside path with spaces (pure safe statvfs, 0 forks).
+        let avail1 = available_disk_bytes(&spaced).unwrap();
+        let avail2 = available_disk_bytes(&spaced.join("pending release dir/file.mkv")).unwrap();
+        assert!(avail1 > 0);
+        assert!(avail2 > 0);
+
+        // Single-flight + hung mount isolation: mount A hangs 300ms while waiter times out at 40ms
+        // and healthy mount B completes immediately without blocking.
+        let cache = Arc::new(MountSpaceCache::new(
+            Duration::from_secs(15),
+            Duration::from_millis(40),
+        ));
+        let mount_a = PathBuf::from("/virtual/hung mount a");
+        let mount_b = PathBuf::from("/virtual/healthy mount b");
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let cache_a = Arc::clone(&cache);
+        let path_a = mount_a.clone();
+        let t_a = std::thread::spawn(move || {
+            cache_a.available_bytes_with_probe(&path_a, |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                Ok(123_456)
+            })
+        });
+        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        // Healthy mount B succeeds immediately while mount A is hung.
+        let b_start = Instant::now();
+        let b_res = cache
+            .available_bytes_with_probe(&mount_b, |_| Ok(999_000))
+            .unwrap();
+        assert_eq!(b_res, 999_000);
+        assert!(b_start.elapsed() < Duration::from_millis(50));
+
+        // Second caller on hung mount A joins single-flight and times out cleanly without invoking probe_fn.
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let pc = Arc::clone(&probe_calls);
+        let err = cache
+            .available_bytes_with_probe(&mount_a, |_| {
+                pc.fetch_add(1, Ordering::Relaxed);
+                Ok(0)
+            })
+            .unwrap_err();
+        assert_eq!(probe_calls.load(Ordering::Relaxed), 0);
+        assert!(
+            matches!(err, MonarrError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut on hung mount waiter, got: {err}"
+        );
+
+        let _ = release_tx.send(());
+        assert_eq!(t_a.join().unwrap().unwrap(), 123_456);
+        // Subsequent call hits 15s cache without probing again.
+        let cached_val = cache
+            .available_bytes_with_probe(&mount_a, |_| panic!("must hit cache"))
+            .unwrap();
+        assert_eq!(cached_val, 123_456);
+    }
+
+    #[test]
+    fn map_range_binary_searches_10000_files_in_o_log_f() {
+        let mut files = Vec::with_capacity(10_000);
+        let mut cursor = 0u64;
+        for idx in 0..10_000usize {
+            let len = 4_096u64;
+            files.push(MappedFile {
+                file_idx: idx,
+                path: PathBuf::from(format!("/dl/pack/f_{idx:05}.bin")),
+                start_offset: cursor,
+                length: len,
+                is_padding: false,
+            });
+            cursor += len;
+        }
+        let map = PieceMap {
+            save_root: PathBuf::from("/dl"),
+            canonical_save_root: Arc::new(OnceLock::new()),
+            files,
+            total_size: cursor,
+            piece_length: 16_384,
+            piece_count: (cursor / 16_384) as usize,
+            pieces_v1: Vec::new(),
+            v2_pieces: Vec::new(),
+            is_pure_v2: false,
+        };
+
+        // Lookup near the very end spanning files 9996..=9999.
+        let off = 9_996u64 * 4_096 + 1_000;
+        let slices = map.map_range(off, 10_000).unwrap();
+        assert_eq!(slices.len(), 3);
+        assert_eq!(slices[0].file_idx, 9_996);
+        assert_eq!(slices[0].file_offset, 1_000);
+        assert_eq!(slices[0].len, 3_096);
+        assert_eq!(slices[1].file_idx, 9_997);
+        assert_eq!(slices[1].len, 4_096);
+        assert_eq!(slices[2].file_idx, 9_998);
+        assert_eq!(slices[2].len, 2_808);
+
+        // 1,000 lookups across 10,000 files should stay well under a few milliseconds.
+        let start = Instant::now();
+        for i in 0..1_000u64 {
+            let probe_off = ((i * 9_973) % 9_990) * 4_096;
+            let s = map.map_range(probe_off, 8_192).unwrap();
+            assert_eq!(s.len(), 2);
+        }
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "O(log F) map_range on 10,000 files took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn global_piece_buffer_pool_reuses_4mib_and_16mib_buffers_by_pointer() {
+        let disk = DiskIoEngine::new(1024 * 1024);
+        let pool = disk.piece_buffer_pool();
+
+        // 4 MiB piece buffer reuse
+        let b4 = pool.acquire(4 * 1024 * 1024);
+        let ptr4 = b4.as_ptr();
+        pool.release(b4);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.pooled_bytes(), 4 * 1024 * 1024);
+        let b4_reused = pool.acquire(4 * 1024 * 1024);
+        assert_eq!(
+            b4_reused.as_ptr(),
+            ptr4,
+            "4 MiB buffer must reuse exact allocation"
+        );
+        pool.release(b4_reused);
+
+        // 16 MiB piece buffer reuse alongside 4 MiB in size-classed pool
+        let b16 = pool.acquire(16 * 1024 * 1024);
+        let ptr16 = b16.as_ptr();
+        pool.release(b16);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.pooled_bytes(), 20 * 1024 * 1024);
+        let b16_reused = pool.acquire(16 * 1024 * 1024);
+        assert_eq!(
+            b16_reused.as_ptr(),
+            ptr16,
+            "16 MiB buffer must reuse exact allocation"
+        );
+        assert_eq!(pool.len(), 1);
+
+        // Verify global singleton pool also supports 16 MiB reuse.
+        let g = PieceBufferPool::global();
+        assert!(g.max_pooled_bytes() >= 32 * 1024 * 1024);
+        assert!(disk.file_pool_capacity() >= MIN_OPEN_FILES);
+    }
+
+    #[tokio::test]
+    async fn cancellable_recheck_aborts_early_and_tracks_progress() {
+        let dir = tempdir().unwrap();
+        let piece_len = 16_384usize;
+        let file1 = vec![0x33u8; piece_len * 8];
+        let file2 = vec![0x44u8; piece_len * 8];
+        let meta = make_multifile_metainfo(&file1, &file2, piece_len);
+        let map = Arc::new(PieceMap::from_metainfo(&meta, dir.path()));
+        let disk = DiskIoEngine::new(256 * 1024);
+
+        // Pre-cancel before invoking verify: must abort immediately with progress == 0.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let progress = Arc::new(AtomicU64::new(0));
+        let err = disk
+            .verify_bitfield_with_partfile_cancellable(
+                Arc::clone(&map),
+                None,
+                None,
+                &cancel,
+                Some(&progress),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            is_verification_cancelled_error(&err),
+            "expected verification cancelled error, got: {err}"
+        );
+        assert_eq!(progress.load(Ordering::Relaxed), 0);
+
+        // Uncancelled run completes and advances progress to piece_count (16).
+        let active_cancel = CancellationToken::new();
+        let bf = disk
+            .verify_bitfield_with_partfile_cancellable(
+                Arc::clone(&map),
+                None,
+                None,
+                &active_cancel,
+                Some(&progress),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bf.piece_count(), 16);
+        assert_eq!(progress.load(Ordering::Relaxed), 16);
+
+        // PreallocationMode::Fallocate and Auto succeed cleanly without error.
+        disk.preallocate_files_with_mode(
+            Arc::clone(&map),
+            Vec::new(),
+            PreallocationMode::Fallocate,
+        )
+        .await
+        .unwrap();
+        disk.preallocate_files_with_mode(Arc::clone(&map), Vec::new(), PreallocationMode::Auto)
+            .await
+            .unwrap();
     }
 }
