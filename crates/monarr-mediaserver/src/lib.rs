@@ -1222,10 +1222,18 @@ async fn serve_hls_segment(
         && !matches!(tokio::fs::try_exists(&seg_path).await, Ok(true))
         && still_running
     {
-        for _ in 0..25 {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
             if matches!(tokio::fs::try_exists(&seg_path).await, Ok(true)) {
                 break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            match srv.hls.resolve_segment_for_user(&uid, id, segment).await {
+                Ok((_, true)) => {}
+                Ok((_, false)) | Err(_) => break,
             }
         }
     }
@@ -2097,26 +2105,24 @@ mod tests {
         assert_eq!(info_json["subtitles"].as_array().unwrap().len(), 2);
     }
 
+    fn mock_hls_manager(
+        script_body: &str,
+        max_sessions: usize,
+        base_dir: &Path,
+    ) -> Arc<HlsSessionManager> {
+        Arc::new(HlsSessionManager::with_command_and_base_dir(
+            "/bin/sh",
+            vec!["-c".into(), script_body.into(), "mock-ffmpeg".into()],
+            max_sessions,
+            Duration::from_secs(60),
+            base_dir,
+        ))
+    }
+
     #[tokio::test]
     async fn hls_rejects_traversal_and_enforces_max_two_concurrent_sessions() {
         let dir = tempdir().unwrap();
         let hls_base = tempdir().unwrap();
-
-        // Create a tiny shell script acting as mock ffmpeg that writes master.m3u8 and seg_000.ts
-        // to the last CLI arg (output_m3u8) and sleeps briefly.
-        let mock_ffmpeg = dir.path().join("mock_ffmpeg.sh");
-        std::fs::write(
-            &mock_ffmpeg,
-            "#!/bin/sh\nout=\"\"\nfor arg in \"$@\"; do out=\"$arg\"; done\ndir=$(dirname \"$out\")\nprintf '#EXTM3U\\n#EXT-X-VERSION:3\\n#EXTINF:6.0,\\nseg_000.ts\\n' > \"$out\"\nprintf 'TSDATA' > \"$dir/seg_000.ts\"\nsleep 10\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&mock_ffmpeg).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&mock_ffmpeg, perms).unwrap();
-        }
 
         let v1 = dir.path().join("h1.mkv");
         let v2 = dir.path().join("h2.mkv");
@@ -2130,12 +2136,13 @@ mod tests {
         seed_media_item(&db, "ch2", "H2", "mf_h2", v2, 1, 41).await;
         seed_media_item(&db, "ch3", "H3", "mf_h3", v3, 1, 42).await;
 
-        let hls_mgr = Arc::new(HlsSessionManager::with_base_dir(
-            mock_ffmpeg.to_string_lossy().to_string(),
+        // Write seg_000.ts before master.m3u8 (matching real ffmpeg) via system `/bin/sh -c`
+        // to avoid newly-created script verification stalls and guarantee segment visibility.
+        let hls_mgr = mock_hls_manager(
+            "out=\"\"; for arg in \"$@\"; do out=\"$arg\"; done; dir=$(dirname \"$out\"); printf 'TSDATA' > \"$dir/seg_000.ts\"; printf '#EXTM3U\\n#EXT-X-VERSION:3\\n#EXTINF:6.0,\\nseg_000.ts\\n' > \"$out\"; exec sleep 60",
             2,
-            Duration::from_secs(60),
             hls_base.path(),
-        ));
+        );
         let srv = MediaServerEngine::new(MediaServerConfig::default(), db)
             .with_hls_manager(hls_mgr.clone());
         let app = srv.router();
@@ -2248,6 +2255,97 @@ mod tests {
         assert_eq!(r1_reuse.status(), StatusCode::OK);
 
         hls_mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn hls_master_waits_for_slow_startup_and_fails_fast_on_crash() {
+        let dir = tempdir().unwrap();
+        let slow_video = dir.path().join("slow.mkv");
+        let crash_video = dir.path().join("crash.mkv");
+        std::fs::write(&slow_video, b"slow").unwrap();
+        std::fs::write(&crash_video, b"crash").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        seed_media_item(&db, "c_slow", "Slow", "mf_slow", slow_video, 4, 43).await;
+        seed_media_item(&db, "c_crash", "Crash", "mf_crash", crash_video, 5, 44).await;
+
+        // Slow startup (>500ms) still becomes ready within the widened polling window.
+        let slow_base = tempdir().unwrap();
+        let slow_mgr = mock_hls_manager(
+            "out=\"\"; for arg in \"$@\"; do out=\"$arg\"; done; sleep 1; printf '#EXTM3U\\n' > \"$out\"; exec sleep 60",
+            2,
+            slow_base.path(),
+        );
+        let slow_app = MediaServerEngine::new(MediaServerConfig::default(), db.clone())
+            .with_hls_manager(slow_mgr.clone())
+            .router();
+
+        let start_slow = slow_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/Videos/mf_slow/hls/start")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_slow.status(), StatusCode::OK);
+
+        let master_slow = slow_app
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/mf_slow/hls/master.m3u8")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(master_slow.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(master_slow.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains("#EXTM3U"));
+        slow_mgr.shutdown_all().await;
+
+        // Immediate child exit breaks out of polling early rather than hanging for 5s.
+        let crash_base = tempdir().unwrap();
+        let crash_mgr = mock_hls_manager("exit 1", 2, crash_base.path());
+        let crash_app = MediaServerEngine::new(MediaServerConfig::default(), db)
+            .with_hls_manager(crash_mgr.clone())
+            .router();
+
+        let start_crash = crash_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/Videos/mf_crash/hls/start")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_crash.status(), StatusCode::OK);
+
+        let t0 = tokio::time::Instant::now();
+        let master_crash = crash_app
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/mf_crash/hls/master.m3u8")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(master_crash.status(), StatusCode::NOT_FOUND);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "expected fast 404 on exited ffmpeg child, took {:?}",
+            t0.elapsed()
+        );
+        crash_mgr.shutdown_all().await;
     }
 
     #[tokio::test]
@@ -2425,31 +2523,17 @@ mod tests {
     async fn strictly_isolates_per_user_playback_sessions_and_stream_state_by_uid() {
         let dir = tempdir().unwrap();
         let hls_base = tempdir().unwrap();
-        let mock_ffmpeg = dir.path().join("mock_ffmpeg.sh");
-        std::fs::write(
-            &mock_ffmpeg,
-            "#!/bin/sh\nout=\"\"\nfor arg in \"$@\"; do out=\"$arg\"; done\nprintf '#EXTM3U\\n' > \"$out\"\nsleep 15\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&mock_ffmpeg).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&mock_ffmpeg, perms).unwrap();
-        }
 
         let v1 = dir.path().join("iso.mkv");
         std::fs::write(&v1, b"video-data").unwrap();
         let db = Database::open_in_memory().unwrap();
         seed_media_item(&db, "c_iso", "Iso Film", "mf_iso", v1, 10, 60).await;
 
-        let hls_mgr = Arc::new(HlsSessionManager::with_base_dir(
-            mock_ffmpeg.to_string_lossy().to_string(),
+        let hls_mgr = mock_hls_manager(
+            "out=\"\"; for arg in \"$@\"; do out=\"$arg\"; done; printf '#EXTM3U\\n' > \"$out\"; exec sleep 60",
             4,
-            Duration::from_secs(60),
             hls_base.path(),
-        ));
+        );
         let srv = MediaServerEngine::new(MediaServerConfig::default(), db)
             .with_hls_manager(hls_mgr.clone())
             .with_user_token("alice", "alice-tok")

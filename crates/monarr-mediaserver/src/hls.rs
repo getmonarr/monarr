@@ -72,6 +72,7 @@ struct HlsSession {
 
 struct HlsManagerInner {
     ffmpeg_bin: String,
+    ffmpeg_prefix_args: Vec<String>,
     max_sessions: usize,
     idle_timeout: Duration,
     base_dir: PathBuf,
@@ -166,9 +167,28 @@ impl HlsSessionManager {
         idle_timeout: Duration,
         base_dir: impl Into<PathBuf>,
     ) -> Self {
+        Self::with_command_and_base_dir(
+            ffmpeg_bin,
+            Vec::new(),
+            max_sessions,
+            idle_timeout,
+            base_dir,
+        )
+    }
+
+    /// Create a new HLS session manager with fixed prefix arguments prepended before generated
+    /// `ffmpeg` flags and a specific parent temp directory.
+    pub fn with_command_and_base_dir(
+        ffmpeg_bin: impl Into<String>,
+        prefix_args: Vec<String>,
+        max_sessions: usize,
+        idle_timeout: Duration,
+        base_dir: impl Into<PathBuf>,
+    ) -> Self {
         Self {
             inner: Arc::new(HlsManagerInner {
                 ffmpeg_bin: ffmpeg_bin.into(),
+                ffmpeg_prefix_args: prefix_args,
                 max_sessions,
                 idle_timeout,
                 base_dir: base_dir.into(),
@@ -243,7 +263,11 @@ impl HlsSessionManager {
             .map_err(|e| HlsError::Io(e.to_string()))?;
         let output_m3u8 = session_dir.join("master.m3u8");
         let args = build_args(&output_m3u8);
-        match Command::new(&self.inner.ffmpeg_bin)
+        let mut cmd = Command::new(&self.inner.ffmpeg_bin);
+        if !self.inner.ffmpeg_prefix_args.is_empty() {
+            cmd.args(&self.inner.ffmpeg_prefix_args);
+        }
+        match cmd
             .args(&args)
             .current_dir(&session_dir)
             .stdin(Stdio::null())
@@ -763,35 +787,24 @@ mod tests {
         let base = tempdir().unwrap();
         let script_dir = tempdir().unwrap();
         let marker = script_dir.path().join("stay_alive");
-        let mock_ffmpeg = script_dir.path().join("flaky_ffmpeg.sh");
-        std::fs::write(
-            &mock_ffmpeg,
-            format!(
-                "#!/bin/sh\nif [ ! -f \"{}\" ]; then\n  exit 0\nfi\nsleep 30\n",
-                marker.display()
-            ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&mock_ffmpeg).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&mock_ffmpeg, perms).unwrap();
-        }
-
-        let mgr = HlsSessionManager::with_base_dir(
-            mock_ffmpeg.to_string_lossy().to_string(),
-            1,
-            Duration::from_secs(60),
-            base.path(),
+        // Run via system `/bin/sh -c` instead of writing a newly-created executable script on disk,
+        // avoiding macOS first-exec verification latency under parallel workspace load.
+        let mock_script = format!(
+            "if [ ! -f \"{}\" ]; then exit 0; fi; exec sleep 30",
+            marker.display()
         );
 
-        let first = mgr.start_or_reuse("v_crash", |_| Vec::new()).await.unwrap();
+        let mgr =
+            HlsSessionManager::with_base_dir("/bin/sh", 1, Duration::from_secs(60), base.path());
+
+        let first = mgr
+            .start_or_reuse("v_crash", |_| vec!["-c".into(), mock_script.clone()])
+            .await
+            .unwrap();
         assert!(!first.reused);
 
         // Wait deterministically until the first child process has exited.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
             let info = mgr
                 .inspect_session_for_user("default", &first.session_id)
@@ -812,14 +825,20 @@ mod tests {
 
         // Even with max_sessions=1 and a long idle timeout, start_or_reuse must detect the
         // exited child via try_wait(), evict the dead session, clean up its dir, and restart.
-        let second = mgr.start_or_reuse("v_crash", |_| Vec::new()).await.unwrap();
+        let second = mgr
+            .start_or_reuse("v_crash", |_| vec!["-c".into(), mock_script.clone()])
+            .await
+            .unwrap();
         assert!(!second.reused);
         assert_ne!(second.session_id, first.session_id);
         assert!(!first.session_dir.exists());
         assert!(second.session_dir.exists());
 
         // Subsequent call while alive reuses the healthy restarted session.
-        let third = mgr.start_or_reuse("v_crash", |_| Vec::new()).await.unwrap();
+        let third = mgr
+            .start_or_reuse("v_crash", |_| vec!["-c".into(), mock_script.clone()])
+            .await
+            .unwrap();
         assert!(third.reused);
         assert_eq!(third.session_id, second.session_id);
 
