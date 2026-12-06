@@ -367,6 +367,9 @@ fn is_public_unauth_route(method: &Method, path: &str) -> bool {
 
 fn is_self_authed_external_route(cfg: &crate::WebConfig, path: &str) -> bool {
     if path.starts_with("/torznab/")
+        || path.starts_with("/hdhr/")
+        || path.starts_with("/xc/")
+        || path.starts_with("/livetv/")
         || path == "/api/v1/crossseed/webhook"
         || path == "/api/v1/crossseed/announce"
     {
@@ -457,7 +460,10 @@ pub(crate) async fn session_rbac_middleware(
     if let Some(ref p) = principal {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
-        if !p.is_admin && !is_portal_allowed_route(&method, &path) {
+        if !p.is_admin
+            && !is_portal_allowed_route(&method, &path)
+            && !is_self_authed_external_route(&st.cfg, &path)
+        {
             return json_err(
                 StatusCode::FORBIDDEN,
                 "forbidden: admin role required for this endpoint",

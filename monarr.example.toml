@@ -310,7 +310,29 @@ dedup_window_secs = 60
 default_expiry_hours = 72
 
 [arr.live_tv]
-epg_refresh_secs = 3600
+# Enable the module under [modules] with `live_tv = true` to activate Dispatcharr-parity IPTV.
+epg_refresh_secs = 21600
+source_refresh_secs = 43200
+hdhr_enabled = true
+# Optional explicit IPv4 BaseURL override advertised by HDHomeRun (/hdhr/{token}/discover.json):
+# hdhr_base_url = "http://192.168.1.50:8787"
+# Fail-closed default: keep false unless you specifically want unauthenticated RFC1918 LAN HDHR discovery:
+hdhr_allow_lan_unauthenticated = false
+# Opt-in pure-Rust UDP SSDP responder (239.255.255.250:1900):
+hdhr_ssdp_enabled = false
+xc_enabled = true
+# Container-safe 256 MiB RSS proxy/multiplexer ceilings:
+max_active_channels = 4
+max_total_clients = 16
+ring_buffer_chunks = 64
+drain_grace_secs = 5
+logo_cache_max_mb = 32
+default_retention_future_hours = 168
+default_retention_past_hours = 4
+ffmpeg_bin = "ffmpeg"
+hw_accel = "none"
+# Automatically trigger Plex DVR guide reload when an EPG sync finishes:
+plex_dvr_reload_on_epg_sync = false
 
 [arr.feeds]
 root_path = "./monarr-data/media/feeds"

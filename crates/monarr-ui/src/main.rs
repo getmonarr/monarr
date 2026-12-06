@@ -8,7 +8,8 @@ use api::{api_get, b_field, register_leave_globe, s_field, start_events_ws, wind
 use components::auth_gate::AuthGate;
 use leptos::prelude::*;
 use state::{
-    AppState, AuthSession, LibraryTab, OpsTab, PipelineTab, RequestsTab, Route, SettingsTab,
+    AppState, AuthSession, LibraryTab, LiveTvSubTab, OpsTab, PipelineTab, RequestsTab, Route,
+    SettingsTab,
 };
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -100,6 +101,7 @@ fn App() -> impl IntoView {
                         "p" => app.navigate(Route::Pipeline(PipelineTab::Transfers)),
                         "g" => app.navigate(Route::Globe),
                         "x" => app.navigate(Route::Ops(OpsTab::Guardian)),
+                        "v" => app.navigate(Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dashboard))),
                         "s" => app.navigate(Route::Settings(SettingsTab::Indexers)),
                         "t" => app.navigate(Route::Settings(SettingsTab::Transition)),
                         _ => {}
@@ -130,6 +132,14 @@ fn App() -> impl IntoView {
         }
         shell::hydrate_shell(app);
         start_events_ws(app.ws_state, move |ev_val| {
+            let kind = s_field(&ev_val, &["type", "event_type", "kind"]);
+            if kind == "live_tv_telemetry_tick" {
+                app.livetv_telemetry.set(ev_val);
+                return;
+            }
+            if kind.starts_with("live_tv_") {
+                app.livetv_event_tick.update(|n| *n += 1);
+            }
             app.events.update(|list| {
                 list.insert(0, ev_val);
                 if list.len() > 200 {

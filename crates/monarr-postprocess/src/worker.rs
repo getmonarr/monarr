@@ -1142,11 +1142,7 @@ impl PostProcessWorker {
             .any(|mod_id| self.is_module_enabled(mod_id))
     }
 
-    fn token_for_module(
-        &self,
-        root_cancel: &CancellationToken,
-        mod_id: &str,
-    ) -> CancellationToken {
+    fn token_for_module(&self, root_cancel: &CancellationToken, mod_id: &str) -> CancellationToken {
         let Some(id) = ModuleId::parse(mod_id) else {
             return root_cancel.child_token();
         };
@@ -1154,9 +1150,7 @@ impl PostProcessWorker {
             .module_cancels
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let entry = guard
-            .entry(id)
-            .or_insert_with(|| root_cancel.child_token());
+        let entry = guard.entry(id).or_insert_with(|| root_cancel.child_token());
         if entry.is_cancelled() && !root_cancel.is_cancelled() && self.is_module_enabled(mod_id) {
             *entry = root_cancel.child_token();
         }
@@ -1456,7 +1450,13 @@ impl PostProcessWorker {
             };
             match exec_res {
                 None => true,
-                Some(Ok(_)) if job_cancel.is_cancelled() && !root_cancel.is_cancelled() && !self.is_module_enabled(&job.module_id) => true,
+                Some(Ok(_))
+                    if job_cancel.is_cancelled()
+                        && !root_cancel.is_cancelled()
+                        && !self.is_module_enabled(&job.module_id) =>
+                {
+                    true
+                }
                 Some(Ok(outcome)) => {
                     job_cancel.cancel();
                     let _ = hb_handle.await;
@@ -1921,10 +1921,7 @@ mod tests {
             async fn execute(&self, ctx: &JobContext, job: &PostProcessJobRecord) -> JobOutcome {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 self.started.notify_waiters();
-                if self
-                    .block_first_for_disable
-                    .swap(false, Ordering::SeqCst)
-                {
+                if self.block_first_for_disable.swap(false, Ordering::SeqCst) {
                     ctx.cancel.cancelled().await;
                     return JobOutcome::Retry {
                         reason: "cancelled".into(),
@@ -2007,7 +2004,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(completed, "job should complete after MediaSubtitles toggled ON");
+        assert!(
+            completed,
+            "job should complete after MediaSubtitles toggled ON"
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // 3. Mid-flight disable cancels per-module child token and returns job to Queued with 0 attempts burned.

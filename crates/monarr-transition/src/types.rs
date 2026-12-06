@@ -55,6 +55,7 @@ pub enum UpstreamAppKind {
     Kapowarr,
     Maintainerr,
     Tautulli,
+    Dispatcharr,
 }
 
 impl UpstreamAppKind {
@@ -83,6 +84,7 @@ impl UpstreamAppKind {
         Self::Kapowarr,
         Self::Maintainerr,
         Self::Tautulli,
+        Self::Dispatcharr,
     ];
 
     pub fn parse(s: &str) -> Option<Self> {
@@ -111,6 +113,7 @@ impl UpstreamAppKind {
             "kapowarr" => Some(Self::Kapowarr),
             "maintainerr" => Some(Self::Maintainerr),
             "tautulli" => Some(Self::Tautulli),
+            "dispatcharr" => Some(Self::Dispatcharr),
             _ => None,
         }
     }
@@ -141,6 +144,7 @@ impl UpstreamAppKind {
             Self::Kapowarr => "kapowarr",
             Self::Maintainerr => "maintainerr",
             Self::Tautulli => "tautulli",
+            Self::Dispatcharr => "dispatcharr",
         }
     }
 
@@ -170,6 +174,7 @@ impl UpstreamAppKind {
             Self::Kapowarr => "Kapowarr",
             Self::Maintainerr => "Maintainerr",
             Self::Tautulli => "Tautulli",
+            Self::Dispatcharr => "Dispatcharr",
         }
     }
 
@@ -191,7 +196,8 @@ impl UpstreamAppKind {
             | Self::Seerr
             | Self::Autobrr
             | Self::CrossSeed
-            | Self::Recyclarr => AppFamily::MediaAndCompanions,
+            | Self::Recyclarr
+            | Self::Dispatcharr => AppFamily::MediaAndCompanions,
             Self::Readarr
             | Self::Chaptarr
             | Self::Whisparr
@@ -225,6 +231,7 @@ impl UpstreamAppKind {
             Self::Kapowarr => 5656,
             Self::Maintainerr => 6246,
             Self::Tautulli => 8181,
+            Self::Dispatcharr => 9191,
         }
     }
 
@@ -252,6 +259,7 @@ impl UpstreamAppKind {
             Self::Kapowarr => "/api/system/status",
             Self::Maintainerr => "/api/app/status",
             Self::Tautulli => "/status",
+            Self::Dispatcharr => "/api/core/version/",
         }
     }
 
@@ -275,6 +283,7 @@ impl UpstreamAppKind {
             Self::Kapowarr => &[],
             Self::Maintainerr => &[ModuleId::Retention],
             Self::Tautulli => &[],
+            Self::Dispatcharr => &[ModuleId::LiveTv],
         }
     }
 
@@ -511,6 +520,64 @@ pub struct HarvestedRetentionRule {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarvestedLiveTvSource {
+    pub id: String,
+    pub source_app_id: String,
+    pub name: String,
+    pub kind: String,
+    pub enabled: bool,
+    pub priority: i32,
+    pub host_hint: Option<String>,
+    pub vault_secret_key: Option<String>,
+    pub user_agent: Option<String>,
+    pub max_connections: i64,
+    pub allow_private_ip: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarvestedLiveTvGroup {
+    pub id: String,
+    pub source_app_id: String,
+    pub name: String,
+    pub sort_order: i32,
+    pub hidden: bool,
+    pub is_adult: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarvestedLiveTvChannel {
+    pub id: String,
+    pub source_app_id: String,
+    pub channel_number: Option<f64>,
+    pub name: String,
+    pub slug: String,
+    pub group_id: Option<String>,
+    pub tvg_id: Option<String>,
+    pub logo_url_hint: Option<String>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarvestedLiveTvEpgSource {
+    pub id: String,
+    pub source_app_id: String,
+    pub name: String,
+    pub kind: String,
+    pub url_hint: Option<String>,
+    pub vault_secret_key: Option<String>,
+    pub priority: i32,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LiveTvTransitionPlan {
+    pub sources: Vec<HarvestedLiveTvSource>,
+    pub groups: Vec<HarvestedLiveTvGroup>,
+    pub channels: Vec<HarvestedLiveTvChannel>,
+    pub epg_sources: Vec<HarvestedLiveTvEpgSource>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HarvestedEcosystemData {
     pub indexers: Vec<HarvestedIndexer>,
@@ -520,6 +587,14 @@ pub struct HarvestedEcosystemData {
     pub remote_path_mappings: Vec<HarvestedRemotePathMapping>,
     pub notifications: Vec<HarvestedNotification>,
     pub retention_rules: Vec<HarvestedRetentionRule>,
+    #[serde(default)]
+    pub livetv_sources: Vec<HarvestedLiveTvSource>,
+    #[serde(default)]
+    pub livetv_groups: Vec<HarvestedLiveTvGroup>,
+    #[serde(default)]
+    pub livetv_channels: Vec<HarvestedLiveTvChannel>,
+    #[serde(default)]
+    pub livetv_epg_sources: Vec<HarvestedLiveTvEpgSource>,
     pub subtitle_languages: Vec<String>,
     pub cross_seed_link_dirs: Vec<PathBuf>,
     pub cross_seed_data_dirs: Vec<PathBuf>,
@@ -698,6 +773,8 @@ pub struct TransitionPlan {
     pub default_backend: Option<TransferBackendKind>,
     pub shadow_config_patch: Value,
     pub native_indexers: Vec<NativeIndexerPlan>,
+    #[serde(default)]
+    pub livetv_plan: Option<LiveTvTransitionPlan>,
     pub artifacts: TransitionArtifacts,
     pub summary_notes: Vec<String>,
 }
@@ -757,6 +834,7 @@ pub enum CutoverDomain {
     Transfers,
     CompatShims,
     Plex,
+    LiveTv,
 }
 
 impl CutoverDomain {
@@ -774,6 +852,7 @@ impl CutoverDomain {
         Self::Transfers,
         Self::CompatShims,
         Self::Plex,
+        Self::LiveTv,
     ];
 
     pub fn parse(s: &str) -> Option<Self> {
@@ -791,6 +870,7 @@ impl CutoverDomain {
             "transfers" | "qbittorrent" | "transmission" | "clients" => Some(Self::Transfers),
             "compat" | "compat_shims" | "shims" => Some(Self::CompatShims),
             "plex" => Some(Self::Plex),
+            "live_tv" | "live-tv" | "livetv" | "dispatcharr" => Some(Self::LiveTv),
             _ => None,
         }
     }
@@ -810,6 +890,7 @@ impl CutoverDomain {
             Self::Transfers => "transfers",
             Self::CompatShims => "compat_shims",
             Self::Plex => "plex",
+            Self::LiveTv => "live_tv",
         }
     }
 }

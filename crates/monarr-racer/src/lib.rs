@@ -80,7 +80,9 @@ pub struct ObservedAnnounce {
 type RecentAuthorizedSends = Arc<Mutex<VecDeque<(DateTime<Utc>, String, String, String)>>>;
 
 pub type RacerExtraTaskFn = Arc<
-    dyn Fn(CancellationToken) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>
+    dyn Fn(
+            CancellationToken,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>
         + Send
         + Sync,
 >;
@@ -1296,11 +1298,7 @@ impl Module for RacerEngine {
             .clone();
         if let Some(ref sup) = supervisor {
             sup.activate(run_cancel.child_token());
-            let store = self
-                .store
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let store = self.store.read().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(store) = store {
                 match store.load_enabled_network_specs().await {
                     Ok(specs) => sup.reconcile(specs).await,

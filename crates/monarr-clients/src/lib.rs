@@ -6,7 +6,6 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt};
-use monarr_metainfo::metainfo::TorrentMetainfo;
 use monarr_core::config::{ExternalClientsConfig, QbittorrentConfig, TransmissionConfig};
 use monarr_core::{
     AddTransferRequest, ClientVersionInfo, DeletePolicy, EventBus, GlobalSpeedLimits, Module,
@@ -15,6 +14,7 @@ use monarr_core::{
     TransferFilePriority, TransferInfo, TransferMigrationReport, TransferMigrationRequest,
     TransferSource, TransferState, TransferTuningPatch,
 };
+use monarr_metainfo::metainfo::TorrentMetainfo;
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1932,9 +1932,7 @@ impl TransferRouter {
             let guard = self.version_cache.read().await;
             if let Some((cached_at, versions)) = guard.as_ref() {
                 let cache_matches_active = versions.len() == backends.len()
-                    && versions
-                        .iter()
-                        .all(|v| self.is_backend_enabled(v.backend))
+                    && versions.iter().all(|v| self.is_backend_enabled(v.backend))
                     && backends
                         .iter()
                         .all(|b| versions.iter().any(|v| v.backend == b.kind()));
@@ -5303,7 +5301,9 @@ mod tests {
                 Some("broadcasthe.net"),
                 None,
                 None,
-                TransferSource::Magnet("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into()),
+                TransferSource::Magnet(
+                    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into(),
+                ),
             ))
             .await
             .unwrap_err();
@@ -5320,7 +5320,9 @@ mod tests {
                 Some("passthepopcorn.me"),
                 None,
                 None,
-                TransferSource::Magnet("magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01".into()),
+                TransferSource::Magnet(
+                    "magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01".into(),
+                ),
             ))
             .await
             .unwrap_err();
@@ -5336,7 +5338,9 @@ mod tests {
                 None,
                 Some(TransferBackendKind::Qbittorrent),
                 None,
-                TransferSource::Magnet("magnet:?xt=urn:btih:1111111111111111111111111111111111111111".into()),
+                TransferSource::Magnet(
+                    "magnet:?xt=urn:btih:1111111111111111111111111111111111111111".into(),
+                ),
             ))
             .await
             .unwrap_err();
@@ -5350,7 +5354,9 @@ mod tests {
                 None,
                 None,
                 Some("qbit-main"),
-                TransferSource::Magnet("magnet:?xt=urn:btih:2222222222222222222222222222222222222222".into()),
+                TransferSource::Magnet(
+                    "magnet:?xt=urn:btih:2222222222222222222222222222222222222222".into(),
+                ),
             ))
             .await
             .unwrap_err();
@@ -5386,7 +5392,9 @@ mod tests {
                 Some("landof.tv"),
                 None,
                 None,
-                TransferSource::Magnet("magnet:?xt=urn:btih:3333333333333333333333333333333333333333".into()),
+                TransferSource::Magnet(
+                    "magnet:?xt=urn:btih:3333333333333333333333333333333333333333".into(),
+                ),
             ))
             .await
             .unwrap_err();
@@ -5404,7 +5412,9 @@ mod tests {
                 None,
                 Some(TransferBackendKind::NativeBt),
                 None,
-                TransferSource::Magnet("magnet:?xt=urn:btih:4444444444444444444444444444444444444444".into()),
+                TransferSource::Magnet(
+                    "magnet:?xt=urn:btih:4444444444444444444444444444444444444444".into(),
+                ),
             ))
             .await
             .unwrap_err();
@@ -5419,7 +5429,9 @@ mod tests {
                 Some("broadcasthe.net"),
                 None,
                 None,
-                TransferSource::Magnet("magnet:?xt=urn:btih:5555555555555555555555555555555555555555".into()),
+                TransferSource::Magnet(
+                    "magnet:?xt=urn:btih:5555555555555555555555555555555555555555".into(),
+                ),
             ))
             .await
             .unwrap();

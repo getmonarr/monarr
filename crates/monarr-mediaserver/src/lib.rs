@@ -12,6 +12,9 @@ use hls::{HlsError, HlsSessionManager, DEFAULT_HLS_IDLE_TIMEOUT, DEFAULT_MAX_HLS
 use monarr_core::config::{HwAccelMode, MediaServerConfig};
 use monarr_core::{CatalogItem, Module, ModuleId, MonarrError, Result};
 use monarr_db::{Database, MediaFileEntry, WatchProgressRow};
+use monarr_postprocess::subtitles::{
+    discover_subtitles, load_subtitle_as_vtt, SubtitleTrack, SubtitleTrackInfo,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::SeekFrom;
@@ -19,9 +22,6 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-use monarr_postprocess::subtitles::{
-    discover_subtitles, load_subtitle_as_vtt, SubtitleTrack, SubtitleTrackInfo,
-};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;

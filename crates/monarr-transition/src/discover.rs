@@ -176,6 +176,7 @@ pub fn infer_app_kind(hint: &str) -> Option<UpstreamAppKind> {
         ("crossseed", UpstreamAppKind::CrossSeed),
         ("transmission", UpstreamAppKind::Transmission),
         ("maintainerr", UpstreamAppKind::Maintainerr),
+        ("dispatcharr", UpstreamAppKind::Dispatcharr),
         ("recyclarr", UpstreamAppKind::Recyclarr),
         ("prowlarr", UpstreamAppKind::Prowlarr),
         ("jackett", UpstreamAppKind::Jackett),

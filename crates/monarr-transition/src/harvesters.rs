@@ -106,6 +106,7 @@ pub fn harvest_all_apps(apps: &mut Vec<DiscoveredApp>) -> HarvestOutput {
             UpstreamAppKind::Kapowarr => harvest_kapowarr(app, &mut out),
             UpstreamAppKind::Maintainerr => harvest_maintainerr(app, &mut out),
             UpstreamAppKind::Tautulli => harvest_tautulli(app, &mut out, &mut cross_secrets),
+            UpstreamAppKind::Dispatcharr => harvest_dispatcharr_local(app, &mut out),
         }
     }
 
@@ -3037,4 +3038,57 @@ fn json_u16(v: &Value, keys: &[&str]) -> Option<u16> {
         }
     }
     None
+}
+
+fn harvest_dispatcharr_local(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
+    // Check optional local `.env` / `config.json` in Dispatcharr config_dir for an API token or
+    // credentials; full M3U/channel/group/EPG import is executed via `harvest_dispatcharr_api`.
+    let mut harvested_any = false;
+    if let Some(ref cfg_dir) = app.config_dir.clone() {
+        let env_path = cfg_dir.join(".env");
+        if let Ok(raw) = std::fs::read_to_string(&env_path) {
+            for line in raw.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, v)) = line.split_once('=') {
+                    let key = k.trim();
+                    let val = v.trim().trim_matches('"').trim_matches('\'');
+                    if val.is_empty() {
+                        continue;
+                    }
+                    if key.eq_ignore_ascii_case("DISPATCHARR_API_TOKEN")
+                        || key.eq_ignore_ascii_case("DISPATCHARR_TOKEN")
+                    {
+                        let slot = format!(
+                            "dispatcharr.{}.bearer_token",
+                            sanitize_slot_fragment(&app.id)
+                        );
+                        push_secret(
+                            out,
+                            app,
+                            slot,
+                            format!("{} API Token", app.name),
+                            "bearer_token",
+                            val,
+                        );
+                        harvested_any = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if harvested_any {
+        app.auth_status = AuthHarvestStatus::HarvestedFromConfig;
+    } else if matches!(app.auth_status, AuthHarvestStatus::NoAuthRequired) {
+        app.auth_status = AuthHarvestStatus::NeedsManualSecret {
+            missing_fields: vec!["password".to_string()],
+        };
+    }
+    app.notes.push(
+        "Use Dispatcharr API harvester (/api/accounts/token/, /api/m3u/accounts/, /api/channels/groups/, /api/channels/channels/, /api/epg/sources/) to import sources, channels, and EPG into Monarr Live TV."
+            .to_string(),
+    );
 }

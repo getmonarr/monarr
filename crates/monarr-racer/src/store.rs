@@ -434,7 +434,9 @@ impl RacerStore {
         Ok(Some(secret))
     }
 
-    pub async fn load_enabled_network_specs(&self) -> Result<Vec<crate::irc::SupervisedNetworkSpec>> {
+    pub async fn load_enabled_network_specs(
+        &self,
+    ) -> Result<Vec<crate::irc::SupervisedNetworkSpec>> {
         let nets = self.list_networks().await?;
         let mut specs = Vec::new();
         for row in nets {

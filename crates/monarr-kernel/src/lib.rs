@@ -332,9 +332,7 @@ impl ModuleRegistry {
         let _toggle_guard = self.toggle_lock.lock().await;
         let bit = module_bit(id);
         let mut map = self.modules.write().await;
-        let entry = map
-            .get_mut(&id)
-            .ok_or(MonarrError::ModuleNotCompiled(id))?;
+        let entry = map.get_mut(&id).ok_or(MonarrError::ModuleNotCompiled(id))?;
 
         entry.enabled = enabled;
         if enabled {
@@ -770,6 +768,8 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("module exiting Ok(()) before cancellation must transition to ModuleState::Degraded");
+        panic!(
+            "module exiting Ok(()) before cancellation must transition to ModuleState::Degraded"
+        );
     }
 }

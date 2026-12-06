@@ -6,7 +6,7 @@
   .cal-layout {
     grid-template-columns: 1fr;
   }
-  .two-col {
+  .two-col, .livetv-studio-grid {
     grid-template-columns: 1fr;
   }
 }
@@ -63,6 +63,12 @@
   }
   .btn.sm, .btn.xs {
     min-height: 38px;
+  }
+  .touch-target, .epg-ch-btn, .epg-prog, .priority-row {
+    min-height: 44px;
+  }
+  .epg-axis, .epg-row {
+    grid-template-columns: 124px minmax(0, 1fr);
   }
 }
 

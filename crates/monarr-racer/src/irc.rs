@@ -292,10 +292,7 @@ impl RacerNetworkSupervisor {
 
     fn active_run_cancel(&self) -> Option<CancellationToken> {
         let guard = self.run_cancel.read().unwrap_or_else(|e| e.into_inner());
-        guard
-            .as_ref()
-            .filter(|tok| !tok.is_cancelled())
-            .cloned()
+        guard.as_ref().filter(|tok| !tok.is_cancelled()).cloned()
     }
 
     pub async fn reconcile(&self, specs: Vec<SupervisedNetworkSpec>) {
@@ -394,7 +391,10 @@ impl RacerNetworkSupervisor {
         drop(guard);
         let _ = tokio::time::timeout(Duration::from_secs(3), old.handle).await;
 
-        let Some(active_cancel) = self.active_run_cancel().or(Some(active_cancel).filter(|c| !c.is_cancelled())) else {
+        let Some(active_cancel) = self
+            .active_run_cancel()
+            .or(Some(active_cancel).filter(|c| !c.is_cancelled()))
+        else {
             return Err("racer network supervisor deactivated during reconnect".into());
         };
 

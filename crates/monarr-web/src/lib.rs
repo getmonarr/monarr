@@ -3,6 +3,7 @@ mod assets;
 pub mod auth;
 mod cache;
 pub mod globe;
+pub mod livetv_routes;
 pub(crate) use cache::*;
 pub mod parity_routes;
 pub mod prowlarr_routes;
@@ -53,6 +54,7 @@ const MAX_ACTIVE_SITE_ERRORS: usize = 64;
 const AUTO_REMEDIATE_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 const AUTO_REMEDIATE_MAX_PER_HOUR: usize = 6;
 const MAX_CONCURRENT_WS_CONNECTIONS: usize = 32;
+pub const INTERNAL_AUTH_FAILED_HEADER: &str = "x-monarr-auth-failed";
 
 fn is_unsafe_unsigned_artwork_url(s: &str) -> bool {
     let trimmed = s.trim();
@@ -877,8 +879,96 @@ fn normalize_route_path(path: &str) -> String {
     if path == "/" {
         return "/".to_string();
     }
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    // Collapse Live TV token / HMAC logo / Xtream Codes credential / HDHR token segments
+    // before telemetry storage or logging so secrets can never leak into route histograms.
+    if let Some(&first) = segs.first() {
+        match first {
+            "livetv" => {
+                if let Some(&second) = segs.get(1) {
+                    match second {
+                        "m3u" | "epg" if segs.len() >= 3 => {
+                            return format!("/livetv/{second}/:token");
+                        }
+                        "stream" if segs.len() == 3 => {
+                            return "/livetv/stream/:token".to_string();
+                        }
+                        "stream" if segs.len() >= 4 => {
+                            return "/livetv/stream/:token/:id".to_string();
+                        }
+                        "logo" if segs.len() == 3 => {
+                            return "/livetv/logo/:sig".to_string();
+                        }
+                        "logo" if segs.len() >= 4 => {
+                            return "/livetv/logo/:sig/:id".to_string();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "xc" => {
+                if let Some(&second) = segs.get(1) {
+                    if matches!(second, "live" | "movie" | "series" | "timeshift") {
+                        return match segs.len() {
+                            2 => format!("/xc/{second}"),
+                            3 => format!("/xc/{second}/:user"),
+                            4 => format!("/xc/{second}/:user/:pass"),
+                            _ => format!("/xc/{second}/:user/:pass/:id"),
+                        };
+                    }
+                    if !matches!(second, "player_api.php" | "get.php" | "xmltv.php") {
+                        return match segs.len() {
+                            2 => "/xc/:user".to_string(),
+                            3 => "/xc/:user/:pass".to_string(),
+                            _ => "/xc/:user/:pass/:id".to_string(),
+                        };
+                    }
+                }
+            }
+            "hdhr" => {
+                if let Some(&second) = segs.get(1) {
+                    let is_unauth_file = matches!(
+                        second,
+                        "discover.json"
+                            | "lineup.json"
+                            | "lineup_status.json"
+                            | "lineup.post"
+                            | "device.xml"
+                    );
+                    if is_unauth_file {
+                        return format!("/hdhr/{second}");
+                    }
+                    if second == "auto" {
+                        return if segs.len() >= 3 {
+                            "/hdhr/auto/:id".to_string()
+                        } else {
+                            "/hdhr/auto".to_string()
+                        };
+                    }
+                    // Otherwise segment[1] is a scoped client token.
+                    return match segs.get(2).copied() {
+                        None => "/hdhr/:token".to_string(),
+                        Some("auto") => {
+                            if segs.len() >= 4 {
+                                "/hdhr/:token/auto/:id".to_string()
+                            } else {
+                                "/hdhr/:token/auto".to_string()
+                            }
+                        }
+                        Some(
+                            leaf @ ("discover.json" | "lineup.json" | "lineup_status.json"
+                            | "lineup.post" | "device.xml"),
+                        ) => format!("/hdhr/:token/{leaf}"),
+                        Some(_) => "/hdhr/:token/:rest".to_string(),
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+
     let mut parts = Vec::new();
-    for seg in path.split('/').filter(|s| !s.is_empty()) {
+    for seg in segs {
         let is_digits = !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit());
         let is_uuid = seg.len() == 36
             && seg.bytes().filter(|b| *b == b'-').count() == 4
@@ -894,10 +984,25 @@ fn normalize_route_path(path: &str) -> String {
     truncate_ascii(&format!("/{}", parts.join("/")), 120)
 }
 
+fn is_streaming_or_sse_route(norm_path: &str) -> bool {
+    norm_path.starts_with("/livetv/stream/")
+        || norm_path.starts_with("/hdhr/")
+        || norm_path.starts_with("/xc/live/")
+        || norm_path.starts_with("/xc/movie/")
+        || norm_path.starts_with("/xc/series/")
+        || norm_path.starts_with("/xc/timeshift/")
+        || norm_path == "/xc/:user/:pass/:id"
+        || norm_path == "/api/v1/livetv/telemetry/stream"
+}
+
 fn slow_threshold_ms_for_path(norm_path: &str) -> u64 {
-    if norm_path == "/api/v1/horizon/sync" {
+    if is_streaming_or_sse_route(norm_path) {
+        u64::MAX
+    } else if norm_path == "/api/v1/horizon/sync" {
         180_000
-    } else if norm_path.starts_with("/api/v1/assistant/") {
+    } else if norm_path.starts_with("/api/v1/assistant/")
+        || norm_path.ends_with("/sync") && norm_path.starts_with("/api/v1/livetv/")
+    {
         60_000
     } else if norm_path == "/api/v1/guardian/prune" {
         35_000
@@ -1021,12 +1126,13 @@ async fn web_telemetry_middleware(
     let duration_ms = started.elapsed().as_millis() as u64;
     tel.record_http(&method, &path, status, duration_ms);
     let slow_threshold_ms = slow_threshold_ms_for_path(&norm_path).max(1_000);
+    let is_slow = !is_streaming_or_sse_route(&norm_path) && duration_ms >= slow_threshold_ms;
     let is_module_unavailable =
         status == 503 && resp.headers().contains_key("x-monarr-module-unavailable");
     if !matches!(status, 401 | 403 | 404)
         && !is_module_unavailable
         && (is_authenticated || is_internal_ui)
-        && (status >= 500 || duration_ms >= slow_threshold_ms)
+        && (status >= 500 || is_slow)
     {
         warn!(
             method = %method,
@@ -1500,8 +1606,9 @@ async fn local_lan_auth_middleware(
     mut req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    // Always strip any client-supplied internal header to prevent spoofing.
+    // Always strip any client-supplied internal headers to prevent spoofing.
     req.headers_mut().remove(INTERNAL_LAN_BYPASS_HEADER);
+    req.headers_mut().remove(INTERNAL_AUTH_FAILED_HEADER);
 
     let live_snapshot = if let Some(ref live) = live_web_cfg {
         Some(live.read().await.clone())
@@ -1611,8 +1718,15 @@ async fn local_lan_auth_middleware(
     }
 
     let mut resp = next.run(req).await;
+    // Check & strip handler-emitted x-monarr-auth-failed: 1 (e.g., Xtream Codes HTTP 200 auth:0)
+    // BEFORE checking resp.status().is_success() so AuthRateLimiter still locks out brute force.
+    let handler_flagged_auth_failed = resp
+        .headers_mut()
+        .remove(INTERNAL_AUTH_FAILED_HEADER)
+        .and_then(|v| v.to_str().ok().map(|s| s.trim() == "1"))
+        .unwrap_or(false);
     if let (Some(ip), Some(ref l)) = (peer_ip, &limiter) {
-        if resp.status() == StatusCode::UNAUTHORIZED {
+        if handler_flagged_auth_failed || resp.status() == StatusCode::UNAUTHORIZED {
             l.record_failure(ip);
         } else if resp.status().is_success() {
             l.record_success(ip);
@@ -2048,11 +2162,26 @@ async fn arr_compat_gate_middleware(
 }
 
 pub fn build_router(state: WebAppState, extra_media_router: Option<Router>) -> Router {
+    build_router_with_livetv(state, extra_media_router, None)
+}
+
+pub fn build_router_with_livetv(
+    state: WebAppState,
+    extra_media_router: Option<Router>,
+    extra_livetv_router: Option<Router>,
+) -> Router {
     let web_tel = Arc::new(WebTelemetryState::with_runtime(
         state.events.clone(),
         resolved_assistant_url(&state.cfg),
     ));
-    build_router_with_telemetry(state, extra_media_router, web_tel)
+    build_router_with_telemetry_live_config_and_livetv(
+        state,
+        extra_media_router,
+        extra_livetv_router,
+        web_tel,
+        None,
+        None,
+    )
 }
 
 pub fn build_router_with_live_config(
@@ -2064,26 +2193,36 @@ pub fn build_router_with_live_config(
         state.events.clone(),
         resolved_assistant_url(&state.cfg),
     ));
-    build_router_with_telemetry_and_live_config(
+    build_router_with_telemetry_live_config_and_livetv(
         state,
         extra_media_router,
+        None,
         web_tel,
         Some(live_web_cfg),
         None,
     )
 }
 
+#[cfg(test)]
 fn build_router_with_telemetry(
     state: WebAppState,
     extra_media_router: Option<Router>,
     web_tel: Arc<WebTelemetryState>,
 ) -> Router {
-    build_router_with_telemetry_and_live_config(state, extra_media_router, web_tel, None, None)
+    build_router_with_telemetry_live_config_and_livetv(
+        state,
+        extra_media_router,
+        None,
+        web_tel,
+        None,
+        None,
+    )
 }
 
-fn build_router_with_telemetry_and_live_config(
+fn build_router_with_telemetry_live_config_and_livetv(
     state: WebAppState,
     extra_media_router: Option<Router>,
+    extra_livetv_router: Option<Router>,
     web_tel: Arc<WebTelemetryState>,
     live_web_cfg: Option<Arc<tokio::sync::RwLock<WebConfig>>>,
     reaper_cancel: Option<CancellationToken>,
@@ -2623,6 +2762,7 @@ fn build_router_with_telemetry_and_live_config(
                 )),
         )
         .merge(parity_routes::router().with_state(state.clone()))
+        .merge(livetv_routes::router().with_state(state.clone()))
         .merge(
             prowlarr_routes::torznab_router()
                 .with_state(state.clone())
@@ -2692,13 +2832,19 @@ fn build_router_with_telemetry_and_live_config(
                     .await
                 {
                     Err(e) => monarr_err_response(&e),
-                    Ok(()) => monarr_err_response(&MonarrError::ModuleNotCompiled(
-                        ModuleId::MediaServer,
-                    )),
+                    Ok(()) => {
+                        monarr_err_response(&MonarrError::ModuleNotCompiled(ModuleId::MediaServer))
+                    }
                 }
             })
             .with_state(layer_state.clone());
         app = app.nest("/media", uncompiled_media);
+    }
+    if let Some(livetv_router) = extra_livetv_router {
+        app = app.merge(livetv_router.layer(middleware::from_fn_with_state(
+            (Arc::clone(&layer_state.control), ModuleId::LiveTv),
+            require_module_middleware,
+        )));
     }
 
     let read_cache = Arc::new(WebReadCache::new());
@@ -7634,6 +7780,7 @@ pub struct WebServerModule {
     state: WebAppState,
     media_router: Option<Router>,
     live_web_cfg: Option<Arc<tokio::sync::RwLock<WebConfig>>>,
+    livetv_router: Option<Router>,
 }
 
 impl WebServerModule {
@@ -7642,6 +7789,7 @@ impl WebServerModule {
             state,
             media_router,
             live_web_cfg: None,
+            livetv_router: None,
         }
     }
 
@@ -7654,7 +7802,13 @@ impl WebServerModule {
             state,
             media_router,
             live_web_cfg: Some(live_web_cfg),
+            livetv_router: None,
         }
+    }
+
+    pub fn with_livetv_router(mut self, router: Option<Router>) -> Self {
+        self.livetv_router = router;
+        self
     }
 }
 
@@ -7730,9 +7884,10 @@ impl Module for WebServerModule {
                 }
             }
         });
-        let app = build_router_with_telemetry_and_live_config(
+        let app = build_router_with_telemetry_live_config_and_livetv(
             self.state.clone(),
             self.media_router.clone(),
+            self.livetv_router.clone(),
             web_tel,
             self.live_web_cfg.clone(),
             Some(cancel.child_token()),
@@ -8782,7 +8937,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_mcp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(r_mcp.into_body(), 65536)
+        let body = axum::body::to_bytes(r_mcp.into_body(), 256 * 1024)
             .await
             .unwrap();
         let val: Value = serde_json::from_slice(&body).unwrap();
@@ -17481,6 +17636,915 @@ mod tests {
                 "{uri} must 404 immediately after rollback"
             );
         }
+    }
+
+    #[test]
+    fn livetv_normalize_route_path_and_slow_exemptions() {
+        let cases = [
+            ("/livetv/m3u/ltv_secretToken123456", "/livetv/m3u/:token"),
+            (
+                "/livetv/epg/ltv_secretToken123456.xml.gz",
+                "/livetv/epg/:token",
+            ),
+            (
+                "/livetv/stream/ltv_secretToken123456/ch-espn-1",
+                "/livetv/stream/:token/:id",
+            ),
+            (
+                "/livetv/logo/deadbeef0123456789abcdef01234567/logo-42",
+                "/livetv/logo/:sig/:id",
+            ),
+            (
+                "/xc/live/alice_user/super_secret_pass/101.ts",
+                "/xc/live/:user/:pass/:id",
+            ),
+            (
+                "/xc/movie/alice_user/super_secret_pass/501.mp4",
+                "/xc/movie/:user/:pass/:id",
+            ),
+            (
+                "/xc/series/alice_user/super_secret_pass/701.mkv",
+                "/xc/series/:user/:pass/:id",
+            ),
+            (
+                "/xc/timeshift/alice_user/super_secret_pass/60/2026-12-05:12-00/101.ts",
+                "/xc/timeshift/:user/:pass/:id",
+            ),
+            (
+                "/xc/alice_user/super_secret_pass/101",
+                "/xc/:user/:pass/:id",
+            ),
+            ("/xc/player_api.php", "/xc/player_api.php"),
+            ("/xc/get.php", "/xc/get.php"),
+            ("/xc/xmltv.php", "/xc/xmltv.php"),
+            (
+                "/hdhr/ltv_secretToken123456/discover.json",
+                "/hdhr/:token/discover.json",
+            ),
+            (
+                "/hdhr/ltv_secretToken123456/auto/v101.1",
+                "/hdhr/:token/auto/:id",
+            ),
+            ("/hdhr/discover.json", "/hdhr/discover.json"),
+            ("/hdhr/auto/v101", "/hdhr/auto/:id"),
+        ];
+
+        for (raw, expected) in cases {
+            let norm = normalize_route_path(raw);
+            assert_eq!(norm, expected, "normalize_route_path({raw})");
+            assert!(
+                !norm.contains("ltv_secretToken")
+                    && !norm.contains("alice_user")
+                    && !norm.contains("super_secret_pass")
+                    && !norm.contains("deadbeef"),
+                "secret leaked in normalized path for {raw}: {norm}"
+            );
+        }
+
+        // Streaming & SSE routes must be exempt from 3s slow-response warnings.
+        for path in [
+            "/livetv/stream/:token/:id",
+            "/hdhr/:token/auto/:id",
+            "/hdhr/auto/:id",
+            "/xc/live/:user/:pass/:id",
+            "/xc/movie/:user/:pass/:id",
+            "/xc/series/:user/:pass/:id",
+            "/xc/timeshift/:user/:pass/:id",
+            "/xc/:user/:pass/:id",
+            "/api/v1/livetv/telemetry/stream",
+        ] {
+            assert_eq!(
+                slow_threshold_ms_for_path(path),
+                u64::MAX,
+                "expected slow-response exemption for {path}"
+            );
+        }
+        assert_eq!(slow_threshold_ms_for_path("/api/v1/livetv/sources"), 3_000);
+    }
+
+    #[tokio::test]
+    async fn livetv_router_mount_non_admin_cookie_passthrough_and_xc_rate_limit() {
+        struct NonAdminUserControl {
+            livetv_enabled: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait]
+        impl ControlPlane for NonAdminUserControl {
+            async fn require_module_enabled(&self, id: ModuleId) -> Result<()> {
+                if id == ModuleId::LiveTv {
+                    if self
+                        .livetv_enabled
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        Ok(())
+                    } else {
+                        Err(MonarrError::ModuleDisabled(ModuleId::LiveTv))
+                    }
+                } else {
+                    Err(MonarrError::ModuleNotCompiled(id))
+                }
+            }
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: "m".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn seerr_auth_check(&self) -> Result<Value> {
+                Ok(json!({ "users_total": 1, "setup_required": false }))
+            }
+            async fn seerr_validate_session(&self, token: &str) -> Result<Value> {
+                if token == "non-admin-session" {
+                    Ok(json!({
+                        "valid": true,
+                        "user": {
+                            "id": "u-viewer",
+                            "username": "viewer",
+                            "role": "user",
+                            "is_admin": false
+                        }
+                    }))
+                } else {
+                    Ok(json!({ "valid": false }))
+                }
+            }
+            async fn livetv_list_sources(&self) -> Result<Value> {
+                Ok(json!({ "sources": [] }))
+            }
+        }
+
+        // Mock protocol router:
+        // - /hdhr/tok/discover.json returns 200
+        // - /livetv/m3u/tok returns 200
+        // - /xc/player_api.php returns 200 with {"user_info":{"auth":0}} and x-monarr-auth-failed: 1
+        // - /xc/spoof-check echoes whether incoming request still contained x-monarr-auth-failed
+        let mock_livetv_router = Router::new()
+            .route(
+                "/hdhr/{token}/discover.json",
+                get(|| async { Json(json!({ "DeviceID": "AABBCCDD" })) }),
+            )
+            .route(
+                "/livetv/m3u/{token}",
+                get(|| async { (StatusCode::OK, "#EXTM3U\n") }),
+            )
+            .route(
+                "/xc/player_api.php",
+                get(|| async {
+                    let mut resp = Json(json!({ "user_info": { "auth": 0 } })).into_response();
+                    resp.headers_mut().insert(
+                        header::HeaderName::from_static(INTERNAL_AUTH_FAILED_HEADER),
+                        HeaderValue::from_static("1"),
+                    );
+                    resp
+                }),
+            )
+            .route(
+                "/xc/spoof-check",
+                get(|headers: HeaderMap| async move {
+                    let saw = headers.contains_key(INTERNAL_AUTH_FAILED_HEADER);
+                    Json(json!({ "saw_spoofed_header": saw }))
+                }),
+            );
+
+        let ctrl = Arc::new(NonAdminUserControl {
+            livetv_enabled: std::sync::atomic::AtomicBool::new(true),
+        });
+        let state = WebAppState {
+            cfg: WebConfig {
+                auth_token: None,
+                auth_max_failures: 3,
+                auth_ban_secs: 60,
+                ..Default::default()
+            },
+            control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+            mcp: None,
+            events: EventBus::default(),
+        };
+
+        // Verify WebServerModule::new + with_livetv_router builder preserves ::new verbatim.
+        let module = WebServerModule::new(state.clone(), None)
+            .with_livetv_router(Some(mock_livetv_router.clone()));
+        assert!(module.livetv_router.is_some());
+
+        let app = build_router_with_livetv(state, None, Some(mock_livetv_router));
+        let peer: SocketAddr = "203.0.113.10:55555".parse().unwrap();
+
+        // 1. Non-admin session cookie must pass through to self-authed external routes (/hdhr/, /livetv/, /xc/)
+        //    instead of getting 403 from session_rbac_middleware.
+        for uri in ["/hdhr/ltv_abc/discover.json", "/livetv/m3u/ltv_abc"] {
+            let mut req = Request::builder()
+                .uri(uri)
+                .header(header::COOKIE, "monarr_session=non-admin-session")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "non-admin cookie should pass through to {uri}"
+            );
+        }
+
+        // 2. Non-admin session cookie MUST still get 403 on admin /api/v1/livetv/sources.
+        {
+            let mut req = Request::builder()
+                .uri("/api/v1/livetv/sources")
+                .header(header::COOKIE, "monarr_session=non-admin-session")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+
+        // 3. Anti-spoof: client-supplied x-monarr-auth-failed header is stripped on ingress.
+        {
+            let mut req = Request::builder()
+                .uri("/xc/spoof-check")
+                .header(INTERNAL_AUTH_FAILED_HEADER, "1")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+                .await
+                .unwrap();
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["saw_spoofed_header"], false);
+        }
+
+        // 4. Failed XC auth (HTTP 200 with x-monarr-auth-failed: 1) strips the internal header
+        //    from the client response AND triggers AuthRateLimiter 429 lockout after 3 failures.
+        let attacker: SocketAddr = "198.51.100.77:41234".parse().unwrap();
+        for attempt in 1..=3 {
+            let mut req = Request::builder()
+                .uri("/xc/player_api.php?username=bad&password=wrong")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(attacker));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "XC bad auth attempt {attempt} returns wire-compat 200"
+            );
+            assert!(
+                resp.headers().get(INTERNAL_AUTH_FAILED_HEADER).is_none(),
+                "internal x-monarr-auth-failed header must be stripped before reaching client"
+            );
+        }
+        // 4th request from same IP must be locked out with 429 Too Many Requests!
+        {
+            let mut req = Request::builder()
+                .uri("/xc/player_api.php?username=bad&password=wrong")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(attacker));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert!(resp.headers().get(header::RETRY_AFTER).is_some());
+        }
+
+        // 5. Disabling ModuleId::LiveTv at runtime fails closed on /hdhr/*, /livetv/*, /xc/*
+        //    while leaving unrelated routes (/healthz) operational.
+        ctrl.livetv_enabled
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        for uri in [
+            "/hdhr/ltv_abc/discover.json",
+            "/livetv/m3u/ltv_abc",
+            "/xc/player_api.php",
+        ] {
+            let mut req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{uri} must fail closed (503) when ModuleId::LiveTv is disabled"
+            );
+        }
+        {
+            let mut req = Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn livetv_legacy_and_additive_admin_routes_delegate_to_control_plane() {
+        struct FullLiveTvMockControl;
+        #[async_trait]
+        impl ControlPlane for FullLiveTvMockControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: "m".into(),
+                    description: "d".into(),
+                    compiled: true,
+                    enabled,
+                    state: ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            // Legacy 5
+            async fn list_live_channels(&self) -> Result<Value> {
+                Ok(json!({ "channels": [{ "id": "legacy-1" }] }))
+            }
+            async fn upsert_live_channel(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "legacy_upsert": req }))
+            }
+            async fn livetv_import_m3u(&self, m3u: &str) -> Result<Value> {
+                Ok(json!({ "imported_len": m3u.len() }))
+            }
+            async fn livetv_m3u(&self) -> Result<String> {
+                Ok("#EXTM3U\n".into())
+            }
+            async fn livetv_xmltv(&self) -> Result<String> {
+                Ok("<tv/>".into())
+            }
+            // Additive
+            async fn livetv_status(&self) -> Result<Value> {
+                Ok(json!({ "route": "status" }))
+            }
+            async fn livetv_list_sources(&self) -> Result<Value> {
+                Ok(json!({ "route": "sources" }))
+            }
+            async fn livetv_upsert_source(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "route": "upsert_source", "req": req }))
+            }
+            async fn livetv_delete_source(&self, id: &str) -> Result<Value> {
+                Ok(json!({ "route": "delete_source", "id": id }))
+            }
+            async fn livetv_sync_source(&self, id: &str) -> Result<Value> {
+                Ok(json!({ "route": "sync_source", "id": id }))
+            }
+            async fn livetv_list_stream_profiles(&self) -> Result<Value> {
+                Ok(json!({ "route": "stream_profiles" }))
+            }
+            async fn livetv_upsert_stream_profile(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "route": "upsert_stream_profile", "req": req }))
+            }
+            async fn livetv_delete_stream_profile(&self, id: &str) -> Result<Value> {
+                Ok(json!({ "route": "delete_stream_profile", "id": id }))
+            }
+            async fn livetv_list_groups(
+                &self,
+                include_adult: bool,
+                include_hidden: bool,
+            ) -> Result<Value> {
+                Ok(json!({
+                    "route": "groups",
+                    "include_adult": include_adult,
+                    "include_hidden": include_hidden
+                }))
+            }
+            async fn livetv_upsert_group(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "route": "upsert_group", "req": req }))
+            }
+            async fn livetv_delete_group(&self, id: &str) -> Result<Value> {
+                Ok(json!({ "route": "delete_group", "id": id }))
+            }
+            async fn livetv_list_channels_page(&self, query: Value) -> Result<Value> {
+                Ok(json!({ "route": "channels_page", "query": query }))
+            }
+            async fn livetv_get_channel(&self, id: &str) -> Result<Value> {
+                Ok(json!({ "route": "get_channel", "id": id }))
+            }
+            async fn livetv_upsert_channel(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "route": "upsert_channel", "req": req }))
+            }
+            async fn livetv_delete_channel(&self, id: &str) -> Result<Value> {
+                Ok(json!({ "route": "delete_channel", "id": id }))
+            }
+            async fn livetv_get_channel_streams(&self, channel_id: &str) -> Result<Value> {
+                Ok(json!({ "route": "get_channel_streams", "channel_id": channel_id }))
+            }
+            async fn livetv_set_channel_streams(
+                &self,
+                channel_id: &str,
+                req: Value,
+            ) -> Result<Value> {
+                Ok(json!({ "route": "set_channel_streams", "channel_id": channel_id, "req": req }))
+            }
+            async fn livetv_list_streams_page(&self, query: Value) -> Result<Value> {
+                Ok(json!({ "route": "streams_page", "query": query }))
+            }
+            async fn livetv_list_channel_profiles(&self) -> Result<Value> {
+                Ok(json!({ "route": "profiles" }))
+            }
+            async fn livetv_upsert_channel_profile(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "route": "upsert_profile", "req": req }))
+            }
+            async fn livetv_delete_channel_profile(&self, id: &str) -> Result<Value> {
+                Ok(json!({ "route": "delete_profile", "id": id }))
+            }
+            async fn livetv_set_channel_profile_items(
+                &self,
+                profile_id: &str,
+                req: Value,
+            ) -> Result<Value> {
+                Ok(json!({ "route": "set_profile_items", "profile_id": profile_id, "req": req }))
+            }
+            async fn livetv_list_rules(&self) -> Result<Value> {
+                Ok(json!({ "route": "rules" }))
+            }
+            async fn livetv_upsert_rule(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "route": "upsert_rule", "req": req }))
+            }
+            async fn livetv_delete_rule(&self, id: &str) -> Result<Value> {
+                Ok(json!({ "route": "delete_rule", "id": id }))
+            }
+            async fn livetv_rules_preview(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "route": "rules_preview", "req": req }))
+            }
+            async fn livetv_rules_apply(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "route": "rules_apply", "req": req }))
+            }
+            async fn livetv_list_epg_sources(&self) -> Result<Value> {
+                Ok(json!({ "route": "epg_sources" }))
+            }
+            async fn livetv_upsert_epg_source(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "route": "upsert_epg_source", "req": req }))
+            }
+            async fn livetv_delete_epg_source(&self, id: &str) -> Result<Value> {
+                Ok(json!({ "route": "delete_epg_source", "id": id }))
+            }
+            async fn livetv_sync_epg_source(&self, id: &str) -> Result<Value> {
+                Ok(json!({ "route": "sync_epg_source", "id": id }))
+            }
+            async fn livetv_epg_guide(&self, query: Value) -> Result<Value> {
+                Ok(json!({ "route": "epg_guide", "query": query }))
+            }
+            async fn livetv_epg_now(&self, query: Value) -> Result<Value> {
+                Ok(json!({ "route": "epg_now", "query": query }))
+            }
+            async fn livetv_epg_automatch_preview(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "route": "epg_automatch_preview", "req": req }))
+            }
+            async fn livetv_epg_automatch_apply(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "route": "epg_automatch_apply", "req": req }))
+            }
+            async fn livetv_list_clients(&self) -> Result<Value> {
+                Ok(json!({ "route": "clients" }))
+            }
+            async fn livetv_upsert_client(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "route": "upsert_client", "req": req }))
+            }
+            async fn livetv_rotate_client(&self, id: &str) -> Result<Value> {
+                Ok(json!({ "route": "rotate_client", "id": id }))
+            }
+            async fn livetv_revoke_client(&self, id: &str) -> Result<Value> {
+                Ok(json!({ "route": "revoke_client", "id": id }))
+            }
+            async fn livetv_delete_client(&self, id: &str) -> Result<Value> {
+                Ok(json!({ "route": "delete_client", "id": id }))
+            }
+            async fn livetv_endpoints_preview(
+                &self,
+                client_id: Option<&str>,
+                base_url: Option<&str>,
+            ) -> Result<Value> {
+                Ok(json!({
+                    "route": "endpoints_preview",
+                    "client_id": client_id,
+                    "base_url": base_url
+                }))
+            }
+            async fn livetv_list_sessions(&self) -> Result<Value> {
+                Ok(json!({ "route": "sessions" }))
+            }
+            async fn livetv_session_kick(&self, session_id: &str) -> Result<Value> {
+                Ok(json!({ "route": "kick_session", "id": session_id }))
+            }
+            async fn livetv_session_failover(&self, channel_id: &str) -> Result<Value> {
+                Ok(json!({ "route": "failover", "channel_id": channel_id }))
+            }
+            async fn livetv_session_reconnect(&self, channel_id: &str) -> Result<Value> {
+                Ok(json!({ "route": "reconnect", "channel_id": channel_id }))
+            }
+            async fn livetv_telemetry_snapshot(&self) -> Result<Value> {
+                Ok(json!({ "active_channels": 2, "active_clients": 5 }))
+            }
+            async fn livetv_telemetry_subscribe(
+                &self,
+            ) -> Result<tokio::sync::broadcast::Receiver<Value>> {
+                let (tx, rx) = tokio::sync::broadcast::channel(4);
+                let _ = tx.send(json!({ "active_channels": 2 }));
+                Ok(rx)
+            }
+            async fn livetv_vod_mappings(&self, query: Value) -> Result<Value> {
+                Ok(json!({ "route": "vod_mappings", "query": query }))
+            }
+            async fn livetv_vod_sync(&self, req: Value) -> Result<Value> {
+                Ok(json!({ "route": "vod_sync", "req": req }))
+            }
+        }
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("admin-secret")),
+                    ..Default::default()
+                },
+                control: Arc::new(FullLiveTvMockControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let call = |method: &str, uri: &str, body: Option<Value>| {
+            let app = app.clone();
+            let method = method.to_string();
+            let uri = uri.to_string();
+            async move {
+                let mut builder = Request::builder()
+                    .method(method.as_str())
+                    .uri(&uri)
+                    .header(header::AUTHORIZATION, "Bearer admin-secret");
+                let req = if let Some(b) = body {
+                    builder = builder.header(header::CONTENT_TYPE, "application/json");
+                    builder.body(Body::from(b.to_string())).unwrap()
+                } else {
+                    builder.body(Body::empty()).unwrap()
+                };
+                app.oneshot(req).await.unwrap()
+            }
+        };
+
+        // Legacy 5 routes preserved verbatim
+        assert_eq!(
+            call("GET", "/api/v1/livetv/channels", None).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                "POST",
+                "/api/v1/livetv/channels",
+                Some(json!({"name":"CNN"}))
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                "POST",
+                "/api/v1/livetv/import-m3u",
+                Some(json!({"m3u":"#EXTM3U"}))
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            call("GET", "/api/v1/livetv/playlist.m3u", None)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            call("GET", "/api/v1/livetv/epg.xml", None).await.status(),
+            StatusCode::OK
+        );
+
+        // Unauthorized check on additive route
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/livetv/sources")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // All additive routes
+        let checks: Vec<(&str, &str, Option<Value>, &str)> = vec![
+            ("GET", "/api/v1/livetv/status", None, "status"),
+            ("GET", "/api/v1/livetv/sources", None, "sources"),
+            (
+                "POST",
+                "/api/v1/livetv/sources",
+                Some(json!({"name":"p1"})),
+                "upsert_source",
+            ),
+            (
+                "PUT",
+                "/api/v1/livetv/sources/src-1",
+                Some(json!({"name":"p1"})),
+                "upsert_source",
+            ),
+            (
+                "DELETE",
+                "/api/v1/livetv/sources/src-1",
+                None,
+                "delete_source",
+            ),
+            (
+                "POST",
+                "/api/v1/livetv/sources/src-1/sync",
+                None,
+                "sync_source",
+            ),
+            (
+                "GET",
+                "/api/v1/livetv/stream-profiles",
+                None,
+                "stream_profiles",
+            ),
+            (
+                "POST",
+                "/api/v1/livetv/stream-profiles",
+                Some(json!({"name":"hd"})),
+                "upsert_stream_profile",
+            ),
+            (
+                "PUT",
+                "/api/v1/livetv/stream-profiles/sp-1",
+                Some(json!({"name":"hd"})),
+                "upsert_stream_profile",
+            ),
+            (
+                "DELETE",
+                "/api/v1/livetv/stream-profiles/sp-1",
+                None,
+                "delete_stream_profile",
+            ),
+            (
+                "GET",
+                "/api/v1/livetv/groups?include_adult=true&include_hidden=false",
+                None,
+                "groups",
+            ),
+            (
+                "POST",
+                "/api/v1/livetv/groups",
+                Some(json!({"name":"News"})),
+                "upsert_group",
+            ),
+            (
+                "PUT",
+                "/api/v1/livetv/groups/g-1",
+                Some(json!({"name":"News"})),
+                "upsert_group",
+            ),
+            ("DELETE", "/api/v1/livetv/groups/g-1", None, "delete_group"),
+            (
+                "GET",
+                "/api/v1/livetv/channels/page?limit=50&offset=10&search=espn",
+                None,
+                "channels_page",
+            ),
+            ("GET", "/api/v1/livetv/channels/ch-1", None, "get_channel"),
+            (
+                "PUT",
+                "/api/v1/livetv/channels/ch-1",
+                Some(json!({"name":"ESPN"})),
+                "upsert_channel",
+            ),
+            (
+                "DELETE",
+                "/api/v1/livetv/channels/ch-1",
+                None,
+                "delete_channel",
+            ),
+            (
+                "GET",
+                "/api/v1/livetv/channels/ch-1/streams",
+                None,
+                "get_channel_streams",
+            ),
+            (
+                "PUT",
+                "/api/v1/livetv/channels/ch-1/streams",
+                Some(json!({"streams":[]})),
+                "set_channel_streams",
+            ),
+            (
+                "POST",
+                "/api/v1/livetv/channels/ch-1/failover",
+                None,
+                "failover",
+            ),
+            (
+                "POST",
+                "/api/v1/livetv/channels/ch-1/reconnect",
+                None,
+                "reconnect",
+            ),
+            (
+                "GET",
+                "/api/v1/livetv/streams?source_id=src-1&limit=25",
+                None,
+                "streams_page",
+            ),
+            ("GET", "/api/v1/livetv/profiles", None, "profiles"),
+            (
+                "POST",
+                "/api/v1/livetv/profiles",
+                Some(json!({"name":"Plex"})),
+                "upsert_profile",
+            ),
+            (
+                "PUT",
+                "/api/v1/livetv/profiles/p-1",
+                Some(json!({"name":"Plex"})),
+                "upsert_profile",
+            ),
+            (
+                "DELETE",
+                "/api/v1/livetv/profiles/p-1",
+                None,
+                "delete_profile",
+            ),
+            (
+                "PUT",
+                "/api/v1/livetv/profiles/p-1/channels",
+                Some(json!({"channels":[]})),
+                "set_profile_items",
+            ),
+            ("GET", "/api/v1/livetv/rules", None, "rules"),
+            (
+                "POST",
+                "/api/v1/livetv/rules",
+                Some(json!({"name":"r1"})),
+                "upsert_rule",
+            ),
+            (
+                "PUT",
+                "/api/v1/livetv/rules/r-1",
+                Some(json!({"name":"r1"})),
+                "upsert_rule",
+            ),
+            ("DELETE", "/api/v1/livetv/rules/r-1", None, "delete_rule"),
+            (
+                "POST",
+                "/api/v1/livetv/rules/preview",
+                None,
+                "rules_preview",
+            ),
+            (
+                "POST",
+                "/api/v1/livetv/rules/apply",
+                Some(json!({"plan_hash":"abc"})),
+                "rules_apply",
+            ),
+            ("GET", "/api/v1/livetv/epg/sources", None, "epg_sources"),
+            (
+                "POST",
+                "/api/v1/livetv/epg/sources",
+                Some(json!({"name":"xmltv"})),
+                "upsert_epg_source",
+            ),
+            (
+                "PUT",
+                "/api/v1/livetv/epg/sources/e-1",
+                Some(json!({"name":"xmltv"})),
+                "upsert_epg_source",
+            ),
+            (
+                "DELETE",
+                "/api/v1/livetv/epg/sources/e-1",
+                None,
+                "delete_epg_source",
+            ),
+            (
+                "POST",
+                "/api/v1/livetv/epg/sources/e-1/sync",
+                None,
+                "sync_epg_source",
+            ),
+            ("GET", "/api/v1/livetv/epg/guide?hours=6", None, "epg_guide"),
+            ("GET", "/api/v1/livetv/epg/now?limit=20", None, "epg_now"),
+            (
+                "POST",
+                "/api/v1/livetv/epg/auto-match/preview",
+                None,
+                "epg_automatch_preview",
+            ),
+            (
+                "POST",
+                "/api/v1/livetv/epg/auto-match/apply",
+                Some(json!({"matches":[]})),
+                "epg_automatch_apply",
+            ),
+            ("GET", "/api/v1/livetv/clients", None, "clients"),
+            (
+                "POST",
+                "/api/v1/livetv/clients",
+                Some(json!({"name":"TiviMate"})),
+                "upsert_client",
+            ),
+            (
+                "PUT",
+                "/api/v1/livetv/clients/c-1",
+                Some(json!({"name":"TiviMate"})),
+                "upsert_client",
+            ),
+            (
+                "DELETE",
+                "/api/v1/livetv/clients/c-1",
+                None,
+                "delete_client",
+            ),
+            (
+                "POST",
+                "/api/v1/livetv/clients/c-1/rotate",
+                None,
+                "rotate_client",
+            ),
+            (
+                "POST",
+                "/api/v1/livetv/clients/c-1/revoke",
+                None,
+                "revoke_client",
+            ),
+            (
+                "GET",
+                "/api/v1/livetv/endpoints/preview?client_id=c-1",
+                None,
+                "endpoints_preview",
+            ),
+            ("GET", "/api/v1/livetv/sessions", None, "sessions"),
+            (
+                "POST",
+                "/api/v1/livetv/sessions/s-1/kick",
+                None,
+                "kick_session",
+            ),
+            (
+                "GET",
+                "/api/v1/livetv/vod/mappings?limit=10",
+                None,
+                "vod_mappings",
+            ),
+            ("POST", "/api/v1/livetv/vod/sync", None, "vod_sync"),
+        ];
+
+        for (method, uri, body, expected_route) in checks {
+            let resp = call(method, uri, body).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{method} {uri} failed");
+            let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let v: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                v["route"].as_str(),
+                Some(expected_route),
+                "{method} {uri} returned unexpected payload: {v}"
+            );
+        }
+
+        // Verify telemetry snapshot + SSE stream
+        let tel_resp = call("GET", "/api/v1/livetv/telemetry", None).await;
+        assert_eq!(tel_resp.status(), StatusCode::OK);
+        let sse_resp = call("GET", "/api/v1/livetv/telemetry/stream", None).await;
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        assert!(
+            sse_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.starts_with("text/event-stream")),
+            "expected text/event-stream content-type"
+        );
     }
 }
 

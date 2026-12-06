@@ -361,19 +361,14 @@ impl SubtitleModule {
             let db_tracks = list_subtitle_tracks_for_file(&self.db, &mf.id)
                 .await
                 .unwrap_or_default();
-            let merged_sidecars = merge_sidecar_rows(&mf.id, &mf.catalog_item_id, &sidecars, &db_tracks, now);
+            let merged_sidecars =
+                merge_sidecar_rows(&mf.id, &mf.catalog_item_id, &sidecars, &db_tracks, now);
             let is_movie = item_kinds.get(&mf.catalog_item_id) == Some(&MediaKind::Movie);
 
             // Fast path: if existing sidecars already satisfy every slot in the profile, skip disk
             // embedded header probing completely.
-            let pre_missing = evaluate_profile_for_file(
-                &profile,
-                &[],
-                &[],
-                &merged_sidecars,
-                is_movie,
-                now,
-            );
+            let pre_missing =
+                evaluate_profile_for_file(&profile, &[], &[], &merged_sidecars, is_movie, now);
             let sidecars_cover_all = pre_missing
                 .iter()
                 .all(|s| !s.needs_download || s.is_upgrade);
@@ -393,9 +388,7 @@ impl SubtitleModule {
                         .await
                         .ok();
                     let tracks = probe.map(|p| p.tracks).unwrap_or_default();
-                    let audio = cached_meta
-                        .map(|(a, _)| a.clone())
-                        .unwrap_or_default();
+                    let audio = cached_meta.map(|(a, _)| a.clone()).unwrap_or_default();
                     (tracks, audio)
                 }
             };
@@ -433,7 +426,9 @@ impl SubtitleModule {
             );
             let mut missing_languages = Vec::new();
             for slot in evaluated {
-                if slot.needs_download && !slot.is_upgrade && !missing_languages.contains(&slot.lang)
+                if slot.needs_download
+                    && !slot.is_upgrade
+                    && !missing_languages.contains(&slot.lang)
                 {
                     missing_languages.push(slot.lang);
                 }
@@ -446,13 +441,13 @@ impl SubtitleModule {
                 self.db
                     .with_conn(|conn| {
                         let mut stmt = conn
-                            .prepare(
-                                "SELECT json_extract(domain_meta, '$.episode_file_id'), season, episode
+                        .prepare(
+                            "SELECT json_extract(domain_meta, '$.episode_file_id'), season, episode
                                  FROM catalog_nodes
                                  WHERE node_kind = 'episode'
                                    AND json_extract(domain_meta, '$.episode_file_id') IS NOT NULL",
-                            )
-                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
                         let rows = stmt
                             .query_map([], |r| {
                                 Ok((
@@ -483,7 +478,8 @@ impl SubtitleModule {
         for (mf, present, missing_languages) in scanned {
             if !missing_languages.is_empty() {
                 missing_count += 1;
-                let (season, episode) = ep_coords_by_mf.get(&mf.id).copied().unwrap_or((None, None));
+                let (season, episode) =
+                    ep_coords_by_mf.get(&mf.id).copied().unwrap_or((None, None));
                 let mut spec = EnqueuePostprocessJob::new(
                     format!("bazarr:fetch:{}", mf.id),
                     "subtitles",

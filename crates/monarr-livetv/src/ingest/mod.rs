@@ -1,0 +1,250 @@
+pub mod m3u;
+pub mod xtream;
+
+use monarr_core::{redact_url_secrets, EventBus, MonarrError, Result, SecretString, SecretVault};
+use monarr_db::livetv::LiveTvSourceRow;
+use monarr_db::Database;
+use monarr_kernel::HttpClientPool;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use zeroize::Zeroize;
+
+/// Write-only credentials payload sealed inside `secrets_vault` under `livetv.source.<id>`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SourceSecretPayload {
+    /// For `m3u` sources: HTTP(S) playlist URL.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// For local `m3u` file sources: filesystem path (must be readable under container mounts).
+    #[serde(default)]
+    pub file_path: Option<String>,
+    /// For `xtream` sources: base server URL (e.g. `https://provider.example:8080`).
+    #[serde(default)]
+    pub server_url: Option<String>,
+    /// For `xtream` sources: account username.
+    #[serde(default)]
+    pub username: Option<String>,
+    /// For `xtream` sources: account password.
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Optional custom HTTP headers (e.g. `Referer`, `Authorization`).
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+}
+
+impl Drop for SourceSecretPayload {
+    fn drop(&mut self) {
+        if let Some(s) = &mut self.url {
+            s.zeroize();
+        }
+        if let Some(s) = &mut self.file_path {
+            s.zeroize();
+        }
+        if let Some(s) = &mut self.server_url {
+            s.zeroize();
+        }
+        if let Some(s) = &mut self.username {
+            s.zeroize();
+        }
+        if let Some(s) = &mut self.password {
+            s.zeroize();
+        }
+        for (_, v) in self.headers.iter_mut() {
+            v.zeroize();
+        }
+    }
+}
+
+/// Summary returned after syncing a Live TV provider source.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SourceSyncSummary {
+    pub source_id: String,
+    pub source_name: String,
+    pub kind: String,
+    pub streams_synced: usize,
+    pub vod_synced: usize,
+    pub series_synced: usize,
+    pub marked_stale: usize,
+    pub account_status: Option<String>,
+    pub account_expires_at: Option<i64>,
+    pub upstream_max_conns: Option<i64>,
+    pub duration_ms: u64,
+}
+
+/// Compute a stable deterministic stream row ID for `(source_id, stream_kind, external_id)` so
+/// re-sync upserts preserve the exact `id` bound to AES-GCM AAD `"monarr-livetv-url-v1:<id>"`.
+pub fn deterministic_stream_id(source_id: &str, stream_kind: &str, external_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"monarr-livetv-stream-id-v1:");
+    hasher.update(source_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(stream_kind.as_bytes());
+    hasher.update(b":");
+    hasher.update(external_id.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("st-{}", &digest[..24])
+}
+
+/// Compute the Vault key name for a Live TV source.
+pub fn source_vault_key(source_id: &str) -> String {
+    format!("livetv.source.{source_id}")
+}
+
+/// Compute the Vault key name for a Live TV EPG source.
+pub fn epg_vault_key(epg_source_id: &str) -> String {
+    format!("livetv.epg.{epg_source_id}")
+}
+
+/// Seal and persist a `SourceSecretPayload` inside `secrets_vault` (AES-256-GCM).
+pub async fn store_source_secret(
+    db: &Database,
+    vault: &SecretVault,
+    source_id: &str,
+    label: &str,
+    payload: &SourceSecretPayload,
+) -> Result<String> {
+    let key = source_vault_key(source_id);
+    let json_str = serde_json::to_string(payload)
+        .map_err(|e| MonarrError::Internal(format!("serialize source secret: {e}")))?;
+    let (ct, nonce) = vault.seal(&key, &json_str)?;
+    let hint = payload
+        .server_url
+        .as_deref()
+        .or(payload.url.as_deref())
+        .map(redact_url_secrets)
+        .unwrap_or_else(|| "configured".into());
+    db.upsert_vault_secret(&key, &ct, &nonce, label, &hint)
+        .await?;
+    Ok(key)
+}
+
+/// Open and deserialize a `SourceSecretPayload` from `secrets_vault`.
+pub async fn load_source_secret(
+    db: &Database,
+    vault: &SecretVault,
+    vault_secret_key: &str,
+) -> Result<Option<SourceSecretPayload>> {
+    let Some(blob) = db.get_vault_secret_blob(vault_secret_key).await? else {
+        return Ok(None);
+    };
+    let secret: SecretString = vault.open(vault_secret_key, &blob.ciphertext, &blob.nonce)?;
+    let raw = secret.expose_secret().trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let parsed: SourceSecretPayload = serde_json::from_str(raw).map_err(|e| {
+        MonarrError::Parse(format!(
+            "corrupted vault payload for '{vault_secret_key}': {e}"
+        ))
+    })?;
+    Ok(Some(parsed))
+}
+
+/// Seal a generic JSON secret payload into `secrets_vault`.
+pub async fn store_json_vault_secret<T: Serialize>(
+    db: &Database,
+    vault: &SecretVault,
+    key: &str,
+    label: &str,
+    hint: &str,
+    payload: &T,
+) -> Result<()> {
+    let json_str = serde_json::to_string(payload)
+        .map_err(|e| MonarrError::Internal(format!("serialize vault json: {e}")))?;
+    let (ct, nonce) = vault.seal(key, &json_str)?;
+    db.upsert_vault_secret(key, &ct, &nonce, label, hint).await
+}
+
+/// Open a generic JSON secret payload from `secrets_vault`.
+pub async fn load_json_vault_secret<T: for<'de> Deserialize<'de>>(
+    db: &Database,
+    vault: &SecretVault,
+    key: &str,
+) -> Result<Option<T>> {
+    let Some(blob) = db.get_vault_secret_blob(key).await? else {
+        return Ok(None);
+    };
+    let secret = vault.open(key, &blob.ciphertext, &blob.nonce)?;
+    let raw = secret.expose_secret().trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let parsed = serde_json::from_str(raw)
+        .map_err(|e| MonarrError::Parse(format!("corrupted vault payload for '{key}': {e}")))?;
+    Ok(Some(parsed))
+}
+
+/// Parse `filter_groups_json` into a lowercased allowlist set (empty = allow all groups).
+pub fn parse_filter_groups(raw_json: &str) -> HashSet<String> {
+    let Ok(list) = serde_json::from_str::<Vec<String>>(raw_json) else {
+        return HashSet::new();
+    };
+    list.into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Dispatch ingestion for any configured `LiveTvSourceRow`.
+pub async fn sync_source(
+    db: &Database,
+    vault: &SecretVault,
+    http: &HttpClientPool,
+    events: &EventBus,
+    data_dir: &Path,
+    source: &LiveTvSourceRow,
+) -> Result<SourceSyncSummary> {
+    let res = match source.kind.trim().to_ascii_lowercase().as_str() {
+        "m3u" => m3u::sync_m3u_source(db, vault, http, data_dir, source).await,
+        "xtream" => xtream::sync_xtream_source(db, vault, http, events, source).await,
+        "custom" | "monarr_virtual" => {
+            let now = std::time::Instant::now();
+            db.update_livetv_source_sync_status(
+                &source.id,
+                source.last_sync_streams,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+            Ok(SourceSyncSummary {
+                source_id: source.id.clone(),
+                source_name: source.name.clone(),
+                kind: source.kind.clone(),
+                streams_synced: usize::try_from(source.last_sync_streams).unwrap_or(0),
+                duration_ms: now.elapsed().as_millis() as u64,
+                ..Default::default()
+            })
+        }
+        other => Err(MonarrError::Parse(format!(
+            "unsupported live tv source kind '{other}'"
+        ))),
+    };
+
+    if let Err(ref err) = res {
+        let msg = monarr_kernel::redact_error(err);
+        let _ = db
+            .update_livetv_source_sync_status(
+                &source.id,
+                source.last_sync_streams,
+                None,
+                None,
+                None,
+                Some(msg.clone()),
+            )
+            .await;
+        events.publish(monarr_core::MonarrEvent::LiveTvSourceAlert {
+            source_id: source.id.clone(),
+            source_name: source.name.clone(),
+            alert_kind: "sync_failed".into(),
+            detail: msg,
+            expires_at: None,
+            at: chrono::Utc::now(),
+        });
+    }
+
+    res
+}

@@ -1,11 +1,11 @@
 use chrono::{DateTime, Utc};
-use monarr_metainfo::metainfo::TorrentMetainfo;
 use monarr_clients::TransferRouter;
 use monarr_core::config::CrossSeedConfig;
 use monarr_core::{
     GuardianClassification, Result, SafetyVerdict, SeasonPackMigrationMode, TransferBackend,
     TransferInfo, TransferSafetyAssessment, TransferTuningPatch,
 };
+use monarr_metainfo::metainfo::TorrentMetainfo;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;

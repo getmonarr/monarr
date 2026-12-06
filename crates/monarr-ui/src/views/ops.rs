@@ -5,7 +5,7 @@ use crate::api::{
 use crate::components::primitives::{
     EmptyState, KpiCard, SensitiveText, StatusBadge, StructuredData,
 };
-use crate::state::{AppState, DangerConfirmReq, OpsTab, Route};
+use crate::state::{AppState, DangerConfirmReq, LiveTvSubTab, OpsTab, Route};
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -21,12 +21,19 @@ pub fn OpsView(tab: Signal<OpsTab>) -> impl IntoView {
                 <div class="subnav-tabs">
                     {[(OpsTab::Guardian, "HnR Guardian & BTN"),
                       (OpsTab::Automation, "Automation, IRC & Retention"),
-                      (OpsTab::Plex, "Plex Server")]
+                      (OpsTab::Plex, "Plex Server"),
+                      (OpsTab::LiveTv(LiveTvSubTab::Dashboard), "Live TV")]
                         .into_iter()
                         .map(|(t, lbl)| {
                             view! {
                                 <button
-                                    class=move || if tab.get() == t { "subnav-tab active" } else { "subnav-tab" }
+                                    class=move || {
+                                        let active = match (tab.get(), t) {
+                                            (OpsTab::LiveTv(_), OpsTab::LiveTv(_)) => true,
+                                            (a, b) => a == b,
+                                        };
+                                        if active { "subnav-tab active" } else { "subnav-tab" }
+                                    }
                                     type="button"
                                     on:click=move |_| app.navigate(Route::Ops(t))
                                 >{lbl}</button>
@@ -40,6 +47,13 @@ pub fn OpsView(tab: Signal<OpsTab>) -> impl IntoView {
                 OpsTab::Guardian => view! { <GuardianWorkspace /> }.into_any(),
                 OpsTab::Automation => view! { <AutomationWorkspace /> }.into_any(),
                 OpsTab::Plex => view! { <PlexWorkspace /> }.into_any(),
+                OpsTab::LiveTv(sub) => {
+                    let sub_sig = Signal::derive(move || match tab.get() {
+                        OpsTab::LiveTv(cur) => cur,
+                        _ => sub,
+                    });
+                    view! { <crate::views::livetv::LiveTvWorkspace sub=sub_sig /> }.into_any()
+                }
             }}
         </div>
     }

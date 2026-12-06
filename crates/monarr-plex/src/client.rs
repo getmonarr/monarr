@@ -1222,6 +1222,92 @@ impl PlexClient {
         }
         Ok(resp)
     }
+
+    /// Fetch configured Plex Live TV DVRs (`GET /livetv/dvrs`) and trigger
+    /// `POST /livetv/dvrs/{key}/reloadGuide` for each DVR.
+    ///
+    /// Returns the number of DVRs reloaded, handling 0 configured DVRs gracefully.
+    pub async fn reload_dvr_guide(&self) -> Result<usize> {
+        let resp = self.send_checked("/livetv/dvrs", &[]).await?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| MonarrError::Network(e.to_string()))?;
+
+        let keys = parse_plex_dvr_keys(&text)?;
+        if keys.is_empty() {
+            return Ok(0);
+        }
+
+        let mut reloaded = 0usize;
+        for key in keys {
+            if key.is_empty() || key.contains('/') || key.contains('\\') || key.contains("..") {
+                continue;
+            }
+            let enc = utf8_percent_encode(&key, NON_ALPHANUMERIC).to_string();
+            let path = format!("/livetv/dvrs/{enc}/reloadGuide");
+            self.send_method(Method::POST, &path, &[], None).await?;
+            reloaded += 1;
+        }
+        Ok(reloaded)
+    }
+}
+
+fn parse_plex_dvr_keys(body: &str) -> Result<Vec<String>> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        let dvrs = val
+            .pointer("/MediaContainer/Dvr")
+            .or_else(|| val.get("Dvr"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut keys = Vec::with_capacity(dvrs.len());
+        for dvr in dvrs {
+            if let Some(k) = dvr.get("key") {
+                if let Some(s) = k.as_str() {
+                    let s = s.trim();
+                    if !s.is_empty() {
+                        keys.push(s.to_string());
+                    }
+                } else if let Some(n) = k.as_i64() {
+                    keys.push(n.to_string());
+                } else if let Some(n) = k.as_u64() {
+                    keys.push(n.to_string());
+                }
+            }
+        }
+        return Ok(keys);
+    }
+
+    // XML fallback when PMS returns `<MediaContainer><Dvr key="1" .../></MediaContainer>`.
+    let mut reader = XmlReader::from_str(trimmed);
+    let mut keys = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(XmlEvent::Start(ref e)) | Ok(XmlEvent::Empty(ref e))
+                if e.name().as_ref().eq_ignore_ascii_case(b"Dvr") =>
+            {
+                for attr in e.attributes().flatten() {
+                    if attr.key.as_ref() == b"key" {
+                        let v = String::from_utf8_lossy(attr.value.as_ref())
+                            .trim()
+                            .to_string();
+                        if !v.is_empty() {
+                            keys.push(v);
+                        }
+                    }
+                }
+            }
+            Ok(XmlEvent::Eof) => break,
+            Err(e) => return Err(MonarrError::Parse(format!("plex DVR XML error: {e}"))),
+            _ => {}
+        }
+    }
+    Ok(keys)
 }
 
 fn parse_identity_xml(xml: &str, latency_ms: u64) -> Result<PlexIdentity> {
@@ -1824,5 +1910,86 @@ mod tests {
             err.to_string().contains("10 MiB limit"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn reload_dvr_guide_reloads_all_dvrs_and_handles_zero_gracefully() {
+        use axum::{
+            extract::Path,
+            http::StatusCode,
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let reloaded_keys: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let reloaded_ref = Arc::clone(&reloaded_keys);
+
+        // 1. Mock Plex server with 2 DVRs (string key + numeric key)
+        let app_two = Router::new()
+            .route(
+                "/livetv/dvrs",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "MediaContainer": {
+                            "size": 2,
+                            "Dvr": [
+                                { "key": "1", "lineup": "lineup://tv.plex.providers.epg.xmltv" },
+                                { "key": 2, "lineup": "lineup://tv.plex.providers.epg.xmltv" }
+                            ]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/livetv/dvrs/{key}/reloadGuide",
+                post(move |Path(key): Path<String>| {
+                    let reloaded_ref = Arc::clone(&reloaded_ref);
+                    async move {
+                        reloaded_ref.lock().unwrap().push(key);
+                        StatusCode::OK
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app_two).await;
+        });
+
+        let client = PlexClient::new(
+            &format!("http://{addr}"),
+            SecretString::new("tok"),
+            "cid".into(),
+        )
+        .unwrap();
+
+        let count = client.reload_dvr_guide().await.unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(
+            *reloaded_keys.lock().unwrap(),
+            vec!["1".to_string(), "2".to_string()]
+        );
+
+        // 2. Mock Plex server with 0 DVRs -> Ok(0) gracefully
+        let app_zero = Router::new().route(
+            "/livetv/dvrs",
+            get(|| async { Json(serde_json::json!({ "MediaContainer": { "size": 0 } })) }),
+        );
+        let listener_zero = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_zero = listener_zero.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_zero, app_zero).await;
+        });
+
+        let client_zero = PlexClient::new(
+            &format!("http://{addr_zero}"),
+            SecretString::new("tok"),
+            "cid".into(),
+        )
+        .unwrap();
+        assert_eq!(client_zero.reload_dvr_guide().await.unwrap(), 0);
     }
 }

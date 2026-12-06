@@ -118,10 +118,7 @@ impl RetentionEngine {
     }
 
     fn current_tick_interval(&self) -> Duration {
-        *self
-            .tick_interval
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+        *self.tick_interval.read().unwrap_or_else(|e| e.into_inner())
     }
 
     pub async fn run_retention_tick(&self) {

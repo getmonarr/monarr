@@ -1,0 +1,714 @@
+use crate::epg::matcher::normalize_callsign;
+use chrono::{NaiveDateTime, TimeZone, Utc};
+use flate2::read::GzDecoder;
+use monarr_core::{MonarrError, Result};
+use monarr_db::livetv::{
+    LiveTvEpgChannelRow, LiveTvEpgProgrammeRow, LiveTvEpgSourceRow, EPG_UPSERT_CHUNK_SIZE,
+};
+use monarr_db::Database;
+use monarr_kernel::{send_with_ssrf_redirects, HttpClientPool, MAX_SSRF_REDIRECT_HOPS};
+use quick_xml::events::Event as XmlEvent;
+use quick_xml::{Reader as XmlReader, XmlVersion};
+use reqwest::Method;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncWriteExt;
+
+/// Hard size cap (`256 MiB`) for temporary downloaded XMLTV payloads.
+pub const MAX_EPG_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const XML_BUF_CAPACITY: usize = 64 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct XmltvIngestOutcome {
+    pub not_modified: bool,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub channels_seen: usize,
+    pub programmes_upserted: usize,
+    pub pruned: usize,
+}
+
+enum EpgBatchMsg {
+    Channels(Vec<LiveTvEpgChannelRow>),
+    Programmes(Vec<LiveTvEpgProgrammeRow>),
+}
+
+/// RAII temp file cleanup under `<data_dir>/cache/epg-tmp/<source_id>.tmp`.
+struct EpgTmpGuard(PathBuf);
+
+impl Drop for EpgTmpGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Stable deterministic ID for `(epg_source_id, xmltv_id)` so re-syncs keep FK integrity
+/// across `livetv_epg_channels`, `livetv_channels`, and `livetv_epg_programmes`.
+pub fn deterministic_epg_channel_id(epg_source_id: &str, xmltv_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"monarr-livetv-epg-ch-v1:");
+    hasher.update(epg_source_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(xmltv_id.to_ascii_lowercase().as_bytes());
+    format!("ec-{}", &hex::encode(hasher.finalize())[..24])
+}
+
+/// Parse an XMLTV timestamp into UTC epoch seconds.
+///
+/// Supports:
+/// - `YYYYMMDDHHMMSS +HHMM` / `YYYYMMDDHHMMSS -HHMM` / `YYYYMMDDHHMMSS+HHMM`
+/// - `YYYYMMDDHHMMSS Z` / `YYYYMMDDHHMMSS UTC`
+/// - Bare `YYYYMMDDHHMMSS` or `YYYYMMDDHHMM` -> **strictly UTC** (never host local TZ).
+pub fn parse_xmltv_timestamp(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 12 {
+        return None;
+    }
+    let digits_end = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let date_part = &s[..digits_end];
+    let naive = match date_part.len() {
+        14 => NaiveDateTime::parse_from_str(date_part, "%Y%m%d%H%M%S").ok()?,
+        12 => NaiveDateTime::parse_from_str(date_part, "%Y%m%d%H%M").ok()?,
+        8 => NaiveDateTime::parse_from_str(&format!("{date_part}000000"), "%Y%m%d%H%M%S").ok()?,
+        _ => return None,
+    };
+
+    let mut ts = Utc.from_utc_datetime(&naive).timestamp();
+    let tz_part = s[digits_end..].trim();
+    if !tz_part.is_empty()
+        && !tz_part.eq_ignore_ascii_case("z")
+        && !tz_part.eq_ignore_ascii_case("utc")
+    {
+        let sign = match tz_part.as_bytes().first().copied() {
+            Some(b'+') => 1i64,
+            Some(b'-') => -1i64,
+            _ => 0i64,
+        };
+        if sign != 0 {
+            let digits: String = tz_part[1..]
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .collect();
+            if digits.len() >= 4 {
+                let hours = digits[0..2].parse::<i64>().ok()?;
+                let mins = digits[2..4].parse::<i64>().ok()?;
+                let offset_secs = sign * (hours * 3600 + mins * 60);
+                // Local wall time = UTC + offset => UTC = local - offset.
+                ts = ts.saturating_sub(offset_secs);
+            } else if digits.len() == 2 {
+                let hours = digits[0..2].parse::<i64>().ok()?;
+                ts = ts.saturating_sub(sign * hours * 3600);
+            }
+        }
+    }
+    Some(ts)
+}
+
+/// Parse `xmltv_ns` episode numbering (`season.episode.part`, 0-indexed -> 1-indexed)
+/// or `onscreen` (`S01E02`) into `(season_num, episode_num)`.
+pub fn parse_episode_num(system: &str, text: &str) -> (Option<i64>, Option<i64>) {
+    let t = text.trim();
+    if t.is_empty() {
+        return (None, None);
+    }
+    if system.eq_ignore_ascii_case("xmltv_ns") {
+        let mut parts = t.split('.');
+        let s = parts
+            .next()
+            .and_then(|p| p.split('/').next())
+            .and_then(|p| p.trim().parse::<i64>().ok())
+            .map(|n| n + 1);
+        let e = parts
+            .next()
+            .and_then(|p| p.split('/').next())
+            .and_then(|p| p.trim().parse::<i64>().ok())
+            .map(|n| n + 1);
+        return (s, e);
+    }
+    // Fallback: SxxEyy
+    let upper = t.to_ascii_uppercase();
+    if let Some(s_pos) = upper.find('S') {
+        let rest = &upper[s_pos + 1..];
+        if let Some(e_pos) = rest.find('E') {
+            let s = rest[..e_pos].trim().parse::<i64>().ok();
+            let e_digits: String = rest[e_pos + 1..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            let e = e_digits.parse::<i64>().ok();
+            if s.is_some() || e.is_some() {
+                return (s, e);
+            }
+        }
+    }
+    (None, None)
+}
+
+/// Download a remote XMLTV (`.xml` or `.xml.gz`) source with conditional `ETag`/`If-Modified-Since`
+/// via SSRF-safe redirects into `<data_dir>/cache/epg-tmp/<source_id>.tmp`, then stream-parse and
+/// commit into SQLite in bounded 500-row batches.
+pub async fn sync_xmltv_url(
+    db: &Database,
+    http: &HttpClientPool,
+    data_dir: &Path,
+    source: &LiveTvEpgSourceRow,
+    download_url: &str,
+    headers: &HashMap<String, String>,
+) -> Result<XmltvIngestOutcome> {
+    let etag_hdr = source.etag.clone();
+    let lm_hdr = source.last_modified.clone();
+    let extra_headers = headers.clone();
+
+    let mut resp = send_with_ssrf_redirects(
+        http,
+        Method::GET,
+        download_url,
+        source.allow_private_ip,
+        true,
+        MAX_SSRF_REDIRECT_HOPS,
+        move |mut rb, is_same_origin| {
+            if let Some(ref e) = etag_hdr {
+                if !e.trim().is_empty() {
+                    rb = rb.header(reqwest::header::IF_NONE_MATCH, e.as_str());
+                }
+            }
+            if let Some(ref lm) = lm_hdr {
+                if !lm.trim().is_empty() {
+                    rb = rb.header(reqwest::header::IF_MODIFIED_SINCE, lm.as_str());
+                }
+            }
+            if is_same_origin {
+                for (k, v) in &extra_headers {
+                    rb = rb.header(k.as_str(), v.as_str());
+                }
+            }
+            rb
+        },
+    )
+    .await?;
+
+    if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(XmltvIngestOutcome {
+            not_modified: true,
+            etag: source.etag.clone(),
+            last_modified: source.last_modified.clone(),
+            channels_seen: usize::try_from(source.last_channel_count).unwrap_or(0),
+            programmes_upserted: 0,
+            pruned: 0,
+        });
+    }
+
+    if !resp.status().is_success() {
+        return Err(MonarrError::Network(format!(
+            "XMLTV source '{}' returned HTTP {}",
+            source.name,
+            resp.status().as_u16()
+        )));
+    }
+
+    let new_etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let new_lm = resp
+        .headers()
+        .get(reqwest::header::LAST_MODIFIED)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let tmp_dir = data_dir.join("cache").join("epg-tmp");
+    tokio::fs::create_dir_all(&tmp_dir).await?;
+    let tmp_path = tmp_dir.join(format!("{}.tmp", source.id));
+    let _guard = EpgTmpGuard(tmp_path.clone());
+
+    let mut file = tokio::fs::File::create(&tmp_path).await?;
+    let mut written: u64 = 0;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| MonarrError::Network(format!("XMLTV download error: {e}")))?
+    {
+        written = written.saturating_add(chunk.len() as u64);
+        if written > MAX_EPG_DOWNLOAD_BYTES {
+            return Err(MonarrError::Policy(format!(
+                "XMLTV payload exceeds {MAX_EPG_DOWNLOAD_BYTES} byte safety cap"
+            )));
+        }
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    drop(file);
+
+    let mut outcome = ingest_xmltv_file(db, source, &tmp_path).await?;
+    outcome.etag = new_etag;
+    outcome.last_modified = new_lm;
+    Ok(outcome)
+}
+
+/// Stream-parse a local `.xml` or `.xml.gz` file on `spawn_blocking` with O(1) RAM (`BufReader(64 KiB)`
+/// + auto-detected `GzDecoder` on `0x1f 0x8b`), filtering out-of-window and unmatched channels.
+///
+/// Commits in 500-row SQLite transactions and prunes expired programmes in `LIMIT 2000` batches.
+pub async fn ingest_xmltv_file(
+    db: &Database,
+    source: &LiveTvEpgSourceRow,
+    path: &Path,
+) -> Result<XmltvIngestOutcome> {
+    let now_utc = Utc::now().timestamp();
+    let past_cutoff = now_utc.saturating_sub(source.retention_past_hours.max(1) * 3600);
+    let future_cutoff = now_utc.saturating_add(source.retention_future_hours.max(1) * 3600);
+
+    // Build matched channel filter set when `ingest_matched_only == true`.
+    let matched_filter: Option<HashSet<String>> = if source.ingest_matched_only {
+        let mut allowed = HashSet::new();
+        let channels = db.list_livetv_channels_all().await?;
+        let existing_epg = db.list_livetv_epg_channels(Some(&source.id)).await?;
+        let epg_id_to_xmltv: HashMap<String, String> = existing_epg
+            .into_iter()
+            .map(|ec| (ec.id, ec.xmltv_id.to_ascii_lowercase()))
+            .collect();
+        for ch in &channels {
+            if let Some(ec_id) = &ch.epg_channel_id {
+                if let Some(xid) = epg_id_to_xmltv.get(ec_id) {
+                    allowed.insert(xid.clone());
+                }
+            }
+            // Also include slug and bound stream tvg_ids so newly created channels get programmes immediately.
+            allowed.insert(ch.slug.to_ascii_lowercase());
+            if let Ok(bound) = db.list_livetv_channel_bound_streams(&ch.id).await {
+                for b in bound {
+                    if let Some(tid) = b.stream.tvg_id {
+                        let t = tid.trim().to_ascii_lowercase();
+                        if !t.is_empty() {
+                            allowed.insert(t);
+                        }
+                    }
+                }
+            }
+        }
+        Some(allowed)
+    } else {
+        None
+    };
+
+    let file_path = path.to_path_buf();
+    let epg_source_id = source.id.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<EpgBatchMsg>(4);
+
+    let parse_handle = tokio::task::spawn_blocking(move || -> Result<(usize, usize)> {
+        let mut file = File::open(&file_path).map_err(|e| {
+            MonarrError::Storage(format!(
+                "failed opening XMLTV file '{}': {e}",
+                file_path.display()
+            ))
+        })?;
+        let mut magic = [0u8; 2];
+        let n = file.read(&mut magic)?;
+        file.seek(SeekFrom::Start(0))?;
+
+        if n == 2 && magic == [0x1f, 0x8b] {
+            let gz = GzDecoder::new(BufReader::with_capacity(XML_BUF_CAPACITY, file));
+            let reader = BufReader::with_capacity(XML_BUF_CAPACITY, gz);
+            stream_parse_xmltv(
+                reader,
+                &epg_source_id,
+                past_cutoff,
+                future_cutoff,
+                matched_filter.as_ref(),
+                &tx,
+            )
+        } else {
+            let reader = BufReader::with_capacity(XML_BUF_CAPACITY, file);
+            stream_parse_xmltv(
+                reader,
+                &epg_source_id,
+                past_cutoff,
+                future_cutoff,
+                matched_filter.as_ref(),
+                &tx,
+            )
+        }
+    });
+
+    let mut channels_upserted = 0usize;
+    let mut programmes_upserted = 0usize;
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            EpgBatchMsg::Channels(batch) => {
+                channels_upserted += db.upsert_livetv_epg_channels_batch(&batch).await?;
+            }
+            EpgBatchMsg::Programmes(batch) => {
+                programmes_upserted += db.upsert_livetv_epg_programmes_chunked(&batch).await?;
+            }
+        }
+    }
+
+    let (channels_seen, _) = parse_handle
+        .await
+        .map_err(|e| MonarrError::Internal(format!("XMLTV blocking parser panicked: {e}")))??;
+
+    let pruned = db.prune_livetv_epg_programmes(past_cutoff).await?;
+
+    Ok(XmltvIngestOutcome {
+        not_modified: false,
+        etag: source.etag.clone(),
+        last_modified: source.last_modified.clone(),
+        channels_seen: channels_seen.max(channels_upserted),
+        programmes_upserted,
+        pruned,
+    })
+}
+
+fn stream_parse_xmltv<R: BufRead>(
+    reader: R,
+    epg_source_id: &str,
+    past_cutoff: i64,
+    future_cutoff: i64,
+    matched_filter: Option<&HashSet<String>>,
+    tx: &tokio::sync::mpsc::Sender<EpgBatchMsg>,
+) -> Result<(usize, usize)> {
+    let mut xml = XmlReader::from_reader(reader);
+    xml.config_mut().trim_text(false);
+
+    let mut buf = Vec::with_capacity(4096);
+    let mut chan_batch: Vec<LiveTvEpgChannelRow> = Vec::with_capacity(EPG_UPSERT_CHUNK_SIZE);
+    let mut prog_batch: Vec<LiveTvEpgProgrammeRow> = Vec::with_capacity(EPG_UPSERT_CHUNK_SIZE);
+    let mut seen_channel_ids: HashSet<String> = HashSet::new();
+    let mut channels_seen = 0usize;
+    let mut progs_seen = 0usize;
+
+    // Active element state
+    let mut cur_chan_id: Option<String> = None;
+    let mut cur_chan_display: Option<String> = None;
+    let mut cur_chan_icon: Option<String> = None;
+
+    let mut cur_prog: Option<LiveTvEpgProgrammeRow> = None;
+    let mut cur_prog_ep_system: Option<String> = None;
+    let mut active_text_tag: Option<String> = None;
+    let mut text_buf = String::with_capacity(256);
+
+    loop {
+        buf.clear();
+        match xml.read_event_into(&mut buf) {
+            Ok(XmlEvent::Eof) => break,
+            Ok(XmlEvent::Start(ref e)) => {
+                let tag = local_tag_name(e.name().as_ref());
+                match tag.as_str() {
+                    "channel" => {
+                        let mut id = None;
+                        for attr in e.attributes().flatten() {
+                            if local_tag_name(attr.key.as_ref()) == "id" {
+                                id = Some(attr_val(&attr));
+                            }
+                        }
+                        cur_chan_id = id.filter(|s| !s.trim().is_empty());
+                        cur_chan_display = None;
+                        cur_chan_icon = None;
+                    }
+                    "icon" => {
+                        let mut src = None;
+                        for attr in e.attributes().flatten() {
+                            if local_tag_name(attr.key.as_ref()) == "src" {
+                                src = Some(attr_val(&attr));
+                            }
+                        }
+                        if let Some(u) =
+                            src.filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                        {
+                            if cur_prog.is_some() {
+                                if let Some(p) = cur_prog.as_mut() {
+                                    if p.icon_url_hint.is_none() {
+                                        p.icon_url_hint = Some(u);
+                                    }
+                                }
+                            } else if cur_chan_id.is_some() && cur_chan_icon.is_none() {
+                                cur_chan_icon = Some(u);
+                            }
+                        }
+                    }
+                    "programme" => {
+                        let mut start_s = None;
+                        let mut stop_s = None;
+                        let mut chan_s = None;
+                        let mut catchup_s = None;
+                        for attr in e.attributes().flatten() {
+                            match local_tag_name(attr.key.as_ref()).as_str() {
+                                "start" => start_s = Some(attr_val(&attr)),
+                                "stop" => stop_s = Some(attr_val(&attr)),
+                                "channel" => chan_s = Some(attr_val(&attr)),
+                                "catchup-id" => catchup_s = Some(attr_val(&attr)),
+                                _ => {}
+                            }
+                        }
+                        if let (Some(ch_xmltv), Some(start_ts)) = (
+                            chan_s.filter(|s| !s.trim().is_empty()),
+                            start_s.as_deref().and_then(parse_xmltv_timestamp),
+                        ) {
+                            let stop_ts = stop_s
+                                .as_deref()
+                                .and_then(parse_xmltv_timestamp)
+                                .unwrap_or(start_ts + 1800);
+                            let in_window = stop_ts > past_cutoff
+                                && start_ts < future_cutoff
+                                && stop_ts > start_ts;
+                            let allowed = matched_filter.is_none_or(|set| {
+                                set.is_empty() || set.contains(&ch_xmltv.to_ascii_lowercase())
+                            });
+                            if in_window && allowed {
+                                let ec_id = deterministic_epg_channel_id(epg_source_id, &ch_xmltv);
+                                // Ensure parent epg_channel exists before inserting programmes (FK safety).
+                                if seen_channel_ids.insert(ec_id.clone()) {
+                                    chan_batch.push(LiveTvEpgChannelRow {
+                                        id: ec_id.clone(),
+                                        epg_source_id: epg_source_id.to_string(),
+                                        xmltv_id: ch_xmltv.clone(),
+                                        display_name: ch_xmltv.clone(),
+                                        normalized_name: normalize_callsign(&ch_xmltv),
+                                        icon_url_hint: None,
+                                    });
+                                    channels_seen += 1;
+                                }
+                                // Flush pending channels before sending any programmes so FKs are always satisfied.
+                                if !chan_batch.is_empty() {
+                                    let send_ch = std::mem::take(&mut chan_batch);
+                                    tx.blocking_send(EpgBatchMsg::Channels(send_ch)).map_err(
+                                        |_| MonarrError::Internal("EPG consumer dropped".into()),
+                                    )?;
+                                }
+                                cur_prog = Some(LiveTvEpgProgrammeRow {
+                                    id: 0,
+                                    epg_channel_id: ec_id,
+                                    start_utc: start_ts,
+                                    stop_utc: stop_ts,
+                                    title: String::new(),
+                                    subtitle: None,
+                                    description: None,
+                                    category: None,
+                                    icon_url_hint: None,
+                                    season_num: None,
+                                    episode_num: None,
+                                    catchup_id: catchup_s.filter(|s| !s.trim().is_empty()),
+                                    flags: 0,
+                                });
+                            }
+                        }
+                    }
+                    "display-name" if cur_chan_id.is_some() => {
+                        active_text_tag = Some(tag);
+                        text_buf.clear();
+                    }
+                    "title" | "sub-title" | "desc" | "category" if cur_prog.is_some() => {
+                        active_text_tag = Some(tag);
+                        text_buf.clear();
+                    }
+                    "episode-num" if cur_prog.is_some() => {
+                        let mut sys = String::new();
+                        for attr in e.attributes().flatten() {
+                            if local_tag_name(attr.key.as_ref()) == "system" {
+                                sys = attr_val(&attr);
+                            }
+                        }
+                        cur_prog_ep_system = Some(sys);
+                        active_text_tag = Some(tag);
+                        text_buf.clear();
+                    }
+                    "new" | "premiere" | "live" if cur_prog.is_some() => {
+                        if let Some(p) = cur_prog.as_mut() {
+                            p.flags |= match tag.as_str() {
+                                "new" => 1,
+                                "premiere" => 2,
+                                "live" => 4,
+                                _ => 0,
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(XmlEvent::Empty(ref e)) => {
+                let tag = local_tag_name(e.name().as_ref());
+                match tag.as_str() {
+                    "icon" => {
+                        let mut src = None;
+                        for attr in e.attributes().flatten() {
+                            if local_tag_name(attr.key.as_ref()) == "src" {
+                                src = Some(attr_val(&attr));
+                            }
+                        }
+                        if let Some(u) =
+                            src.filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                        {
+                            if let Some(p) = cur_prog.as_mut() {
+                                if p.icon_url_hint.is_none() {
+                                    p.icon_url_hint = Some(u);
+                                }
+                            } else if cur_chan_id.is_some() && cur_chan_icon.is_none() {
+                                cur_chan_icon = Some(u);
+                            }
+                        }
+                    }
+                    "new" | "premiere" | "live" if cur_prog.is_some() => {
+                        if let Some(p) = cur_prog.as_mut() {
+                            p.flags |= match tag.as_str() {
+                                "new" => 1,
+                                "premiere" => 2,
+                                "live" => 4,
+                                _ => 0,
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(XmlEvent::Text(ref e)) if active_text_tag.is_some() => {
+                let txt = e
+                    .decode()
+                    .map(|s| s.into_owned())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).to_string());
+                text_buf.push_str(&txt);
+            }
+            Ok(XmlEvent::GeneralRef(ref e)) if active_text_tag.is_some() => {
+                let resolved = if let Ok(Some(ch)) = e.resolve_char_ref() {
+                    ch.to_string()
+                } else {
+                    let raw = e.decode().unwrap_or_default();
+                    quick_xml::escape::resolve_xml_entity(&raw)
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                text_buf.push_str(&resolved);
+            }
+            Ok(XmlEvent::CData(ref e)) if active_text_tag.is_some() => {
+                text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
+            }
+            Ok(XmlEvent::End(ref e)) => {
+                let tag = local_tag_name(e.name().as_ref());
+                if active_text_tag.as_deref() == Some(tag.as_str()) {
+                    let val = text_buf.trim().to_string();
+                    match tag.as_str() {
+                        "display-name" => {
+                            if cur_chan_display.is_none() && !val.is_empty() {
+                                cur_chan_display = Some(val);
+                            }
+                        }
+                        "title" => {
+                            if let Some(p) = cur_prog.as_mut() {
+                                if p.title.is_empty() && !val.is_empty() {
+                                    p.title = val;
+                                }
+                            }
+                        }
+                        "sub-title" => {
+                            if let Some(p) = cur_prog.as_mut() {
+                                if p.subtitle.is_none() && !val.is_empty() {
+                                    p.subtitle = Some(val);
+                                }
+                            }
+                        }
+                        "desc" => {
+                            if let Some(p) = cur_prog.as_mut() {
+                                if p.description.is_none() && !val.is_empty() {
+                                    p.description = Some(val);
+                                }
+                            }
+                        }
+                        "category" => {
+                            if let Some(p) = cur_prog.as_mut() {
+                                if p.category.is_none() && !val.is_empty() {
+                                    p.category = Some(val);
+                                }
+                            }
+                        }
+                        "episode-num" => {
+                            if let Some(p) = cur_prog.as_mut() {
+                                let sys = cur_prog_ep_system.take().unwrap_or_default();
+                                let (s, ep) = parse_episode_num(&sys, &val);
+                                if p.season_num.is_none() {
+                                    p.season_num = s;
+                                }
+                                if p.episode_num.is_none() {
+                                    p.episode_num = ep;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    active_text_tag = None;
+                    text_buf.clear();
+                } else if tag == "channel" {
+                    if let Some(xid) = cur_chan_id.take() {
+                        let ec_id = deterministic_epg_channel_id(epg_source_id, &xid);
+                        let disp = cur_chan_display.take().unwrap_or_else(|| xid.clone());
+                        let norm = normalize_callsign(&disp);
+                        seen_channel_ids.insert(ec_id.clone());
+                        chan_batch.push(LiveTvEpgChannelRow {
+                            id: ec_id,
+                            epg_source_id: epg_source_id.to_string(),
+                            xmltv_id: xid,
+                            display_name: disp,
+                            normalized_name: norm,
+                            icon_url_hint: cur_chan_icon.take(),
+                        });
+                        channels_seen += 1;
+                        if chan_batch.len() >= EPG_UPSERT_CHUNK_SIZE {
+                            let send_ch = std::mem::take(&mut chan_batch);
+                            tx.blocking_send(EpgBatchMsg::Channels(send_ch))
+                                .map_err(|_| {
+                                    MonarrError::Internal("EPG consumer dropped".into())
+                                })?;
+                        }
+                    }
+                } else if tag == "programme" {
+                    if let Some(mut prog) = cur_prog.take() {
+                        if prog.title.is_empty() {
+                            prog.title = "Untitled Programme".into();
+                        }
+                        prog_batch.push(prog);
+                        progs_seen += 1;
+                        if prog_batch.len() >= EPG_UPSERT_CHUNK_SIZE {
+                            let send_p = std::mem::take(&mut prog_batch);
+                            tx.blocking_send(EpgBatchMsg::Programmes(send_p))
+                                .map_err(|_| {
+                                    MonarrError::Internal("EPG consumer dropped".into())
+                                })?;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(MonarrError::Parse(format!(
+                    "XMLTV parse error at byte {}: {e}",
+                    xml.buffer_position()
+                )));
+            }
+            _ => {}
+        }
+    }
+
+    if !chan_batch.is_empty() {
+        let _ = tx.blocking_send(EpgBatchMsg::Channels(chan_batch));
+    }
+    if !prog_batch.is_empty() {
+        let _ = tx.blocking_send(EpgBatchMsg::Programmes(prog_batch));
+    }
+
+    Ok((channels_seen, progs_seen))
+}
+
+fn local_tag_name(raw: &[u8]) -> String {
+    let s = String::from_utf8_lossy(raw);
+    match s.rsplit_once(':') {
+        Some((_, local)) => local.to_ascii_lowercase(),
+        None => s.to_ascii_lowercase(),
+    }
+}
+
+fn attr_val(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
+    attr.normalized_value(XmlVersion::Implicit1_0)
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|_| String::from_utf8_lossy(attr.value.as_ref()).to_string())
+}

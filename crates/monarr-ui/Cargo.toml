@@ -35,6 +35,7 @@ features = [
   "Document",
   "DomRect",
   "DomTokenList",
+  "DragEvent",
   "Element",
   "ErrorEvent",
   "Event",
@@ -72,7 +73,7 @@ features = [
 
 [profile.release]
 opt-level = "z"
-lto = "thin"
-codegen-units = 4
+lto = "fat"
+codegen-units = 1
 panic = "abort"
-strip = "debuginfo"
+strip = "symbols"

@@ -142,6 +142,12 @@ impl PlexEngine {
         PlexClient::new(url, token, self.client_id.clone())
     }
 
+    /// Trigger a Live TV DVR guide reload on the configured Plex server.
+    pub async fn reload_dvr_guide(&self) -> Result<usize> {
+        let client = self.build_client()?;
+        client.reload_dvr_guide().await
+    }
+
     pub fn should_defer_maintenance(&self) -> Option<String> {
         let cfg = self.current_config();
         if !cfg.defer_maintenance_during_streams {
