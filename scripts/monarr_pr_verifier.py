@@ -87,20 +87,65 @@ SHARED_CORE_CRATES = frozenset({"monarr-kernel", "monarr-core", "monarr-db"})
 SHARED_DOWNSTREAM_CRATES = ("monarr-web",)
 WASM_UI_GZ_CAP_BYTES = 1_048_576
 WASM_DIST_DIR_REL = os.path.join("crates", "monarr-web", "src", "ui", "dist")
+WASM_GLOBE_JS_REL = os.path.join("crates", "monarr-web", "src", "ui", "globe.js")
+WASM_GLOBE_ASSET_NAME = "globe.js"
 WASM_DIST_ASSET_NAMES = (
     "monarr_ui_bg.wasm",
     "monarr_ui.js",
     "monarr_ui.css",
     "monarr_boot.js",
 )
+PROXY_ENV_VARS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+)
+BT_CHAOS_DEFAULT_SEED = "0xC4A0_5EED_0001"
+BT_CHAOS_TRIGGER_PREFIXES = (
+    "crates/monarr-bt/",
+    "crates/monarr-metainfo/",
+    "crates/monarr-storage/",
+    "crates/monarr-core/",
+)
+BT_CHAOS_TRIGGER_FILES = frozenset({"Cargo.toml", "Cargo.lock"})
+BT_CHAOS_CHECKS = (
+    (
+        "cargo clippy -p monarr-bt (--all-targets --all-features)",
+        [
+            "cargo",
+            "clippy",
+            "-p",
+            "monarr-bt",
+            "--all-targets",
+            "--all-features",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    ),
+    (
+        "cargo test -p monarr-bt (chaos_conformance --all-features)",
+        ["cargo", "test", "-p", "monarr-bt", "--all-features", "--test", "chaos_conformance"],
+    ),
+    (
+        "cargo test -p monarr-bt (swarm_conformance)",
+        ["cargo", "test", "-p", "monarr-bt", "--test", "swarm_conformance"],
+    ),
+)
 _WASM_CAP_CHECK_PY = (
     "import gzip, os, sys; "
     f"d = {WASM_DIST_DIR_REL!r}; "
     f"names = {WASM_DIST_ASSET_NAMES!r}; "
+    f"globe = {WASM_GLOBE_JS_REL!r}; "
+    f"globe_name = {WASM_GLOBE_ASSET_NAME!r}; "
     f"limit = {WASM_UI_GZ_CAP_BYTES}; "
-    "missing = [n for n in names if not os.path.isfile(os.path.join(d, n))]; "
-    "assert not missing, f'missing dist files: {missing}'; "
-    "sizes = {n: len(gzip.compress(open(os.path.join(d, n), 'rb').read(), 9)) for n in names}; "
+    "assets = [(n, os.path.join(d, n)) for n in names] + [(globe_name, globe)]; "
+    "missing = [p for _, p in assets if not os.path.isfile(p)]; "
+    "assert not missing, f'missing dist/ui files: {missing}'; "
+    "sizes = {n: len(gzip.compress(open(p, 'rb').read(), 9)) for n, p in assets}; "
     "total = sum(sizes.values()); "
     "print('WASM_GZ_TOTAL', total, sizes); "
     "sys.exit(0 if total <= limit else 1)"
@@ -115,11 +160,22 @@ def _merged_no_proxy(existing):
     return ",".join(parts)
 
 
-def build_subprocess_env(repo_dir=None, is_wasm=False, preserve_target_dir=False):
+def build_subprocess_env(
+    repo_dir=None,
+    is_wasm=False,
+    preserve_target_dir=False,
+    strip_proxies=False,
+    chaos_seed=None,
+):
     env = os.environ.copy()
+    if strip_proxies:
+        for var in PROXY_ENV_VARS:
+            env.pop(var, None)
     no_proxy = _merged_no_proxy(env.get("NO_PROXY") or env.get("no_proxy"))
     env["NO_PROXY"] = no_proxy
     env["no_proxy"] = no_proxy
+    if chaos_seed is not None:
+        env["CHAOS_SEED"] = str(chaos_seed)
     if preserve_target_dir and env.get("CARGO_TARGET_DIR"):
         if is_wasm:
             wasm_override = env.get("CARGO_WASM_TARGET_DIR")
@@ -144,12 +200,28 @@ def _is_wasm_cmd(cmd):
     )
 
 
-def check_wasm_dist_gzip_cap(dist_dir=WASM_DIST_DIR_REL, limit_bytes=WASM_UI_GZ_CAP_BYTES):
+def _is_cargo_test_cmd(cmd):
+    return len(cmd) >= 2 and cmd[0] == "cargo" and cmd[1] == "test"
+
+
+def _is_chaos_cmd(cmd):
+    return "chaos_conformance" in cmd
+
+
+def check_wasm_dist_gzip_cap(
+    dist_dir=WASM_DIST_DIR_REL,
+    limit_bytes=WASM_UI_GZ_CAP_BYTES,
+    globe_js_path=None,
+):
+    if globe_js_path is None:
+        globe_js_path = os.path.join(os.path.dirname(os.path.normpath(dist_dir)), WASM_GLOBE_ASSET_NAME)
+    asset_paths = [(name, os.path.join(dist_dir, name)) for name in WASM_DIST_ASSET_NAMES]
+    asset_paths.append((WASM_GLOBE_ASSET_NAME, globe_js_path))
+
     missing = []
     breakdown = {}
     total = 0
-    for name in WASM_DIST_ASSET_NAMES:
-        path = os.path.join(dist_dir, name)
+    for name, path in asset_paths:
         if not os.path.isfile(path):
             missing.append(path)
             continue
@@ -158,7 +230,7 @@ def check_wasm_dist_gzip_cap(dist_dir=WASM_DIST_DIR_REL, limit_bytes=WASM_UI_GZ_
         breakdown[name] = gz_size
         total += gz_size
     if missing:
-        raise RuntimeError(f"Missing WASM UI dist file(s): {', '.join(missing)}")
+        raise RuntimeError(f"Missing WASM UI asset file(s): {', '.join(missing)}")
     if total > limit_bytes:
         raise RuntimeError(
             f"WASM UI gzipped bundle {total} B exceeds {limit_bytes} B limit ({breakdown})"
@@ -173,6 +245,7 @@ def determine_checks(changed_files):
     run_ui_dist_checks = False
     run_transition_checks = False
     run_transition_web_tests = False
+    run_bt_chaos_checks = False
     run_nas_feature_check = False
     run_assistant_py = False
     run_verifier_py = False
@@ -183,13 +256,14 @@ def determine_checks(changed_files):
         p = path.strip()
         if not p:
             continue
-        if p == "Cargo.toml" or p == "Cargo.lock":
+        if p in BT_CHAOS_TRIGGER_FILES:
             root_touched = True
             run_nas_feature_check = True
+            run_bt_chaos_checks = True
         elif p == "scripts/build_ui_wasm.sh":
             run_ui_wasm_build = True
             run_ui_dist_checks = True
-        elif p == "scripts/monarr_pr_verifier.py":
+        elif p in ("scripts/monarr_pr_verifier.py", "scripts/test_monarr_pr_verifier.py"):
             run_verifier_py = True
         elif p == "docker/unraid/my-monarr.xml":
             run_unraid_xml = True
@@ -201,6 +275,8 @@ def determine_checks(changed_files):
             if len(parts) >= 2 and parts[1] != "monarr-ui":
                 crates.add(parts[1])
                 run_nas_feature_check = True
+            if p.startswith(BT_CHAOS_TRIGGER_PREFIXES):
+                run_bt_chaos_checks = True
             if p.startswith("crates/monarr-transition/") or p.startswith("crates/monarr-db/"):
                 run_transition_checks = True
             if p == "crates/monarr-web/src/ui/globe.js":
@@ -234,6 +310,10 @@ def determine_checks(changed_files):
         add_cmd(
             "python py_compile monarr_pr_verifier.py",
             [sys.executable, "-m", "py_compile", "scripts/monarr_pr_verifier.py"],
+        )
+        add_cmd(
+            "python unittest test_monarr_pr_verifier.py",
+            [sys.executable, "-m", "unittest", "scripts/test_monarr_pr_verifier.py", "-v"],
         )
     if run_unraid_xml:
         add_cmd(
@@ -282,6 +362,10 @@ def determine_checks(changed_files):
             "cargo test -p monarr-web (transition)",
             ["cargo", "test", "-p", "monarr-web", "--lib", "transition"],
         )
+
+    if run_bt_chaos_checks:
+        for label, cmd in BT_CHAOS_CHECKS:
+            add_cmd(label, list(cmd))
 
     cargo_packages = sorted(
         c for c in crates if c not in ("monarr-bin", "monarr-ui", "monarr-transition")
@@ -373,7 +457,16 @@ def verify_incident(repo_dir, monarr_url, api_key, inc, auto_merge=False):
 
         for label, cmd in checks:
             tests_run.append(label)
-            env_patch = build_subprocess_env(repo_dir, is_wasm=_is_wasm_cmd(cmd))
+            env_patch = build_subprocess_env(
+                repo_dir,
+                is_wasm=_is_wasm_cmd(cmd),
+                strip_proxies=_is_cargo_test_cmd(cmd),
+                chaos_seed=(
+                    (os.environ.get("CHAOS_SEED") or BT_CHAOS_DEFAULT_SEED)
+                    if _is_chaos_cmd(cmd)
+                    else None
+                ),
+            )
             rc, out, err = run_cmd(cmd, cwd=wt_dir, env=env_patch, timeout=600)
             logs.append(f"$ {' '.join(cmd)} -> rc={rc}\n{out[-1200:]}\n{err[-800:]}")
             if rc != 0:
@@ -838,9 +931,53 @@ def run_local_checks(repo_dir, changed_files=None):
     checks = determine_checks(files)
     log_json("info", "local_checks_start", repo_dir=repo_dir, files=files, check_count=len(checks))
     for label, cmd in checks:
-        env_patch = build_subprocess_env(repo_dir, is_wasm=_is_wasm_cmd(cmd), preserve_target_dir=True)
+        env_patch = build_subprocess_env(
+            repo_dir,
+            is_wasm=_is_wasm_cmd(cmd),
+            preserve_target_dir=True,
+            strip_proxies=_is_cargo_test_cmd(cmd),
+            chaos_seed=(
+                (os.environ.get("CHAOS_SEED") or BT_CHAOS_DEFAULT_SEED)
+                if _is_chaos_cmd(cmd)
+                else None
+            ),
+        )
         rc, out, err = run_cmd(cmd, cwd=repo_dir, env=env_patch, timeout=600)
         log_json("info" if rc == 0 else "error", "local_check_result", label=label, rc=rc)
+        if rc != 0:
+            sys.stderr.write(out[-2000:] + err[-2000:])
+            return 1
+    return 0
+
+
+def run_chaos_checks(repo_dir, chaos_seed=None):
+    seed = chaos_seed or os.environ.get("CHAOS_SEED") or BT_CHAOS_DEFAULT_SEED
+    log_json(
+        "info",
+        "chaos_checks_start",
+        repo_dir=repo_dir,
+        chaos_seed=seed,
+        check_count=len(BT_CHAOS_CHECKS),
+    )
+    for label, cmd in BT_CHAOS_CHECKS:
+        t0 = time.monotonic()
+        env_patch = build_subprocess_env(
+            repo_dir,
+            is_wasm=False,
+            preserve_target_dir=True,
+            strip_proxies=_is_cargo_test_cmd(cmd),
+            chaos_seed=seed if _is_chaos_cmd(cmd) else None,
+        )
+        rc, out, err = run_cmd(list(cmd), cwd=repo_dir, env=env_patch, timeout=600)
+        elapsed_s = round(time.monotonic() - t0, 2)
+        log_json(
+            "info" if rc == 0 else "error",
+            "chaos_check_result",
+            label=label,
+            rc=rc,
+            duration_s=elapsed_s,
+            chaos_seed=seed if _is_chaos_cmd(cmd) else None,
+        )
         if rc != 0:
             sys.stderr.write(out[-2000:] + err[-2000:])
             return 1
@@ -865,17 +1002,24 @@ def main():
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--verify-local", action="store_true", help="Run determine_checks against local repo without contacting NAS/assistant")
     parser.add_argument("--changed-file", action="append", dest="changed_files", default=[], help="Explicit changed file path(s) for --verify-local")
-    parser.add_argument("--check-wasm-cap", action="store_true", help="Validate crates/monarr-web/src/ui/dist gzipped total <= 1048576 B")
+    parser.add_argument("--check-wasm-cap", action="store_true", help="Validate crates/monarr-web/src/ui/dist + globe.js gzipped total <= 1048576 B")
+    parser.add_argument("--run-chaos", action="store_true", help="Run BT clippy + chaos_conformance + swarm_conformance directly against --repo-dir")
     args = parser.parse_args()
 
+    repo_dir = os.path.abspath(args.repo_dir)
+
     if args.check_wasm_cap:
-        dist_dir = os.path.join(args.repo_dir, WASM_DIST_DIR_REL)
-        total, breakdown = check_wasm_dist_gzip_cap(dist_dir)
+        dist_dir = os.path.join(repo_dir, WASM_DIST_DIR_REL)
+        globe_js = os.path.join(repo_dir, WASM_GLOBE_JS_REL)
+        total, breakdown = check_wasm_dist_gzip_cap(dist_dir, globe_js_path=globe_js)
         log_json("info", "wasm_cap_ok", total_bytes=total, limit_bytes=WASM_UI_GZ_CAP_BYTES, breakdown=breakdown)
         return 0
 
+    if args.run_chaos:
+        return run_chaos_checks(repo_dir)
+
     if args.verify_local:
-        return run_local_checks(args.repo_dir, changed_files=args.changed_files or None)
+        return run_local_checks(repo_dir, changed_files=args.changed_files or None)
 
     lock_fh = open(args.lock_file, "w", encoding="utf-8")
     try:
