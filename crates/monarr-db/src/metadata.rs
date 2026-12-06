@@ -517,115 +517,204 @@ impl Database {
 
     pub async fn metadata_coverage_stats(&self) -> Result<MetadataCoverageStats> {
         const CATALOG_CHUNK: i64 = 100;
-
-        struct RawCoverageIndex {
-            pinned_count: usize,
-            artwork_rows: Vec<(String, String)>,
-            ext_ids: Vec<String>,
-            sync_retries: Vec<(String, String)>,
-        }
+        const INDEX_CHUNK: i64 = 1_000;
 
         let now = Utc::now();
-        let (pinned_count, art_posters, art_fanarts, ext_ids, sync_blocked) = self
-            .with_conn_map(
-                move |conn| {
-                    let pinned_count: i64 = {
-                        let mut stmt = conn
-                            .prepare_cached(
-                                "SELECT COUNT(*) FROM catalog_artwork WHERE pinned != 0",
-                            )
-                            .map_err(|e| MonarrError::Database(e.to_string()))?;
-                        stmt.query_row([], |r| r.get(0))
-                            .map_err(|e| MonarrError::Database(e.to_string()))?
-                    };
+        let pinned_count: usize = self
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare_cached("SELECT COUNT(*) FROM catalog_artwork WHERE pinned != 0")
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let count: i64 = stmt
+                    .query_row([], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(usize::try_from(count.max(0)).unwrap_or(0))
+            })
+            .await?;
 
-                    let mut artwork_rows = Vec::new();
-                    {
-                        let mut stmt = conn
-                            .prepare_cached(
-                                "SELECT DISTINCT catalog_item_id, kind
+        let mut art_posters = HashSet::<String>::new();
+        let mut art_fanarts = HashSet::<String>::new();
+        for kind in ["poster", "fanart"] {
+            let mut art_cursor: Option<String> = None;
+            loop {
+                let cur = art_cursor.clone();
+                let chunk = self
+                    .with_conn(move |conn| {
+                        let mut stmt = if cur.is_some() {
+                            conn.prepare_cached(
+                                "SELECT catalog_item_id
                                  FROM catalog_artwork
-                                 WHERE kind IN ('poster', 'fanart')",
+                                 WHERE kind = ?1 AND catalog_item_id > ?2
+                                 GROUP BY catalog_item_id
+                                 ORDER BY catalog_item_id ASC
+                                 LIMIT ?3",
                             )
-                            .map_err(|e| MonarrError::Database(e.to_string()))?;
-                        let rows = stmt
-                            .query_map([], |row| {
-                                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                            })
-                            .map_err(|e| MonarrError::Database(e.to_string()))?;
-                        for r in rows.flatten() {
-                            artwork_rows.push(r);
-                        }
-                    }
-
-                    let mut ext_ids = Vec::new();
-                    {
-                        let mut stmt = conn
-                            .prepare_cached("SELECT DISTINCT catalog_item_id FROM external_ids")
-                            .map_err(|e| MonarrError::Database(e.to_string()))?;
-                        let rows = stmt
-                            .query_map([], |row| row.get::<_, String>(0))
-                            .map_err(|e| MonarrError::Database(e.to_string()))?;
-                        for r in rows.flatten() {
-                            ext_ids.push(r);
-                        }
-                    }
-
-                    let mut sync_retries = Vec::new();
-                    {
-                        let mut stmt = conn
-                            .prepare_cached(
-                                "SELECT catalog_item_id, next_retry_at
-                                 FROM metadata_sync_state
-                                 WHERE next_retry_at IS NOT NULL",
+                        } else {
+                            conn.prepare_cached(
+                                "SELECT catalog_item_id
+                                 FROM catalog_artwork
+                                 WHERE kind = ?1
+                                 GROUP BY catalog_item_id
+                                 ORDER BY catalog_item_id ASC
+                                 LIMIT ?2",
                             )
-                            .map_err(|e| MonarrError::Database(e.to_string()))?;
-                        let rows = stmt
-                            .query_map([], |row| {
-                                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                            })
-                            .map_err(|e| MonarrError::Database(e.to_string()))?;
-                        for r in rows.flatten() {
-                            sync_retries.push(r);
                         }
-                    }
-
-                    Ok(RawCoverageIndex {
-                        pinned_count: usize::try_from(pinned_count.max(0)).unwrap_or(0),
-                        artwork_rows,
-                        ext_ids,
-                        sync_retries,
-                    })
-                },
-                move |raw| {
-                    let mut art_posters = HashSet::<String>::with_capacity(raw.artwork_rows.len());
-                    let mut art_fanarts = HashSet::<String>::with_capacity(raw.artwork_rows.len());
-                    for (id, kind) in raw.artwork_rows {
-                        if kind == "poster" {
-                            art_posters.insert(id);
-                        } else if kind == "fanart" {
-                            art_fanarts.insert(id);
-                        }
-                    }
-                    let ext_ids: HashSet<String> = raw.ext_ids.into_iter().collect();
-                    let mut sync_blocked = HashSet::<String>::with_capacity(raw.sync_retries.len());
-                    for (id, retry_raw) in raw.sync_retries {
-                        if let Some(next_dt) = parse_rfc3339_opt_utc(Some(&retry_raw)) {
-                            if next_dt > now {
-                                sync_blocked.insert(id);
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        let mut out = Vec::new();
+                        if let Some(last_id) = cur {
+                            let rows = stmt
+                                .query_map(params![kind, last_id, INDEX_CHUNK], |row| {
+                                    row.get::<_, String>(0)
+                                })
+                                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                            for r in rows {
+                                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                            }
+                        } else {
+                            let rows = stmt
+                                .query_map(params![kind, INDEX_CHUNK], |row| {
+                                    row.get::<_, String>(0)
+                                })
+                                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                            for r in rows {
+                                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
                             }
                         }
+                        Ok(out)
+                    })
+                    .await?;
+                let batch_len = chunk.len();
+                if let Some(last) = chunk.last() {
+                    art_cursor = Some(last.clone());
+                }
+                if kind == "poster" {
+                    art_posters.extend(chunk);
+                } else {
+                    art_fanarts.extend(chunk);
+                }
+                if batch_len < INDEX_CHUNK as usize {
+                    break;
+                }
+            }
+        }
+
+        let mut ext_ids = HashSet::<String>::new();
+        let mut ext_cursor: Option<String> = None;
+        loop {
+            let cur = ext_cursor.clone();
+            let chunk = self
+                .with_conn(move |conn| {
+                    let mut stmt = if cur.is_some() {
+                        conn.prepare_cached(
+                            "SELECT catalog_item_id
+                             FROM external_ids
+                             WHERE catalog_item_id > ?1
+                             GROUP BY catalog_item_id
+                             ORDER BY catalog_item_id ASC
+                             LIMIT ?2",
+                        )
+                    } else {
+                        conn.prepare_cached(
+                            "SELECT catalog_item_id
+                             FROM external_ids
+                             GROUP BY catalog_item_id
+                             ORDER BY catalog_item_id ASC
+                             LIMIT ?1",
+                        )
                     }
-                    Ok((
-                        raw.pinned_count,
-                        art_posters,
-                        art_fanarts,
-                        ext_ids,
-                        sync_blocked,
-                    ))
-                },
-            )
-            .await?;
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let mut out = Vec::new();
+                    if let Some(last_id) = cur {
+                        let rows = stmt
+                            .query_map(params![last_id, INDEX_CHUNK], |row| row.get::<_, String>(0))
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        for r in rows {
+                            out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                        }
+                    } else {
+                        let rows = stmt
+                            .query_map(params![INDEX_CHUNK], |row| row.get::<_, String>(0))
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        for r in rows {
+                            out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                        }
+                    }
+                    Ok(out)
+                })
+                .await?;
+            let batch_len = chunk.len();
+            if let Some(last) = chunk.last() {
+                ext_cursor = Some(last.clone());
+            }
+            ext_ids.extend(chunk);
+            if batch_len < INDEX_CHUNK as usize {
+                break;
+            }
+        }
+
+        let mut sync_blocked = HashSet::<String>::new();
+        let mut retry_cursor: Option<(String, String)> = None;
+        loop {
+            let cur = retry_cursor.clone();
+            let chunk = self
+                .with_conn(move |conn| {
+                    let mut stmt = if cur.is_some() {
+                        conn.prepare_cached(
+                            "SELECT next_retry_at, catalog_item_id
+                             FROM metadata_sync_state
+                             WHERE next_retry_at IS NOT NULL
+                               AND (next_retry_at, catalog_item_id) > (?1, ?2)
+                             ORDER BY next_retry_at ASC, catalog_item_id ASC
+                             LIMIT ?3",
+                        )
+                    } else {
+                        conn.prepare_cached(
+                            "SELECT next_retry_at, catalog_item_id
+                             FROM metadata_sync_state
+                             WHERE next_retry_at IS NOT NULL
+                             ORDER BY next_retry_at ASC, catalog_item_id ASC
+                             LIMIT ?1",
+                        )
+                    }
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let mut out = Vec::new();
+                    if let Some((last_retry, last_id)) = cur {
+                        let rows = stmt
+                            .query_map(params![last_retry, last_id, INDEX_CHUNK], |row| {
+                                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                            })
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        for r in rows {
+                            out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                        }
+                    } else {
+                        let rows = stmt
+                            .query_map(params![INDEX_CHUNK], |row| {
+                                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                            })
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        for r in rows {
+                            out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                        }
+                    }
+                    Ok(out)
+                })
+                .await?;
+            let batch_len = chunk.len();
+            if let Some(last) = chunk.last() {
+                retry_cursor = Some(last.clone());
+            }
+            for (retry_raw, id) in chunk {
+                if let Some(next_dt) = parse_rfc3339_opt_utc(Some(&retry_raw)) {
+                    if next_dt > now {
+                        sync_blocked.insert(id);
+                    }
+                }
+            }
+            if batch_len < INDEX_CHUNK as usize {
+                break;
+            }
+        }
 
         let art_posters = std::sync::Arc::new(art_posters);
         let art_fanarts = std::sync::Arc::new(art_fanarts);

@@ -510,6 +510,8 @@ pub struct ReleaseTimingMetric {
 struct ManagedConn {
     conn: Connection,
     is_file_backed: bool,
+    last_hold_ms: u128,
+    cached_inode_stats: Option<InodeStats>,
 }
 
 impl Drop for ManagedConn {
@@ -520,6 +522,36 @@ impl Drop for ManagedConn {
                 .execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);");
         }
     }
+}
+
+fn setup_inode_stats_cache_triggers(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS _monarr_inode_stats_state (
+             gen INTEGER NOT NULL,
+             dirty INTEGER NOT NULL
+         );
+         DELETE FROM _monarr_inode_stats_state;
+         INSERT INTO _monarr_inode_stats_state (gen, dirty) VALUES (1, 1);
+         CREATE TEMP TRIGGER IF NOT EXISTS _monarr_trg_inode_ins
+         AFTER INSERT ON inode_index
+         WHEN (SELECT dirty FROM _monarr_inode_stats_state LIMIT 1) = 0
+         BEGIN
+             UPDATE _monarr_inode_stats_state SET gen = gen + 1, dirty = 1;
+         END;
+         CREATE TEMP TRIGGER IF NOT EXISTS _monarr_trg_inode_upd
+         AFTER UPDATE ON inode_index
+         WHEN (SELECT dirty FROM _monarr_inode_stats_state LIMIT 1) = 0
+         BEGIN
+             UPDATE _monarr_inode_stats_state SET gen = gen + 1, dirty = 1;
+         END;
+         CREATE TEMP TRIGGER IF NOT EXISTS _monarr_trg_inode_del
+         AFTER DELETE ON inode_index
+         WHEN (SELECT dirty FROM _monarr_inode_stats_state LIMIT 1) = 0
+         BEGIN
+             UPDATE _monarr_inode_stats_state SET gen = gen + 1, dirty = 1;
+         END;",
+    )
+    .map_err(|e| MonarrError::Database(format!("inode_stats temp trigger setup failed: {e}")))
 }
 
 /// Thread-safe embedded SQLite database handle configured in exclusive WAL mode.
@@ -564,8 +596,9 @@ impl Database {
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -8000;
+             PRAGMA cache_size = -12000;
              PRAGMA mmap_size = 0;
+             PRAGMA wal_autocheckpoint = 256;
              PRAGMA journal_size_limit = 8388608;",
         )
         .map_err(|e| MonarrError::Database(format!("pragma setup failed: {e}")))?;
@@ -597,13 +630,20 @@ impl Database {
             conn: Arc::new(Mutex::new(ManagedConn {
                 conn,
                 is_file_backed,
+                last_hold_ms: 0,
+                cached_inode_stats: None,
             })),
         };
         db.run_migrations()?;
-        if is_file_backed {
-            if let Ok(guard) = db.conn.lock() {
-                let _ = guard.conn.execute_batch("PRAGMA optimize(0x10002);");
-            }
+        {
+            let guard = db
+                .conn
+                .lock()
+                .map_err(|_| MonarrError::Database("db mutex poisoned".into()))?;
+            let _ = guard.conn.execute_batch(
+                "PRAGMA analysis_limit = 0; PRAGMA optimize(0x10002); ANALYZE postprocess_jobs;",
+            );
+            setup_inode_stats_cache_triggers(&guard.conn)?;
         }
         Ok(db)
     }
@@ -1679,15 +1719,38 @@ impl Database {
                 ON metadata_sync_state(next_retry_at, catalog_item_id)
                 WHERE next_retry_at IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_postprocess_jobs_prio_upd
-                ON postprocess_jobs(priority DESC, updated_at DESC);",
+                ON postprocess_jobs(priority DESC, updated_at DESC);
+            DROP INDEX IF EXISTS idx_postprocess_jobs_claim;
+            DROP INDEX IF EXISTS idx_postprocess_jobs_claim_due;
+            CREATE INDEX IF NOT EXISTS idx_postprocess_jobs_claim_due_v2
+                ON postprocess_jobs(priority DESC, created_at ASC, status, module_id, next_run_at)
+                WHERE dry_run = 0;
+            CREATE INDEX IF NOT EXISTS idx_postprocess_jobs_prio_upd_id
+                ON postprocess_jobs(priority DESC, updated_at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_postprocess_jobs_item_prio_upd_id
+                ON postprocess_jobs(catalog_item_id, priority DESC, updated_at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_postprocess_jobs_mod_stat_dry_prio
+                ON postprocess_jobs(module_id, status, dry_run, priority DESC, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_postprocess_jobs_stat_dry_prio
+                ON postprocess_jobs(status, dry_run, priority DESC, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_media_files_dev_ino
+                ON media_files(dev, ino, source_info_hash);
+            CREATE INDEX IF NOT EXISTS idx_transfer_bindings_upd_id
+                ON transfer_bindings(updated_at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_catalog_artwork_pinned
+                ON catalog_artwork(catalog_item_id) WHERE pinned != 0;
+            CREATE INDEX IF NOT EXISTS idx_guardian_orphan_state_first_seen
+                ON guardian_orphan_recycle(state, first_seen_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_guardian_orphan_updated
+                ON guardian_orphan_recycle(updated_at DESC);",
         )
         .map_err(|e| MonarrError::Database(format!("mcp_audit_log migration failed: {e}")))?;
         Ok(())
     }
 
-    fn lock_conn_and_run<F, R>(conn: &Arc<Mutex<ManagedConn>>, f: F) -> Result<R>
+    fn lock_managed_and_run<F, R>(conn: &Arc<Mutex<ManagedConn>>, f: F) -> Result<R>
     where
-        F: FnOnce(&mut Connection) -> Result<R>,
+        F: FnOnce(&mut ManagedConn) -> Result<R>,
     {
         let wait_started = std::time::Instant::now();
         let mut guard = conn
@@ -1695,9 +1758,34 @@ impl Database {
             .map_err(|_| MonarrError::Database("db mutex poisoned".into()))?;
         let wait_ms = wait_started.elapsed().as_millis();
         if wait_ms >= 25 {
-            tracing::warn!(wait_ms, "monarr-db mutex contention detected");
+            tracing::warn!(
+                wait_ms,
+                prev_hold_ms = guard.last_hold_ms,
+                "monarr-db mutex contention detected"
+            );
         }
-        f(&mut guard.conn)
+        let hold_started = std::time::Instant::now();
+        let res = f(&mut guard);
+        guard.last_hold_ms = hold_started.elapsed().as_millis();
+        res
+    }
+
+    fn lock_conn_and_run<F, R>(conn: &Arc<Mutex<ManagedConn>>, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut Connection) -> Result<R>,
+    {
+        Self::lock_managed_and_run(conn, |managed| f(&mut managed.conn))
+    }
+
+    async fn with_managed_conn<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut ManagedConn) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || Self::lock_managed_and_run(&conn, f))
+            .await
+            .map_err(|e| MonarrError::Database(format!("blocking db task failed: {e}")))?
     }
 
     pub async fn with_conn<F, T>(&self, f: F) -> Result<T>
@@ -1732,30 +1820,50 @@ impl Database {
     /// Fetch raw protected-inode tuples in bounded keyset chunks using covering indexes so each
     /// mutex hold stays brief and `HashSet`s are built after releasing the database lock.
     pub async fn load_protected_inode_raw(&self) -> Result<ProtectedInodeRaw> {
-        const MEDIA_FILE_CHUNK: i64 = 2_000;
-        const INODE_GROUP_CHUNK: i64 = 2_500;
+        const CROSSSEED_CHUNK: i64 = 500;
+        const MEDIA_FILE_CHUNK: i64 = 1_000;
+        const INODE_GROUP_CHUNK: i64 = 1_000;
 
-        let mut raw = ProtectedInodeRaw {
-            crossseed_rows: self
-                .with_conn(|conn| {
+        let mut raw = ProtectedInodeRaw::default();
+        let mut cs_cursor: i64 = 0;
+        loop {
+            let cur = cs_cursor;
+            let (batch, last_rowid) = self
+                .with_conn(move |conn| {
                     let mut stmt = conn
                         .prepare_cached(
-                            "SELECT source_info_hash, candidate_info_hash, link_path, source_path
-                             FROM crossseed_records",
+                            "SELECT rowid, source_info_hash, candidate_info_hash, link_path, source_path
+                             FROM crossseed_records
+                             WHERE rowid > ?1
+                             ORDER BY rowid ASC
+                             LIMIT ?2",
                         )
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    collect_rows(&mut stmt, [], |r| {
+                    let rows = collect_rows(&mut stmt, params![cur, CROSSSEED_CHUNK], |r| {
                         Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, i64>(0)?,
+                            (
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, Option<String>>(4)?,
+                            ),
                         ))
-                    })
+                    })?;
+                    let last = rows.last().map(|(rid, _)| *rid);
+                    let items: Vec<_> = rows.into_iter().map(|(_, item)| item).collect();
+                    Ok((items, last))
                 })
-                .await?,
-            ..Default::default()
-        };
+                .await?;
+            let batch_len = batch.len();
+            raw.crossseed_rows.extend(batch);
+            if let Some(last) = last_rowid {
+                cs_cursor = last;
+            }
+            if batch_len < CROSSSEED_CHUNK as usize {
+                break;
+            }
+        }
 
         let mut mf_cursor: Option<String> = None;
         loop {
@@ -2476,34 +2584,103 @@ impl Database {
 
     /// Upsert a batch of `InodeRecord` entries in bounded SQLite WAL transactions, skipping
     /// redundant WAL writes when metadata is unchanged.
+    ///
+    /// Records are sorted by `path` outside the connection mutex for linear PK B-tree access,
+    /// chunked cleanly, and checked read-only before opening a write transaction so unchanged
+    /// chunks perform zero WAL writes or fsyncs.
     pub async fn upsert_inodes_batch(&self, records: &[InodeRecord]) -> Result<usize> {
-        const UPSERT_CHUNK: usize = 200;
+        const UPSERT_CHUNK: usize = 100;
         if records.is_empty() {
             return Ok(0);
         }
+        let mut prepared: Vec<RawInodeTuple> = records
+            .iter()
+            .map(|rec| {
+                (
+                    rec.path.to_string_lossy().into_owned(),
+                    rec.dev as i64,
+                    rec.ino as i64,
+                    rec.nlink as i64,
+                    rec.size_bytes as i64,
+                    rec.partial_hash.clone(),
+                    rec.source_transfer_hash.clone(),
+                    rec.modified_at.to_rfc3339(),
+                )
+            })
+            .collect();
+        // Stable sort preserves last-write-wins ordering if the caller supplies duplicate paths.
+        prepared.sort_by(|a, b| a.0.cmp(&b.0));
+
         let mut total = 0usize;
-        for chunk in records.chunks(UPSERT_CHUNK) {
-            let batch: Vec<RawInodeTuple> = chunk
-                .iter()
-                .map(|rec| {
-                    (
-                        rec.path.to_string_lossy().into_owned(),
-                        rec.dev as i64,
-                        rec.ino as i64,
-                        rec.nlink as i64,
-                        rec.size_bytes as i64,
-                        rec.partial_hash.clone(),
-                        rec.source_transfer_hash.clone(),
-                        rec.modified_at.to_rfc3339(),
-                    )
-                })
-                .collect();
+        for chunk in prepared.chunks(UPSERT_CHUNK) {
+            let batch: Vec<RawInodeTuple> = chunk.to_vec();
             let count = self
                 .with_conn(move |conn| {
+                    let has_duplicates = batch.windows(2).any(|w| w[0].0 == w[1].0);
+                    let to_write: Vec<&RawInodeTuple> = if has_duplicates {
+                        batch.iter().collect()
+                    } else {
+                        struct ExistingInodeRow {
+                            dev: i64,
+                            ino: i64,
+                            nlink: i64,
+                            size_bytes: i64,
+                            partial_hash: Option<String>,
+                            source_transfer_hash: Option<String>,
+                            modified_at: String,
+                        }
+                        let mut sel = conn
+                            .prepare_cached(
+                                "SELECT dev, ino, nlink, size_bytes, partial_hash, source_transfer_hash, modified_at
+                                 FROM inode_index WHERE path = ?1",
+                            )
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        let mut dirty = Vec::new();
+                        for rec in &batch {
+                            let existing = sel
+                                .query_row(params![rec.0], |r| {
+                                    Ok(ExistingInodeRow {
+                                        dev: r.get(0)?,
+                                        ino: r.get(1)?,
+                                        nlink: r.get(2)?,
+                                        size_bytes: r.get(3)?,
+                                        partial_hash: r.get(4)?,
+                                        source_transfer_hash: r.get(5)?,
+                                        modified_at: r.get(6)?,
+                                    })
+                                })
+                                .optional()
+                                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                            let changed = match existing {
+                                None => true,
+                                Some(cur) => {
+                                    cur.dev != rec.1
+                                        || cur.ino != rec.2
+                                        || cur.nlink != rec.3
+                                        || cur.size_bytes != rec.4
+                                        || cur.modified_at != rec.7
+                                        || rec
+                                            .5
+                                            .as_ref()
+                                            .is_some_and(|new_ph| cur.partial_hash.as_ref() != Some(new_ph))
+                                        || rec.6.as_ref().is_some_and(|new_sh| {
+                                            cur.source_transfer_hash.as_ref() != Some(new_sh)
+                                        })
+                                }
+                            };
+                            if changed {
+                                dirty.push(rec);
+                            }
+                        }
+                        if dirty.is_empty() {
+                            return Ok(batch.len());
+                        }
+                        dirty
+                    };
+
                     let tx = conn
                         .unchecked_transaction()
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    let mut count = 0usize;
                     {
                         let mut stmt = tx
                             .prepare_cached(
@@ -2535,7 +2712,7 @@ impl Database {
                             partial_hash,
                             source_hash,
                             mod_s,
-                        ) in &batch
+                        ) in to_write
                         {
                             stmt.execute(params![
                                 path_s,
@@ -2548,12 +2725,11 @@ impl Database {
                                 mod_s,
                             ])
                             .map_err(|e| MonarrError::Database(e.to_string()))?;
-                            count += 1;
                         }
                     }
                     tx.commit()
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    Ok(count)
+                    Ok(batch.len())
                 })
                 .await?;
             total += count;
@@ -2628,9 +2804,62 @@ impl Database {
     }
 
     /// Aggregate file count, unique `(dev, ino)` count, shared hardlink paths, and byte savings
-    /// in bounded covering-index chunks so the connection mutex is never held long on large scans.
+    /// in bounded covering-index chunks, serving exact cached results in O(1) whenever
+    /// `inode_index` has not been mutated since the last scan.
     pub async fn inode_stats(&self) -> Result<InodeStats> {
-        const GROUP_CHUNK: i64 = 2_500;
+        enum CacheProbe {
+            Hit(InodeStats),
+            Miss(Option<i64>),
+        }
+        const GROUP_CHUNK: i64 = 1_000;
+
+        let probe = self
+            .with_managed_conn(|managed| {
+                let state = managed
+                    .conn
+                    .query_row(
+                        "SELECT gen, dirty FROM temp._monarr_inode_stats_state LIMIT 1",
+                        [],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                    )
+                    .optional()
+                    .unwrap_or(None);
+                match state {
+                    Some((_, 0)) => {
+                        if let Some(ref cached) = managed.cached_inode_stats {
+                            return Ok(CacheProbe::Hit(cached.clone()));
+                        }
+                        managed.cached_inode_stats = None;
+                        let gen = managed
+                            .conn
+                            .query_row(
+                                "SELECT gen FROM temp._monarr_inode_stats_state LIMIT 1",
+                                [],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .ok();
+                        Ok(CacheProbe::Miss(gen))
+                    }
+                    Some((gen, _)) => {
+                        managed.cached_inode_stats = None;
+                        let _ = managed
+                            .conn
+                            .execute("UPDATE temp._monarr_inode_stats_state SET dirty = 0", []);
+                        Ok(CacheProbe::Miss(Some(gen)))
+                    }
+                    None => {
+                        managed.cached_inode_stats = None;
+                        Ok(CacheProbe::Miss(None))
+                    }
+                }
+            })
+            .await?;
+
+        let start_gen = match probe {
+            CacheProbe::Hit(cached) => return Ok(cached),
+            CacheProbe::Miss(gen) => gen,
+        };
+
         let mut total_files = 0i128;
         let mut unique_inodes = 0u64;
         let mut shared_hardlink_files = 0i128;
@@ -2728,14 +2957,35 @@ impl Database {
         let unique_bytes_u = u64::try_from(unique_bytes.max(0)).unwrap_or(u64::MAX);
         let saved_bytes = total_bytes_u.saturating_sub(unique_bytes_u);
 
-        Ok(InodeStats {
+        let stats = InodeStats {
             total_files: total_files_u,
             unique_inodes,
             shared_hardlink_files: shared_u,
             total_bytes: total_bytes_u,
             unique_bytes: unique_bytes_u,
             saved_bytes,
-        })
+        };
+        if let Some(expected_gen) = start_gen {
+            let stats_to_cache = stats.clone();
+            let _ = self
+                .with_managed_conn(move |managed| {
+                    let state = managed
+                        .conn
+                        .query_row(
+                            "SELECT gen, dirty FROM temp._monarr_inode_stats_state LIMIT 1",
+                            [],
+                            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                        )
+                        .optional()
+                        .unwrap_or(None);
+                    if matches!(state, Some((cur_gen, 0)) if cur_gen == expected_gen) {
+                        managed.cached_inode_stats = Some(stats_to_cache);
+                    }
+                    Ok(())
+                })
+                .await;
+        }
+        Ok(stats)
     }
 
     // ---- Transfers snapshot ----
@@ -4036,22 +4286,58 @@ impl Database {
     }
 
     pub async fn list_all_transfer_bindings(&self) -> Result<Vec<TransferBinding>> {
-        self.with_conn_map(
-            |conn| {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT id, info_hash, catalog_item_id, node_ids_json, indexer_id,
-                                release_title, grab_score, grab_explanation_json, state,
-                                hnr_protected, blocklisted, blocklist_reason, created_at, updated_at,
-                                grab_cf_score
-                         FROM transfer_bindings ORDER BY updated_at DESC",
-                    )
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                collect_rows(&mut stmt, [], map_raw_transfer_binding)
-            },
-            |raw| Ok(raw.into_iter().map(build_transfer_binding).collect()),
-        )
-        .await
+        const BINDING_CHUNK: i64 = 250;
+        let mut all = Vec::new();
+        let mut cursor: Option<(String, String)> = None;
+
+        loop {
+            let cur = cursor.clone();
+            let (rows, last_key) = self
+                .with_conn_map(
+                    move |conn| {
+                        let sql = if cur.is_some() {
+                            "SELECT id, info_hash, catalog_item_id, node_ids_json, indexer_id,
+                                    release_title, grab_score, grab_explanation_json, state,
+                                    hnr_protected, blocklisted, blocklist_reason, created_at, updated_at,
+                                    grab_cf_score
+                             FROM transfer_bindings
+                             WHERE (updated_at, id) < (?1, ?2)
+                             ORDER BY updated_at DESC, id DESC
+                             LIMIT ?3"
+                        } else {
+                            "SELECT id, info_hash, catalog_item_id, node_ids_json, indexer_id,
+                                    release_title, grab_score, grab_explanation_json, state,
+                                    hnr_protected, blocklisted, blocklist_reason, created_at, updated_at,
+                                    grab_cf_score
+                             FROM transfer_bindings
+                             ORDER BY updated_at DESC, id DESC
+                             LIMIT ?1"
+                        };
+                        let mut stmt = conn
+                            .prepare_cached(sql)
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        if let Some((upd, id)) = cur {
+                            collect_rows(&mut stmt, params![upd, id, BINDING_CHUNK], map_raw_transfer_binding)
+                        } else {
+                            collect_rows(&mut stmt, params![BINDING_CHUNK], map_raw_transfer_binding)
+                        }
+                    },
+                    |raw| {
+                        let last_key = raw.last().map(|r| (r.13.clone(), r.0.clone()));
+                        let mapped: Vec<TransferBinding> =
+                            raw.into_iter().map(build_transfer_binding).collect();
+                        Ok((mapped, last_key))
+                    },
+                )
+                .await?;
+            let batch_len = rows.len();
+            all.extend(rows);
+            cursor = last_key;
+            if batch_len < BINDING_CHUNK as usize {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     pub async fn mark_transfer_binding_blocklisted(
@@ -4695,32 +4981,48 @@ impl Database {
         &self,
         jobs: &[PostprocessJobV2Row],
     ) -> Result<usize> {
+        const JOB_WRITE_CHUNK: usize = 200;
         if jobs.is_empty() {
             return Ok(0);
         }
-        let mut batch = Vec::with_capacity(jobs.len());
+        let mut prepared = Vec::with_capacity(jobs.len());
         for j in jobs {
-            batch.push(Self::prepare_postprocess_job_v2(j)?);
+            prepared.push(Self::prepare_postprocess_job_v2(j)?);
         }
-        self.with_conn(move |conn| {
-            let tx = conn
-                .unchecked_transaction()
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut count = 0usize;
-            {
-                let mut stmt = tx
-                    .prepare_cached(Self::UPSERT_POSTPROCESS_JOB_V2_SQL)
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for j in &batch {
-                    Self::exec_upsert_postprocess_job_v2(&mut stmt, j)?;
-                    count += 1;
-                }
-            }
-            tx.commit()
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            Ok(count)
-        })
-        .await
+        let mut total = 0usize;
+        while !prepared.is_empty() {
+            let take = prepared.len().min(JOB_WRITE_CHUNK);
+            let chunk: Vec<PreparedPostprocessJobV2> = prepared.drain(..take).collect();
+            let written = self
+                .with_conn(move |conn| {
+                    let tx = conn
+                        .unchecked_transaction()
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    {
+                        let mut stmt = tx
+                            .prepare_cached(Self::UPSERT_POSTPROCESS_JOB_V2_SQL)
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        for j in &chunk {
+                            Self::exec_upsert_postprocess_job_v2(&mut stmt, j)?;
+                        }
+                    }
+                    tx.commit()
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    Ok(chunk.len())
+                })
+                .await?;
+            total += written;
+        }
+        if total >= 50 {
+            let _ = self
+                .with_conn(|conn| {
+                    let _ =
+                        conn.execute_batch("PRAGMA analysis_limit = 0; ANALYZE postprocess_jobs;");
+                    Ok(())
+                })
+                .await;
+        }
+        Ok(total)
     }
 
     pub async fn list_postprocess_jobs(
@@ -4750,35 +5052,101 @@ impl Database {
         &self,
         item_filter: Option<String>,
     ) -> Result<Vec<PostprocessJobV2Row>> {
-        self.with_conn_map(
-            move |conn| {
-                let sql = if item_filter.is_some() {
-                    "SELECT id, module_id, catalog_item_id, media_file_id, job_kind, status,
-                            priority, attempts, max_attempts, next_run_at, started_at, finished_at,
-                            lease_owner, lease_expires_at, last_error,
-                            inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
-                     FROM postprocess_jobs WHERE catalog_item_id = ?1
-                     ORDER BY priority DESC, updated_at DESC"
-                } else {
-                    "SELECT id, module_id, catalog_item_id, media_file_id, job_kind, status,
-                            priority, attempts, max_attempts, next_run_at, started_at, finished_at,
-                            lease_owner, lease_expires_at, last_error,
-                            inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
-                     FROM postprocess_jobs
-                     ORDER BY priority DESC, updated_at DESC"
-                };
-                let mut stmt = conn
-                    .prepare_cached(sql)
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                if let Some(ref item_id) = item_filter {
-                    collect_rows(&mut stmt, params![item_id], map_raw_postprocess_job_v2)
-                } else {
-                    collect_rows(&mut stmt, [], map_raw_postprocess_job_v2)
-                }
-            },
-            |raw| Ok(raw.into_iter().map(build_postprocess_job_v2).collect()),
-        )
-        .await
+        const JOB_CHUNK: i64 = 250;
+        let mut all = Vec::new();
+        let mut cursor: Option<(i32, String, String)> = None;
+
+        loop {
+            let item = item_filter.clone();
+            let cur = cursor.clone();
+            let (rows, last_key) = self
+                .with_conn_map(
+                    move |conn| {
+                        let sql = match (&item, &cur) {
+                            (Some(_), Some(_)) => {
+                                "SELECT id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                                        priority, attempts, max_attempts, next_run_at, started_at, finished_at,
+                                        lease_owner, lease_expires_at, last_error,
+                                        inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
+                                 FROM postprocess_jobs
+                                 WHERE catalog_item_id = ?1 AND (priority, updated_at, id) < (?2, ?3, ?4)
+                                 ORDER BY priority DESC, updated_at DESC, id DESC
+                                 LIMIT ?5"
+                            }
+                            (Some(_), None) => {
+                                "SELECT id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                                        priority, attempts, max_attempts, next_run_at, started_at, finished_at,
+                                        lease_owner, lease_expires_at, last_error,
+                                        inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
+                                 FROM postprocess_jobs
+                                 WHERE catalog_item_id = ?1
+                                 ORDER BY priority DESC, updated_at DESC, id DESC
+                                 LIMIT ?2"
+                            }
+                            (None, Some(_)) => {
+                                "SELECT id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                                        priority, attempts, max_attempts, next_run_at, started_at, finished_at,
+                                        lease_owner, lease_expires_at, last_error,
+                                        inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
+                                 FROM postprocess_jobs
+                                 WHERE (priority, updated_at, id) < (?1, ?2, ?3)
+                                 ORDER BY priority DESC, updated_at DESC, id DESC
+                                 LIMIT ?4"
+                            }
+                            (None, None) => {
+                                "SELECT id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                                        priority, attempts, max_attempts, next_run_at, started_at, finished_at,
+                                        lease_owner, lease_expires_at, last_error,
+                                        inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
+                                 FROM postprocess_jobs
+                                 ORDER BY priority DESC, updated_at DESC, id DESC
+                                 LIMIT ?1"
+                            }
+                        };
+                        let mut stmt = conn
+                            .prepare_cached(sql)
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        match (item, cur) {
+                            (Some(item_id), Some((prio, upd, id))) => collect_rows(
+                                &mut stmt,
+                                params![item_id, prio, upd, id, JOB_CHUNK],
+                                map_raw_postprocess_job_v2,
+                            ),
+                            (Some(item_id), None) => collect_rows(
+                                &mut stmt,
+                                params![item_id, JOB_CHUNK],
+                                map_raw_postprocess_job_v2,
+                            ),
+                            (None, Some((prio, upd, id))) => collect_rows(
+                                &mut stmt,
+                                params![prio, upd, id, JOB_CHUNK],
+                                map_raw_postprocess_job_v2,
+                            ),
+                            (None, None) => collect_rows(
+                                &mut stmt,
+                                params![JOB_CHUNK],
+                                map_raw_postprocess_job_v2,
+                            ),
+                        }
+                    },
+                    |raw| {
+                        let last_key = raw
+                            .last()
+                            .map(|r| (r.priority, r.updated_s.clone(), r.id.clone()));
+                        let mapped: Vec<PostprocessJobV2Row> =
+                            raw.into_iter().map(build_postprocess_job_v2).collect();
+                        Ok((mapped, last_key))
+                    },
+                )
+                .await?;
+            let batch_len = rows.len();
+            all.extend(rows);
+            cursor = last_key;
+            if batch_len < JOB_CHUNK as usize {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     pub async fn upsert_media_request(&self, req: &MediaRequestRecord) -> Result<()> {
@@ -11390,9 +11758,28 @@ mod tests {
             "idx_catalog_artwork_kind_item_pinned",
             "idx_metadata_sync_retry_item",
             "idx_postprocess_jobs_prio_upd",
+            "idx_postprocess_jobs_claim_due_v2",
+            "idx_postprocess_jobs_prio_upd_id",
+            "idx_postprocess_jobs_item_prio_upd_id",
+            "idx_postprocess_jobs_mod_stat_dry_prio",
+            "idx_postprocess_jobs_stat_dry_prio",
+            "idx_media_files_dev_ino",
+            "idx_transfer_bindings_upd_id",
+            "idx_catalog_artwork_pinned",
+            "idx_guardian_orphan_state_first_seen",
+            "idx_guardian_orphan_updated",
         ] {
             assert!(index_names.contains(expected), "missing index {expected}");
         }
+
+        let wal_auto: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(wal_auto, 256);
 
         // Perform concurrent DB reads/writes and ensure -shm never materializes.
         let now = Utc::now();
@@ -11419,6 +11806,362 @@ mod tests {
             !shm_path.exists(),
             "monarr.db-shm must never be created under PRAGMA locking_mode = EXCLUSIVE"
         );
+    }
+
+    #[tokio::test]
+    async fn inode_stats_cache_returns_exact_results_and_invalidates_on_mutations() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("monarr.db");
+        let shm_path = dir.path().join("monarr.db-shm");
+        let db = Database::open(&db_path).unwrap();
+        let now = Utc::now();
+
+        let empty = db.inode_stats().await.unwrap();
+        assert_eq!(empty, InodeStats::default());
+
+        // Raw SQL insert via with_conn must trigger temp trigger invalidation.
+        let now_s = now.to_rfc3339();
+        db.with_conn({
+            let now_s = now_s.clone();
+            move |conn| {
+                conn.execute(
+                    "INSERT INTO inode_index (path, dev, ino, nlink, size_bytes, modified_at)
+                     VALUES ('/data/a.mkv', 1, 100, 2, 1000, ?1),
+                            ('/data/b.mkv', 1, 100, 2, 1000, ?1)",
+                    params![now_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        let s1 = db.inode_stats().await.unwrap();
+        assert_eq!(s1.total_files, 2);
+        assert_eq!(s1.unique_inodes, 1);
+        assert_eq!(s1.shared_hardlink_files, 2);
+        assert_eq!(s1.total_bytes, 2000);
+        assert_eq!(s1.unique_bytes, 1000);
+        assert_eq!(s1.saved_bytes, 1000);
+
+        // Cache hit should keep exact stats and avoid scanning.
+        let s1_cached = db.inode_stats().await.unwrap();
+        assert_eq!(s1_cached, s1);
+
+        // Rolled-back transaction must preserve valid cache.
+        db.with_conn({
+            let now_s = now_s.clone();
+            move |conn| {
+                let tx = conn.transaction().unwrap();
+                tx.execute(
+                    "INSERT INTO inode_index (path, dev, ino, nlink, size_bytes, modified_at)
+                     VALUES ('/data/rolled-back.mkv', 1, 999, 1, 5000, ?1)",
+                    params![now_s],
+                )
+                .unwrap();
+                drop(tx);
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(db.inode_stats().await.unwrap(), s1);
+
+        // Upsert via API invalidates and updates exact counts.
+        db.upsert_inode(&InodeRecord {
+            path: PathBuf::from("/data/c.mkv"),
+            dev: 1,
+            ino: 200,
+            nlink: 1,
+            size_bytes: 500,
+            partial_hash: None,
+            source_transfer_hash: None,
+            modified_at: now,
+        })
+        .await
+        .unwrap();
+        let s2 = db.inode_stats().await.unwrap();
+        assert_eq!(s2.total_files, 3);
+        assert_eq!(s2.unique_inodes, 2);
+        assert_eq!(s2.total_bytes, 2500);
+        assert_eq!(s2.unique_bytes, 1500);
+
+        // Remove via API invalidates and updates exact counts.
+        db.remove_inode(Path::new("/data/b.mkv")).await.unwrap();
+        let s3 = db.inode_stats().await.unwrap();
+        assert_eq!(s3.total_files, 2);
+        assert_eq!(s3.unique_inodes, 2);
+        assert_eq!(s3.total_bytes, 1500);
+        assert_eq!(s3.unique_bytes, 1500);
+        assert_eq!(s3.saved_bytes, 0);
+        assert!(!shm_path.exists());
+    }
+
+    #[tokio::test]
+    async fn postprocess_claim_query_plan_and_keyset_chunking_scale_without_temp_btree() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("monarr.db");
+        let shm_path = dir.path().join("monarr.db-shm");
+        let db = Database::open(&db_path).unwrap();
+        let now = Utc::now();
+        let now_s = now.to_rfc3339();
+        let past_s = (now - chrono::Duration::minutes(5)).to_rfc3339();
+
+        // Seed catalog item, media file, 300 transfer bindings, and 13,603 postprocess_jobs.
+        db.with_conn({
+            let now_s = now_s.clone();
+            let past_s = past_s.clone();
+            move |conn| {
+                let tx = conn.transaction().unwrap();
+                tx.execute(
+                    "INSERT INTO catalog_items (id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at)
+                     VALUES ('item-1', 'tv', 'Test Show', 2025, 'tvdb:1', 1, 'default', '/data/tv/Test', 'available', '{}', ?1, ?1)",
+                    params![now_s],
+                )
+                .unwrap();
+                {
+                    let mut mf = tx
+                        .prepare(
+                            "INSERT INTO media_files (id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at, superseded)
+                             VALUES (?1, 'item-1', ?2, 1000, 7, ?3, 'WEBDL-1080p', 100, ?4, ?5, 0)",
+                        )
+                        .unwrap();
+                    mf.execute(params![
+                        "mf-1",
+                        "/data/tv/Test/ep1.mkv",
+                        777i64,
+                        "hash-sib-1",
+                        now_s
+                    ])
+                    .unwrap();
+                    for i in 2..=60usize {
+                        mf.execute(params![
+                            format!("mf-{i}"),
+                            format!("/data/tv/Test/ep{i}.mkv"),
+                            (1_000 + i) as i64,
+                            format!("hash-other-{i}"),
+                            now_s
+                        ])
+                        .unwrap();
+                    }
+                }
+                {
+                    let mut tb = tx
+                        .prepare(
+                            "INSERT INTO transfer_bindings (id, info_hash, catalog_item_id, node_ids_json, indexer_id, release_title, grab_score, grab_explanation_json, state, hnr_protected, blocklisted, blocklist_reason, created_at, updated_at, grab_cf_score)
+                             VALUES (?1, ?2, 'item-1', '[]', 'idx-1', ?3, 50, '{}', 'seeding', 0, 0, NULL, ?4, ?4, 0)",
+                        )
+                        .unwrap();
+                    for i in 0..300usize {
+                        tb.execute(params![
+                            format!("tb-{i:04}"),
+                            format!("ih{i:038}"),
+                            format!("Rel {i}"),
+                            now_s
+                        ])
+                        .unwrap();
+                    }
+                }
+                {
+                    let mut pj = tx
+                        .prepare(
+                            "INSERT INTO postprocess_jobs (id, module_id, catalog_item_id, media_file_id, job_kind, status, priority, attempts, max_attempts, next_run_at, inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at)
+                             VALUES (?1, 'subtitles', 'item-1', 'mf-1', 'subtitle_fetch', 'retry_wait', ?2, 1, 5, ?3, 1, 0, '{}', '{}', ?4, ?5)",
+                        )
+                        .unwrap();
+                    for i in 0..13_603usize {
+                        let prio = if i == 13_602 { 90 } else { 50 };
+                        let next_at = if i >= 13_000 { &past_s } else { &now_s };
+                        pj.execute(params![
+                            format!("pp-{i:05}"),
+                            prio,
+                            next_at,
+                            format!("2026-01-01T00:00:{:02}Z", i % 60),
+                            now_s
+                        ])
+                        .unwrap();
+                    }
+                }
+                tx.commit().unwrap();
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        // Reopen DB so startup `PRAGMA optimize(0x10002)` populates `sqlite_stat1` identically to NAS boot.
+        drop(db);
+        let db = Database::open(&db_path).unwrap();
+
+        // Verify EXPLAIN QUERY PLAN uses partial covering claim index without TEMP B-TREE,
+        // find_sibling_hashes_by_inode uses idx_media_files_dev_ino, and keyset listings omit sorts.
+        db.with_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT id FROM postprocess_jobs
+                     WHERE status IN ('queued', 'retry_wait')
+                       AND dry_run = 0
+                       AND next_run_at <= ?1
+                       AND module_id IN ('subtitles', 'collections')
+                     ORDER BY priority DESC, created_at ASC
+                     LIMIT 1",
+                )
+                .unwrap();
+            let details: Vec<String> = stmt
+                .query_map(params!["2026-12-06T00:00:00Z"], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let joined = details.join(" | ");
+            assert!(
+                joined.contains("idx_postprocess_jobs_claim_due_v2")
+                    && !joined.contains("TEMP B-TREE"),
+                "claim query plan unexpected: {joined}"
+            );
+
+            let mut sib = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT source_info_hash FROM media_files
+                     WHERE dev = ?1 AND ino = ?2 AND source_info_hash IS NOT NULL AND TRIM(source_info_hash) != ''",
+                )
+                .unwrap();
+            let sib_plan: Vec<String> = sib
+                .query_map(params![7i64, 777i64], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let sib_joined = sib_plan.join(" | ");
+            assert!(
+                sib_joined.contains("idx_media_files_dev_ino"),
+                "sibling lookup should use idx_media_files_dev_ino: {sib_joined}"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // Claim speed check on 13,603 jobs must finish rapidly (both with due jobs and 0 due jobs).
+        let claim_started = std::time::Instant::now();
+        let now_arg = now_s.clone();
+        let claimed: String = db
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT id FROM postprocess_jobs
+                     WHERE status IN ('queued', 'retry_wait')
+                       AND dry_run = 0
+                       AND next_run_at <= ?1
+                       AND module_id IN ('subtitles')
+                     ORDER BY priority DESC, created_at ASC
+                     LIMIT 1",
+                    params![now_arg],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(claimed, "pp-13602");
+        let claim_ms = claim_started.elapsed().as_millis();
+        assert!(claim_ms < 100, "claim scan unexpectedly slow: {claim_ms}ms");
+
+        let empty_started = std::time::Instant::now();
+        let none_due: Option<String> = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT id FROM postprocess_jobs
+                     WHERE status IN ('queued', 'retry_wait')
+                       AND dry_run = 0
+                       AND next_run_at <= '1999-01-01T00:00:00Z'
+                       AND module_id IN ('subtitles')
+                     ORDER BY priority DESC, created_at ASC
+                     LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+        assert!(none_due.is_none());
+        let empty_ms = empty_started.elapsed().as_millis();
+        assert!(
+            empty_ms < 100,
+            "empty claim scan across 13.6k rows unexpectedly slow: {empty_ms}ms"
+        );
+
+        // Chunked bindings & postprocess jobs preserve complete, exact counts across chunk boundaries.
+        let bindings = db.list_all_transfer_bindings().await.unwrap();
+        assert_eq!(bindings.len(), 300);
+
+        let jobs = db.list_postprocess_jobs_v2(None).await.unwrap();
+        assert_eq!(jobs.len(), 13_603);
+        assert_eq!(jobs[0].id, "pp-13602");
+        let filtered_jobs = db
+            .list_postprocess_jobs_v2(Some("item-1".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(filtered_jobs.len(), 13_603);
+
+        let siblings = db.find_sibling_hashes_by_inode(7, 777).await.unwrap();
+        assert_eq!(siblings, vec!["hash-sib-1".to_string()]);
+        assert!(!shm_path.exists());
+    }
+
+    #[tokio::test]
+    async fn upsert_inodes_batch_sorted_and_skips_write_tx_when_unchanged() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("monarr.db");
+        let db = Database::open(&db_path).unwrap();
+        let now = Utc::now();
+
+        // Feed intentionally reversed paths spanning multiple 100-row chunks.
+        let mut records: Vec<InodeRecord> = (0..250usize)
+            .rev()
+            .map(|i| InodeRecord {
+                path: PathBuf::from(format!("/data/media/file-{i:04}.mkv")),
+                dev: 1,
+                ino: 50_000 + i as u64,
+                nlink: 1,
+                size_bytes: 1_000_000 + i as u64,
+                partial_hash: None,
+                source_transfer_hash: None,
+                modified_at: now,
+            })
+            .collect();
+        assert_eq!(db.upsert_inodes_batch(&records).await.unwrap(), 250);
+        let before_changes: i64 = db
+            .with_conn(|conn| Ok(conn.total_changes() as i64))
+            .await
+            .unwrap();
+
+        // Re-running with identical metadata must perform zero SQLite write changes.
+        assert_eq!(db.upsert_inodes_batch(&records).await.unwrap(), 250);
+        let after_noop_changes: i64 = db
+            .with_conn(|conn| Ok(conn.total_changes() as i64))
+            .await
+            .unwrap();
+        assert_eq!(after_noop_changes, before_changes);
+
+        // Mutating 1 record + adding a duplicate-path override inside the same batch updates cleanly.
+        records[10].size_bytes += 4096;
+        records.push(InodeRecord {
+            path: records[10].path.clone(),
+            dev: 1,
+            ino: records[10].ino,
+            nlink: 2,
+            size_bytes: records[10].size_bytes,
+            partial_hash: Some("ph-new".to_string()),
+            source_transfer_hash: None,
+            modified_at: now,
+        });
+        assert_eq!(db.upsert_inodes_batch(&records).await.unwrap(), 251);
+        let stats = db.inode_stats().await.unwrap();
+        assert_eq!(stats.total_files, 250);
+        assert_eq!(stats.shared_hardlink_files, 1);
     }
 
     #[tokio::test]
