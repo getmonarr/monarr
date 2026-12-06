@@ -696,6 +696,32 @@ span.trunc { display: inline-block; vertical-align: bottom; }
   max-height: 62vh;
   overflow-y: auto;
 }
+.vscroll-table > table {
+  table-layout: fixed;
+  width: 100%;
+  min-width: 960px;
+}
+.vscroll-table th:nth-child(1) {
+  width: 42px !important;
+  padding-inline: 10px;
+}
+.vscroll-table td:nth-child(1) {
+  padding-inline: 10px;
+}
+.vscroll-table th:nth-child(2),
+.vscroll-table td:nth-child(2) {
+  width: auto;
+  overflow: hidden;
+}
+.vscroll-table td:nth-child(2) .badge {
+  flex-shrink: 0;
+}
+.vscroll-table th:nth-child(3) { width: 136px; }
+.vscroll-table th:nth-child(4) { width: 130px; }
+.vscroll-table th:nth-child(5) { width: 124px; }
+.vscroll-table th:nth-child(6) { width: 96px; }
+.vscroll-table th:nth-child(7) { width: 116px; }
+.vscroll-table th:nth-child(8) { width: 84px; }
 .sortable-th {
   cursor: pointer;
   user-select: none;
