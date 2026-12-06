@@ -32,9 +32,10 @@ use crate::storage_io::{
 };
 use crate::telemetry::BtTelemetryCounters;
 use crate::tracker::{
-    announce_outcome_with_guard, redact_error_urls, tracker_identity, AnnounceEvent,
-    AnnounceOutcome, AnnounceParams, ParkedStop, PreparedAnnounce, TrackerHostHealth,
-    TrackerRetryDirective, TrackerSession, PARKED_STOP_MAX_ATTEMPTS, SWITCH_MIN_FAILED_ROUNDS,
+    announce_outcome_with_guard, redact_error_urls, shuffle_bep12_tiers, tracker_identity,
+    AnnounceEvent, AnnounceOutcome, AnnounceParams, ParkedStop, PreparedAnnounce,
+    TrackerHostHealth, TrackerRetryDirective, TrackerSession, PARKED_STOP_MAX_ATTEMPTS,
+    SWITCH_MIN_FAILED_ROUNDS,
 };
 use crate::transport::{PeerStream, RawPeerStream};
 use crate::utp::UtpMux;
@@ -67,6 +68,18 @@ const MIN_PIPELINE_DEPTH: usize = 48;
 const MAX_PIPELINE_DEPTH: usize = 1024;
 const STRIKES_BEFORE_BAN: u32 = 3;
 const MAX_INBOUND_CONNS_PER_IP: usize = 4;
+const MAX_CONCURRENT_INBOUND_HANDSHAKES: usize = 64;
+pub const MAX_BANNED_IPS: usize = 10_000;
+pub const BAN_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const DEFAULT_UNNEGOTIATED_REQQ: u32 = 250;
+const MIN_ADAPTIVE_REQQ: u32 = 16;
+const MAX_WRITER_DRAIN_BATCH: usize = 8;
+const WRITER_IO_TIMEOUT: Duration = Duration::from_secs(15);
+const KEEPALIVE_IDLE_MS: u64 = 75_000;
+const PEER_READ_TIMEOUT: Duration = Duration::from_secs(180);
+const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(200);
+const MIN_MSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+const SNUB_IDLE_MS: u64 = 60_000;
 
 /// Consecutive transient write failures tolerated before a torrent is stopped. Each one costs
 /// a re-download of a piece, so the bound is what keeps a sick disk from burning the swarm's
@@ -115,28 +128,31 @@ enum CandidateInsertMode {
 
 #[derive(Debug)]
 struct DialLimiterState {
-    tokens: f64,
-    last: Instant,
+    tat_secs: f64,
 }
 
 #[derive(Debug)]
 pub struct DialRateLimiter {
     rate_per_sec: f64,
     max_burst: f64,
+    origin: Instant,
     state: Mutex<DialLimiterState>,
 }
 
 impl DialRateLimiter {
     pub fn new(rate_per_sec: u32) -> Self {
         let rate = f64::from(rate_per_sec.max(1));
+        let max_burst = (rate * 0.1).clamp(1.0, 5.0);
         Self {
             rate_per_sec: rate,
-            max_burst: rate,
-            state: Mutex::new(DialLimiterState {
-                tokens: rate,
-                last: Instant::now(),
-            }),
+            max_burst,
+            origin: Instant::now(),
+            state: Mutex::new(DialLimiterState { tat_secs: 0.0 }),
         }
+    }
+
+    pub fn max_burst(&self) -> f64 {
+        self.max_burst
     }
 
     pub fn try_take(&self, wanted: usize) -> usize {
@@ -150,81 +166,198 @@ impl DialRateLimiter {
         let Ok(mut st) = self.state.lock() else {
             return wanted;
         };
-        if now > st.last {
-            let elapsed = now.duration_since(st.last).as_secs_f64();
-            st.tokens = (st.tokens + elapsed * self.rate_per_sec).min(self.max_burst);
-            st.last = now;
+        let t = now.saturating_duration_since(self.origin).as_secs_f64();
+        let tau = 1.0 / self.rate_per_sec;
+        let burst_tol = self.max_burst * tau;
+        let eff_tat = st.tat_secs.max(t);
+        let avail_budget = (t + burst_tol) - eff_tat;
+        if avail_budget + 1e-12 < tau {
+            return 0;
         }
-        let avail = st.tokens.floor().max(0.0) as usize;
+        let avail = ((avail_budget + 1e-12) / tau).floor().max(0.0) as usize;
         let granted = wanted.min(avail);
-        st.tokens -= granted as f64;
+        if granted > 0 {
+            st.tat_secs = eff_tat + (granted as f64) * tau;
+        }
         granted
     }
 }
 
 #[derive(Debug)]
-struct BucketInner {
-    tokens: f64,
-    last: Instant,
+struct GcraState {
+    tat_secs: f64,
 }
 
 #[derive(Debug)]
 pub struct BandwidthLimiter {
     limit_bps: AtomicU64,
-    bucket: Mutex<BucketInner>,
+    origin: Instant,
+    state: Mutex<GcraState>,
+    limit_notify: Notify,
 }
 
 impl BandwidthLimiter {
     pub fn new(limit_bps: u64) -> Self {
         Self {
             limit_bps: AtomicU64::new(limit_bps),
-            bucket: Mutex::new(BucketInner {
-                tokens: 65536.0,
-                last: Instant::now(),
-            }),
+            origin: Instant::now(),
+            state: Mutex::new(GcraState { tat_secs: 0.0 }),
+            limit_notify: Notify::new(),
         }
     }
 
     pub fn set_limit_bps(&self, limit_bps: u64) {
         self.limit_bps.store(limit_bps, Ordering::Relaxed);
+        if limit_bps == 0 {
+            if let Ok(mut st) = self.state.lock() {
+                st.tat_secs = self.origin.elapsed().as_secs_f64();
+            }
+            self.limit_notify.notify_waiters();
+        }
     }
 
     pub fn limit_bps(&self) -> u64 {
         self.limit_bps.load(Ordering::Relaxed)
     }
 
+    fn burst_bytes_for_limit(limit: u64) -> f64 {
+        if limit < 64 * 1024 {
+            (limit as f64).max(1.0)
+        } else {
+            (limit as f64 * 0.05).clamp(32.0 * 1024.0, 512.0 * 1024.0)
+        }
+    }
+
     pub async fn consume(&self, bytes: usize, cancel: &CancellationToken) {
         if bytes == 0 {
             return;
         }
-        loop {
-            let limit = self.limit_bps.load(Ordering::Relaxed);
-            if limit == 0 {
+        let limit = self.limit_bps.load(Ordering::Relaxed);
+        if limit == 0 {
+            return;
+        }
+        let (wait_dur, cost_secs) = {
+            let Ok(mut st) = self.state.lock() else {
                 return;
-            }
-            let wait_dur = {
-                let Ok(mut b) = self.bucket.lock() else {
-                    return;
-                };
-                let now = Instant::now();
-                let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
-                b.last = now;
-                let cap = (limit as f64 * 0.5).max(65536.0);
-                b.tokens = (b.tokens + elapsed * (limit as f64)).min(cap);
-                let need = bytes as f64;
-                if b.tokens >= need || b.tokens > 0.0 && need > cap {
-                    b.tokens -= need;
+            };
+            let t = self.origin.elapsed().as_secs_f64();
+            let limit_f = limit as f64;
+            let burst_bytes = Self::burst_bytes_for_limit(limit);
+            let burst_tol_secs = burst_bytes / limit_f;
+            let cost = bytes as f64 / limit_f;
+            let min_tat = (t - burst_tol_secs).max(0.0);
+            let start = st.tat_secs.max(min_tat);
+            st.tat_secs = start + cost;
+            let wait = (start - t).max(0.0);
+            (Duration::from_secs_f64(wait), cost)
+        };
+        if wait_dur.is_zero() {
+            return;
+        }
+        let sleep = tokio::time::sleep(wait_dur);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    if let Ok(mut st) = self.state.lock() {
+                        let t = self.origin.elapsed().as_secs_f64();
+                        st.tat_secs = (st.tat_secs - cost_secs).max(t);
+                    }
                     return;
                 }
-                let deficit = need - b.tokens;
-                Duration::from_secs_f64((deficit / (limit as f64)).clamp(0.005, 0.5))
-            };
-            tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = tokio::time::sleep(wait_dur) => {}
+                _ = &mut sleep => return,
+                _ = self.limit_notify.notified() => {
+                    if self.limit_bps.load(Ordering::Relaxed) == 0 {
+                        return;
+                    }
+                }
             }
         }
     }
+}
+
+/// Bounded LRU + TTL IP ban table (`MAX_BANNED_IPS` cap, `BAN_TTL` expiry).
+#[derive(Debug, Default)]
+pub struct BannedIpMap {
+    entries: HashMap<IpAddr, Instant>,
+    order: VecDeque<(IpAddr, Instant)>,
+}
+
+impl BannedIpMap {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains(&self, ip: &IpAddr) -> bool {
+        self.entries
+            .get(ip)
+            .is_some_and(|&ts| ts.elapsed() < BAN_TTL)
+    }
+
+    pub fn contains_at(&mut self, ip: &IpAddr, now: Instant) -> bool {
+        let Some(&ts) = self.entries.get(ip) else {
+            return false;
+        };
+        if now.saturating_duration_since(ts) >= BAN_TTL {
+            self.entries.remove(ip);
+            return false;
+        }
+        true
+    }
+
+    pub fn insert(&mut self, ip: IpAddr) {
+        self.insert_at(ip, Instant::now());
+    }
+
+    pub fn insert_at(&mut self, ip: IpAddr, now: Instant) {
+        self.prune_expired_at(now);
+        self.entries.insert(ip, now);
+        self.order.push_back((ip, now));
+        while self.entries.len() > MAX_BANNED_IPS {
+            let Some((old_ip, old_ts)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&old_ip) == Some(&old_ts) {
+                self.entries.remove(&old_ip);
+            }
+        }
+        if self.order.len() > MAX_BANNED_IPS.saturating_mul(2) {
+            let mut items: Vec<(IpAddr, Instant)> =
+                self.entries.iter().map(|(&k, &v)| (k, v)).collect();
+            items.sort_by_key(|&(_, ts)| ts);
+            self.order = items.into_iter().collect();
+        }
+    }
+
+    pub fn prune_expired_at(&mut self, now: Instant) {
+        while let Some(&(front_ip, front_ts)) = self.order.front() {
+            if now.saturating_duration_since(front_ts) < BAN_TTL {
+                break;
+            }
+            self.order.pop_front();
+            if self.entries.get(&front_ip) == Some(&front_ts) {
+                self.entries.remove(&front_ip);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ParoleAssignment {
+    pub current_peer: u64,
+    pub remaining_suspects: VecDeque<u64>,
+    pub original_contributors: Vec<(u64, IpAddr)>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ParoleState {
+    pub active: HashMap<u32, ParoleAssignment>,
+    pub ip_suspicion: HashMap<IpAddr, u32>,
 }
 
 #[derive(Debug)]
@@ -342,8 +475,51 @@ pub(crate) struct PeerHotState {
     downloaded: Arc<AtomicU64>,
     in_flight_blocks: Arc<AtomicU32>,
     connect_rtt_ms: Option<u32>,
+    ewma_rtt_ms: Option<f64>,
     peer_choking: bool,
     choked_since: Option<Instant>,
+}
+
+impl PeerHotState {
+    fn record_block_rtt(&mut self, rtt_ms: f64) {
+        let clamped = rtt_ms.clamp(5.0, 5000.0);
+        self.ewma_rtt_ms = Some(match self.ewma_rtt_ms {
+            Some(prev) => prev * 0.875 + clamped * 0.125,
+            None => clamped,
+        });
+    }
+
+    fn effective_rtt_ms(&self) -> f64 {
+        self.ewma_rtt_ms
+            .unwrap_or_else(|| f64::from(self.connect_rtt_ms.unwrap_or(150)))
+    }
+
+    fn backoff_reqq(&self, current_in_flight: usize) {
+        let cur = self.peer_reqq.load(Ordering::Relaxed);
+        let floor = MIN_ADAPTIVE_REQQ;
+        let shrunk = ((cur.saturating_mul(3)) / 4).max(floor);
+        let target = if current_in_flight > 0 {
+            shrunk.min((current_in_flight as u32).max(floor))
+        } else {
+            shrunk
+        };
+        self.peer_reqq.store(target, Ordering::Relaxed);
+    }
+}
+
+/// Compute BDP-scaled per-peer pipeline target depth using EWMA RTT (`2.5 * rtt` clamped to
+/// `[150ms, 1500ms]`). Returns `(target_depth, clamped_by_reqq)`.
+pub(crate) fn compute_bdp_target_depth(
+    rate_bps: u64,
+    ewma_rtt_ms: f64,
+    min_depth: u64,
+    max_cap: u64,
+) -> (usize, bool) {
+    let window_ms = (2.5 * ewma_rtt_ms).clamp(150.0, 1500.0);
+    let raw_depth = (((rate_bps as f64) * window_ms) / 1000.0 / (BLOCK_SIZE as f64)) as u64;
+    let clamped = raw_depth > max_cap;
+    let eff_min = min_depth.min(max_cap);
+    (raw_depth.clamp(eff_min, max_cap) as usize, clamped)
 }
 
 #[cfg(feature = "bt-public-discovery")]
@@ -364,6 +540,9 @@ enum PendingPeerBitfield {
     HaveNone,
 }
 
+pub(crate) type PendingUploadMap = HashMap<(u32, u32), (u32, CancellationToken)>;
+pub(crate) type MseReq2Map = HashMap<[u8; 20], [u8; 20]>;
+
 #[derive(Clone)]
 pub(crate) struct PeerHandle {
     pub key: u64,
@@ -375,6 +554,8 @@ pub(crate) struct PeerHandle {
     pub am_interested: bool,
     pub peer_choking: bool,
     pub peer_interested: bool,
+    pub peer_supports_fast: bool,
+    pub unchoked_since: Option<Instant>,
     pub downloaded_from_peer: Arc<AtomicU64>,
     pub uploaded_to_peer: u64,
     pub dl_meter: Arc<RateMeter>,
@@ -390,8 +571,8 @@ pub(crate) struct PeerHandle {
     pub is_inbound: bool,
     pub connect_rtt_ms: Option<u32>,
     pub have_rx_count: Arc<AtomicU64>,
-    pub pending_uploads: Arc<Mutex<HashMap<(u32, u32), CancellationToken>>>,
-    pub tx: mpsc::Sender<OutboundWireItem>,
+    pub pending_uploads: Arc<Mutex<PendingUploadMap>>,
+    pub ctrl_tx: mpsc::Sender<OutboundWireItem>,
     pub cancel: CancellationToken,
 }
 
@@ -449,7 +630,9 @@ pub struct TorrentRuntimeEntry {
     pub inactive_seeding_secs: AtomicU64,
     pub last_activity_at: Mutex<Option<DateTime<Utc>>>,
     pub file_priorities: Mutex<Vec<TransferFilePriority>>,
+    file_priorities_cache: Mutex<Arc<[TransferFilePriority]>>,
     pub initial_file_priorities: Mutex<Option<BTreeMap<usize, TransferFilePriority>>>,
+    pub(crate) parole: Mutex<ParoleState>,
     pub start_paused_after_metadata: AtomicBool,
     pub is_moving: AtomicBool,
     pub missing_files: AtomicBool,
@@ -536,7 +719,12 @@ impl TorrentRuntimeEntry {
             inactive_seeding_secs: AtomicU64::new(0),
             last_activity_at: Mutex::new(None),
             file_priorities: Mutex::new(vec![TransferFilePriority::Normal; file_count]),
+            file_priorities_cache: Mutex::new(Arc::from(vec![
+                TransferFilePriority::Normal;
+                file_count
+            ])),
             initial_file_priorities: Mutex::new(None),
+            parole: Mutex::new(ParoleState::default()),
             start_paused_after_metadata: AtomicBool::new(false),
             is_moving: AtomicBool::new(false),
             missing_files: AtomicBool::new(false),
@@ -598,6 +786,21 @@ impl TorrentRuntimeEntry {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    /// Return a shared `Arc<[TransferFilePriority]>` snapshot without cloning the underlying `Vec`
+    /// on the upload hot path unless priorities actually changed.
+    pub fn file_priorities_arc(&self) -> Arc<[TransferFilePriority]> {
+        let Ok(raw) = self.file_priorities.lock() else {
+            return Arc::from([]);
+        };
+        if let Ok(mut cache) = self.file_priorities_cache.lock() {
+            if cache.as_ref() != raw.as_slice() {
+                *cache = Arc::from(raw.as_slice());
+            }
+            return Arc::clone(&cache);
+        }
+        Arc::from(raw.as_slice())
     }
 
     pub fn touch_activity(&self) {
@@ -928,7 +1131,7 @@ pub struct SwarmCoordinator {
     pub dials: Arc<BtTuningDials>,
     pub global_active_peers: Arc<AtomicUsize>,
     pub inbound_per_ip_counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
-    pub banned_ips: Arc<Mutex<HashSet<IpAddr>>>,
+    pub banned_ips: Arc<Mutex<BannedIpMap>>,
     pub corrupt_strikes: Arc<Mutex<HashMap<IpAddr, u32>>>,
     pub global_dl_limit: Arc<BandwidthLimiter>,
     pub global_ul_limit: Arc<BandwidthLimiter>,
@@ -949,7 +1152,8 @@ pub struct SwarmCoordinator {
     pub partfile: Arc<PartfileStore>,
     #[cfg(feature = "bt-public-discovery")]
     pub metadata_fetch_sem: Arc<tokio::sync::Semaphore>,
-    pub mse_req2_index: Arc<std::sync::RwLock<HashMap<[u8; 20], [u8; 20]>>>,
+    pub mse_req2_index: Arc<std::sync::RwLock<Arc<MseReq2Map>>>,
+    inbound_handshake_sem: Arc<tokio::sync::Semaphore>,
     utp_mux: Arc<Mutex<Option<UtpMux>>>,
     listener_handle: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     utp_handle: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -1001,7 +1205,7 @@ impl SwarmCoordinator {
             dials,
             global_active_peers: Arc::new(AtomicUsize::new(0)),
             inbound_per_ip_counts: Arc::new(Mutex::new(HashMap::new())),
-            banned_ips: Arc::new(Mutex::new(HashSet::new())),
+            banned_ips: Arc::new(Mutex::new(BannedIpMap::default())),
             corrupt_strikes: Arc::new(Mutex::new(HashMap::new())),
             global_dl_limit,
             global_ul_limit,
@@ -1022,7 +1226,10 @@ impl SwarmCoordinator {
             partfile,
             #[cfg(feature = "bt-public-discovery")]
             metadata_fetch_sem: Arc::new(tokio::sync::Semaphore::new(2)),
-            mse_req2_index: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            mse_req2_index: Arc::new(std::sync::RwLock::new(Arc::new(HashMap::new()))),
+            inbound_handshake_sem: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_INBOUND_HANDSHAKES,
+            )),
             utp_mux: Arc::new(Mutex::new(None)),
             listener_handle: Arc::new(tokio::sync::Mutex::new(None)),
             utp_handle: Arc::new(tokio::sync::Mutex::new(None)),
@@ -1085,10 +1292,11 @@ impl SwarmCoordinator {
 
     pub fn register_torrent_index(&self, meta: &TorrentMetainfo) {
         if let Ok(mut g) = self.mse_req2_index.write() {
-            g.insert(compute_req2(&meta.info_hash_v1), meta.info_hash_v1);
+            let map = Arc::make_mut(&mut *g);
+            map.insert(compute_req2(&meta.info_hash_v1), meta.info_hash_v1);
             if let Some(trunc) = meta.truncated_v2_hash() {
                 if trunc != meta.info_hash_v1 {
-                    g.insert(compute_req2(&trunc), trunc);
+                    map.insert(compute_req2(&trunc), trunc);
                 }
             }
         }
@@ -1096,9 +1304,10 @@ impl SwarmCoordinator {
 
     pub fn unregister_torrent_index(&self, meta: &TorrentMetainfo) {
         if let Ok(mut g) = self.mse_req2_index.write() {
-            g.remove(&compute_req2(&meta.info_hash_v1));
+            let map = Arc::make_mut(&mut *g);
+            map.remove(&compute_req2(&meta.info_hash_v1));
             if let Some(trunc) = meta.truncated_v2_hash() {
-                g.remove(&compute_req2(&trunc));
+                map.remove(&compute_req2(&trunc));
             }
         }
     }
@@ -1336,7 +1545,7 @@ impl SwarmCoordinator {
     pub fn is_ip_banned(&self, ip: IpAddr) -> bool {
         self.banned_ips
             .lock()
-            .map(|g| g.contains(&ip))
+            .map(|mut g| g.contains_at(&ip, Instant::now()))
             .unwrap_or(false)
     }
 
@@ -1495,6 +1704,13 @@ impl SwarmCoordinator {
             );
             return;
         };
+        let Ok(handshake_permit) = Arc::clone(&self.inbound_handshake_sem).try_acquire_owned()
+        else {
+            self.telemetry
+                .handshake_failures
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         let is_utp = raw_stream.is_utp();
         let mut prefix = [0u8; 20];
         if tokio::time::timeout(Duration::from_secs(5), raw_stream.read_exact(&mut prefix))
@@ -1548,13 +1764,17 @@ impl SwarmCoordinator {
                     .fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            let req2_map = self
+            let req2_map: Arc<HashMap<[u8; 20], [u8; 20]>> = self
                 .mse_req2_index
                 .read()
-                .map(|g| g.clone())
+                .map(|g| Arc::clone(&*g))
                 .unwrap_or_default();
-            let Ok((mse_stream, _matched_hash)) =
-                mse_accept_inbound(raw_stream, &prefix, &req2_map, self.cfg.encryption_mode).await
+            let mse_timeout = Duration::from_secs(5).max(MIN_MSE_HANDSHAKE_TIMEOUT);
+            let Ok(Ok((mse_stream, matched_hash))) = tokio::time::timeout(
+                mse_timeout,
+                mse_accept_inbound(raw_stream, &prefix, &req2_map, self.cfg.encryption_mode),
+            )
+            .await
             else {
                 self.telemetry
                     .handshake_failures
@@ -1571,8 +1791,22 @@ impl SwarmCoordinator {
                     .fetch_add(1, Ordering::Relaxed);
                 return;
             };
+            if hs.info_hash != matched_hash {
+                self.telemetry
+                    .handshake_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                self.telemetry.record_security_event(
+                    "mse_infohash_mismatch",
+                    "warn",
+                    Some(addr.ip()),
+                    Some(&hex::encode(hs.info_hash)),
+                    "rejected inbound MSE peer whose BT handshake info_hash differed from req2",
+                );
+                return;
+            }
             (wrapped, hs)
         };
+        drop(handshake_permit);
 
         if remote_hs.peer_id == self.peer_id {
             return;
@@ -1755,7 +1989,8 @@ impl SwarmCoordinator {
             return Some(format!("error: {e}"));
         }
         let policy = entry.policy();
-        let urls = meta.all_announce_urls();
+        let tiers = shuffle_bep12_tiers(&meta.announce_tiers());
+        let urls: Vec<String> = tiers.into_iter().flatten().collect();
         if urls.is_empty() {
             return None;
         }
@@ -3032,6 +3267,87 @@ impl SwarmCoordinator {
         }
     }
 
+    /// Happy Eyeballs (RFC 8305 style) staggered TCP -> uTP race: starts TCP immediately,
+    /// launches uTP after `HAPPY_EYEBALLS_STAGGER` (200ms) or immediately upon early TCP error,
+    /// cancels the losing transport, and measures `connect_rtt_ms` from the winning transport's
+    /// own start timestamp.
+    async fn dial_raw_happy_eyeballs(
+        &self,
+        addr: SocketAddr,
+        utp_mux: Option<UtpMux>,
+        connect_timeout: Duration,
+    ) -> std::result::Result<(RawPeerStream, bool, u32), monarr_core::MonarrError> {
+        let tcp_started = Instant::now();
+        let Some(mux) = utp_mux else {
+            let s = crate::net_guard::connect_tcp_stream(addr, &self.cfg, connect_timeout).await?;
+            let _ = s.set_nodelay(true);
+            let rtt = tcp_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+            return Ok((RawPeerStream::Tcp(s), false, rtt));
+        };
+
+        let tcp_fut = crate::net_guard::connect_tcp_stream(addr, &self.cfg, connect_timeout);
+        tokio::pin!(tcp_fut);
+        let stagger = tokio::time::sleep(HAPPY_EYEBALLS_STAGGER.min(connect_timeout));
+        tokio::pin!(stagger);
+
+        let tcp_early_err = tokio::select! {
+            res = &mut tcp_fut => match res {
+                Ok(s) => {
+                    let _ = s.set_nodelay(true);
+                    let rtt = tcp_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    return Ok((RawPeerStream::Tcp(s), false, rtt));
+                }
+                Err(e) => Some(e),
+            },
+            _ = &mut stagger => None,
+        };
+
+        let utp_started = Instant::now();
+        if let Some(tcp_err) = tcp_early_err {
+            return match mux.connect(addr, connect_timeout).await {
+                Ok(utp_stream) => {
+                    let rtt = utp_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    Ok((RawPeerStream::Utp(utp_stream), true, rtt))
+                }
+                Err(_) => Err(tcp_err),
+            };
+        }
+
+        let utp_fut = mux.connect(addr, connect_timeout);
+        tokio::pin!(utp_fut);
+
+        tokio::select! {
+            tcp_res = &mut tcp_fut => match tcp_res {
+                Ok(s) => {
+                    let _ = s.set_nodelay(true);
+                    let rtt = tcp_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    Ok((RawPeerStream::Tcp(s), false, rtt))
+                }
+                Err(tcp_err) => match utp_fut.await {
+                    Ok(utp_stream) => {
+                        let rtt = utp_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                        Ok((RawPeerStream::Utp(utp_stream), true, rtt))
+                    }
+                    Err(_) => Err(tcp_err),
+                },
+            },
+            utp_res = &mut utp_fut => match utp_res {
+                Ok(utp_stream) => {
+                    let rtt = utp_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    Ok((RawPeerStream::Utp(utp_stream), true, rtt))
+                }
+                Err(_) => match tcp_fut.await {
+                    Ok(s) => {
+                        let _ = s.set_nodelay(true);
+                        let rtt = tcp_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                        Ok((RawPeerStream::Tcp(s), false, rtt))
+                    }
+                    Err(tcp_err) => Err(tcp_err),
+                },
+            },
+        }
+    }
+
     async fn connect_outbound(
         &self,
         entry: Arc<TorrentRuntimeEntry>,
@@ -3065,7 +3381,6 @@ impl SwarmCoordinator {
             }
         };
 
-        let dial_started = Instant::now();
         let connect_timeout = Duration::from_millis(if cold_start {
             self.dials
                 .cold_start_connect_timeout_ms
@@ -3073,6 +3388,7 @@ impl SwarmCoordinator {
         } else {
             self.dials.steady_connect_timeout_ms.load(Ordering::Relaxed)
         });
+        let mse_timeout = connect_timeout.max(MIN_MSE_HANDSHAKE_TIMEOUT);
         let meta = entry.metainfo_arc();
         let policy = entry.policy();
         let strict_now = self.strict_private_mode.load(Ordering::Relaxed);
@@ -3084,92 +3400,52 @@ impl SwarmCoordinator {
             None
         };
 
-        let mut is_utp = false;
-        let raw_stream: RawPeerStream =
-            match crate::net_guard::connect_tcp_stream(addr, &self.cfg, connect_timeout).await {
-                Ok(s) => {
-                    // RFC-793 half-open SYN_SENT window ends as soon as TCP 3-way handshake finishes.
-                    drop(half_open_permit);
-                    let _ = s.set_nodelay(true);
-                    RawPeerStream::Tcp(s)
-                }
-                Err(e) => {
-                    let msg = e.to_string().to_ascii_lowercase();
-                    let is_timeout = msg.contains("timed out") || msg.contains("timeout");
-                    if let Some(mux) = utp_mux {
-                        match mux.connect(addr, connect_timeout).await {
-                            Ok(utp_stream) => {
-                                drop(half_open_permit);
-                                is_utp = true;
-                                RawPeerStream::Utp(utp_stream)
-                            }
-                            Err(_) => {
-                                drop(half_open_permit);
-                                if is_timeout {
-                                    record_dial_failure(addr, 1);
-                                    self.telemetry
-                                        .dial_connect_timeouts
-                                        .fetch_add(1, Ordering::Relaxed);
-                                } else {
-                                    if addr.is_ipv6()
-                                        && (msg.contains("network is unreachable")
-                                            || msg.contains("address not available"))
-                                    {
-                                        self.mark_ipv6_unreachable();
-                                    }
-                                    let penalty = if msg.contains("connection refused") {
-                                        self.telemetry
-                                            .dial_conn_refused
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        3
-                                    } else {
-                                        1
-                                    };
-                                    record_dial_failure(addr, penalty);
-                                }
-                                self.telemetry
-                                    .outbound_dials_failed
-                                    .fetch_add(1, Ordering::Relaxed);
-                                return;
-                            }
-                        }
-                    } else {
-                        drop(half_open_permit);
-                        if is_timeout {
-                            record_dial_failure(addr, 1);
-                            self.telemetry
-                                .dial_connect_timeouts
-                                .fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            if addr.is_ipv6()
-                                && (msg.contains("network is unreachable")
-                                    || msg.contains("address not available"))
-                            {
-                                self.mark_ipv6_unreachable();
-                            }
-                            let penalty = if msg.contains("connection refused") {
-                                self.telemetry
-                                    .dial_conn_refused
-                                    .fetch_add(1, Ordering::Relaxed);
-                                3
-                            } else {
-                                1
-                            };
-                            record_dial_failure(addr, penalty);
-                        }
-                        self.telemetry
-                            .outbound_dials_failed
-                            .fetch_add(1, Ordering::Relaxed);
-                        return;
+        let (raw_stream, mut is_utp, mut connect_rtt_ms_val) = match self
+            .dial_raw_happy_eyeballs(addr, utp_mux.clone(), connect_timeout)
+            .await
+        {
+            Ok(v) => {
+                // RFC-793 half-open SYN_SENT window ends as soon as handshake completes.
+                drop(half_open_permit);
+                v
+            }
+            Err(e) => {
+                drop(half_open_permit);
+                let msg = e.to_string().to_ascii_lowercase();
+                let is_timeout = msg.contains("timed out") || msg.contains("timeout");
+                if is_timeout {
+                    record_dial_failure(addr, 1);
+                    self.telemetry
+                        .dial_connect_timeouts
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    if addr.is_ipv6()
+                        && (msg.contains("network is unreachable")
+                            || msg.contains("address not available"))
+                    {
+                        self.mark_ipv6_unreachable();
                     }
+                    let penalty = if msg.contains("connection refused") {
+                        self.telemetry
+                            .dial_conn_refused
+                            .fetch_add(1, Ordering::Relaxed);
+                        3
+                    } else {
+                        1
+                    };
+                    record_dial_failure(addr, penalty);
                 }
-            };
-        let connect_rtt_ms = Some(dial_started.elapsed().as_millis().min(u32::MAX as u128) as u32);
+                self.telemetry
+                    .outbound_dials_failed
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        };
 
         let mut stream: PeerStream = match self.cfg.encryption_mode {
             EncryptionMode::Require => {
                 match tokio::time::timeout(
-                    connect_timeout,
+                    mse_timeout,
                     mse_connect_outbound(raw_stream, meta.info_hash_v1, EncryptionMode::Require),
                 )
                 .await
@@ -3184,10 +3460,36 @@ impl SwarmCoordinator {
                     }
                 }
             }
-            EncryptionMode::Prefer | EncryptionMode::Allow | EncryptionMode::Disabled => {
-                PeerStream::Plain(raw_stream)
+            EncryptionMode::Prefer => {
+                // Attempt MSE first (advertising CRYPTO_RC4 | CRYPTO_PLAIN), falling back to
+                // plaintext only if the remote peer rejects or does not speak MSE.
+                match tokio::time::timeout(
+                    mse_timeout,
+                    mse_connect_outbound(raw_stream, meta.info_hash_v1, EncryptionMode::Prefer),
+                )
+                .await
+                {
+                    Ok(Ok(s)) => PeerStream::Mse(Box::new(s)),
+                    _ => {
+                        let Ok((raw2, is_utp2, rtt2)) = self
+                            .dial_raw_happy_eyeballs(addr, utp_mux.clone(), connect_timeout)
+                            .await
+                        else {
+                            record_dial_failure(addr, 1);
+                            self.telemetry
+                                .handshake_failures
+                                .fetch_add(1, Ordering::Relaxed);
+                            return;
+                        };
+                        is_utp = is_utp2;
+                        connect_rtt_ms_val = rtt2;
+                        PeerStream::Plain(raw2)
+                    }
+                }
             }
+            EncryptionMode::Allow | EncryptionMode::Disabled => PeerStream::Plain(raw_stream),
         };
+        let connect_rtt_ms = Some(connect_rtt_ms_val);
 
         let hs_write_timeout = Duration::from_secs(if cold_start { 2 } else { 3 });
         let hs_read_timeout = Duration::from_millis(if cold_start {
@@ -3226,59 +3528,6 @@ impl SwarmCoordinator {
         let remote_hs =
             match tokio::time::timeout(hs_read_timeout, Handshake::read_from(&mut stream)).await {
                 Ok(Ok(r)) => r,
-                _ if self.cfg.encryption_mode == EncryptionMode::Prefer && !is_utp => {
-                    // If peer closed plaintext connection immediately because it requires MSE, retry with MSE.
-                    let Ok(s2) =
-                        crate::net_guard::connect_tcp_stream(addr, &self.cfg, connect_timeout)
-                            .await
-                    else {
-                        record_dial_failure(addr, 1);
-                        self.telemetry
-                            .handshake_failures
-                            .fetch_add(1, Ordering::Relaxed);
-                        return;
-                    };
-                    let _ = s2.set_nodelay(true);
-                    let Ok(Ok(mse)) = tokio::time::timeout(
-                        connect_timeout,
-                        mse_connect_outbound(
-                            RawPeerStream::Tcp(s2),
-                            meta.info_hash_v1,
-                            EncryptionMode::Require,
-                        ),
-                    )
-                    .await
-                    else {
-                        record_dial_failure(addr, 1);
-                        self.telemetry
-                            .handshake_failures
-                            .fetch_add(1, Ordering::Relaxed);
-                        return;
-                    };
-                    stream = PeerStream::Mse(Box::new(mse));
-                    if tokio::time::timeout(hs_write_timeout, stream.write_all(&hs.encode()))
-                        .await
-                        .is_err()
-                    {
-                        record_dial_failure(addr, 1);
-                        self.telemetry
-                            .handshake_failures
-                            .fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                    let _ = stream.flush().await;
-                    let Ok(Ok(r)) =
-                        tokio::time::timeout(hs_read_timeout, Handshake::read_from(&mut stream))
-                            .await
-                    else {
-                        record_dial_failure(addr, 1);
-                        self.telemetry
-                            .handshake_failures
-                            .fetch_add(1, Ordering::Relaxed);
-                        return;
-                    };
-                    r
-                }
                 _ => {
                     record_dial_failure(addr, 1);
                     self.telemetry
@@ -3407,36 +3656,94 @@ impl SwarmCoordinator {
     }
 
     fn run_choker(&self, entry: &Arc<TorrentRuntimeEntry>, opt_tick: usize) {
-        let mut updates: Vec<(mpsc::Sender<OutboundWireItem>, bool)> = Vec::new();
+        let is_seeding = entry.current_state() == TransferState::Seeding;
+        let now_ms = entry.epoch.elapsed().as_millis() as u64;
+        let now_inst = Instant::now();
+        type ChokeUpdate = (mpsc::Sender<OutboundWireItem>, bool, Vec<(u32, u32, u32)>);
+        let mut updates: Vec<ChokeUpdate> = Vec::new();
         {
             let Ok(mut peers) = entry.peers.lock() else {
                 return;
             };
-            let mut interested: Vec<(u64, u64)> = peers
-                .values()
-                .filter(|p| p.peer_interested)
-                .map(|p| {
-                    let score = p.dl_meter.rate_bps().max(p.ul_meter.rate_bps());
-                    (p.key, score)
-                })
-                .collect();
-            interested.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
             let max_unchoked =
                 (self.dials.max_unchoked_peers.load(Ordering::Relaxed) as usize).clamp(2, 32);
-            let mut unchoke_set: HashSet<u64> = interested
-                .iter()
-                .take(max_unchoked.saturating_sub(1))
-                .map(|(k, _)| *k)
-                .collect();
-            let remaining: Vec<u64> = interested
-                .iter()
-                .skip(max_unchoked.saturating_sub(1))
-                .map(|(k, _)| *k)
-                .collect();
-            if !remaining.is_empty() {
-                let pick = remaining[(opt_tick / 3) % remaining.len()];
-                unchoke_set.insert(pick);
+            let regular_slots = max_unchoked.saturating_sub(1);
+            let mut unchoke_set: HashSet<u64> = HashSet::new();
+
+            if is_seeding {
+                // Seeding mode: anti-starvation round-robin / fastest-upload hybrid.
+                // Rotate out peers unchoked >= 30s when choked leechers are waiting, and reserve
+                // the optimistic slot for round-robin rotation across waiting leechers.
+                let mut waiting: Vec<u64> = peers
+                    .values()
+                    .filter(|p| p.peer_interested && p.am_choking)
+                    .map(|p| p.key)
+                    .collect();
+                waiting.sort_unstable();
+
+                let mut interested: Vec<(u64, u64, u64)> = peers
+                    .values()
+                    .filter(|p| p.peer_interested)
+                    .map(|p| {
+                        let unchoked_secs = p
+                            .unchoked_since
+                            .map(|t| now_inst.saturating_duration_since(t).as_secs())
+                            .unwrap_or(0);
+                        // Peers unchoked for >= 30s yield priority to fresher / waiting peers
+                        // on rotation ticks so no leecher starves behind quick_unchoke peers.
+                        let stale_bucket = u64::from(!waiting.is_empty() && unchoked_secs >= 30);
+                        (p.key, stale_bucket, p.ul_meter.rate_bps())
+                    })
+                    .collect();
+                interested.sort_by(|a, b| {
+                    a.1.cmp(&b.1)
+                        .then_with(|| b.2.cmp(&a.2))
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+
+                for &(k, _, _) in interested.iter().take(regular_slots) {
+                    unchoke_set.insert(k);
+                }
+                let remaining: Vec<u64> = interested
+                    .iter()
+                    .map(|(k, _, _)| *k)
+                    .filter(|k| !unchoke_set.contains(k))
+                    .collect();
+                if !remaining.is_empty() {
+                    let pick = remaining[opt_tick % remaining.len()];
+                    unchoke_set.insert(pick);
+                }
+            } else {
+                // Leeching mode (BEP-3 Tit-for-Tat): rank strictly by `dl_meter` (never `ul_meter`)
+                // and exclude snubbed peers (idle > 60s without sending a block) from regular slots.
+                let mut regular_cands: Vec<(u64, u64)> = Vec::new();
+                let mut snubbed_cands: Vec<u64> = Vec::new();
+                for p in peers.values().filter(|p| p.peer_interested) {
+                    let dl_rate = p.dl_meter.rate_bps();
+                    let last_rx = p.last_block_rx_ms.load(Ordering::Relaxed);
+                    let idle_ms = now_ms.saturating_sub(last_rx);
+                    let is_snubbed = dl_rate == 0 && idle_ms > SNUB_IDLE_MS;
+                    if is_snubbed {
+                        snubbed_cands.push(p.key);
+                    } else {
+                        regular_cands.push((p.key, dl_rate));
+                    }
+                }
+                regular_cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                for &(k, _) in regular_cands.iter().take(regular_slots) {
+                    unchoke_set.insert(k);
+                }
+                let mut remaining: Vec<u64> = regular_cands
+                    .iter()
+                    .skip(regular_slots)
+                    .map(|(k, _)| *k)
+                    .collect();
+                snubbed_cands.sort_unstable();
+                remaining.extend(snubbed_cands);
+                if !remaining.is_empty() {
+                    let pick = remaining[(opt_tick / 3) % remaining.len()];
+                    unchoke_set.insert(pick);
+                }
             }
 
             for p in peers.values_mut() {
@@ -3444,24 +3751,94 @@ impl SwarmCoordinator {
                 let target_choke = !should_unchoke;
                 if p.am_choking != target_choke {
                     p.am_choking = target_choke;
+                    let mut rejects = Vec::new();
                     if target_choke {
+                        p.unchoked_since = None;
                         if let Ok(mut pending) = p.pending_uploads.lock() {
-                            for (_, tok) in pending.drain() {
+                            for ((idx, begin), (len, tok)) in pending.drain() {
                                 tok.cancel();
+                                if p.peer_supports_fast {
+                                    rejects.push((idx, begin, len));
+                                }
                             }
                         }
+                    } else {
+                        p.unchoked_since = Some(now_inst);
                     }
-                    updates.push((p.tx.clone(), target_choke));
+                    updates.push((p.ctrl_tx.clone(), target_choke, rejects));
                 }
             }
         }
-        for (tx, choke) in updates {
+        for (ctrl_tx, choke, rejects) in updates {
             let msg = if choke {
                 PeerMessage::Choke
             } else {
                 PeerMessage::Unchoke
             };
-            let _ = tx.try_send(OutboundWireItem::control(msg));
+            let _ = ctrl_tx.try_send(OutboundWireItem::control(msg));
+            for (index, begin, length) in rejects {
+                let _ = ctrl_tx.try_send(OutboundWireItem::control(PeerMessage::RejectRequest {
+                    index,
+                    begin,
+                    length,
+                }));
+            }
+        }
+    }
+
+    /// Re-evaluate peer interest and emit `PeerMessage::NotInterested` (flipping
+    /// `am_interested = false`) for every peer whose bitfield is now a subset of our verified +
+    /// skipped pieces. Strictly respects lock order (never acquires `peers` while holding `picker`).
+    pub fn refresh_peer_interest(&self, entry: &Arc<TorrentRuntimeEntry>) {
+        self.check_and_emit_not_interested(entry, None);
+    }
+
+    fn check_and_emit_not_interested(
+        &self,
+        entry: &Arc<TorrentRuntimeEntry>,
+        peer_key_filter: Option<u64>,
+    ) {
+        let (wanted_complete, have_bf, prios) = {
+            let Ok(pk) = entry.picker.lock() else {
+                return;
+            };
+            if pk.is_wanted_complete() {
+                (true, Bitfield::new(0), Vec::new())
+            } else {
+                (false, pk.have().clone(), pk.piece_priorities().to_vec())
+            }
+        };
+        let mut to_notify: Vec<mpsc::Sender<OutboundWireItem>> = Vec::new();
+        {
+            let Ok(mut peers) = entry.peers.lock() else {
+                return;
+            };
+            for p in peers.values_mut() {
+                if peer_key_filter.is_some_and(|k| p.key != k) {
+                    continue;
+                }
+                if !p.am_interested {
+                    continue;
+                }
+                let still_wants = if wanted_complete {
+                    false
+                } else {
+                    let n = p.peer_bf.piece_count().min(have_bf.piece_count());
+                    (0..n).any(|idx| {
+                        let p_idx = idx as u32;
+                        prios.get(idx).copied().unwrap_or(1) > 0
+                            && p.peer_bf.has(p_idx)
+                            && !have_bf.has(p_idx)
+                    })
+                };
+                if !still_wants {
+                    p.am_interested = false;
+                    to_notify.push(p.ctrl_tx.clone());
+                }
+            }
+        }
+        for ctrl_tx in to_notify {
+            let _ = ctrl_tx.try_send(OutboundWireItem::control(PeerMessage::NotInterested));
         }
     }
 
@@ -3484,7 +3861,7 @@ impl SwarmCoordinator {
                     .filter_map(|p| {
                         let ext_id = p.peer_ut_metadata_id.load(Ordering::Relaxed);
                         if ext_id > 0 {
-                            Some((p.key, ext_id, p.tx.clone()))
+                            Some((p.key, ext_id, p.ctrl_tx.clone()))
                         } else {
                             None
                         }
@@ -3572,12 +3949,28 @@ impl SwarmCoordinator {
         let peer_cancel = swarm_cancel.child_token();
         let lean_buffers = entry.current_state() != TransferState::Downloading
             || self.global_active_peers.load(Ordering::Relaxed) > 64;
-        let (tx_cap, msg_cap, writer_cap, reader_cap, scratch_cap) = if lean_buffers {
-            (64, 32, 16 * 1024, 16 * 1024, 24 * 1024)
+        let max_depth_dial =
+            (self.dials.max_pipeline_depth.load(Ordering::Relaxed) as usize).clamp(256, 1536);
+        let piece_tx_cap = (self
+            .dials
+            .max_pending_uploads_per_peer
+            .load(Ordering::Relaxed) as usize)
+            .clamp(16, 256);
+        let (ctrl_cap, msg_cap, writer_cap, reader_cap, scratch_cap) = if lean_buffers {
+            // Writer buffer >= 32 KiB even in lean mode so a 13 B Piece header + 16 KiB block
+            // (16,397 B) coalesces in one write without small-packet header splits.
+            (256, 32, 32 * 1024, 16 * 1024, 24 * 1024)
         } else {
-            (512, 128, 32 * 1024, 64 * 1024, 32 * 1024)
+            (
+                max_depth_dial.max(1024),
+                128,
+                32 * 1024,
+                64 * 1024,
+                32 * 1024,
+            )
         };
-        let (tx, mut rx) = mpsc::channel::<OutboundWireItem>(tx_cap);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<OutboundWireItem>(ctrl_cap);
+        let (piece_tx, mut piece_rx) = mpsc::channel::<OutboundWireItem>(piece_tx_cap);
         let meta = entry.metainfo_arc();
         let policy = entry.policy();
         let mut piece_count = meta.total_piece_count();
@@ -3588,9 +3981,9 @@ impl SwarmCoordinator {
                 && entry.current_state() == TransferState::Seeding
             {
                 if remote_hs.supports_fast() {
-                    let _ = tx.try_send(OutboundWireItem::control(PeerMessage::HaveNone));
+                    let _ = ctrl_tx.try_send(OutboundWireItem::control(PeerMessage::HaveNone));
                 }
-                self.maybe_send_super_seed_offer(&entry, peer_key, &tx);
+                self.maybe_send_super_seed_offer(&entry, peer_key, &ctrl_tx);
             } else {
                 let initial_bf = entry
                     .picker
@@ -3599,34 +3992,38 @@ impl SwarmCoordinator {
                     .unwrap_or_else(|_| Bitfield::new(piece_count));
                 if remote_hs.supports_fast() {
                     if initial_bf.is_complete() && piece_count > 0 {
-                        let _ = tx.try_send(OutboundWireItem::control(PeerMessage::HaveAll));
+                        let _ = ctrl_tx.try_send(OutboundWireItem::control(PeerMessage::HaveAll));
                     } else if initial_bf.count_ones() == 0 {
-                        let _ = tx.try_send(OutboundWireItem::control(PeerMessage::HaveNone));
+                        let _ = ctrl_tx.try_send(OutboundWireItem::control(PeerMessage::HaveNone));
                     } else {
-                        let _ = tx.try_send(OutboundWireItem::control(PeerMessage::Bitfield(
+                        let _ = ctrl_tx.try_send(OutboundWireItem::control(PeerMessage::Bitfield(
                             initial_bf.as_bytes().to_vec(),
                         )));
                     }
                 } else if initial_bf.count_ones() > 0 {
-                    let _ = tx.try_send(OutboundWireItem::control(PeerMessage::Bitfield(
+                    let _ = ctrl_tx.try_send(OutboundWireItem::control(PeerMessage::Bitfield(
                         initial_bf.as_bytes().to_vec(),
                     )));
                 }
             }
         } else if remote_hs.supports_fast() {
-            let _ = tx.try_send(OutboundWireItem::control(PeerMessage::HaveNone));
+            let _ = ctrl_tx.try_send(OutboundWireItem::control(PeerMessage::HaveNone));
         }
 
         let now_ms = entry.epoch.elapsed().as_millis() as u64;
         let peer_dl_meter = Arc::new(RateMeter::new());
+        // Default to 250 when remote BEP-10 `reqq` is absent (especially private torrents) so we
+        // do not overrun rTorrent/uTorrent 250-256 request queues.
         let initial_reqq = self
             .dials
             .default_peer_reqq
             .load(Ordering::Relaxed)
-            .clamp(128, MAX_PIPELINE_DEPTH as u64) as u32;
+            .min(u64::from(DEFAULT_UNNEGOTIATED_REQQ))
+            .clamp(64, u64::from(DEFAULT_UNNEGOTIATED_REQQ)) as u32;
         let peer_reqq = Arc::new(AtomicU32::new(initial_reqq));
         let peer_last_block_rx_ms = Arc::new(AtomicU64::new(now_ms));
         let peer_downloaded = Arc::new(AtomicU64::new(0));
+        let last_wire_tx_ms = Arc::new(AtomicU64::new(now_ms));
         let mut hot = PeerHotState {
             dl_meter: Arc::clone(&peer_dl_meter),
             peer_reqq: Arc::clone(&peer_reqq),
@@ -3634,6 +4031,7 @@ impl SwarmCoordinator {
             downloaded: Arc::clone(&peer_downloaded),
             in_flight_blocks: Arc::new(AtomicU32::new(0)),
             connect_rtt_ms,
+            ewma_rtt_ms: connect_rtt_ms.map(f64::from),
             peer_choking: true,
             choked_since: None,
         };
@@ -3647,6 +4045,8 @@ impl SwarmCoordinator {
             am_interested: false,
             peer_choking: true,
             peer_interested: false,
+            peer_supports_fast,
+            unchoked_since: None,
             downloaded_from_peer: peer_downloaded,
             uploaded_to_peer: 0,
             dl_meter: peer_dl_meter,
@@ -3660,7 +4060,7 @@ impl SwarmCoordinator {
             connect_rtt_ms,
             have_rx_count: Arc::new(AtomicU64::new(0)),
             pending_uploads: Arc::new(Mutex::new(HashMap::new())),
-            tx: tx.clone(),
+            ctrl_tx: ctrl_tx.clone(),
             cancel: peer_cancel.clone(),
         };
 
@@ -3689,7 +4089,7 @@ impl SwarmCoordinator {
                 .max_pipeline_depth
                 .load(Ordering::Relaxed)
                 .clamp(MIN_PIPELINE_DEPTH as u64, 1536) as u32;
-            let _ = tx.try_send(OutboundWireItem::control(PeerMessage::Extended {
+            let _ = ctrl_tx.try_send(OutboundWireItem::control(PeerMessage::Extended {
                 ext_id: 0,
                 payload: encode_ext_handshake_with_caps(
                     allow_pex,
@@ -3706,62 +4106,110 @@ impl SwarmCoordinator {
         let writer_cancel = peer_cancel.clone();
         let writer_entry = Arc::clone(&entry);
         let writer_telemetry = Arc::clone(&self.telemetry);
+        let writer_last_tx_ms = Arc::clone(&last_wire_tx_ms);
         let writer_task = tokio::spawn(async move {
             let mut writer = BufWriter::with_capacity(writer_cap, write_half);
+            let record_uploaded = |bytes: u64, pieces: u64| {
+                if bytes == 0 {
+                    return;
+                }
+                writer_entry
+                    .uploaded_bytes
+                    .fetch_add(bytes, Ordering::Relaxed);
+                writer_entry.ul_meter.record(bytes);
+                writer_telemetry
+                    .total_flushed_uploaded_bytes
+                    .fetch_add(bytes, Ordering::Relaxed);
+                writer_telemetry
+                    .total_wire_tx_bytes
+                    .fetch_add(bytes, Ordering::Relaxed);
+                writer_telemetry
+                    .total_pieces_served
+                    .fetch_add(pieces, Ordering::Relaxed);
+                if let Ok(mut tr) = writer_entry.tracker.lock() {
+                    tr.record_uploaded(bytes);
+                }
+                if let Ok(mut peers) = writer_entry.peers.lock() {
+                    if let Some(p) = peers.get_mut(&peer_key) {
+                        p.uploaded_to_peer = p.uploaded_to_peer.saturating_add(bytes);
+                        p.ul_meter.record(bytes);
+                    }
+                }
+            };
             loop {
-                let item = tokio::select! {
+                let first_item = tokio::select! {
+                    biased;
                     _ = writer_cancel.cancelled() => break,
-                    m = rx.recv() => match m {
+                    m = ctrl_rx.recv() => match m {
                         Some(m) => m,
                         None => break,
-                    }
+                    },
+                    m = piece_rx.recv() => match m {
+                        Some(m) => m,
+                        None => break,
+                    },
                 };
-                let mut batch_upload_bytes = item.upload_payload_bytes;
-                let mut batch_pieces = u64::from(item.upload_payload_bytes > 0);
-                if item.msg.write_no_flush(&mut writer).await.is_err() {
+                let mut batch: Vec<OutboundWireItem> = Vec::with_capacity(MAX_WRITER_DRAIN_BATCH);
+                batch.push(first_item);
+                while batch.len() < MAX_WRITER_DRAIN_BATCH {
+                    if let Ok(c) = ctrl_rx.try_recv() {
+                        batch.push(c);
+                    } else if let Ok(p) = piece_rx.try_recv() {
+                        batch.push(p);
+                    } else {
+                        break;
+                    }
+                }
+                let mut buffered_upload_bytes: u64 = 0;
+                let mut buffered_pieces: u64 = 0;
+                let mut write_failed = false;
+                for item in batch {
+                    let item_bytes = item.upload_payload_bytes;
+                    let item_pieces = u64::from(item_bytes > 0);
+                    let prev_buf_len = writer.buffer().len();
+                    let write_res = tokio::select! {
+                        biased;
+                        _ = writer_cancel.cancelled() => {
+                            write_failed = true;
+                            break;
+                        }
+                        r = tokio::time::timeout(WRITER_IO_TIMEOUT, item.msg.write_no_flush(&mut writer)) => r,
+                    };
+                    if !matches!(write_res, Ok(Ok(()))) {
+                        write_failed = true;
+                        break;
+                    }
+                    // If `BufWriter` flushed earlier buffered items to the OS socket while
+                    // writing this item, account those earlier flushed bytes immediately so
+                    // partial batch failures never drop upload accounting.
+                    if writer.buffer().len() < prev_buf_len && buffered_upload_bytes > 0 {
+                        record_uploaded(buffered_upload_bytes, buffered_pieces);
+                        buffered_upload_bytes = 0;
+                        buffered_pieces = 0;
+                        writer_last_tx_ms.store(
+                            writer_entry.epoch.elapsed().as_millis() as u64,
+                            Ordering::Relaxed,
+                        );
+                    }
+                    buffered_upload_bytes = buffered_upload_bytes.saturating_add(item_bytes);
+                    buffered_pieces = buffered_pieces.saturating_add(item_pieces);
+                }
+                if write_failed {
                     break;
                 }
-                while let Ok(next_item) = rx.try_recv() {
-                    batch_upload_bytes =
-                        batch_upload_bytes.saturating_add(next_item.upload_payload_bytes);
-                    batch_pieces =
-                        batch_pieces.saturating_add(u64::from(next_item.upload_payload_bytes > 0));
-                    if next_item.msg.write_no_flush(&mut writer).await.is_err() {
-                        return;
-                    }
-                }
                 let flush_res = tokio::select! {
+                    biased;
                     _ = writer_cancel.cancelled() => break,
-                    r = tokio::time::timeout(Duration::from_millis(500), writer.flush()) => r,
+                    r = tokio::time::timeout(WRITER_IO_TIMEOUT, writer.flush()) => r,
                 };
                 if !matches!(flush_res, Ok(Ok(()))) {
                     break;
                 }
-                if batch_upload_bytes > 0 {
-                    writer_entry
-                        .uploaded_bytes
-                        .fetch_add(batch_upload_bytes, Ordering::Relaxed);
-                    writer_entry.ul_meter.record(batch_upload_bytes);
-                    writer_telemetry
-                        .total_flushed_uploaded_bytes
-                        .fetch_add(batch_upload_bytes, Ordering::Relaxed);
-                    writer_telemetry
-                        .total_wire_tx_bytes
-                        .fetch_add(batch_upload_bytes, Ordering::Relaxed);
-                    writer_telemetry
-                        .total_pieces_served
-                        .fetch_add(batch_pieces, Ordering::Relaxed);
-                    if let Ok(mut tr) = writer_entry.tracker.lock() {
-                        tr.record_uploaded(batch_upload_bytes);
-                    }
-                    if let Ok(mut peers) = writer_entry.peers.lock() {
-                        if let Some(p) = peers.get_mut(&peer_key) {
-                            p.uploaded_to_peer =
-                                p.uploaded_to_peer.saturating_add(batch_upload_bytes);
-                            p.ul_meter.record(batch_upload_bytes);
-                        }
-                    }
-                }
+                writer_last_tx_ms.store(
+                    writer_entry.epoch.elapsed().as_millis() as u64,
+                    Ordering::Relaxed,
+                );
+                record_uploaded(buffered_upload_bytes, buffered_pieces);
             }
         });
 
@@ -3774,7 +4222,7 @@ impl SwarmCoordinator {
                 let msg_res = tokio::select! {
                     _ = reader_cancel.cancelled() => break,
                     res = tokio::time::timeout(
-                        Duration::from_secs(120),
+                        PEER_READ_TIMEOUT,
                         PeerMessage::read_from_buf(&mut reader, &mut scratch),
                     ) => res,
                 };
@@ -3791,7 +4239,10 @@ impl SwarmCoordinator {
         });
 
         let mut have_rx = Some(entry.have_tx.subscribe());
-        let mut keepalive_tick = tokio::time::interval(Duration::from_secs(90));
+        let mut keepalive_tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(15),
+            Duration::from_secs(15),
+        );
         keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let pump_tick_ms = self.dials.pump_tick_ms.load(Ordering::Relaxed).max(50);
         let mut pump_tick = tokio::time::interval(Duration::from_millis(pump_tick_ms));
@@ -3802,7 +4253,8 @@ impl SwarmCoordinator {
         let mut local_peer_bf = Bitfield::new(piece_count);
         let mut pending_wire_bf: Option<PendingPeerBitfield> = None;
         let mut pending_haves: Vec<u32> = Vec::new();
-        let mut in_flight_map: HashMap<(u32, u32), Instant> = HashMap::new();
+        let mut in_flight_map: HashMap<(u32, u32), (Instant, u32)> = HashMap::new();
+        let mut recently_cancelled: HashMap<(u32, u32), Instant> = HashMap::new();
         let mut last_pex_rx: Option<Instant> = None;
         let mut idle_backoff_until: Option<Instant> = None;
 
@@ -3828,14 +4280,14 @@ impl SwarmCoordinator {
                             local_peer_bf.set(idx);
                         }
                         if local_peer_bf.count_ones() > 0 {
-                            self.update_peer_bitfield(&entry, peer_key, local_peer_bf.clone(), &tx);
+                            self.update_peer_bitfield(&entry, peer_key, local_peer_bf.clone(), &ctrl_tx);
                             idle_backoff_until = None;
                             let pushed = self.pump_requests(
                                 &entry,
                                 peer_key,
                                 &hot,
                                 &local_peer_bf,
-                                &tx,
+                                &ctrl_tx,
                                 &mut in_flight_map,
                                 true,
                             );
@@ -3848,8 +4300,13 @@ impl SwarmCoordinator {
                     }
                 }
                 _ = keepalive_tick.tick() => {
-                    if tx.try_send(OutboundWireItem::control(PeerMessage::KeepAlive)).is_err() {
-                        break;
+                    let cur_ms = entry.epoch.elapsed().as_millis() as u64;
+                    let last_tx = last_wire_tx_ms.load(Ordering::Relaxed);
+                    if cur_ms.saturating_sub(last_tx) >= KEEPALIVE_IDLE_MS {
+                        match ctrl_tx.try_send(OutboundWireItem::control(PeerMessage::KeepAlive)) {
+                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
                     }
                 }
                 _ = entry.piece_slot_notify.notified(), if is_downloading_now && !waiting_for_metadata && !hot.peer_choking => {
@@ -3859,7 +4316,7 @@ impl SwarmCoordinator {
                         peer_key,
                         &hot,
                         &local_peer_bf,
-                        &tx,
+                        &ctrl_tx,
                         &mut in_flight_map,
                         false,
                     );
@@ -3874,32 +4331,58 @@ impl SwarmCoordinator {
                                 .choked_since
                                 .is_some_and(|t| t.elapsed() >= Duration::from_secs(3))
                         {
+                            let now = Instant::now();
                             if let Ok(mut pk) = entry.picker.lock() {
                                 pk.on_peer_choked(peer_key);
                             }
-                            in_flight_map.clear();
+                            for (k, _) in in_flight_map.drain() {
+                                if recently_cancelled.len() < 512 {
+                                    recently_cancelled.insert(k, now);
+                                }
+                            }
                             hot.in_flight_blocks.store(0, Ordering::Relaxed);
                         }
                         continue;
                     }
                     let now = Instant::now();
+                    recently_cancelled
+                        .retain(|_, ts| now.saturating_duration_since(*ts) <= Duration::from_secs(5));
                     let before_len = in_flight_map.len();
                     if before_len > 0 {
-                        let in_endgame = entry
+                        let expiry = entry
                             .picker
                             .lock()
-                            .map(|pk| pk.is_endgame_tail())
-                            .unwrap_or(false);
-                        let expiry = if in_endgame {
-                            Duration::from_millis(
-                                self.dials
-                                    .endgame_in_flight_expiry_ms
-                                    .load(Ordering::Relaxed),
-                            )
-                        } else {
-                            Duration::from_secs(30)
-                        };
-                        in_flight_map.retain(|_, ts| now.saturating_duration_since(*ts) <= expiry);
+                            .map(|pk| pk.effective_expiry_for_peer())
+                            .unwrap_or(Duration::from_secs(30));
+                        let mut expired: Vec<(u32, u32, u32)> = Vec::new();
+                        in_flight_map.retain(|&(p_idx, begin), &mut (ts, len)| {
+                            if now.saturating_duration_since(ts) <= expiry {
+                                true
+                            } else {
+                                expired.push((p_idx, begin, len));
+                                false
+                            }
+                        });
+                        if !expired.is_empty() {
+                            if let Ok(mut pk) = entry.picker.lock() {
+                                for &(p_idx, begin, _) in &expired {
+                                    pk.on_request_rejected(peer_key, p_idx, begin);
+                                }
+                            }
+                            for (p_idx, begin, len) in expired {
+                                if recently_cancelled.len() < 512 {
+                                    recently_cancelled.insert((p_idx, begin), now);
+                                }
+                                let _ = ctrl_tx.try_send(OutboundWireItem::control(
+                                    PeerMessage::Cancel {
+                                        index: p_idx,
+                                        begin,
+                                        length: len,
+                                    },
+                                ));
+                            }
+                            hot.backoff_reqq(in_flight_map.len());
+                        }
                         hot.in_flight_blocks.store(in_flight_map.len() as u32, Ordering::Relaxed);
                     }
                     let min_depth = (self.dials.min_pipeline_depth.load(Ordering::Relaxed) as usize)
@@ -3907,7 +4390,7 @@ impl SwarmCoordinator {
                     let expired_any = in_flight_map.len() < before_len;
                     let backoff_elapsed = idle_backoff_until.is_none_or(|t| now >= t);
                     if expired_any || (in_flight_map.len() < min_depth && backoff_elapsed) {
-                        let pushed = self.pump_requests(&entry, peer_key, &hot, &local_peer_bf, &tx, &mut in_flight_map, true);
+                        let pushed = self.pump_requests(&entry, peer_key, &hot, &local_peer_bf, &ctrl_tx, &mut in_flight_map, true);
                         if pushed > 0 {
                             idle_backoff_until = None;
                         } else if in_flight_map.is_empty() {
@@ -3941,7 +4424,7 @@ impl SwarmCoordinator {
                                 }
                             });
                             if let Some((remote_id, payload)) = pex_payload {
-                                if tx
+                                if ctrl_tx
                                     .try_send(OutboundWireItem::control(PeerMessage::Extended {
                                         ext_id: remote_id,
                                         payload,
@@ -3961,11 +4444,21 @@ impl SwarmCoordinator {
                     }
                 } => {
                     if let Ok(idx) = hv {
-                        in_flight_map.retain(|&(p_idx, _), _| p_idx != idx);
+                        let now = Instant::now();
+                        in_flight_map.retain(|&(p_idx, begin), _| {
+                            if p_idx == idx {
+                                if recently_cancelled.len() < 512 {
+                                    recently_cancelled.insert((p_idx, begin), now);
+                                }
+                                false
+                            } else {
+                                true
+                            }
+                        });
                         hot.in_flight_blocks
                             .store(in_flight_map.len() as u32, Ordering::Relaxed);
                         if !local_peer_bf.has(idx) {
-                            let _ = tx.try_send(OutboundWireItem::control(PeerMessage::Have(idx)));
+                            let _ = ctrl_tx.try_send(OutboundWireItem::control(PeerMessage::Have(idx)));
                         }
                     }
                 }
@@ -4005,7 +4498,8 @@ impl SwarmCoordinator {
                                 peer_key,
                                 addr,
                                 msg,
-                                &tx,
+                                &ctrl_tx,
+                                &piece_tx,
                                 &peer_cancel,
                                 peer_supports_fast,
                                 &mut hot,
@@ -4013,6 +4507,7 @@ impl SwarmCoordinator {
                                 &mut pending_wire_bf,
                                 &mut pending_haves,
                                 &mut in_flight_map,
+                                &mut recently_cancelled,
                                 &mut last_pex_rx,
                                 true,
                             )
@@ -4039,7 +4534,7 @@ impl SwarmCoordinator {
                             peer_key,
                             &hot,
                             &local_peer_bf,
-                            &tx,
+                            &ctrl_tx,
                             &mut in_flight_map,
                             false,
                         );
@@ -4065,10 +4560,58 @@ impl SwarmCoordinator {
             .and_then(|mut g| g.remove(&peer_key))
             .map(|p| p.peer_bf);
         if let Some(bf) = removed_bf {
+            let reassigned_parole = self.advance_parole_on_disconnect(&entry, peer_key);
             if let Ok(mut picker) = entry.picker.lock() {
                 picker.on_peer_disconnected(peer_key, &bf);
+                for (p_idx, next_suspect) in reassigned_parole {
+                    match next_suspect {
+                        Some(next_pk) => picker.set_piece_parole(p_idx, next_pk),
+                        None => picker.clear_piece_parole(p_idx),
+                    }
+                }
+            }
+            entry.piece_slot_notify.notify_waiters();
+        }
+    }
+
+    fn advance_parole_on_disconnect(
+        &self,
+        entry: &Arc<TorrentRuntimeEntry>,
+        disconnected_peer: u64,
+    ) -> Vec<(u32, Option<u64>)> {
+        let connected: HashSet<u64> = entry
+            .peers
+            .lock()
+            .map(|g| g.keys().copied().collect())
+            .unwrap_or_default();
+        let Ok(mut parole) = entry.parole.lock() else {
+            return Vec::new();
+        };
+        let mut updates = Vec::new();
+        let affected: Vec<u32> = parole
+            .active
+            .iter()
+            .filter_map(|(&p_idx, a)| (a.current_peer == disconnected_peer).then_some(p_idx))
+            .collect();
+        for p_idx in affected {
+            if let Some(assign) = parole.active.get_mut(&p_idx) {
+                let mut next_pk = None;
+                while let Some(cand) = assign.remaining_suspects.pop_front() {
+                    if connected.contains(&cand) {
+                        next_pk = Some(cand);
+                        break;
+                    }
+                }
+                if let Some(pk) = next_pk {
+                    assign.current_peer = pk;
+                    updates.push((p_idx, Some(pk)));
+                } else {
+                    parole.active.remove(&p_idx);
+                    updates.push((p_idx, None));
+                }
             }
         }
+        updates
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4079,13 +4622,15 @@ impl SwarmCoordinator {
         addr: SocketAddr,
         msg: PeerMessage,
         tx: &mpsc::Sender<OutboundWireItem>,
+        piece_tx: &mpsc::Sender<OutboundWireItem>,
         peer_cancel: &CancellationToken,
         peer_supports_fast: bool,
         hot: &mut PeerHotState,
         local_peer_bf: &mut Bitfield,
         pending_wire_bf: &mut Option<PendingPeerBitfield>,
         pending_haves: &mut Vec<u32>,
-        in_flight_map: &mut HashMap<(u32, u32), Instant>,
+        in_flight_map: &mut HashMap<(u32, u32), (Instant, u32)>,
+        recently_cancelled: &mut HashMap<(u32, u32), Instant>,
         last_pex_rx: &mut Option<Instant>,
         defer_piece_pump: bool,
     ) -> bool {
@@ -4371,7 +4916,7 @@ impl SwarmCoordinator {
                             peers
                                 .values()
                                 .filter(|p| p.key != peer_key)
-                                .map(|p| (p.key, p.tx.clone()))
+                                .map(|p| (p.key, p.ctrl_tx.clone()))
                                 .collect()
                         })
                         .unwrap_or_default();
@@ -4400,10 +4945,15 @@ impl SwarmCoordinator {
                 // Under BEP-6 Fast Extension, Choke does NOT cancel pending requests; peers
                 // still serve them as Piece frames or reject them explicitly via RejectRequest.
                 if !peer_supports_fast {
+                    let now = Instant::now();
                     if let Ok(mut pk) = entry.picker.lock() {
                         pk.on_peer_choked(peer_key);
                     }
-                    in_flight_map.clear();
+                    for (k, _) in in_flight_map.drain() {
+                        if recently_cancelled.len() < 512 {
+                            recently_cancelled.insert(k, now);
+                        }
+                    }
                     hot.in_flight_blocks.store(0, Ordering::Relaxed);
                 }
             }
@@ -4434,6 +4984,7 @@ impl SwarmCoordinator {
                     p.peer_interested = true;
                     if p.am_choking && unchoked_now < max_unchoked {
                         p.am_choking = false;
+                        p.unchoked_since = Some(Instant::now());
                         true
                     } else {
                         false
@@ -4454,9 +5005,12 @@ impl SwarmCoordinator {
                 if let Ok(mut pk) = entry.picker.lock() {
                     pk.on_request_rejected(peer_key, index, begin);
                 }
-                in_flight_map.remove(&(index, begin));
+                let removed = in_flight_map.remove(&(index, begin)).is_some();
                 hot.in_flight_blocks
                     .store(in_flight_map.len() as u32, Ordering::Relaxed);
+                if removed {
+                    hot.backoff_reqq(in_flight_map.len());
+                }
                 self.pump_requests(entry, peer_key, hot, local_peer_bf, tx, in_flight_map, true);
             }
             PeerMessage::Request {
@@ -4519,7 +5073,9 @@ impl SwarmCoordinator {
                     if pending.len() >= max_pending_uploads {
                         false
                     } else {
-                        if let Some(old) = pending.insert((index, begin), req_cancel.clone()) {
+                        if let Some((_, old)) =
+                            pending.insert((index, begin), (length, req_cancel.clone()))
+                        {
                             old.cancel();
                         }
                         true
@@ -4529,58 +5085,172 @@ impl SwarmCoordinator {
                     reject(tx);
                     return true;
                 }
-                let coord = self.clone();
-                let ent = Arc::clone(entry);
-                let ptx = tx.clone();
-                tokio::spawn(async move {
-                    let ent_meta = ent.metainfo_arc();
-                    let ent_map = ent.piece_map_arc();
-                    let ent_prios = ent.file_priorities_vec();
-                    let res = coord
-                        .disk
-                        .read_block_with_partfile(
-                            ent_meta.info_hash_v1,
-                            ent_map,
-                            index,
-                            begin,
-                            length,
-                            Some(ent_prios),
-                            Some((
-                                Arc::clone(&coord.partfile),
-                                ent_meta.info_hash_v1_hex.clone(),
-                            )),
-                        )
-                        .await;
-                    if let Ok(block) = res {
-                        if !req_cancel.is_cancelled() {
-                            let len = block.len();
-                            ent.ul_limit.consume(len, &req_cancel).await;
-                            coord.global_ul_limit.consume(len, &req_cancel).await;
-                            if !req_cancel.is_cancelled() {
-                                ent.touch_activity();
-                                let _ =
-                                    ptx.send(OutboundWireItem::piece(index, begin, block)).await;
+                let ent_meta = entry.metainfo_arc();
+                let ent_map = entry.piece_map_arc();
+                let prios_arc = entry.file_priorities_arc();
+                // Avoid cloning `Vec<TransferFilePriority>` on every 16 KiB upload block when no
+                // files are skipped (`DoNotDownload`).
+                let opt_prios = prios_arc
+                    .contains(&TransferFilePriority::DoNotDownload)
+                    .then(|| prios_arc.to_vec());
+
+                // Inline `BlockCache` hit fast-path: `read_block_with_partfile` resolves cache hits
+                // synchronously on its first poll without spawning a blocking task.
+                struct NoopWake;
+                impl std::task::Wake for NoopWake {
+                    fn wake(self: Arc<Self>) {}
+                }
+                let disk = self.disk.clone();
+                let partfile = Arc::clone(&self.partfile);
+                let info_hash_v1 = ent_meta.info_hash_v1;
+                let info_hash_v1_hex = ent_meta.info_hash_v1_hex.clone();
+                let mut read_fut = Box::pin(async move {
+                    disk.read_block_with_partfile(
+                        info_hash_v1,
+                        ent_map,
+                        index,
+                        begin,
+                        length,
+                        opt_prios,
+                        Some((partfile, info_hash_v1_hex)),
+                    )
+                    .await
+                });
+                let waker = std::task::Waker::from(Arc::new(NoopWake));
+                let mut cx = std::task::Context::from_waker(&waker);
+                match std::future::Future::poll(read_fut.as_mut(), &mut cx) {
+                    std::task::Poll::Ready(Ok(block)) => {
+                        if !req_cancel.is_cancelled()
+                            && entry.ul_limit.limit_bps() == 0
+                            && self.global_ul_limit.limit_bps() == 0
+                        {
+                            match piece_tx.try_send(OutboundWireItem::piece(index, begin, block)) {
+                                Ok(()) => {
+                                    entry.touch_activity();
+                                    if let Ok(mut pending) = pending_uploads.lock() {
+                                        pending.remove(&(index, begin));
+                                    }
+                                    return true;
+                                }
+                                Err(mpsc::error::TrySendError::Full(item)) => {
+                                    let ent = Arc::clone(entry);
+                                    let ptx = piece_tx.clone();
+                                    tokio::spawn(async move {
+                                        if !req_cancel.is_cancelled() {
+                                            tokio::select! {
+                                                biased;
+                                                _ = req_cancel.cancelled() => {}
+                                                res = ptx.send(item) => {
+                                                    if res.is_ok() {
+                                                        ent.touch_activity();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let Ok(mut pending) = pending_uploads.lock() {
+                                            pending.remove(&(index, begin));
+                                        }
+                                    });
+                                    return true;
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    if let Ok(mut pending) = pending_uploads.lock() {
+                                        pending.remove(&(index, begin));
+                                    }
+                                    return false;
+                                }
                             }
                         }
-                    } else {
-                        coord
-                            .telemetry
+                        let coord = self.clone();
+                        let ent = Arc::clone(entry);
+                        let ptx = piece_tx.clone();
+                        tokio::spawn(async move {
+                            if !req_cancel.is_cancelled() {
+                                let len = block.len();
+                                ent.ul_limit.consume(len, &req_cancel).await;
+                                coord.global_ul_limit.consume(len, &req_cancel).await;
+                                if !req_cancel.is_cancelled() {
+                                    tokio::select! {
+                                        biased;
+                                        _ = req_cancel.cancelled() => {}
+                                        res = ptx.send(OutboundWireItem::piece(index, begin, block)) => {
+                                            if res.is_ok() {
+                                                ent.touch_activity();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Ok(mut pending) = pending_uploads.lock() {
+                                pending.remove(&(index, begin));
+                            }
+                        });
+                    }
+                    std::task::Poll::Ready(Err(_)) => {
+                        self.telemetry
                             .total_disk_read_errors
                             .fetch_add(1, Ordering::Relaxed);
                         if peer_supports_fast && !req_cancel.is_cancelled() {
-                            let _ = ptx.try_send(OutboundWireItem::control(
-                                PeerMessage::RejectRequest {
-                                    index,
-                                    begin,
-                                    length,
-                                },
-                            ));
+                            reject(tx);
+                        }
+                        if let Ok(mut pending) = pending_uploads.lock() {
+                            pending.remove(&(index, begin));
                         }
                     }
-                    if let Ok(mut pending) = pending_uploads.lock() {
-                        pending.remove(&(index, begin));
+                    std::task::Poll::Pending => {
+                        let coord = self.clone();
+                        let ent = Arc::clone(entry);
+                        let ptx = piece_tx.clone();
+                        let ctx = tx.clone();
+                        tokio::spawn(async move {
+                            let res = tokio::select! {
+                                biased;
+                                _ = req_cancel.cancelled() => {
+                                    if let Ok(mut pending) = pending_uploads.lock() {
+                                        pending.remove(&(index, begin));
+                                    }
+                                    return;
+                                }
+                                r = read_fut => r,
+                            };
+                            if let Ok(block) = res {
+                                if !req_cancel.is_cancelled() {
+                                    let len = block.len();
+                                    ent.ul_limit.consume(len, &req_cancel).await;
+                                    coord.global_ul_limit.consume(len, &req_cancel).await;
+                                    if !req_cancel.is_cancelled() {
+                                        tokio::select! {
+                                            biased;
+                                            _ = req_cancel.cancelled() => {}
+                                            res = ptx.send(OutboundWireItem::piece(index, begin, block)) => {
+                                                if res.is_ok() {
+                                                    ent.touch_activity();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                coord
+                                    .telemetry
+                                    .total_disk_read_errors
+                                    .fetch_add(1, Ordering::Relaxed);
+                                if peer_supports_fast && !req_cancel.is_cancelled() {
+                                    let _ = ctx.try_send(OutboundWireItem::control(
+                                        PeerMessage::RejectRequest {
+                                            index,
+                                            begin,
+                                            length,
+                                        },
+                                    ));
+                                }
+                            }
+                            if let Ok(mut pending) = pending_uploads.lock() {
+                                pending.remove(&(index, begin));
+                            }
+                        });
                     }
-                });
+                }
             }
             PeerMessage::Piece {
                 index,
@@ -4588,12 +5258,53 @@ impl SwarmCoordinator {
                 block,
             } => {
                 let len = block.len();
-                hot.choked_since = None;
-                in_flight_map.remove(&(index, begin));
+                let now = Instant::now();
+                let Some((req_sent_ts, expected_len)) = in_flight_map.remove(&(index, begin))
+                else {
+                    // Benign late arrival of a block we recently cancelled in endgame/have-purge:
+                    // drop silently without crediting dl_meter or consuming dl_limit.
+                    if let Some(cancel_ts) = recently_cancelled.remove(&(index, begin)) {
+                        if now.saturating_duration_since(cancel_ts) <= Duration::from_secs(5)
+                            && len <= (BLOCK_SIZE as usize) * 2
+                        {
+                            self.telemetry
+                                .total_duplicate_block_bytes
+                                .fetch_add(len as u64, Ordering::Relaxed);
+                            return true;
+                        }
+                    }
+                    // Truly unsolicited Piece frame: reject BEFORE consuming rate limiters or
+                    // crediting dl_meter so attackers cannot game tit-for-tat or DoS global budget.
+                    self.telemetry
+                        .protocol_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.telemetry.record_security_event(
+                        "unsolicited_piece_rejected",
+                        "warn",
+                        Some(addr.ip()),
+                        Some(&meta.info_hash_v1_hex),
+                        format!("rejected unsolicited Piece({index}, {begin}, len={len})"),
+                    );
+                    return false;
+                };
                 hot.in_flight_blocks
                     .store(in_flight_map.len() as u32, Ordering::Relaxed);
+                if len == 0 || len > (BLOCK_SIZE as usize) * 2 || len != expected_len as usize {
+                    self.telemetry
+                        .protocol_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                hot.choked_since = None;
+                let sample_rtt_ms =
+                    now.saturating_duration_since(req_sent_ts).as_secs_f64() * 1000.0;
+                hot.record_block_rtt(sample_rtt_ms);
+
                 entry.dl_limit.consume(len, peer_cancel).await;
                 self.global_dl_limit.consume(len, peer_cancel).await;
+                if peer_cancel.is_cancelled() {
+                    return false;
+                }
 
                 let d_len = len as u64;
                 let now_ms = entry.epoch.elapsed().as_millis() as u64;
@@ -4606,7 +5317,7 @@ impl SwarmCoordinator {
                 hot.last_block_rx_ms.store(now_ms, Ordering::Relaxed);
 
                 let outcome = match entry.picker.lock() {
-                    Ok(mut pk) => pk.on_block(peer_key, index, begin, &block),
+                    Ok(mut pk) => pk.on_block_at(peer_key, index, begin, &block, now),
                     Err(_) => return false,
                 };
 
@@ -4631,7 +5342,18 @@ impl SwarmCoordinator {
                         }
                         let piece_bytes = data.len() as u64;
                         let wait_start = Instant::now();
-                        match self.disk.acquire_write_budget(data.len()).await {
+                        let budget_res = tokio::select! {
+                            biased;
+                            _ = peer_cancel.cancelled() => {
+                                if let Ok(mut pk) = entry.picker.lock() {
+                                    pk.fail_piece(p_idx);
+                                }
+                                entry.piece_slot_notify.notify_waiters();
+                                return false;
+                            }
+                            r = self.disk.acquire_write_budget(data.len()) => r,
+                        };
+                        match budget_res {
                             Ok(permit) => {
                                 let wait_us = wait_start.elapsed().as_micros() as u64;
                                 if wait_us >= 500 {
@@ -4652,7 +5374,10 @@ impl SwarmCoordinator {
                                     let _permit = permit;
                                     let ent_meta = ent.metainfo_arc();
                                     let ent_map = ent.piece_map_arc();
-                                    let ent_prios = ent.file_priorities_vec();
+                                    let prios_arc = ent.file_priorities_arc();
+                                    let opt_prios = prios_arc
+                                        .contains(&TransferFilePriority::DoNotDownload)
+                                        .then(|| prios_arc.to_vec());
                                     let res = coord
                                         .disk
                                         .write_verified_piece_with_partfile(
@@ -4662,7 +5387,7 @@ impl SwarmCoordinator {
                                             data,
                                             Some(Arc::clone(&ent.piece_buf_pool)),
                                             Some(Arc::clone(&ent.files_deleted)),
-                                            Some(ent_prios),
+                                            opt_prios,
                                             Some((
                                                 Arc::clone(&coord.partfile),
                                                 ent_meta.info_hash_v1_hex.clone(),
@@ -4707,8 +5432,12 @@ impl SwarmCoordinator {
                     );
                 }
             }
-            PeerMessage::Cancel { index, begin, .. } => {
-                let tok = entry.peers.lock().ok().and_then(|peers| {
+            PeerMessage::Cancel {
+                index,
+                begin,
+                length,
+            } => {
+                let removed = entry.peers.lock().ok().and_then(|peers| {
                     peers.get(&peer_key).and_then(|p| {
                         p.pending_uploads
                             .lock()
@@ -4716,8 +5445,16 @@ impl SwarmCoordinator {
                             .and_then(|mut pending| pending.remove(&(index, begin)))
                     })
                 });
-                if let Some(t) = tok {
-                    t.cancel();
+                if let Some((orig_len, tok)) = removed {
+                    tok.cancel();
+                    if peer_supports_fast {
+                        let _ =
+                            tx.try_send(OutboundWireItem::control(PeerMessage::RejectRequest {
+                                index,
+                                begin,
+                                length: if length > 0 { length } else { orig_len },
+                            }));
+                    }
                 }
             }
             PeerMessage::HashRequest { .. }
@@ -4740,6 +5477,8 @@ impl SwarmCoordinator {
         if !entry.is_fetching_metadata() {
             return;
         }
+        let expected_v2 = entry.metainfo_arc().info_hash_v2;
+        let mut strike_invalid_sender = false;
         let completed_result = {
             let Ok(mut mf_g) = entry.metadata_fetch.lock() else {
                 return;
@@ -4747,6 +5486,9 @@ impl SwarmCoordinator {
             let Some(mf) = mf_g.as_mut() else {
                 return;
             };
+            if expected_v2.is_some() && mf.assembler.expected_info_hash_v2().is_none() {
+                mf.assembler.set_expected_info_hash_v2(expected_v2);
+            }
             mf.in_flight.remove(&piece);
             match mf.assembler.push_piece(piece, total_size, &data) {
                 Ok(true) => {
@@ -4765,13 +5507,37 @@ impl SwarmCoordinator {
                 }
                 Ok(false) => None,
                 Err(e) => {
-                    warn!(peer = %addr, error = %e, "BEP-9 metadata piece error; resetting assembler");
-                    mf.assembler.reset();
-                    mf.in_flight.clear();
+                    // Drop ONLY the invalid single piece and strike the sender instead of
+                    // resetting the entire MetadataAssembler (prevents single-peer DoS).
+                    warn!(
+                        peer = %addr,
+                        piece,
+                        error = %e,
+                        "BEP-9 metadata piece invalid; dropping piece and striking sender"
+                    );
+                    mf.rejected_by.entry(piece).or_default().insert(peer_key);
+                    strike_invalid_sender = true;
                     None
                 }
             }
         };
+
+        if strike_invalid_sender {
+            let peer_tok = entry
+                .peers
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&peer_key).map(|p| (p.addr.ip(), p.cancel.clone())));
+            let (strike_ip, cancel_opt) = match peer_tok {
+                Some((ip, tok)) => (ip, Some(tok)),
+                None => (addr.ip(), None),
+            };
+            if self.record_corrupt_strike(strike_ip) {
+                if let Some(tok) = cancel_opt {
+                    tok.cancel();
+                }
+            }
+        }
 
         let Some(res) = completed_result else {
             self.pump_metadata_requests(entry);
@@ -4977,7 +5743,24 @@ impl SwarmCoordinator {
                 self.telemetry
                     .total_pieces_verified
                     .fetch_add(1, Ordering::Relaxed);
+                // If this piece was under parole verification, exonerate the passing suspect so
+                // future parole selections prioritize the remaining suspects.
+                if let Ok(mut parole) = entry.parole.lock() {
+                    if let Some(assign) = parole.active.remove(&p_idx) {
+                        for (orig_pk, orig_ip) in assign.original_contributors {
+                            if orig_pk == assign.current_peer {
+                                if let Some(s) = parole.ip_suspicion.get_mut(&orig_ip) {
+                                    *s = s.saturating_sub(1);
+                                }
+                            } else {
+                                let e = parole.ip_suspicion.entry(orig_ip).or_insert(0);
+                                *e = e.saturating_add(1);
+                            }
+                        }
+                    }
+                }
                 let _ = entry.have_tx.send(p_idx);
+                self.check_and_emit_not_interested(entry, None);
 
                 if now_complete {
                     self.on_download_completed(entry, write_epoch).await;
@@ -5024,23 +5807,89 @@ impl SwarmCoordinator {
                     if let Ok(mut tr) = entry.tracker.lock() {
                         tr.record_corrupt(piece_bytes);
                     }
-                    if let Ok(mut pk) = entry.picker.lock() {
-                        pk.fail_piece(p_idx);
+                    let mut unique_contributors: Vec<u64> = Vec::new();
+                    for c_key in contributors {
+                        if !unique_contributors.contains(&c_key) {
+                            unique_contributors.push(c_key);
+                        }
                     }
-                    entry.piece_slot_notify.notify_waiters();
-                    let mut to_ban_addrs = Vec::new();
-                    if let Ok(peers) = entry.peers.lock() {
-                        for c_key in contributors {
-                            if let Some(p) = peers.get(&c_key) {
-                                to_ban_addrs.push((p.addr.ip(), p.cancel.clone()));
+                    let contributor_infos: Vec<(u64, IpAddr, CancellationToken)> = entry
+                        .peers
+                        .lock()
+                        .ok()
+                        .map(|peers| {
+                            unique_contributors
+                                .iter()
+                                .filter_map(|c_key| {
+                                    peers
+                                        .get(c_key)
+                                        .map(|p| (*c_key, p.addr.ip(), p.cancel.clone()))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    if unique_contributors.len() <= 1 {
+                        // Single-contributor failure (either direct or during single-peer parole):
+                        // unambiguously attribute and strike that peer.
+                        if let Ok(mut parole) = entry.parole.lock() {
+                            parole.active.remove(&p_idx);
+                        }
+                        if let Ok(mut pk) = entry.picker.lock() {
+                            pk.fail_piece(p_idx);
+                        }
+                        for (_, ip, tok) in contributor_infos {
+                            if self.record_corrupt_strike(ip) {
+                                tok.cancel();
+                            }
+                        }
+                    } else {
+                        // Multi-contributor SHA-1 failure: enter parole mode and re-fetch this
+                        // piece from ONE suspect peer at a time before issuing any strike so a
+                        // single malicious peer cannot cause honest seeders to be banned.
+                        let next_parole_peer: Option<u64> = if let Ok(mut parole) =
+                            entry.parole.lock()
+                        {
+                            for &(_, ip, _) in &contributor_infos {
+                                let s = parole.ip_suspicion.entry(ip).or_insert(0);
+                                *s = s.saturating_add(1);
+                            }
+                            let mut ranked: Vec<(u64, IpAddr, u32)> = contributor_infos
+                                .iter()
+                                .map(|&(pk, ip, _)| {
+                                    let score = parole.ip_suspicion.get(&ip).copied().unwrap_or(1);
+                                    (pk, ip, score)
+                                })
+                                .collect();
+                            ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+                            if let Some(&(first_pk, _, _)) = ranked.first() {
+                                let remaining: VecDeque<u64> =
+                                    ranked.iter().skip(1).map(|&(pk, _, _)| pk).collect();
+                                let orig: Vec<(u64, IpAddr)> =
+                                    ranked.iter().map(|&(pk, ip, _)| (pk, ip)).collect();
+                                parole.active.insert(
+                                    p_idx,
+                                    ParoleAssignment {
+                                        current_peer: first_pk,
+                                        remaining_suspects: remaining,
+                                        original_contributors: orig,
+                                    },
+                                );
+                                Some(first_pk)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Ok(mut pk) = entry.picker.lock() {
+                            pk.fail_piece(p_idx);
+                            if let Some(suspect_pk) = next_parole_peer {
+                                pk.set_piece_parole(p_idx, suspect_pk);
                             }
                         }
                     }
-                    for (ip, tok) in to_ban_addrs {
-                        if self.record_corrupt_strike(ip) {
-                            tok.cancel();
-                        }
-                    }
+                    entry.piece_slot_notify.notify_waiters();
                 } else if is_malformed_torrent_error(&e) {
                     // The piece passed hash verification, so its senders are honest and the
                     // bytes are not corrupt. The torrent itself cannot be stored or served
@@ -5326,7 +6175,7 @@ impl SwarmCoordinator {
             };
             peer_keys
                 .iter()
-                .filter_map(|k| peers.get(k).map(|p| p.tx.clone()))
+                .filter_map(|k| peers.get(k).map(|p| p.ctrl_tx.clone()))
                 .collect()
         };
         for ptx in txs {
@@ -5345,7 +6194,7 @@ impl SwarmCoordinator {
         bf: Bitfield,
         tx: &mpsc::Sender<OutboundWireItem>,
     ) {
-        let send_interested = {
+        let interest_msg = {
             let Ok(mut peers) = entry.peers.lock() else {
                 return;
             };
@@ -5356,8 +6205,12 @@ impl SwarmCoordinator {
             let mut want = false;
             if let Ok(mut picker) = entry.picker.lock() {
                 picker.on_peer_bitfield(&bf);
+                let prios = picker.piece_priorities();
                 for idx in 0..bf.piece_count() {
-                    if bf.has(idx as u32) && !picker.have().has(idx as u32) {
+                    if prios.get(idx).copied().unwrap_or(1) > 0
+                        && bf.has(idx as u32)
+                        && !picker.have().has(idx as u32)
+                    {
                         want = true;
                         break;
                     }
@@ -5365,13 +6218,16 @@ impl SwarmCoordinator {
             }
             if want && !p.am_interested {
                 p.am_interested = true;
-                true
+                Some(PeerMessage::Interested)
+            } else if !want && p.am_interested {
+                p.am_interested = false;
+                Some(PeerMessage::NotInterested)
             } else {
-                false
+                None
             }
         };
-        if send_interested {
-            let _ = tx.try_send(OutboundWireItem::control(PeerMessage::Interested));
+        if let Some(msg) = interest_msg {
+            let _ = tx.try_send(OutboundWireItem::control(msg));
         }
     }
 
@@ -5383,7 +6239,7 @@ impl SwarmCoordinator {
         hot: &PeerHotState,
         peer_bf: &Bitfield,
         tx: &mpsc::Sender<OutboundWireItem>,
-        in_flight_map: &mut HashMap<(u32, u32), Instant>,
+        in_flight_map: &mut HashMap<(u32, u32), (Instant, u32)>,
         force: bool,
     ) -> usize {
         if hot.peer_choking || entry.current_state() != TransferState::Downloading {
@@ -5398,23 +6254,15 @@ impl SwarmCoordinator {
         let max_depth_dial =
             (self.dials.max_pipeline_depth.load(Ordering::Relaxed) as usize).clamp(256, 1536);
         let max_reqq = hot.peer_reqq.load(Ordering::Relaxed) as usize;
-        let max_cap = max_reqq.clamp(min_depth as usize, max_depth_dial) as u64;
-        let rtt_ms = u64::from(hot.connect_rtt_ms.unwrap_or(150).clamp(40, 400));
-        let mult = self.dials.bdp_rtt_multiplier.load(Ordering::Relaxed);
-        let win_min = self.dials.bdp_window_min_ms.load(Ordering::Relaxed);
-        let win_max = self
-            .dials
-            .bdp_window_max_ms
-            .load(Ordering::Relaxed)
-            .max(win_min);
-        let window_ms = rtt_ms.saturating_mul(mult).clamp(win_min, win_max);
-        let raw_depth = (rate_bps.saturating_mul(window_ms) / 1000) / (BLOCK_SIZE as u64);
-        if raw_depth > max_cap {
+        let max_cap = max_reqq.clamp(MIN_ADAPTIVE_REQQ as usize, max_depth_dial) as u64;
+        let rtt_ms = hot.effective_rtt_ms();
+        let (target_depth, clamped_by_reqq) =
+            compute_bdp_target_depth(rate_bps, rtt_ms, min_depth, max_cap);
+        if clamped_by_reqq {
             self.telemetry
                 .pipeline_reqq_clamped_hits
                 .fetch_add(1, Ordering::Relaxed);
         }
-        let target_depth = raw_depth.clamp(min_depth, max_cap) as usize;
         let fast_pct = self.dials.refill_watermark_fast_pct.load(Ordering::Relaxed) as usize;
         let std_pct = self.dials.refill_watermark_std_pct.load(Ordering::Relaxed) as usize;
         let refill_watermark = if rate_bps >= 4 * 1024 * 1024 {
@@ -5437,7 +6285,7 @@ impl SwarmCoordinator {
         let room = target_depth - current_in_flight;
         let swarm_rate_bps = entry.dl_meter.rate_bps();
         let now = Instant::now();
-        let (reqs, timeout_cancels) = match entry.picker.lock() {
+        let (reqs, timeout_cancels, wanted_complete) = match entry.picker.lock() {
             Ok(mut pk) => {
                 let reqs = pk.next_requests_with_swarm_context(
                     peer_key,
@@ -5449,10 +6297,13 @@ impl SwarmCoordinator {
                     Some(current_in_flight),
                 );
                 let cancels = pk.take_timeout_cancels();
-                (reqs, cancels)
+                (reqs, cancels, pk.is_wanted_complete())
             }
             Err(_) => return 0,
         };
+        if wanted_complete {
+            self.check_and_emit_not_interested(entry, Some(peer_key));
+        }
         for (cp_key, c_idx, c_begin, c_len) in timeout_cancels {
             self.send_cancels_simple(entry, c_idx, c_begin, c_len, &[cp_key]);
         }
@@ -5466,7 +6317,7 @@ impl SwarmCoordinator {
                 }))
                 .is_ok()
             {
-                in_flight_map.insert((r.index, r.begin), now);
+                in_flight_map.insert((r.index, r.begin), (now, r.length));
                 pushed += 1;
             } else {
                 self.telemetry
@@ -5574,6 +6425,7 @@ impl SwarmCoordinator {
             km.clear();
             km.shrink_to_fit();
         }
+        self.check_and_emit_not_interested(entry, None);
         self.sweep_seeding_peers(entry);
         entry.dial_notify.notify_one();
         self.refresh_active_downloading_swarms();
@@ -5701,14 +6553,20 @@ mod tests {
     #[test]
     fn dial_rate_limiter_enforces_burst_and_refills_linearly() {
         let limiter = DialRateLimiter::new(30);
-        let t0 = Instant::now();
-        assert_eq!(limiter.try_take_at(20, t0), 20);
-        assert_eq!(limiter.try_take_at(20, t0), 10);
+        // GCRA burst cap = min(30 * 0.1, 5.0).max(1.0) = 3.0
+        assert!((limiter.max_burst() - 3.0).abs() < 1e-6);
+        let t0 = limiter.origin;
+        assert_eq!(limiter.try_take_at(20, t0), 3);
         assert_eq!(limiter.try_take_at(5, t0), 0);
 
-        let t1 = t0 + Duration::from_millis(500);
-        assert_eq!(limiter.try_take_at(20, t1), 15);
+        // After 50ms at 30/s (~1.5 dials), 1 more dial is granted.
+        let t1 = t0 + Duration::from_millis(50);
+        assert_eq!(limiter.try_take_at(20, t1), 1);
         assert_eq!(limiter.try_take_at(1, t1), 0);
+
+        // After a long idle (1s), burst remains strictly capped at max_burst (3), never 30.
+        let t2 = t0 + Duration::from_secs(1);
+        assert_eq!(limiter.try_take_at(20, t2), 3);
     }
 
     #[test]
@@ -6185,6 +7043,8 @@ mod tests {
                 am_interested: false,
                 peer_choking: true,
                 peer_interested: false,
+                peer_supports_fast: false,
+                unchoked_since: None,
                 downloaded_from_peer: Arc::new(AtomicU64::new(0)),
                 uploaded_to_peer: 0,
                 dl_meter: Arc::new(RateMeter::new()),
@@ -6198,7 +7058,7 @@ mod tests {
                 connect_rtt_ms: None,
                 have_rx_count: Arc::new(AtomicU64::new(0)),
                 pending_uploads: Arc::new(Mutex::new(HashMap::new())),
-                tx,
+                ctrl_tx: tx,
                 cancel: CancellationToken::new(),
             },
         );
@@ -6280,6 +7140,8 @@ mod tests {
                         am_interested: false,
                         peer_choking: false,
                         peer_interested: false,
+                        peer_supports_fast: false,
+                        unchoked_since: None,
                         downloaded_from_peer: Arc::new(AtomicU64::new(0)),
                         uploaded_to_peer: 0,
                         dl_meter: Arc::new(RateMeter::new()),
@@ -6293,7 +7155,7 @@ mod tests {
                         connect_rtt_ms: None,
                         have_rx_count: Arc::new(AtomicU64::new(0)),
                         pending_uploads: Arc::new(Mutex::new(HashMap::new())),
-                        tx,
+                        ctrl_tx: tx,
                         cancel,
                     },
                 );
@@ -6419,6 +7281,8 @@ mod tests {
                     am_interested: false,
                     peer_choking: false,
                     peer_interested: false,
+                    peer_supports_fast: false,
+                    unchoked_since: None,
                     downloaded_from_peer: Arc::new(AtomicU64::new(0)),
                     uploaded_to_peer: 0,
                     dl_meter: Arc::new(RateMeter::new()),
@@ -6432,7 +7296,7 @@ mod tests {
                     connect_rtt_ms: None,
                     have_rx_count: Arc::new(AtomicU64::new(0)),
                     pending_uploads: Arc::new(Mutex::new(HashMap::new())),
-                    tx: tx1,
+                    ctrl_tx: tx1,
                     cancel: seed_cancel.clone(),
                 },
             );
@@ -6449,6 +7313,8 @@ mod tests {
                     am_interested: false,
                     peer_choking: true,
                     peer_interested: true,
+                    peer_supports_fast: false,
+                    unchoked_since: None,
                     downloaded_from_peer: Arc::new(AtomicU64::new(0)),
                     uploaded_to_peer: 0,
                     dl_meter: Arc::new(RateMeter::new()),
@@ -6462,7 +7328,7 @@ mod tests {
                     connect_rtt_ms: None,
                     have_rx_count: Arc::new(AtomicU64::new(0)),
                     pending_uploads: Arc::new(Mutex::new(HashMap::new())),
-                    tx: tx2,
+                    ctrl_tx: tx2,
                     cancel: leech_cancel.clone(),
                 },
             );
@@ -7164,6 +8030,8 @@ mod tests {
                         am_interested: false,
                         peer_choking: false,
                         peer_interested: true,
+                        peer_supports_fast: false,
+                        unchoked_since: None,
                         downloaded_from_peer: Arc::new(AtomicU64::new(0)),
                         uploaded_to_peer: 0,
                         dl_meter: Arc::new(RateMeter::new()),
@@ -7177,7 +8045,7 @@ mod tests {
                         connect_rtt_ms: None,
                         have_rx_count: Arc::new(AtomicU64::new(0)),
                         pending_uploads: Arc::new(Mutex::new(HashMap::new())),
-                        tx,
+                        ctrl_tx: tx,
                         cancel: CancellationToken::new(),
                     },
                 );
@@ -7495,6 +8363,8 @@ mod tests {
                 am_interested: false,
                 peer_choking: true,
                 peer_interested: false,
+                peer_supports_fast: false,
+                unchoked_since: None,
                 downloaded_from_peer: Arc::new(AtomicU64::new(0)),
                 uploaded_to_peer: 0,
                 dl_meter: Arc::new(RateMeter::new()),
@@ -7508,7 +8378,7 @@ mod tests {
                 connect_rtt_ms: None,
                 have_rx_count: Arc::new(AtomicU64::new(0)),
                 pending_uploads: Arc::new(Mutex::new(HashMap::new())),
-                tx,
+                ctrl_tx: tx,
                 cancel: peer_tok.clone(),
             },
         );
@@ -7561,5 +8431,930 @@ mod tests {
             coord.telemetry.bep9_private_drops.load(Ordering::Relaxed),
             1
         );
+    }
+
+    fn make_test_peer_handle(
+        key: u64,
+        ip: &str,
+        piece_count: usize,
+        supports_fast: bool,
+        ctrl_tx: mpsc::Sender<OutboundWireItem>,
+    ) -> PeerHandle {
+        PeerHandle {
+            key,
+            addr: format!("{ip}:6881").parse().unwrap(),
+            client: "test".into(),
+            connection_label: "tcp".into(),
+            peer_bf: Bitfield::full(piece_count),
+            am_choking: true,
+            am_interested: false,
+            peer_choking: false,
+            peer_interested: true,
+            peer_supports_fast: supports_fast,
+            unchoked_since: None,
+            downloaded_from_peer: Arc::new(AtomicU64::new(0)),
+            uploaded_to_peer: 0,
+            dl_meter: Arc::new(RateMeter::new()),
+            ul_meter: Arc::new(RateMeter::new()),
+            peer_reqq: Arc::new(AtomicU32::new(DEFAULT_UNNEGOTIATED_REQQ)),
+            peer_ut_pex_id: Arc::new(AtomicU8::new(0)),
+            peer_ut_metadata_id: Arc::new(AtomicU8::new(0)),
+            last_block_rx_ms: Arc::new(AtomicU64::new(0)),
+            connected_at_ms: 0,
+            is_inbound: false,
+            connect_rtt_ms: None,
+            have_rx_count: Arc::new(AtomicU64::new(0)),
+            pending_uploads: Arc::new(Mutex::new(HashMap::new())),
+            ctrl_tx,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    fn make_test_coord(dir: &std::path::Path) -> SwarmCoordinator {
+        SwarmCoordinator::new(
+            BtNativeConfig {
+                resume_dir: dir.to_path_buf(),
+                ssrf_mitigation: false,
+                ..Default::default()
+            },
+            *b"-MN0100-123456789012",
+            Client::builder().no_proxy().build().unwrap(),
+            DiskIoEngine::new(256 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    #[tokio::test]
+    async fn unsolicited_piece_rejected_before_rate_limiter_and_dl_meter() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = Arc::new(dummy_runtime_entry(dir.path()));
+        // Set a tiny 1 KiB/s download limit so if unsolicited Piece hit dl_limit, it would block for minutes.
+        entry.dl_limit.set_limit_bps(1024);
+        let coord = make_test_coord(dir.path());
+        coord.global_dl_limit.set_limit_bps(1024);
+
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(16);
+        let (piece_tx, _piece_rx) = mpsc::channel(16);
+        let peer_cancel = CancellationToken::new();
+        let mut hot = PeerHotState {
+            dl_meter: Arc::new(RateMeter::new()),
+            peer_reqq: Arc::new(AtomicU32::new(DEFAULT_UNNEGOTIATED_REQQ)),
+            last_block_rx_ms: Arc::new(AtomicU64::new(0)),
+            downloaded: Arc::new(AtomicU64::new(0)),
+            in_flight_blocks: Arc::new(AtomicU32::new(0)),
+            connect_rtt_ms: None,
+            ewma_rtt_ms: None,
+            peer_choking: false,
+            choked_since: None,
+        };
+        let mut local_bf = Bitfield::full(1);
+        let mut pending_bf = None;
+        let mut pending_haves = Vec::new();
+        let mut in_flight_map = HashMap::new(); // EMPTY -> unsolicited!
+        let mut recently_cancelled = HashMap::new();
+        let mut last_pex = None;
+
+        let t0 = Instant::now();
+        let ok = coord
+            .handle_peer_message(
+                &entry,
+                1,
+                "198.51.100.55:6881".parse().unwrap(),
+                PeerMessage::Piece {
+                    index: 0,
+                    begin: 0,
+                    block: Bytes::from(vec![0xAA; 1024 * 1024]),
+                },
+                &ctrl_tx,
+                &piece_tx,
+                &peer_cancel,
+                true,
+                &mut hot,
+                &mut local_bf,
+                &mut pending_bf,
+                &mut pending_haves,
+                &mut in_flight_map,
+                &mut recently_cancelled,
+                &mut last_pex,
+                true,
+            )
+            .await;
+
+        assert!(!ok, "unsolicited Piece must disconnect malicious peer");
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "unsolicited Piece must not block on dl_limit"
+        );
+        assert_eq!(hot.dl_meter.rate_bps(), 0);
+        assert_eq!(hot.downloaded.load(Ordering::Relaxed), 0);
+        assert_eq!(entry.dl_meter.rate_bps(), 0);
+        assert_eq!(coord.telemetry.protocol_errors.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn multi_peer_parole_attributes_corrupt_peer_without_banning_honest_seeders() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = Arc::new(dummy_runtime_entry_with_hashes(
+            dir.path(),
+            &[[0x11; 20], [0x22; 20], [0x33; 20]],
+        ));
+        let coord = make_test_coord(dir.path());
+        let epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
+
+        let mal_ip: IpAddr = "198.51.100.66".parse().unwrap();
+        let h1_ip: IpAddr = "198.51.100.1".parse().unwrap();
+        let h2_ip: IpAddr = "198.51.100.2".parse().unwrap();
+
+        let (tx1, _rx1) = mpsc::channel(16);
+        let (tx2, _rx2) = mpsc::channel(16);
+        let (tx3, _rx3) = mpsc::channel(16);
+        {
+            let mut peers = entry.peers.lock().unwrap();
+            peers.insert(1, make_test_peer_handle(1, "198.51.100.1", 3, true, tx1));
+            peers.insert(2, make_test_peer_handle(2, "198.51.100.2", 3, true, tx2));
+            peers.insert(3, make_test_peer_handle(3, "198.51.100.66", 3, true, tx3));
+        }
+
+        // Simulate 3 multi-peer hash failures involving malicious peer #3 + honest peers #1/#2.
+        for p_idx in 0..3u32 {
+            let make_hash_err = |idx: u32| -> Result<()> {
+                Err(monarr_core::MonarrError::Transfer {
+                    backend: "native_bt".into(),
+                    message: format!("SHA-1 mismatch on piece {idx}"),
+                })
+            };
+            // Initial multi-contributor failure -> enters parole, 0 strikes issued yet!
+            coord
+                .finish_piece_write(
+                    &entry,
+                    p_idx,
+                    16_384,
+                    vec![1, 2, 3],
+                    epoch,
+                    make_hash_err(p_idx),
+                )
+                .await;
+            assert!(!coord.is_ip_banned(h1_ip));
+            assert!(!coord.is_ip_banned(h2_ip));
+
+            let suspect = entry
+                .picker
+                .lock()
+                .unwrap()
+                .piece_parole_peer(p_idx)
+                .expect("parole suspect assigned");
+            if suspect == 3 {
+                // Solo re-fetch from malicious peer #3 fails -> strike attributed solely to #3.
+                coord
+                    .finish_piece_write(&entry, p_idx, 16_384, vec![3], epoch, make_hash_err(p_idx))
+                    .await;
+            } else {
+                // Solo re-fetch from honest suspect succeeds -> exonerated, malicious suspicion rises!
+                coord
+                    .finish_piece_write(&entry, p_idx, 16_384, vec![suspect], epoch, Ok(()))
+                    .await;
+                // Re-trigger with remaining suspect (malicious peer #3) on another piece failure.
+                coord
+                    .finish_piece_write(&entry, p_idx, 16_384, vec![3], epoch, make_hash_err(p_idx))
+                    .await;
+            }
+        }
+
+        assert!(
+            coord.is_ip_banned(mal_ip),
+            "malicious peer must be auto-banned after 3 attributed strikes"
+        );
+        assert!(
+            !coord.is_ip_banned(h1_ip) && !coord.is_ip_banned(h2_ip),
+            "honest seeders must never be banned during multi-peer corruption"
+        );
+        let strikes = coord.corrupt_strikes.lock().unwrap();
+        assert_eq!(strikes.get(&h1_ip).copied().unwrap_or(0), 0);
+        assert_eq!(strikes.get(&h2_ip).copied().unwrap_or(0), 0);
+        assert_eq!(strikes.get(&mal_ip).copied().unwrap_or(0), 3);
+    }
+
+    #[test]
+    fn banned_ip_map_enforces_10k_lru_cap_and_24h_ttl() {
+        let mut map = BannedIpMap::default();
+        let t0 = Instant::now();
+        for i in 0..(MAX_BANNED_IPS + 25) {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(
+                10,
+                ((i >> 16) & 0xFF) as u8,
+                ((i >> 8) & 0xFF) as u8,
+                (i & 0xFF) as u8,
+            ));
+            map.insert_at(ip, t0 + Duration::from_millis(i as u64));
+        }
+        assert_eq!(map.len(), MAX_BANNED_IPS);
+        // Earliest inserted IPs were evicted via LRU.
+        let evicted = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0));
+        assert!(!map.contains_at(&evicted, t0 + Duration::from_secs(60)));
+
+        // After 24h TTL, even the newest entry expires cleanly.
+        let newest = IpAddr::V4(std::net::Ipv4Addr::new(
+            10,
+            (((MAX_BANNED_IPS + 24) >> 16) & 0xFF) as u8,
+            (((MAX_BANNED_IPS + 24) >> 8) & 0xFF) as u8,
+            ((MAX_BANNED_IPS + 24) & 0xFF) as u8,
+        ));
+        assert!(map.contains_at(&newest, t0 + Duration::from_secs(60)));
+        assert!(!map.contains_at(&newest, t0 + BAN_TTL + Duration::from_secs(60)));
+    }
+
+    #[tokio::test]
+    async fn leecher_choker_rejects_free_rider_and_emits_bep6_reject_request_on_choke() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = Arc::new(dummy_runtime_entry(dir.path()));
+        let coord = make_test_coord(dir.path());
+        // 2 slots total: 1 regular + 1 optimistic.
+        coord.dials.max_unchoked_peers.store(2, Ordering::Relaxed);
+
+        let (tx_recip, mut rx_recip) = mpsc::channel(16);
+        let (tx_free, mut rx_free) = mpsc::channel(16);
+        let (tx_other, mut rx_other) = mpsc::channel(16);
+
+        let mut p_recip = make_test_peer_handle(1, "198.51.100.1", 1, true, tx_recip);
+        p_recip.dl_meter.record(1_000_000); // 1 MB/s upload TO us (reciprocating!)
+        p_recip.am_choking = true;
+
+        let mut p_free = make_test_peer_handle(2, "198.51.100.2", 1, true, tx_free);
+        p_free.ul_meter.record(5_000_000); // 5 MB/s download FROM us, 0 B/s to us (free-rider!)
+        p_free.am_choking = false;
+        // Give free-rider 4 pending uploads; choking it MUST emit Choke + 4 BEP-6 RejectRequest!
+        {
+            let mut pu = p_free.pending_uploads.lock().unwrap();
+            for b in 0..4u32 {
+                pu.insert((0, b * BLOCK_SIZE), (BLOCK_SIZE, CancellationToken::new()));
+            }
+        }
+
+        let mut p_other = make_test_peer_handle(3, "198.51.100.3", 1, true, tx_other);
+        p_other.dl_meter.record(500_000); // 500 KB/s to us -> beats free-rider!
+        p_other.am_choking = true;
+
+        {
+            let mut peers = entry.peers.lock().unwrap();
+            peers.insert(1, p_recip);
+            peers.insert(2, p_free);
+            peers.insert(3, p_other);
+        }
+
+        // opt_tick = 0 picks remaining[0] = peer 3 (500 KB/s), so regular=peer 1, opt=peer 3, free-rider=choked!
+        coord.run_choker(&entry, 0);
+
+        {
+            let peers = entry.peers.lock().unwrap();
+            assert!(
+                !peers.get(&1).unwrap().am_choking,
+                "reciprocating peer must get regular slot"
+            );
+            assert!(
+                !peers.get(&3).unwrap().am_choking,
+                "second reciprocating peer beats free-rider"
+            );
+            assert!(
+                peers.get(&2).unwrap().am_choking,
+                "0-dl high-ul free-rider must be choked"
+            );
+        }
+
+        // Verify peer 1 and 3 received Unchoke.
+        assert_eq!(rx_recip.try_recv().unwrap().msg, PeerMessage::Unchoke);
+        assert_eq!(rx_other.try_recv().unwrap().msg, PeerMessage::Unchoke);
+
+        // Verify BEP-6 free-rider received Choke + 4 exact RejectRequest frames!
+        assert_eq!(rx_free.try_recv().unwrap().msg, PeerMessage::Choke);
+        let mut rejected_begins = Vec::new();
+        while let Ok(item) = rx_free.try_recv() {
+            match item.msg {
+                PeerMessage::RejectRequest {
+                    index: 0,
+                    begin,
+                    length,
+                } => {
+                    assert_eq!(length, BLOCK_SIZE);
+                    rejected_begins.push(begin);
+                }
+                other => panic!("unexpected control message after Choke: {other:?}"),
+            }
+        }
+        rejected_begins.sort_unstable();
+        assert_eq!(
+            rejected_begins,
+            vec![0, BLOCK_SIZE, 2 * BLOCK_SIZE, 3 * BLOCK_SIZE]
+        );
+    }
+
+    #[tokio::test]
+    async fn not_interested_emitted_when_have_covers_peer_bitfield() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = Arc::new(dummy_runtime_entry(dir.path()));
+        let coord = make_test_coord(dir.path());
+        let epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut peer = make_test_peer_handle(1, "198.51.100.9", 1, true, tx);
+        peer.am_interested = true;
+        entry.peers.lock().unwrap().insert(1, peer);
+
+        // Committing the final piece transitions to Seeding and MUST emit NotInterested + clear am_interested.
+        coord
+            .finish_piece_write(&entry, 0, 16_384, vec![1], epoch, Ok(()))
+            .await;
+
+        assert!(
+            !entry.peers.lock().unwrap().get(&1).unwrap().am_interested,
+            "am_interested must flip to false once our have covers peer_bf"
+        );
+        assert_eq!(rx.try_recv().unwrap().msg, PeerMessage::NotInterested);
+    }
+
+    #[test]
+    fn bdp_target_depth_scales_with_ewma_rtt_and_private_reqq_caps_at_250() {
+        let rate_12_5_mib = 12_500_000u64;
+        // 20ms RTT -> window_ms = (2.5 * 20).clamp(150, 1500) = 150ms -> ~114 blocks
+        let (d_20ms, _) = compute_bdp_target_depth(rate_12_5_mib, 20.0, 16, 1024);
+        // 200ms RTT -> window_ms = (2.5 * 200).clamp(150, 1500) = 500ms -> ~381 blocks
+        let (d_200ms, _) = compute_bdp_target_depth(rate_12_5_mib, 200.0, 16, 1024);
+        assert!(d_20ms < d_200ms);
+        assert!(
+            d_20ms <= 128,
+            "20ms RTT depth should stay tight, got {d_20ms}"
+        );
+        assert!(
+            (340..=420).contains(&d_200ms),
+            "200ms RTT @ 12.5 MB/s expected ~380 blocks, got {d_200ms}"
+        );
+
+        // Private / unnegotiated peer capped at DEFAULT_UNNEGOTIATED_REQQ (250).
+        let (d_priv, clamped) = compute_bdp_target_depth(
+            rate_12_5_mib,
+            200.0,
+            16,
+            u64::from(DEFAULT_UNNEGOTIATED_REQQ),
+        );
+        assert_eq!(d_priv, 250);
+        assert!(clamped);
+
+        // Adaptive backoff on RejectRequest shrinks peer_reqq below 250.
+        let hot = PeerHotState {
+            dl_meter: Arc::new(RateMeter::new()),
+            peer_reqq: Arc::new(AtomicU32::new(DEFAULT_UNNEGOTIATED_REQQ)),
+            last_block_rx_ms: Arc::new(AtomicU64::new(0)),
+            downloaded: Arc::new(AtomicU64::new(0)),
+            in_flight_blocks: Arc::new(AtomicU32::new(0)),
+            connect_rtt_ms: Some(40),
+            ewma_rtt_ms: Some(40.0),
+            peer_choking: false,
+            choked_since: None,
+        };
+        hot.backoff_reqq(100);
+        assert!(hot.peer_reqq.load(Ordering::Relaxed) <= 100);
+    }
+
+    #[tokio::test]
+    async fn gcra_bandwidth_limiter_delivers_high_fairness_across_32_tasks() {
+        let limiter = Arc::new(BandwidthLimiter::new(1024 * 1024)); // 1 MiB/s
+        let cancel = CancellationToken::new();
+        let counts: Arc<Vec<AtomicU64>> = Arc::new((0..32).map(|_| AtomicU64::new(0)).collect());
+        let mut handles = Vec::new();
+        for i in 0..32usize {
+            let lim = Arc::clone(&limiter);
+            let tok = cancel.clone();
+            let cnts = Arc::clone(&counts);
+            handles.push(tokio::spawn(async move {
+                while !tok.is_cancelled() {
+                    lim.consume(8192, &tok).await;
+                    if !tok.is_cancelled() {
+                        cnts[i].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        cancel.cancel();
+        for h in handles {
+            let _ = h.await;
+        }
+        let samples: Vec<f64> = counts
+            .iter()
+            .map(|c| c.load(Ordering::Relaxed) as f64)
+            .collect();
+        let sum: f64 = samples.iter().sum();
+        let sum_sq: f64 = samples.iter().map(|v| v * v).sum();
+        assert!(sum > 32.0, "expected >32 blocks served in 600ms, got {sum}");
+        let jain = (sum * sum) / (32.0 * sum_sq);
+        assert!(
+            jain >= 0.95,
+            "GCRA Jain fairness index across 32 tasks must be >= 0.95, got {jain:.4}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ctrl_data_split_prioritizes_control_and_survives_700ms_flush_delay() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        // Custom AsyncWrite wrapper that injects a 700ms delay on flush() (previously fatal
+        // under the old 500ms timeout) and records every written frame.
+        struct SlowFlushStream {
+            duplex: tokio::io::DuplexStream,
+            flush_delay: Duration,
+            pending_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+        }
+        impl tokio::io::AsyncRead for SlowFlushStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.duplex).poll_read(cx, buf)
+            }
+        }
+        impl tokio::io::AsyncWrite for SlowFlushStream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Pin::new(&mut self.duplex).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.pending_sleep.is_none() {
+                    self.pending_sleep = Some(Box::pin(tokio::time::sleep(self.flush_delay)));
+                }
+                if let Some(ref mut slp) = self.pending_sleep {
+                    match slp.as_mut().poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(()) => {
+                            self.pending_sleep = None;
+                        }
+                    }
+                }
+                Pin::new(&mut self.duplex).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.duplex).poll_shutdown(cx)
+            }
+        }
+
+        let (a, mut b) = tokio::io::duplex(256 * 1024);
+        let slow = SlowFlushStream {
+            duplex: a,
+            flush_delay: Duration::from_millis(700),
+            pending_sleep: None,
+        };
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<OutboundWireItem>(32);
+        let (piece_tx, mut piece_rx) = mpsc::channel::<OutboundWireItem>(8);
+        let cancel = CancellationToken::new();
+
+        // Fill piece_tx to capacity BEFORE queueing a control message, proving ctrl_tx is
+        // prioritized ahead of saturated data frames and survives 700ms flush().
+        for i in 0..8u32 {
+            piece_tx
+                .try_send(OutboundWireItem::piece(
+                    0,
+                    i * BLOCK_SIZE,
+                    Bytes::from(vec![0x33; BLOCK_SIZE as usize]),
+                ))
+                .unwrap();
+        }
+        ctrl_tx
+            .try_send(OutboundWireItem::control(PeerMessage::Choke))
+            .unwrap();
+        ctrl_tx
+            .try_send(OutboundWireItem::control(PeerMessage::KeepAlive))
+            .unwrap();
+
+        let w_cancel = cancel.clone();
+        let writer = tokio::spawn(async move {
+            let mut bw = BufWriter::with_capacity(32 * 1024, slow);
+            let mut total_uploaded = 0u64;
+            loop {
+                let first = tokio::select! {
+                    biased;
+                    _ = w_cancel.cancelled() => break,
+                    m = ctrl_rx.recv() => match m { Some(m) => m, None => break },
+                    m = piece_rx.recv() => match m { Some(m) => m, None => break },
+                };
+                let mut batch = vec![first];
+                while batch.len() < MAX_WRITER_DRAIN_BATCH {
+                    if let Ok(c) = ctrl_rx.try_recv() {
+                        batch.push(c);
+                    } else if let Ok(p) = piece_rx.try_recv() {
+                        batch.push(p);
+                    } else {
+                        break;
+                    }
+                }
+                let mut b_bytes = 0u64;
+                for item in batch {
+                    b_bytes += item.upload_payload_bytes;
+                    tokio::time::timeout(WRITER_IO_TIMEOUT, item.msg.write_no_flush(&mut bw))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                }
+                tokio::time::timeout(WRITER_IO_TIMEOUT, bw.flush())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                total_uploaded += b_bytes;
+                if total_uploaded == 8 * u64::from(BLOCK_SIZE) {
+                    break;
+                }
+            }
+            total_uploaded
+        });
+
+        // Read back frames from peer side: Choke and KeepAlive MUST arrive FIRST ahead of Piece!
+        let m1 = PeerMessage::read_from(&mut b).await.unwrap();
+        let m2 = PeerMessage::read_from(&mut b).await.unwrap();
+        assert_eq!(m1, PeerMessage::Choke);
+        assert_eq!(m2, PeerMessage::KeepAlive);
+        for _ in 0..8 {
+            assert!(matches!(
+                PeerMessage::read_from(&mut b).await.unwrap(),
+                PeerMessage::Piece { .. }
+            ));
+        }
+        let uploaded = writer.await.unwrap();
+        assert_eq!(uploaded, 8 * u64::from(BLOCK_SIZE));
+    }
+
+    #[tokio::test]
+    async fn saturated_write_budget_wait_cancels_cleanly_on_peer_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = Arc::new(dummy_runtime_entry(dir.path()));
+        let coord = make_test_coord(dir.path());
+        // Drain the entire write budget (48 MiB) so acquire_write_budget would block forever.
+        let mut held = Vec::new();
+        while let Ok(Ok(p)) = tokio::time::timeout(
+            Duration::from_millis(5),
+            coord.disk.acquire_write_budget(1024 * 1024),
+        )
+        .await
+        {
+            held.push(p);
+        }
+        assert!(!held.is_empty());
+
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(16);
+        let (piece_tx, _piece_rx) = mpsc::channel(16);
+        let peer_cancel = CancellationToken::new();
+        let mut hot = PeerHotState {
+            dl_meter: Arc::new(RateMeter::new()),
+            peer_reqq: Arc::new(AtomicU32::new(64)),
+            last_block_rx_ms: Arc::new(AtomicU64::new(0)),
+            downloaded: Arc::new(AtomicU64::new(0)),
+            in_flight_blocks: Arc::new(AtomicU32::new(1)),
+            connect_rtt_ms: None,
+            ewma_rtt_ms: None,
+            peer_choking: false,
+            choked_since: None,
+        };
+        let mut local_bf = Bitfield::full(1);
+        {
+            let mut pk = entry.picker.lock().unwrap();
+            pk.on_peer_bitfield(&local_bf);
+            let reqs = pk.next_requests(1, &local_bf, 1, Instant::now());
+            assert_eq!(reqs.len(), 1);
+        }
+        let mut pending_bf = None;
+        let mut pending_haves = Vec::new();
+        let mut in_flight_map = HashMap::new();
+        in_flight_map.insert((0u32, 0u32), (Instant::now(), BLOCK_SIZE));
+        let mut recently_cancelled = HashMap::new();
+        let mut last_pex = None;
+
+        let cancel_trigger = peer_cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancel_trigger.cancel();
+        });
+
+        let t0 = Instant::now();
+        let keep_alive = coord
+            .handle_peer_message(
+                &entry,
+                1,
+                "198.51.100.7:6881".parse().unwrap(),
+                PeerMessage::Piece {
+                    index: 0,
+                    begin: 0,
+                    block: Bytes::from(vec![0x77; BLOCK_SIZE as usize]),
+                },
+                &ctrl_tx,
+                &piece_tx,
+                &peer_cancel,
+                true,
+                &mut hot,
+                &mut local_bf,
+                &mut pending_bf,
+                &mut pending_haves,
+                &mut in_flight_map,
+                &mut recently_cancelled,
+                &mut last_pex,
+                true,
+            )
+            .await;
+
+        assert!(!keep_alive, "cancelled peer must exit cleanly");
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "peer task must exit promptly on cancel while write budget is saturated"
+        );
+        drop(held);
+    }
+
+    #[cfg(feature = "bt-public-discovery")]
+    #[tokio::test]
+    async fn bep9_handle_ut_metadata_data_survives_single_bad_piece_and_strikes_sender() {
+        use crate::bencode::BencodeValue;
+        use crate::public_discovery::metadata_exchange::{
+            build_ut_metadata_response, MetadataAssembler, METADATA_PIECE_SIZE,
+        };
+        use sha1::{Digest, Sha1};
+
+        // Construct a 2-piece (> 16 KiB) public info dict.
+        let piece_len = 16_384i64;
+        let num_pieces = 1_000usize;
+        let total_len = (piece_len as usize * num_pieces) as i64;
+        let piece_hash = Sha1::digest(vec![0x22; piece_len as usize]);
+        let mut pieces = Vec::with_capacity(num_pieces * 20);
+        for _ in 0..num_pieces {
+            pieces.extend_from_slice(&piece_hash);
+        }
+        let mut info = BTreeMap::new();
+        info.insert(b"length".to_vec(), BencodeValue::Int(total_len));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"pub-bep9.bin".to_vec()),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(piece_len));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces));
+        let raw_info = BencodeValue::Dict(info).encode();
+        assert!(raw_info.len() > METADATA_PIECE_SIZE);
+
+        let digest = Sha1::digest(&raw_info);
+        let mut hash_v1 = [0u8; 20];
+        hash_v1.copy_from_slice(&digest);
+        let hash_hex = hex::encode(hash_v1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BtNativeConfig {
+            resume_dir: dir.path().to_path_buf(),
+            private_tracker_mode: PrivateTrackerMode::PublicAllowed,
+            ssrf_mitigation: false,
+            ..Default::default()
+        };
+        let placeholder_meta = TorrentMetainfo {
+            info_hash_v1: hash_v1,
+            info_hash_v1_hex: hash_hex,
+            info_hash_v2_hex: None,
+            protocol_version: TorrentVersion::V1,
+            info_hash_v2: None,
+            piece_layers: BTreeMap::new(),
+            name: "magnet".into(),
+            piece_length: 16_384,
+            pieces_v1: Vec::new(),
+            files: Vec::new(),
+            total_size: 0,
+            is_single_file: false,
+            is_private: false,
+            announce: None,
+            announce_list: Vec::new(),
+            url_list: Vec::new(),
+            source: None,
+            comment: None,
+            created_by: None,
+        };
+        let policy = SwarmPolicy::derive_with_strict(&placeholder_meta, &cfg, false);
+        let entry = Arc::new(TorrentRuntimeEntry::new(
+            placeholder_meta,
+            policy,
+            dir.path().to_path_buf(),
+            None,
+            Vec::new(),
+            TransferState::FetchingMetadata,
+            Bitfield::new(0),
+            0,
+            0,
+            0,
+            None,
+            Utc::now(),
+            None,
+            0,
+            0,
+            false,
+        ));
+        entry
+            .start_paused_after_metadata
+            .store(true, Ordering::Relaxed);
+        let (tx_a, _rx_a) = mpsc::channel(8);
+        let (tx_b, _rx_b) = mpsc::channel(8);
+        let bad_ip: IpAddr = "198.51.100.88".parse().unwrap();
+        {
+            let mut peers = entry.peers.lock().unwrap();
+            peers.insert(1, make_test_peer_handle(1, "198.51.100.10", 0, true, tx_a));
+            peers.insert(2, make_test_peer_handle(2, "198.51.100.88", 0, true, tx_b));
+        }
+        *entry.metadata_fetch.lock().unwrap() = Some(MetadataFetchState {
+            assembler: MetadataAssembler::new(hash_v1),
+            trackers: Vec::new(),
+            in_flight: HashMap::new(),
+            rejected_by: HashMap::new(),
+            started_at: Instant::now(),
+            reset_count: 0,
+            _permit: None,
+        });
+        let coord = make_test_coord(dir.path());
+
+        // Peer A sends valid piece 0.
+        let UtMetadataMessage::Data {
+            total_size,
+            data: p0_data,
+            ..
+        } = build_ut_metadata_response(&raw_info, 0)
+        else {
+            panic!("expected Data");
+        };
+        coord
+            .handle_ut_metadata_data(
+                &entry,
+                1,
+                "198.51.100.10:6881".parse().unwrap(),
+                0,
+                total_size,
+                p0_data,
+            )
+            .await;
+        assert_eq!(
+            entry
+                .metadata_fetch
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .assembler
+                .received_pieces(),
+            1
+        );
+
+        // Peer B sends a malformed piece 1 (wrong length) -> piece 0 MUST survive & Peer B gets struck!
+        coord
+            .handle_ut_metadata_data(
+                &entry,
+                2,
+                "198.51.100.88:6881".parse().unwrap(),
+                1,
+                total_size,
+                vec![0xFF; 12],
+            )
+            .await;
+        assert_eq!(
+            entry
+                .metadata_fetch
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .assembler
+                .received_pieces(),
+            1,
+            "invalid piece from peer B must NOT reset assembler"
+        );
+        assert_eq!(
+            coord.corrupt_strikes.lock().unwrap().get(&bad_ip).copied(),
+            Some(1),
+            "bad BEP-9 sender must receive a corrupt strike"
+        );
+
+        // Peer A delivers valid piece 1 -> metadata assembly completes!
+        let UtMetadataMessage::Data { data: p1_data, .. } =
+            build_ut_metadata_response(&raw_info, 1)
+        else {
+            panic!("expected Data");
+        };
+        coord
+            .handle_ut_metadata_data(
+                &entry,
+                1,
+                "198.51.100.10:6881".parse().unwrap(),
+                1,
+                total_size,
+                p1_data,
+            )
+            .await;
+        assert!(!entry.is_fetching_metadata());
+        assert_eq!(entry.metainfo_arc().name, "pub-bep9.bin");
+    }
+
+    #[tokio::test]
+    async fn mse_inbound_rejects_req2_infohash_mismatch_and_prefer_attempts_mse_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry_a = Arc::new(dummy_runtime_entry_with_hashes(dir.path(), &[[0x11; 20]]));
+        let entry_b = Arc::new(dummy_runtime_entry_with_hashes(dir.path(), &[[0x22; 20]]));
+        let hash_a = entry_a.metainfo_arc().info_hash_v1;
+        let hash_b = entry_b.metainfo_arc().info_hash_v1;
+        assert_ne!(hash_a, hash_b);
+
+        let entries = Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+        entries.write().await.insert(
+            entry_a.metainfo_arc().info_hash_v1_hex.clone(),
+            Arc::clone(&entry_a),
+        );
+        entries.write().await.insert(
+            entry_b.metainfo_arc().info_hash_v1_hex.clone(),
+            Arc::clone(&entry_b),
+        );
+
+        let coord = SwarmCoordinator::new(
+            BtNativeConfig {
+                resume_dir: dir.path().to_path_buf(),
+                ssrf_mitigation: false,
+                encryption_mode: EncryptionMode::Prefer,
+                enable_utp: false,
+                ..Default::default()
+            },
+            *b"-MN0100-123456789012",
+            Client::builder().no_proxy().build().unwrap(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            entries,
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        coord.register_torrent_index(&entry_a.metainfo_arc());
+        coord.register_torrent_index(&entry_b.metainfo_arc());
+
+        // 1. Inbound MSE negotiated with hash_a, then BT handshake sends hash_b -> MUST reject!
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let c_in = coord.clone();
+        let srv = tokio::spawn(async move {
+            let (sock, peer_addr) = listener.accept().await.unwrap();
+            c_in.handle_inbound_raw(RawPeerStream::Tcp(sock), peer_addr)
+                .await;
+        });
+        let client_sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut mse = mse_connect_outbound(
+            RawPeerStream::Tcp(client_sock),
+            hash_a,
+            EncryptionMode::Require,
+        )
+        .await
+        .unwrap();
+        let mismatched_hs = Handshake::new(hash_b, *b"-UT0001-000000000001", false);
+        mse.write_all(&mismatched_hs.encode()).await.unwrap();
+        mse.flush().await.unwrap();
+        let _ = srv.await;
+        assert!(
+            coord.telemetry.handshake_failures.load(Ordering::Relaxed) >= 1,
+            "MSE req2 vs BT handshake info_hash mismatch must be rejected"
+        );
+
+        // 2. Outbound under EncryptionMode::Prefer sends non-plaintext MSE bytes first,
+        //    then falls back to plaintext if remote rejects MSE.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let probe = tokio::spawn(async move {
+            // First connection MUST start with MSE DH Ya (not 0x13 "BitTorrent protocol").
+            let (mut s1, _) = listener2.accept().await.unwrap();
+            let mut p1 = [0u8; 20];
+            s1.read_exact(&mut p1).await.unwrap();
+            assert_ne!(&p1, b"\x13BitTorrent protocol");
+            drop(s1); // Reject MSE immediately -> triggers plaintext fallback!
+
+            // Second connection MUST fall back to plaintext BT handshake.
+            let (mut s2, _) = listener2.accept().await.unwrap();
+            let mut p2 = [0u8; 20];
+            s2.read_exact(&mut p2).await.unwrap();
+            assert_eq!(&p2, b"\x13BitTorrent protocol");
+        });
+        let tok = CancellationToken::new();
+        coord
+            .connect_outbound(Arc::clone(&entry_a), addr2, tok, None, true)
+            .await;
+        probe.await.unwrap();
     }
 }

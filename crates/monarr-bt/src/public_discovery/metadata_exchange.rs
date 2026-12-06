@@ -2,6 +2,7 @@ use crate::bencode::{decode, BencodeValue};
 pub use crate::metainfo::{build_torrent_bytes_from_raw_info, TorrentMetainfo, MAX_METADATA_SIZE};
 use monarr_core::{MonarrError, Result};
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use std::collections::BTreeMap;
 
 /// BEP-9 metadata piece size (16 KiB).
@@ -182,11 +183,12 @@ pub fn build_ut_metadata_response(raw_info: &[u8], piece: u32) -> UtMetadataMess
     }
 }
 
-/// Stateful BEP-9 16 KiB piece assembler with hard 4 MiB cap, bounds checks, SHA-1 verification,
+/// Stateful BEP-9 16 KiB piece assembler with hard 4 MiB cap, bounds checks, SHA-1/SHA-256 verification,
 /// and `TorrentMetainfo` conversion.
 #[derive(Debug, Clone)]
 pub struct MetadataAssembler {
     expected_info_hash: [u8; 20],
+    expected_info_hash_v2: Option<[u8; 32]>,
     total_size: Option<usize>,
     total_pieces: usize,
     buffer: Vec<u8>,
@@ -198,12 +200,33 @@ impl MetadataAssembler {
     pub fn new(expected_info_hash: [u8; 20]) -> Self {
         Self {
             expected_info_hash,
+            expected_info_hash_v2: None,
             total_size: None,
             total_pieces: 0,
             buffer: Vec::new(),
             received: Vec::new(),
             received_count: 0,
         }
+    }
+
+    pub fn new_v2(expected_info_hash_v1: [u8; 20], expected_info_hash_v2: [u8; 32]) -> Self {
+        Self {
+            expected_info_hash: expected_info_hash_v1,
+            expected_info_hash_v2: Some(expected_info_hash_v2),
+            total_size: None,
+            total_pieces: 0,
+            buffer: Vec::new(),
+            received: Vec::new(),
+            received_count: 0,
+        }
+    }
+
+    pub fn set_expected_info_hash_v2(&mut self, expected_v2: Option<[u8; 32]>) {
+        self.expected_info_hash_v2 = expected_v2;
+    }
+
+    pub fn expected_info_hash_v2(&self) -> Option<[u8; 32]> {
+        self.expected_info_hash_v2
     }
 
     pub fn with_total_size(expected_info_hash: [u8; 20], total_size: usize) -> Result<Self> {
@@ -268,7 +291,18 @@ impl MetadataAssembler {
             .collect()
     }
 
-    /// Clear all assembled bytes and piece state (e.g., to retry after a peer SHA-1 mismatch).
+    /// Clear a single piece slot so it can be re-requested without discarding other valid pieces.
+    pub fn drop_piece(&mut self, piece: u32) {
+        let idx = piece as usize;
+        if let Some(slot) = self.received.get_mut(idx) {
+            if *slot {
+                *slot = false;
+                self.received_count = self.received_count.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Clear all assembled bytes and piece state (e.g., to retry after a peer hash mismatch).
     pub fn reset(&mut self) {
         self.total_size = None;
         self.total_pieces = 0;
@@ -286,16 +320,21 @@ impl MetadataAssembler {
                 data.len()
             )));
         }
-        self.set_total_size(total_size)?;
-
+        validate_metadata_total_size(total_size)?;
+        if let Some(existing) = self.total_size {
+            if existing != total_size {
+                return Err(MonarrError::Parse(format!(
+                    "ut_metadata total_size mismatch: expected {existing}, got {total_size}"
+                )));
+            }
+        }
+        let total_pieces = total_size.div_ceil(METADATA_PIECE_SIZE);
         let piece_idx = piece as usize;
-        if piece_idx >= self.total_pieces {
+        if piece_idx >= total_pieces {
             return Err(MonarrError::Parse(format!(
-                "ut_metadata piece index {piece_idx} out of bounds (total_pieces={})",
-                self.total_pieces
+                "ut_metadata piece index {piece_idx} out of bounds (total_pieces={total_pieces})"
             )));
         }
-
         let offset = piece_idx * METADATA_PIECE_SIZE;
         let expected_len = (total_size - offset).min(METADATA_PIECE_SIZE);
         if data.len() != expected_len {
@@ -305,8 +344,11 @@ impl MetadataAssembler {
             )));
         }
 
-        self.buffer[offset..offset + expected_len].copy_from_slice(data);
+        // Only commit total_size allocation after all piece-level validation succeeds so a
+        // malformed first piece from a hostile peer cannot poison total_size.
+        self.set_total_size(total_size)?;
         if !self.received[piece_idx] {
+            self.buffer[offset..offset + expected_len].copy_from_slice(data);
             self.received[piece_idx] = true;
             self.received_count += 1;
         }
@@ -329,8 +371,8 @@ impl MetadataAssembler {
         }
     }
 
-    /// Verify completeness and SHA-1 digest of the assembled `info` dictionary against
-    /// `expected_info_hash`, returning the raw `info` dictionary slice on success.
+    /// Verify completeness and SHA-1 (or SHA-256 for v2 magnets) digest of the assembled `info`
+    /// dictionary, returning the raw `info` dictionary slice on success.
     pub fn verify_info_bytes(&self) -> Result<&[u8]> {
         if !self.is_complete() {
             return Err(MonarrError::Parse(format!(
@@ -338,14 +380,23 @@ impl MetadataAssembler {
                 self.received_count, self.total_pieces
             )));
         }
-        verify_info_hash(&self.buffer, &self.expected_info_hash)?;
+        if let Some(expected_v2) = self.expected_info_hash_v2 {
+            verify_info_hash_v2(&self.buffer, &expected_v2)?;
+        } else {
+            verify_info_hash(&self.buffer, &self.expected_info_hash)?;
+        }
         Ok(&self.buffer)
     }
 
-    /// Verify SHA-1 of the assembled `info` dictionary and convert it into `TorrentMetainfo`.
+    /// Verify SHA-1 (or SHA-256 for v2 magnets) of the assembled `info` dictionary and convert
+    /// it into `TorrentMetainfo`.
     pub fn into_metainfo(&self, trackers: &[String]) -> Result<TorrentMetainfo> {
         let raw_info = self.verify_info_bytes()?;
-        info_dict_to_metainfo(raw_info, &self.expected_info_hash, trackers)
+        if let Some(expected_v2) = self.expected_info_hash_v2 {
+            info_dict_to_metainfo_v2(raw_info, &expected_v2, trackers)
+        } else {
+            info_dict_to_metainfo(raw_info, &self.expected_info_hash, trackers)
+        }
     }
 }
 
@@ -381,6 +432,59 @@ pub fn verify_info_hash(raw_info: &[u8], expected_info_hash: &[u8; 20]) -> Resul
         ));
     }
     Ok(())
+}
+
+/// Verify that `Sha256(raw_info) == expected_info_hash_v2` and that `raw_info` is a valid bencode dict.
+pub fn verify_info_hash_v2(raw_info: &[u8], expected_info_hash_v2: &[u8; 32]) -> Result<()> {
+    validate_metadata_total_size(raw_info.len())?;
+    let digest = Sha256::digest(raw_info);
+    if digest.as_slice() != expected_info_hash_v2 {
+        return Err(MonarrError::Policy(format!(
+            "ut_metadata SHA-256 mismatch: expected {}, got {}",
+            hex::encode(expected_info_hash_v2),
+            hex::encode(digest)
+        )));
+    }
+    let val = decode(raw_info)?;
+    if !matches!(val, BencodeValue::Dict(_)) {
+        return Err(MonarrError::Parse(
+            "ut_metadata info payload is not a bencode dictionary".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Convert verified raw BEP-9 `info` dictionary bytes for a BEP-52 v2 magnet into a full
+/// `TorrentMetainfo` without re-encoding the `info` dictionary.
+pub fn info_dict_to_metainfo_v2(
+    raw_info: &[u8],
+    expected_info_hash_v2: &[u8; 32],
+    trackers: &[String],
+) -> Result<TorrentMetainfo> {
+    verify_info_hash_v2(raw_info, expected_info_hash_v2)?;
+    let non_empty_trackers: Vec<String> = trackers
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let announce = non_empty_trackers.first().map(String::as_str);
+    let announce_list = if non_empty_trackers.len() > 1 {
+        non_empty_trackers
+            .iter()
+            .map(|t| vec![t.clone()])
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let torrent_bytes = build_torrent_bytes_from_raw_info(raw_info, announce, &announce_list);
+
+    let meta = TorrentMetainfo::from_bytes(&torrent_bytes)?;
+    if meta.info_hash_v2 != Some(*expected_info_hash_v2) {
+        return Err(MonarrError::Policy(
+            "converted TorrentMetainfo v2 info_hash mismatch".into(),
+        ));
+    }
+    Ok(meta)
 }
 
 /// Convert verified raw BEP-9 `info` dictionary bytes into a full `TorrentMetainfo` without
@@ -654,5 +758,66 @@ mod tests {
             .unwrap_err();
         assert!(matches!(cap_err, MonarrError::Policy(_)));
         assert_eq!(cap_assembler.total_size(), None);
+    }
+
+    #[test]
+    fn v2_magnet_sha256_verification_and_single_bad_piece_survival() {
+        use sha2::Sha256;
+
+        // Build a valid pure BEP-52 v2 info dictionary (> 16 KiB -> 2 pieces).
+        let piece_len = 16_384i64;
+        let mut file_tree = BTreeMap::new();
+        for i in 0..450u32 {
+            let mut leaf = BTreeMap::new();
+            leaf.insert(b"length".to_vec(), BencodeValue::Int(1024));
+            leaf.insert(b"pieces root".to_vec(), BencodeValue::Bytes(vec![0x33; 32]));
+            let mut inner = BTreeMap::new();
+            inner.insert(Vec::new(), BencodeValue::Dict(leaf));
+            file_tree.insert(
+                format!("file_{i:04}_padding_name_for_size.bin").into_bytes(),
+                BencodeValue::Dict(inner),
+            );
+        }
+        let mut info = BTreeMap::new();
+        info.insert(b"file tree".to_vec(), BencodeValue::Dict(file_tree));
+        info.insert(b"meta version".to_vec(), BencodeValue::Int(2));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"v2-release".to_vec()),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(piece_len));
+        let raw_info = BencodeValue::Dict(info).encode();
+        assert!(raw_info.len() > METADATA_PIECE_SIZE);
+
+        let v2_hash: [u8; 32] = Sha256::digest(&raw_info).into();
+        let mut v1_trunc = [0u8; 20];
+        v1_trunc.copy_from_slice(&v2_hash[..20]);
+
+        let mut assembler = MetadataAssembler::new_v2(v1_trunc, v2_hash);
+        // Peer A delivers piece 0 cleanly.
+        let p0 = build_ut_metadata_response(&raw_info, 0);
+        assert!(!assembler.apply_message(&p0).unwrap());
+        assert_eq!(assembler.received_pieces(), 1);
+
+        // Peer B sends a bad piece 1 (wrong length) -> fails WITHOUT discarding piece 0!
+        assert!(assembler.push_piece(1, raw_info.len(), b"bad").is_err());
+        assert_eq!(assembler.received_pieces(), 1);
+
+        // Peer B attempts to overwrite already-received piece 0 with garbage -> ignored!
+        let garbage = vec![0xEE; METADATA_PIECE_SIZE];
+        assert!(!assembler.push_piece(0, raw_info.len(), &garbage).unwrap());
+
+        // Peer A delivers valid remaining pieces -> SHA-256 passes!
+        let total_pieces = raw_info.len().div_ceil(METADATA_PIECE_SIZE);
+        for idx in 1..total_pieces {
+            let msg = build_ut_metadata_response(&raw_info, idx as u32);
+            let done = assembler.apply_message(&msg).unwrap();
+            assert_eq!(done, idx + 1 == total_pieces);
+        }
+        let meta = assembler
+            .into_metainfo(&["https://tracker.example/announce".to_string()])
+            .unwrap();
+        assert_eq!(meta.info_hash_v2, Some(v2_hash));
+        assert_eq!(meta.name, "v2-release");
     }
 }

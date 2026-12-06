@@ -176,9 +176,14 @@ impl PeerMessage {
                 writer.write_all(&buf).await?;
             }
             Self::Bitfield(bits) => {
-                let len = (1 + bits.len()) as u32;
-                writer.write_all(&len.to_be_bytes()).await?;
-                writer.write_all(&[5]).await?;
+                let len = u32::try_from(1usize.checked_add(bits.len()).ok_or_else(|| {
+                    MonarrError::Parse("Bitfield message length overflow".into())
+                })?)
+                .map_err(|_| MonarrError::Parse("Bitfield message length overflow".into()))?;
+                let mut hdr = [0u8; 5];
+                hdr[0..4].copy_from_slice(&len.to_be_bytes());
+                hdr[4] = 5;
+                writer.write_all(&hdr).await?;
                 writer.write_all(bits).await?;
             }
             Self::Request {
@@ -199,11 +204,17 @@ impl PeerMessage {
                 begin,
                 block,
             } => {
-                let len = (9 + block.len()) as u32;
-                writer.write_all(&len.to_be_bytes()).await?;
-                writer.write_all(&[7]).await?;
-                writer.write_all(&index.to_be_bytes()).await?;
-                writer.write_all(&begin.to_be_bytes()).await?;
+                let len =
+                    u32::try_from(9usize.checked_add(block.len()).ok_or_else(|| {
+                        MonarrError::Parse("Piece message length overflow".into())
+                    })?)
+                    .map_err(|_| MonarrError::Parse("Piece message length overflow".into()))?;
+                let mut hdr = [0u8; 13];
+                hdr[0..4].copy_from_slice(&len.to_be_bytes());
+                hdr[4] = 7;
+                hdr[5..9].copy_from_slice(&index.to_be_bytes());
+                hdr[9..13].copy_from_slice(&begin.to_be_bytes());
+                writer.write_all(&hdr).await?;
                 writer.write_all(block).await?;
             }
             Self::Cancel {
@@ -256,9 +267,15 @@ impl PeerMessage {
                 writer.write_all(&buf).await?;
             }
             Self::Extended { ext_id, payload } => {
-                let len = (2 + payload.len()) as u32;
-                writer.write_all(&len.to_be_bytes()).await?;
-                writer.write_all(&[20, *ext_id]).await?;
+                let len = u32::try_from(2usize.checked_add(payload.len()).ok_or_else(|| {
+                    MonarrError::Parse("Extended message length overflow".into())
+                })?)
+                .map_err(|_| MonarrError::Parse("Extended message length overflow".into()))?;
+                let mut hdr = [0u8; 6];
+                hdr[0..4].copy_from_slice(&len.to_be_bytes());
+                hdr[4] = 20;
+                hdr[5] = *ext_id;
+                writer.write_all(&hdr).await?;
                 writer.write_all(payload).await?;
             }
             Self::HashRequest {
@@ -371,10 +388,10 @@ impl PeerMessage {
         } else {
             let body = &scratch[1..len];
             match msg_id {
-                0 => Ok(Self::Choke),
-                1 => Ok(Self::Unchoke),
-                2 => Ok(Self::Interested),
-                3 => Ok(Self::NotInterested),
+                0 if body.is_empty() => Ok(Self::Choke),
+                1 if body.is_empty() => Ok(Self::Unchoke),
+                2 if body.is_empty() => Ok(Self::Interested),
+                3 if body.is_empty() => Ok(Self::NotInterested),
                 4 if body.len() == 4 => Ok(Self::Have(u32::from_be_bytes(
                     body.try_into().unwrap_or([0; 4]),
                 ))),
@@ -546,7 +563,11 @@ pub async fn fetch_verified_piece<S: AsyncRead + AsyncWrite + Unpin>(
                 piece[offset..offset + req_len].copy_from_slice(&block);
                 offset += req_len;
             }
-            PeerMessage::KeepAlive => continue,
+            PeerMessage::KeepAlive
+            | PeerMessage::Have(_)
+            | PeerMessage::Port(_)
+            | PeerMessage::SuggestPiece(_)
+            | PeerMessage::AllowedFast(_) => continue,
             other => {
                 return Err(MonarrError::Transfer {
                     backend: "native_bt".into(),
@@ -708,5 +729,89 @@ mod tests {
             "scratch must not inflate to 256 KiB on 16 KiB blocks, got {}",
             scratch.capacity()
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_non_empty_body_on_fixed_control_message_ids_0_to_3() {
+        for msg_id in 0u8..=3u8 {
+            // Length = 2 (msg_id + 1 spurious byte) must fail parse.
+            let mut wire = Vec::new();
+            wire.extend_from_slice(&2u32.to_be_bytes());
+            wire.push(msg_id);
+            wire.push(0x99);
+            let mut cur = Cursor::new(wire);
+            let err = PeerMessage::read_from(&mut cur).await.unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Parse(_)),
+                "expected Parse error for msg_id {msg_id} with trailing byte, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn piece_header_writes_in_single_13_byte_call_and_coalesces_in_32k_bufwriter() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct RecordingWriter {
+            writes: Vec<usize>,
+            buf: Vec<u8>,
+        }
+        impl AsyncWrite for RecordingWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                data: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.writes.push(data.len());
+                self.buf.extend_from_slice(data);
+                Poll::Ready(Ok(data.len()))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // Unbuffered: 13-byte header in 1 write + 16384-byte block in 1 write (not 4+1).
+        let mut raw_rec = RecordingWriter {
+            writes: Vec::new(),
+            buf: Vec::new(),
+        };
+        let block = Bytes::from(vec![0x5Au8; BLOCK_SIZE as usize]);
+        PeerMessage::Piece {
+            index: 7,
+            begin: 16_384,
+            block: block.clone(),
+        }
+        .write_no_flush(&mut raw_rec)
+        .await
+        .unwrap();
+        assert_eq!(raw_rec.writes, vec![13, BLOCK_SIZE as usize]);
+
+        // Inside 32 KiB BufWriter: entire 16,397-byte Piece frame flushes in ONE write call.
+        let inner = RecordingWriter {
+            writes: Vec::new(),
+            buf: Vec::new(),
+        };
+        let mut bw = tokio::io::BufWriter::with_capacity(32 * 1024, inner);
+        PeerMessage::Piece {
+            index: 7,
+            begin: 16_384,
+            block,
+        }
+        .write_to(&mut bw)
+        .await
+        .unwrap();
+        let inner = bw.into_inner();
+        assert_eq!(inner.writes, vec![13 + BLOCK_SIZE as usize]);
     }
 }

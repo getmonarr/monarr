@@ -3,11 +3,13 @@ use chrono::{DateTime, Utc};
 use monarr_core::config::EncryptionMode;
 use monarr_core::{redact_url_secrets, MonarrError, Result};
 use percent_encoding::{percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use rand::seq::SliceRandom;
 use rand::Rng;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
@@ -463,6 +465,8 @@ impl TrackerSession {
         self.tracker_id = None;
         self.active_tracker_url = None;
         self.consecutive_failures = 0;
+        self.interval_secs = 1800;
+        self.min_interval_secs = 60;
     }
 
     /// Pure read-only announce planning: never mutates `session_started`, `completed_sent`,
@@ -895,6 +899,91 @@ pub async fn announce_outcome_with_guard(
 
 pub const MAX_TRACKER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
+/// BEP-15 UDP connection_id cache TTL (60s per spec).
+const UDP_CONN_ID_TTL: Duration = Duration::from_secs(60);
+const UDP_CONN_ID_CACHE_CAP: usize = 512;
+
+fn udp_conn_id_cache() -> &'static Mutex<HashMap<SocketAddr, (u64, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<SocketAddr, (u64, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lookup_cached_udp_conn_id(target: SocketAddr, now: Instant) -> Option<u64> {
+    let mut g = udp_conn_id_cache().lock().ok()?;
+    if let Some(&(conn_id, ts)) = g.get(&target) {
+        if now.saturating_duration_since(ts) < UDP_CONN_ID_TTL {
+            return Some(conn_id);
+        }
+        g.remove(&target);
+    }
+    None
+}
+
+fn store_cached_udp_conn_id(target: SocketAddr, conn_id: u64, now: Instant) {
+    if let Ok(mut g) = udp_conn_id_cache().lock() {
+        if g.len() >= UDP_CONN_ID_CACHE_CAP && !g.contains_key(&target) {
+            g.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < UDP_CONN_ID_TTL);
+            if g.len() >= UDP_CONN_ID_CACHE_CAP {
+                if let Some(oldest) = g
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(&addr, _)| addr)
+                {
+                    g.remove(&oldest);
+                }
+            }
+        }
+        g.insert(target, (conn_id, now));
+    }
+}
+
+fn evict_cached_udp_conn_id(target: SocketAddr) {
+    if let Ok(mut g) = udp_conn_id_cache().lock() {
+        g.remove(&target);
+    }
+}
+
+/// Shuffle URLs within each BEP-12 tier while preserving tier precedence order.
+pub fn shuffle_bep12_tiers(tiers: &[Vec<String>]) -> Vec<Vec<String>> {
+    let mut rng = rand::thread_rng();
+    shuffle_bep12_tiers_with_rng(tiers, &mut rng)
+}
+
+/// Deterministic RNG variant of `shuffle_bep12_tiers`.
+pub fn shuffle_bep12_tiers_with_rng(tiers: &[Vec<String>], rng: &mut impl Rng) -> Vec<Vec<String>> {
+    let mut out = Vec::with_capacity(tiers.len());
+    for tier in tiers {
+        let mut cloned: Vec<String> = tier
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cloned.len() > 1 {
+            cloned.shuffle(rng);
+        }
+        if !cloned.is_empty() {
+            out.push(cloned);
+        }
+    }
+    out
+}
+
+/// Parse HTTP `Retry-After` header (delta-seconds or RFC 2822 HTTP-date) clamped to `60..=86400`.
+pub fn parse_retry_after_secs(val: &str) -> Option<u64> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(secs.clamp(60, 86_400));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
+        let delta = (dt.with_timezone(&Utc) - Utc::now()).num_seconds().max(0) as u64;
+        return Some(delta.clamp(60, 86_400));
+    }
+    None
+}
+
 pub(crate) fn udp_bind_addr_for_target(target: SocketAddr) -> &'static str {
     match target {
         SocketAddr::V4(_) => "0.0.0.0:0",
@@ -1068,22 +1157,41 @@ async fn announce_http(
 
     let status = resp.status();
     if !status.is_success() {
+        let status_code = status.as_u16();
+        let retry_after_secs = if matches!(status_code, 429 | 503) {
+            resp.headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_retry_after_secs)
+        } else {
+            None
+        };
         let raw = read_http_body_capped(resp, MAX_TRACKER_RESPONSE_BYTES)
             .await
             .unwrap_or_default();
-        if let Ok(AnnounceOutcome::Failure(fail)) =
-            parse_http_announce_outcome(&raw, Some(status.as_u16()))
+        if let Ok(AnnounceOutcome::Failure(mut fail)) =
+            parse_http_announce_outcome(&raw, Some(status_code))
         {
+            if !fail.tracker_directed {
+                if let Some(secs) = retry_after_secs {
+                    fail.retry = TrackerRetryDirective::AfterSecs(secs);
+                    fail.tracker_directed = true;
+                }
+            }
             return Ok(AnnounceOutcome::Failure(fail));
         }
+        let (retry, tracker_directed) = match retry_after_secs {
+            Some(secs) => (TrackerRetryDirective::AfterSecs(secs), true),
+            None => (classify_fatal_failure_reason("", Some(status_code)), false),
+        };
         return Ok(AnnounceOutcome::Failure(TrackerFailure {
             reason: format!(
                 "tracker HTTP {status} ({})",
                 redact_url_secrets(&params.announce_url)
             ),
-            retry: classify_fatal_failure_reason("", Some(status.as_u16())),
-            http_status: Some(status.as_u16()),
-            tracker_directed: false,
+            retry,
+            http_status: Some(status_code),
+            tracker_directed,
         }));
     }
 
@@ -1291,7 +1399,7 @@ async fn udp_send_recv_with_retry(
     const MAX_ATTEMPTS: usize = 3;
     let total_budget = timeout.max(Duration::from_millis(50));
     let overall_deadline = tokio::time::Instant::now() + total_budget;
-    let mut resp_buf = [0u8; 2048];
+    let mut resp_buf = [0u8; 8192];
 
     for attempt in 0..MAX_ATTEMPTS {
         let now = tokio::time::Instant::now();
@@ -1317,18 +1425,18 @@ async fn udp_send_recv_with_retry(
             let wait_for = attempt_deadline.saturating_duration_since(cur);
             match tokio::time::timeout(wait_for, sock.recv(&mut resp_buf)).await {
                 Ok(Ok(n)) => {
+                    if n < 8 {
+                        continue;
+                    }
                     if let Some(err_msg) = parse_udp_error_packet(&resp_buf[..n], expected_tx) {
                         return Err(MonarrError::Transfer {
                             backend: "native_bt".into(),
                             message: format!("udp tracker {phase} error: {err_msg}"),
                         });
                     }
-                    if n >= 8 {
-                        let resp_tx =
-                            u32::from_be_bytes(resp_buf[4..8].try_into().unwrap_or([0; 4]));
-                        if resp_tx != expected_tx {
-                            continue;
-                        }
+                    let resp_tx = u32::from_be_bytes(resp_buf[4..8].try_into().unwrap_or([0; 4]));
+                    if resp_tx != expected_tx {
+                        continue;
                     }
                     return Ok(resp_buf[..n].to_vec());
                 }
@@ -1342,6 +1450,33 @@ async fn udp_send_recv_with_retry(
         backend: "native_bt".into(),
         message: format!("udp tracker {phase} timed out after {MAX_ATTEMPTS} attempts"),
     })
+}
+
+async fn fetch_udp_conn_id(sock: &UdpSocket, target: SocketAddr, timeout: Duration) -> Result<u64> {
+    let tx_id: u32 = rand::thread_rng().gen();
+    let mut connect_req = [0u8; 16];
+    connect_req[0..8].copy_from_slice(&0x417_2710_1980u64.to_be_bytes());
+    connect_req[8..12].copy_from_slice(&0u32.to_be_bytes()); // action = connect
+    connect_req[12..16].copy_from_slice(&tx_id.to_be_bytes());
+
+    let conn_resp = udp_send_recv_with_retry(sock, &connect_req, tx_id, timeout, "connect").await?;
+    if conn_resp.len() < 16 {
+        return Err(MonarrError::Transfer {
+            backend: "native_bt".into(),
+            message: "udp connect response too short".into(),
+        });
+    }
+    let resp_action = u32::from_be_bytes(conn_resp[0..4].try_into().unwrap_or([0; 4]));
+    let resp_tx = u32::from_be_bytes(conn_resp[4..8].try_into().unwrap_or([0; 4]));
+    if resp_action != 0 || resp_tx != tx_id {
+        return Err(MonarrError::Transfer {
+            backend: "native_bt".into(),
+            message: "udp connect action/tx mismatch".into(),
+        });
+    }
+    let cid = u64::from_be_bytes(conn_resp[8..16].try_into().unwrap_or([0; 8]));
+    store_cached_udp_conn_id(target, cid, Instant::now());
+    Ok(cid)
 }
 
 /// BEP-15 UDP tracker announce (connect -> announce) with bounded retransmit retries.
@@ -1408,52 +1543,51 @@ async fn announce_udp(
         }
     };
 
-    let tx_id: u32 = rand::thread_rng().gen();
-    let mut connect_req = [0u8; 16];
-    connect_req[0..8].copy_from_slice(&0x417_2710_1980u64.to_be_bytes());
-    connect_req[8..12].copy_from_slice(&0u32.to_be_bytes()); // action = connect
-    connect_req[12..16].copy_from_slice(&tx_id.to_be_bytes());
+    let build_ann_req = |conn_id: u64, tx_id2: u32, key: u32| -> [u8; 98] {
+        let mut ann_req = [0u8; 98];
+        ann_req[0..8].copy_from_slice(&conn_id.to_be_bytes());
+        ann_req[8..12].copy_from_slice(&1u32.to_be_bytes()); // action = announce
+        ann_req[12..16].copy_from_slice(&tx_id2.to_be_bytes());
+        ann_req[16..36].copy_from_slice(&params.info_hash);
+        ann_req[36..56].copy_from_slice(&params.peer_id);
+        ann_req[56..64].copy_from_slice(&params.downloaded.to_be_bytes());
+        ann_req[64..72].copy_from_slice(&params.left.to_be_bytes());
+        ann_req[72..80].copy_from_slice(&params.uploaded.to_be_bytes());
+        ann_req[80..84].copy_from_slice(&params.event.udp_code().to_be_bytes());
+        ann_req[84..88].copy_from_slice(&0u32.to_be_bytes()); // IP = default
+        ann_req[88..92].copy_from_slice(&key.to_be_bytes());
+        ann_req[92..96].copy_from_slice(&(params.numwant as i32).to_be_bytes());
+        ann_req[96..98].copy_from_slice(&params.port.to_be_bytes());
+        ann_req
+    };
 
-    let conn_resp =
-        udp_send_recv_with_retry(&sock, &connect_req, tx_id, timeout, "connect").await?;
-    if conn_resp.len() < 16 {
-        return Err(MonarrError::Transfer {
-            backend: "native_bt".into(),
-            message: "udp connect response too short".into(),
-        });
-    }
-    let resp_action = u32::from_be_bytes(conn_resp[0..4].try_into().unwrap_or([0; 4]));
-    let resp_tx = u32::from_be_bytes(conn_resp[4..8].try_into().unwrap_or([0; 4]));
-    if resp_action != 0 || resp_tx != tx_id {
-        return Err(MonarrError::Transfer {
-            backend: "native_bt".into(),
-            message: "udp connect action/tx mismatch".into(),
-        });
-    }
-    let conn_id = u64::from_be_bytes(conn_resp[8..16].try_into().unwrap_or([0; 8]));
-
-    let tx_id2: u32 = rand::thread_rng().gen();
     let key: u32 = params
         .key
         .as_deref()
         .and_then(|s| u32::from_str_radix(s, 16).ok())
         .unwrap_or_else(|| rand::thread_rng().gen());
-    let mut ann_req = [0u8; 98];
-    ann_req[0..8].copy_from_slice(&conn_id.to_be_bytes());
-    ann_req[8..12].copy_from_slice(&1u32.to_be_bytes()); // action = announce
-    ann_req[12..16].copy_from_slice(&tx_id2.to_be_bytes());
-    ann_req[16..36].copy_from_slice(&params.info_hash);
-    ann_req[36..56].copy_from_slice(&params.peer_id);
-    ann_req[56..64].copy_from_slice(&params.downloaded.to_be_bytes());
-    ann_req[64..72].copy_from_slice(&params.left.to_be_bytes());
-    ann_req[72..80].copy_from_slice(&params.uploaded.to_be_bytes());
-    ann_req[80..84].copy_from_slice(&params.event.udp_code().to_be_bytes());
-    ann_req[84..88].copy_from_slice(&0u32.to_be_bytes()); // IP = default
-    ann_req[88..92].copy_from_slice(&key.to_be_bytes());
-    ann_req[92..96].copy_from_slice(&(params.numwant as i32).to_be_bytes());
-    ann_req[96..98].copy_from_slice(&params.port.to_be_bytes());
 
-    let ann_resp = udp_send_recv_with_retry(&sock, &ann_req, tx_id2, timeout, "announce").await?;
+    let cached_cid = lookup_cached_udp_conn_id(target_addr, Instant::now());
+    let (conn_id, used_cache) = match cached_cid {
+        Some(cid) => (cid, true),
+        None => (fetch_udp_conn_id(&sock, target_addr, timeout).await?, false),
+    };
+
+    let mut tx_id2: u32 = rand::thread_rng().gen();
+    let ann_req = build_ann_req(conn_id, tx_id2, key);
+    let ann_resp =
+        match udp_send_recv_with_retry(&sock, &ann_req, tx_id2, timeout, "announce").await {
+            Ok(resp) => resp,
+            Err(_) if used_cache => {
+                // Cached connection_id may have been evicted on tracker restart; reconnect once.
+                evict_cached_udp_conn_id(target_addr);
+                let fresh_cid = fetch_udp_conn_id(&sock, target_addr, timeout).await?;
+                tx_id2 = rand::thread_rng().gen();
+                let retry_req = build_ann_req(fresh_cid, tx_id2, key);
+                udp_send_recv_with_retry(&sock, &retry_req, tx_id2, timeout, "announce").await?
+            }
+            Err(e) => return Err(e),
+        };
     if ann_resp.len() < 20 {
         return Err(MonarrError::Transfer {
             backend: "native_bt".into(),
@@ -1476,13 +1610,7 @@ async fn announce_udp(
     if target_addr.is_ipv6() {
         peers.extend(parse_compact_peers_v6(&ann_resp[20..]));
     } else {
-        for chunk in ann_resp[20..].chunks_exact(6) {
-            let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
-            let p = u16::from_be_bytes([chunk[4], chunk[5]]);
-            if p > 0 {
-                peers.push(SocketAddr::new(IpAddr::V4(ip), p));
-            }
-        }
+        peers.extend(parse_compact_peers_v4(&ann_resp[20..]));
     }
 
     Ok(AnnounceResponse {
@@ -2547,5 +2675,188 @@ mod tests {
             !msg.contains("0123456789abcdef") && !msg.contains("SECRET99"),
             "reqwest transport error leaked passkey/secret: {msg}"
         );
+    }
+
+    #[test]
+    fn bep12_tier_shuffle_preserves_tier_precedence_and_switch_resets_intervals() {
+        use rand::SeedableRng;
+        let tiers = vec![
+            vec![
+                "https://t0-a.example/announce".to_string(),
+                "https://t0-b.example/announce".to_string(),
+                "https://t0-c.example/announce".to_string(),
+            ],
+            vec![
+                "https://t1-a.example/announce".to_string(),
+                "https://t1-b.example/announce".to_string(),
+            ],
+        ];
+        let mut rng = rand::rngs::StdRng::seed_from_u64(42);
+        let shuffled = shuffle_bep12_tiers_with_rng(&tiers, &mut rng);
+        assert_eq!(shuffled.len(), 2);
+        assert_eq!(shuffled[0].len(), 3);
+        assert_eq!(shuffled[1].len(), 2);
+        assert!(shuffled[0].iter().all(|u| u.contains("t0-")));
+        assert!(shuffled[1].iter().all(|u| u.contains("t1-")));
+
+        let mut s = TrackerSession::new(false);
+        s.interval_secs = 3600;
+        s.min_interval_secs = 420;
+        s.reset_for_tracker_switch("https://t1-a.example/announce", false);
+        assert_eq!(s.interval_secs, 1800);
+        assert_eq!(s.min_interval_secs, 60);
+    }
+
+    #[tokio::test]
+    async fn udp_announce_handles_8kib_reply_ignores_short_packets_and_caches_conn_id() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let server = UdpSocket::bind("[::1]:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let connect_count = Arc::new(AtomicUsize::new(0));
+        let cc = Arc::clone(&connect_count);
+
+        let srv_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let conn_id: u64 = 0xDEAD_BEEF_CAFE_0001;
+            for _ in 0..3 {
+                let Ok(Ok((n, peer))) =
+                    tokio::time::timeout(Duration::from_secs(3), server.recv_from(&mut buf)).await
+                else {
+                    break;
+                };
+                if n < 16 {
+                    continue;
+                }
+                let action = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+                let tx_id = u32::from_be_bytes(buf[12..16].try_into().unwrap());
+                if action == 0 {
+                    cc.fetch_add(1, Ordering::SeqCst);
+                    // Send a <8-byte garbage packet first; client MUST ignore it and wait for valid reply.
+                    let _ = server.send_to(&[0x01, 0x02, 0x03], peer).await;
+                    let mut resp = [0u8; 16];
+                    resp[0..4].copy_from_slice(&0u32.to_be_bytes());
+                    resp[4..8].copy_from_slice(&tx_id.to_be_bytes());
+                    resp[8..16].copy_from_slice(&conn_id.to_be_bytes());
+                    let _ = server.send_to(&resp, peer).await;
+                } else if action == 1 {
+                    // Build a >2048 B IPv6 announce response (200 IPv6 peers = 20 + 3600 = 3620 B).
+                    let _ = server.send_to(&[0xFF; 4], peer).await;
+                    let mut resp = Vec::with_capacity(20 + 200 * 18);
+                    resp.extend_from_slice(&1u32.to_be_bytes());
+                    resp.extend_from_slice(&tx_id.to_be_bytes());
+                    resp.extend_from_slice(&1800u32.to_be_bytes());
+                    resp.extend_from_slice(&10u32.to_be_bytes());
+                    resp.extend_from_slice(&190u32.to_be_bytes());
+                    for i in 1u16..=200u16 {
+                        let ip = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, i);
+                        resp.extend_from_slice(&ip.octets());
+                        resp.extend_from_slice(&(6000 + i).to_be_bytes());
+                    }
+                    let _ = server.send_to(&resp, peer).await;
+                }
+            }
+        });
+
+        let http = Client::builder().no_proxy().build().unwrap();
+        let params = AnnounceParams {
+            announce_url: format!("udp://[::1]:{}/announce", addr.port()),
+            info_hash: [0x22; 20],
+            peer_id: *b"-MN0100-123456789012",
+            numwant: 200,
+            ..Default::default()
+        };
+        let r1 = announce_with_guard(
+            &http,
+            &params,
+            Duration::from_secs(2),
+            false,
+            None,
+            None,
+            "Monarr/0.1.0",
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1.peers.len(), 200);
+
+        // Second announce within 60s MUST reuse the cached connection_id (no second connect).
+        let r2 = announce_with_guard(
+            &http,
+            &params,
+            Duration::from_secs(2),
+            false,
+            None,
+            None,
+            "Monarr/0.1.0",
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2.peers.len(), 200);
+        assert_eq!(connect_count.load(Ordering::SeqCst), 1);
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_429_and_503_retry_after_header_maps_to_after_secs() {
+        use axum::{http::StatusCode, routing::get, Router};
+
+        assert_eq!(parse_retry_after_secs("120"), Some(120));
+        assert_eq!(parse_retry_after_secs("5"), Some(60));
+        assert_eq!(parse_retry_after_secs("999999"), Some(86_400));
+
+        let app = Router::new()
+            .route(
+                "/429",
+                get(|| async {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(axum::http::header::RETRY_AFTER, "300")],
+                        "rate limited",
+                    )
+                }),
+            )
+            .route(
+                "/503",
+                get(|| async {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(axum::http::header::RETRY_AFTER, "180")],
+                        "maintenance",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let http = Client::builder().no_proxy().build().unwrap();
+        for (path, expected_secs, expected_code) in [("/429", 300, 429), ("/503", 180, 503)] {
+            let outcome = announce_outcome_with_guard(
+                &http,
+                &AnnounceParams {
+                    announce_url: format!("http://127.0.0.1:{}{path}", addr.port()),
+                    ..Default::default()
+                },
+                Duration::from_secs(2),
+                false,
+                None,
+                None,
+                "Monarr/0.1.0",
+            )
+            .await
+            .unwrap();
+            match outcome {
+                AnnounceOutcome::Failure(f) => {
+                    assert_eq!(f.http_status, Some(expected_code));
+                    assert_eq!(f.retry, TrackerRetryDirective::AfterSecs(expected_secs));
+                    assert!(f.tracker_directed);
+                }
+                other => panic!("expected Failure with Retry-After, got {other:?}"),
+            }
+        }
+        srv.abort();
     }
 }

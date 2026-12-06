@@ -184,9 +184,193 @@ pub struct CompactNode {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 struct PendingDhtQuery {
+    target_addr: SocketAddr,
     info_hash: Option<[u8; 20]>,
     info_hash_hex: Option<String>,
     created_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RoutingEntry {
+    node: CompactNode,
+    last_seen: Instant,
+    failed_queries: u32,
+}
+
+/// Bounded Kademlia-style DHT routing table with /24 (/48 IPv6) Sybil prefix diversity and
+/// liveness-first LRU eviction at `MAX_ROUTING_NODES`.
+#[derive(Debug)]
+struct DhtRoutingTable {
+    nodes: HashMap<SocketAddr, RoutingEntry>,
+    prefixes: HashMap<SubnetPrefix, SocketAddr>,
+    max_nodes: usize,
+}
+
+impl DhtRoutingTable {
+    fn new(max_nodes: usize) -> Self {
+        Self {
+            nodes: HashMap::new(),
+            prefixes: HashMap::new(),
+            max_nodes: max_nodes.max(1),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, addr: &SocketAddr) -> bool {
+        self.nodes.contains_key(addr)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &CompactNode> {
+        self.nodes.values().map(|e| &e.node)
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &SocketAddr> {
+        self.nodes.keys()
+    }
+
+    fn touch_alive(&mut self, addr: SocketAddr, now: Instant) {
+        if let Some(entry) = self.nodes.get_mut(&addr) {
+            entry.last_seen = now;
+            entry.failed_queries = 0;
+        }
+    }
+
+    fn mark_timeout(&mut self, addr: SocketAddr) {
+        if let Some(entry) = self.nodes.get_mut(&addr) {
+            entry.failed_queries = entry.failed_queries.saturating_add(1);
+        }
+    }
+
+    fn remove_addr(&mut self, addr: &SocketAddr) {
+        if let Some(removed) = self.nodes.remove(addr) {
+            let pfx = subnet_prefix(removed.node.addr.ip());
+            if self.prefixes.get(&pfx) == Some(addr) {
+                self.prefixes.remove(&pfx);
+            }
+        }
+    }
+
+    /// Insert `node` (or refresh if already known). When full, evicts the node with the most
+    /// failed queries (breaking ties by oldest `last_seen` LRU).
+    fn insert_or_replace(&mut self, node: CompactNode, now: Instant) -> bool {
+        if let Some(existing) = self.nodes.get_mut(&node.addr) {
+            existing.node = node;
+            existing.last_seen = now;
+            existing.failed_queries = 0;
+            return true;
+        }
+        let pfx = subnet_prefix(node.addr.ip());
+        if let Some(&existing_addr) = self.prefixes.get(&pfx) {
+            // Only replace an existing node in the same /24 (/48) prefix if it has failed queries.
+            let stale = self
+                .nodes
+                .get(&existing_addr)
+                .is_some_and(|e| e.failed_queries > 0);
+            if !stale {
+                return false;
+            }
+            self.remove_addr(&existing_addr);
+        }
+        if self.nodes.len() >= self.max_nodes {
+            let victim = self
+                .nodes
+                .iter()
+                .max_by(|(_, a), (_, b)| {
+                    a.failed_queries
+                        .cmp(&b.failed_queries)
+                        .then_with(|| b.last_seen.cmp(&a.last_seen))
+                })
+                .map(|(&addr, _)| addr);
+            if let Some(v_addr) = victim {
+                self.remove_addr(&v_addr);
+            } else {
+                return false;
+            }
+        }
+        self.nodes.insert(
+            node.addr,
+            RoutingEntry {
+                node,
+                last_seen: now,
+                failed_queries: 0,
+            },
+        );
+        self.prefixes.insert(pfx, node.addr);
+        true
+    }
+}
+
+/// Match an incoming KRPC response against `pending` requiring BOTH `tx_id` and source-IP
+/// equivalence. Never consumes a pending entry on a spoofed source IP.
+fn take_verified_pending(
+    pending: &mut HashMap<Vec<u8>, PendingDhtQuery>,
+    tx_id: &[u8],
+    from: SocketAddr,
+) -> Option<PendingDhtQuery> {
+    let matches_ip = pending.get(tx_id).is_some_and(|pq| {
+        crate::net_guard::canonical_ip(pq.target_addr.ip())
+            == crate::net_guard::canonical_ip(from.ip())
+    });
+    if !matches_ip {
+        return None;
+    }
+    pending.remove(tx_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_verified_krpc_response(
+    resp: KrpcParsedResponse,
+    from: SocketAddr,
+    now: Instant,
+    pending: &mut HashMap<Vec<u8>, PendingDhtQuery>,
+    routing: &mut DhtRoutingTable,
+    ext_ip_votes: &mut HashMap<SubnetPrefix, IpAddr>,
+    bound_external_ip: &mut Option<IpAddr>,
+    node_id: &mut [u8; 20],
+    opts: &DhtOptions,
+    telemetry: &BtTelemetryCounters,
+) -> Option<(PendingDhtQuery, Vec<CompactNode>, Vec<SocketAddr>)> {
+    let pq = take_verified_pending(pending, &resp.tx_id, from)?;
+    routing.touch_alive(from, now);
+    if opts.enable_bep42 {
+        if let Some(reported_ip) = resp.external_ip {
+            if !crate::net_guard::is_blocked_public_ip(reported_ip) {
+                let voter = subnet_prefix(from.ip());
+                ext_ip_votes.insert(voter, reported_ip);
+                let count = ext_ip_votes.values().filter(|&&v| v == reported_ip).count();
+                if count >= 3 && *bound_external_ip != Some(reported_ip) {
+                    *node_id = bep42_generate_node_id(reported_ip);
+                    *bound_external_ip = Some(reported_ip);
+                }
+                if ext_ip_votes.len() > 128 {
+                    ext_ip_votes.clear();
+                }
+            }
+        }
+    }
+    let safe_nodes: Vec<CompactNode> = resp
+        .nodes
+        .into_iter()
+        .filter(|node| {
+            if crate::net_guard::validate_peer_addr(node.addr, opts.ssrf_mitigation).is_err() {
+                telemetry.ssrf_blocks.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            if opts.enable_bep42 && !bep42_is_valid_node_id(node.addr.ip(), &node.id) {
+                telemetry.dht_bep42_rejected.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            true
+        })
+        .collect();
+    for node in &safe_nodes {
+        routing.insert_or_replace(*node, now);
+    }
+    Some((pq, safe_nodes, resp.peers))
 }
 
 struct ActiveLookup {
@@ -397,6 +581,7 @@ async fn dispatch_lookup_batch(
             pending.insert(
                 tx,
                 PendingDhtQuery {
+                    target_addr: addr,
                     info_hash: Some(lookup.info_hash),
                     info_hash_hex: Some(lookup.info_hash_hex.clone()),
                     created_at: now,
@@ -414,7 +599,7 @@ async fn launch_missing_lookups(
     sock: &UdpSocket,
     node_id: &[u8; 20],
     bootstrap_addrs: &[SocketAddr],
-    routing: &HashMap<SocketAddr, CompactNode>,
+    routing: &DhtRoutingTable,
     lookups: &mut HashMap<[u8; 20], ActiveLookup>,
     last_lookup_at: &mut HashMap<[u8; 20], Instant>,
     pending: &mut HashMap<Vec<u8>, PendingDhtQuery>,
@@ -551,8 +736,7 @@ pub fn spawn_dht_loop(
     tokio::spawn(async move {
         let _guard = guard;
         let mut bootstrap_addrs: Vec<SocketAddr> = Vec::new();
-        let mut routing: HashMap<SocketAddr, CompactNode> = HashMap::new();
-        let mut routing_prefixes: HashSet<SubnetPrefix> = HashSet::new();
+        let mut routing = DhtRoutingTable::new(MAX_ROUTING_NODES);
         let mut pending: HashMap<Vec<u8>, PendingDhtQuery> = HashMap::new();
         let mut lookups: HashMap<[u8; 20], ActiveLookup> = HashMap::new();
         let mut last_lookup_at: HashMap<[u8; 20], Instant> = HashMap::new();
@@ -608,6 +792,7 @@ pub fn spawn_dht_loop(
                                                     pending.insert(
                                                         tx,
                                                         PendingDhtQuery {
+                                                            target_addr: addr,
                                                             info_hash: None,
                                                             info_hash_hex: None,
                                                             created_at: now_dns,
@@ -705,62 +890,24 @@ pub fn spawn_dht_loop(
                     }
                     if let Ok((n, from)) = recv {
                         if let Ok(Some(resp)) = parse_krpc_response(&buf[..n]) {
-                            if opts.enable_bep42 {
-                                if let Some(reported_ip) = resp.external_ip {
-                                    if !crate::net_guard::is_blocked_public_ip(reported_ip) {
-                                        let voter = subnet_prefix(from.ip());
-                                        ext_ip_votes.insert(voter, reported_ip);
-                                        let count = ext_ip_votes
-                                            .values()
-                                            .filter(|&&v| v == reported_ip)
-                                            .count();
-                                        if count >= 3 && bound_external_ip != Some(reported_ip) {
-                                            node_id = bep42_generate_node_id(reported_ip);
-                                            bound_external_ip = Some(reported_ip);
-                                        }
-                                        if ext_ip_votes.len() > 128 {
-                                            ext_ip_votes.clear();
-                                        }
-                                    }
-                                }
-                            }
-                            let pq = pending.remove(&resp.tx_id);
-                            let safe_nodes: Vec<CompactNode> = resp
-                                .nodes
-                                .into_iter()
-                                .filter(|node| {
-                                    if crate::net_guard::validate_peer_addr(
-                                        node.addr,
-                                        opts.ssrf_mitigation,
-                                    )
-                                    .is_err()
-                                    {
-                                        telemetry.ssrf_blocks.fetch_add(1, Ordering::Relaxed);
-                                        return false;
-                                    }
-                                    if opts.enable_bep42
-                                        && !bep42_is_valid_node_id(node.addr.ip(), &node.id)
-                                    {
-                                        telemetry.dht_bep42_rejected.fetch_add(1, Ordering::Relaxed);
-                                        return false;
-                                    }
-                                    true
-                                })
-                                .collect();
-                            for node in &safe_nodes {
-                                if routing.len() < MAX_ROUTING_NODES {
-                                    let pfx = subnet_prefix(node.addr.ip());
-                                    if !routing_prefixes.contains(&pfx)
-                                        && routing.insert(node.addr, *node).is_none()
-                                    {
-                                        routing_prefixes.insert(pfx);
-                                    }
-                                }
-                            }
-                            if let Some(PendingDhtQuery { info_hash: Some(ih), info_hash_hex: Some(hash), .. }) = pq {
-                                if !resp.peers.is_empty() {
-                                    let safe_peers: Vec<SocketAddr> = resp
-                                        .peers
+                            let now_rx = Instant::now();
+                            let Some((pq, safe_nodes, resp_peers)) = apply_verified_krpc_response(
+                                resp,
+                                from,
+                                now_rx,
+                                &mut pending,
+                                &mut routing,
+                                &mut ext_ip_votes,
+                                &mut bound_external_ip,
+                                &mut node_id,
+                                &opts,
+                                &telemetry,
+                            ) else {
+                                continue;
+                            };
+                            if let PendingDhtQuery { info_hash: Some(ih), info_hash_hex: Some(hash), .. } = pq {
+                                if !resp_peers.is_empty() {
+                                    let safe_peers: Vec<SocketAddr> = resp_peers
                                         .into_iter()
                                         .filter(|&a| {
                                             match crate::net_guard::validate_peer_addr(
@@ -849,7 +996,13 @@ pub fn spawn_dht_loop(
                     }
                     tick_count = tick_count.wrapping_add(1);
                     let now = Instant::now();
-                    pending.retain(|_, v| now.saturating_duration_since(v.created_at) < Duration::from_secs(30));
+                    pending.retain(|_, v| {
+                        let keep = now.saturating_duration_since(v.created_at) < Duration::from_secs(30);
+                        if !keep {
+                            routing.mark_timeout(v.target_addr);
+                        }
+                        keep
+                    });
                     lookups.retain(|_, l| {
                         now.saturating_duration_since(l.started_at) < Duration::from_secs(15)
                             && !l.is_exhausted(now, &pending)
@@ -871,6 +1024,7 @@ pub fn spawn_dht_loop(
                             }
                             if pending.len() < MAX_PENDING_TX {
                                 pending.insert(tx, PendingDhtQuery {
+                                    target_addr: addr,
                                     info_hash: None,
                                     info_hash_hex: None,
                                     created_at: now,
@@ -1014,6 +1168,7 @@ mod tests {
         pending.insert(
             vec![1],
             PendingDhtQuery {
+                target_addr: "198.51.100.1:6881".parse().unwrap(),
                 info_hash: Some(ih),
                 info_hash_hex: None,
                 created_at: Instant::now(),
@@ -1086,5 +1241,152 @@ mod tests {
             parsed.external_ip,
             Some(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)))
         );
+    }
+
+    #[test]
+    fn unsolicited_and_ip_mismatched_krpc_replies_never_mutate_routing_or_bep42_votes() {
+        let mut pending: HashMap<Vec<u8>, PendingDhtQuery> = HashMap::new();
+        let legit_addr: SocketAddr = "93.184.216.10:6881".parse().unwrap();
+        let spoof_addr: SocketAddr = "198.51.100.99:6881".parse().unwrap();
+        let now = Instant::now();
+        pending.insert(
+            b"tx1".to_vec(),
+            PendingDhtQuery {
+                target_addr: legit_addr,
+                info_hash: None,
+                info_hash_hex: None,
+                created_at: now,
+            },
+        );
+        let mut routing = DhtRoutingTable::new(MAX_ROUTING_NODES);
+        let mut votes = HashMap::new();
+        let mut bound_ip = None;
+        let orig_node_id = [0x11u8; 20];
+        let mut node_id = orig_node_id;
+        let opts = DhtOptions {
+            ssrf_mitigation: true,
+            enable_bep42: true,
+            ..Default::default()
+        };
+        let tel = BtTelemetryCounters::default();
+        let attacker_node = CompactNode {
+            id: bep42_generate_node_id(IpAddr::V4(Ipv4Addr::new(93, 184, 217, 5))),
+            addr: "93.184.217.5:6881".parse().unwrap(),
+        };
+
+        // 1. Completely unsolicited tx_id -> rejected; routing and ext_ip_votes untouched.
+        let unsolicited = KrpcParsedResponse {
+            tx_id: b"evil".to_vec(),
+            nodes: vec![attacker_node],
+            peers: Vec::new(),
+            external_ip: Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
+        };
+        assert!(apply_verified_krpc_response(
+            unsolicited,
+            spoof_addr,
+            now,
+            &mut pending,
+            &mut routing,
+            &mut votes,
+            &mut bound_ip,
+            &mut node_id,
+            &opts,
+            &tel,
+        )
+        .is_none());
+        assert_eq!(routing.len(), 0);
+        assert!(votes.is_empty());
+        assert_eq!(node_id, orig_node_id);
+
+        // 2. Spoofed source IP with a real pending tx_id -> rejected AND does NOT drop pending!
+        let spoofed = KrpcParsedResponse {
+            tx_id: b"tx1".to_vec(),
+            nodes: vec![attacker_node],
+            peers: Vec::new(),
+            external_ip: Some(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
+        };
+        assert!(apply_verified_krpc_response(
+            spoofed,
+            spoof_addr,
+            now,
+            &mut pending,
+            &mut routing,
+            &mut votes,
+            &mut bound_ip,
+            &mut node_id,
+            &opts,
+            &tel,
+        )
+        .is_none());
+        assert_eq!(routing.len(), 0);
+        assert!(votes.is_empty());
+        assert!(pending.contains_key(b"tx1".as_slice()));
+
+        // 3. Matching tx_id + matching source IP -> accepted!
+        let legit = KrpcParsedResponse {
+            tx_id: b"tx1".to_vec(),
+            nodes: vec![attacker_node],
+            peers: Vec::new(),
+            external_ip: Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))),
+        };
+        assert!(apply_verified_krpc_response(
+            legit,
+            legit_addr,
+            now,
+            &mut pending,
+            &mut routing,
+            &mut votes,
+            &mut bound_ip,
+            &mut node_id,
+            &opts,
+            &tel,
+        )
+        .is_some());
+        assert_eq!(routing.len(), 1);
+        assert_eq!(votes.len(), 1);
+        assert!(!pending.contains_key(b"tx1".as_slice()));
+    }
+
+    #[test]
+    fn routing_table_evicts_dead_and_lru_nodes_at_512_cap() {
+        let mut table = DhtRoutingTable::new(MAX_ROUTING_NODES);
+        let t0 = Instant::now();
+        for i in 0..MAX_ROUTING_NODES {
+            let b1 = ((i >> 8) & 0xFF) as u8;
+            let b2 = (i & 0xFF) as u8;
+            let ip = Ipv4Addr::new(11 + (b1 % 100), b2, ((i * 7) & 0xFF) as u8, 1);
+            let node = CompactNode {
+                id: [b2; 20],
+                addr: SocketAddr::new(IpAddr::V4(ip), 6881),
+            };
+            assert!(table.insert_or_replace(node, t0 + Duration::from_millis(i as u64)));
+        }
+        assert_eq!(table.len(), MAX_ROUTING_NODES);
+
+        // Mark node #100 as timed out (dead) -> it must be evicted first on new insert.
+        let dead_addr = SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(11, 100, ((100 * 7) & 0xFF) as u8, 1)),
+            6881,
+        );
+        table.mark_timeout(dead_addr);
+        let fresh1 = CompactNode {
+            id: [0xEE; 20],
+            addr: "198.51.100.77:6881".parse().unwrap(),
+        };
+        assert!(table.insert_or_replace(fresh1, t0 + Duration::from_secs(60)));
+        assert_eq!(table.len(), MAX_ROUTING_NODES);
+        assert!(!table.contains(&dead_addr));
+        assert!(table.contains(&fresh1.addr));
+
+        // With no dead nodes left, oldest `last_seen` (node #0 at t0) is evicted via LRU.
+        let oldest_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(11, 0, 0, 1)), 6881);
+        let fresh2 = CompactNode {
+            id: [0xDD; 20],
+            addr: "203.0.113.88:6881".parse().unwrap(),
+        };
+        assert!(table.insert_or_replace(fresh2, t0 + Duration::from_secs(120)));
+        assert_eq!(table.len(), MAX_ROUTING_NODES);
+        assert!(!table.contains(&oldest_addr));
+        assert!(table.contains(&fresh2.addr));
     }
 }

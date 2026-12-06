@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 pub const OUR_UT_PEX_ID: u8 = 1;
 pub const MAX_PEX_PEERS_PER_MSG: usize = 50;
+pub const EXT_CLIENT_VERSION: &str = concat!("Monarr ", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExtHandshake {
@@ -45,7 +46,10 @@ pub fn encode_ext_handshake_with_caps(
         root.insert(b"metadata_size".to_vec(), BencodeValue::Int(size));
     }
     root.insert(b"reqq".to_vec(), BencodeValue::Int(i64::from(reqq)));
-    root.insert(b"v".to_vec(), BencodeValue::Bytes(b"Monarr 0.1.0".to_vec()));
+    root.insert(
+        b"v".to_vec(),
+        BencodeValue::Bytes(EXT_CLIENT_VERSION.as_bytes().to_vec()),
+    );
     BencodeValue::Dict(root).encode()
 }
 
@@ -235,7 +239,7 @@ mod tests {
         assert_eq!(parsed.ut_metadata_id, None);
         assert_eq!(parsed.metadata_size, None);
         assert_eq!(parsed.reqq, Some(250));
-        assert_eq!(parsed.client.as_deref(), Some("Monarr 0.1.0"));
+        assert_eq!(parsed.client.as_deref(), Some(EXT_CLIENT_VERSION));
 
         let hs_meta_raw = encode_ext_handshake_with_caps(true, true, Some(65536), 128);
         let hs_meta = parse_ext_handshake(&hs_meta_raw).unwrap();

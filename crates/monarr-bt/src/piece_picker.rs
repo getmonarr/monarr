@@ -147,6 +147,9 @@ pub struct PiecePicker {
     unopened_avail_hist: Vec<u32>,
     unopened_prio_counts: [u32; 9],
     min_unopened_avail: u32,
+    wanted_remaining_pieces: usize,
+    unopened_wanted_count: usize,
+    parole_pieces: HashMap<u32, u64>,
     remaining_bytes: u64,
     cursor: usize,
     request_timeout: Duration,
@@ -197,6 +200,9 @@ impl PiecePicker {
             unopened_avail_hist: vec![unopened_count],
             unopened_prio_counts: [0; 9],
             min_unopened_avail: 0,
+            wanted_remaining_pieces: unopened_count as usize,
+            unopened_wanted_count: unopened_count as usize,
+            parole_pieces: HashMap::new(),
             remaining_bytes,
             cursor,
             request_timeout: Duration::from_secs(30),
@@ -300,21 +306,54 @@ impl PiecePicker {
         self.unopened_prio_counts = [0; 9];
         self.min_unopened_avail = 0;
         self.known_min_avail = 1;
-        for i in 0..self.availability.len() {
+        let mut wanted_rem = 0usize;
+        let mut unopened_wanted = 0usize;
+        for i in 0..self.piece_sizes.len() {
             let p = i as u32;
-            let avail = self.availability[i];
             let prio = self.piece_priorities.get(i).copied().unwrap_or(1);
-            if prio > 0 && !self.have.has(p) && !self.in_flight.contains_key(&p) {
-                self.unopened_add(avail, prio);
+            if prio > 0 && !self.have.has(p) {
+                wanted_rem += 1;
+                if !self.in_flight.contains_key(&p) {
+                    unopened_wanted += 1;
+                    if let Some(&avail) = self.availability.get(i) {
+                        self.unopened_add(avail, prio);
+                    }
+                }
             }
         }
+        self.wanted_remaining_pieces = wanted_rem;
+        self.unopened_wanted_count = unopened_wanted;
         self.sync_min_unopened_avail();
     }
 
     pub fn is_wanted_complete(&self) -> bool {
-        self.piece_sizes.iter().enumerate().all(|(i, _)| {
-            self.piece_priorities.get(i).copied().unwrap_or(1) == 0 || self.have.has(i as u32)
-        })
+        self.wanted_remaining_pieces == 0
+    }
+
+    pub fn wanted_remaining_pieces(&self) -> usize {
+        self.wanted_remaining_pieces
+    }
+
+    pub fn unopened_wanted_count(&self) -> usize {
+        self.unopened_wanted_count
+    }
+
+    pub fn set_piece_parole(&mut self, index: u32, peer_key: u64) {
+        self.parole_pieces.insert(index, peer_key);
+    }
+
+    pub fn clear_piece_parole(&mut self, index: u32) {
+        self.parole_pieces.remove(&index);
+    }
+
+    pub fn piece_parole_peer(&self, index: u32) -> Option<u64> {
+        self.parole_pieces.get(&index).copied()
+    }
+
+    fn is_parole_blocked(&self, piece_idx: u32, peer_key: u64) -> bool {
+        self.parole_pieces
+            .get(&piece_idx)
+            .is_some_and(|&allowed| allowed != peer_key)
     }
 
     /// Return the first missing wanted piece index not already in-flight or in `skip`.
@@ -351,17 +390,8 @@ impl PiecePicker {
             .collect()
     }
 
-    fn has_unopened_wanted(&self) -> bool {
-        for i in 0..self.piece_sizes.len() {
-            let p = i as u32;
-            if self.piece_priorities.get(i).copied().unwrap_or(1) > 0
-                && !self.have.has(p)
-                && !self.in_flight.contains_key(&p)
-            {
-                return true;
-            }
-        }
-        false
+    pub fn has_unopened_wanted(&self) -> bool {
+        self.unopened_wanted_count > 0
     }
 
     fn hist_inc(&mut self, avail: u32) {
@@ -491,6 +521,24 @@ impl PiecePicker {
             && !self.has_unopened_wanted()
     }
 
+    /// Unified in-flight block expiry duration shared by both `PiecePicker` and per-peer sessions.
+    pub fn effective_expiry_for_peer(&self) -> Duration {
+        if self.is_endgame_tail() {
+            let endgame_expiry = Duration::from_millis(
+                self.dials
+                    .endgame_in_flight_expiry_ms
+                    .load(Ordering::Relaxed),
+            );
+            if self.in_flight.len() <= 4 {
+                endgame_expiry.min(Duration::from_millis(2500))
+            } else {
+                endgame_expiry
+            }
+        } else {
+            self.request_timeout
+        }
+    }
+
     pub fn verified_bytes(&self) -> u64 {
         let mut total = 0u64;
         for (idx, sz) in self.piece_sizes.iter().enumerate() {
@@ -559,6 +607,8 @@ impl PiecePicker {
         }
         self.sync_min_unopened_avail();
         self.peer_rates.remove(&peer_key);
+        self.parole_pieces
+            .retain(|_, &mut allowed| allowed != peer_key);
         for piece in self.in_flight.values_mut() {
             piece.release_peer(peer_key);
         }
@@ -643,24 +693,9 @@ impl PiecePicker {
         }
 
         let endgame_thresh = self.dials.endgame_piece_threshold.load(Ordering::Relaxed) as usize;
-        let expiry_thresh = endgame_thresh.max(24);
-        let any_unopened = self.has_unopened_wanted();
-        let in_tight_endgame =
-            !any_unopened && !self.in_flight.is_empty() && self.in_flight.len() <= expiry_thresh;
         if now.saturating_duration_since(self.last_timeout_sweep) >= Duration::from_secs(1) {
             self.last_timeout_sweep = now;
-            let endgame_expiry = Duration::from_millis(
-                self.dials
-                    .endgame_in_flight_expiry_ms
-                    .load(Ordering::Relaxed),
-            );
-            let timeout = if in_tight_endgame && self.in_flight.len() <= 4 {
-                endgame_expiry.min(Duration::from_millis(2500))
-            } else if in_tight_endgame {
-                endgame_expiry
-            } else {
-                self.request_timeout
-            };
+            let timeout = self.effective_expiry_for_peer();
             for (&piece_idx, piece) in &mut self.in_flight {
                 for b in &mut piece.blocks {
                     if !b.received && !b.requested_by.is_empty() {
@@ -740,7 +775,13 @@ impl PiecePicker {
             if out.len() >= effective_max_count {
                 return out;
             }
-            if piece.unrequested_blocks == 0 || !peer_bf.has(piece_idx) {
+            if piece.unrequested_blocks == 0
+                || !peer_bf.has(piece_idx)
+                || self
+                    .parole_pieces
+                    .get(&piece_idx)
+                    .is_some_and(|&a| a != peer_key)
+            {
                 continue;
             }
             if let Some(owner) = piece.owner_peer {
@@ -766,8 +807,10 @@ impl PiecePicker {
             && out.len() < effective_max_count
             && (peer_rate_bps == 0 || peer_rate_bps >= 256 * 1024)
         {
-            if let Some((&piece_idx, piece)) =
-                self.in_flight.iter_mut().find(|(&idx, _)| peer_bf.has(idx))
+            if let Some((&piece_idx, piece)) = self
+                .in_flight
+                .iter_mut()
+                .find(|(&idx, _)| peer_bf.has(idx) && !self.parole_pieces.contains_key(&idx))
             {
                 let mut rescued = 0usize;
                 for b in &mut piece.blocks {
@@ -818,6 +861,7 @@ impl PiecePicker {
                         .unwrap_or(1);
                     if prio > 0 && !self.have.has(idx) {
                         self.unopened_add(0, prio);
+                        self.unopened_wanted_count = self.unopened_wanted_count.saturating_add(1);
                     }
                 }
             }
@@ -849,7 +893,7 @@ impl PiecePicker {
         let n_pieces = self.availability.len();
         let mut scan_iters_accum: u64 = 0;
 
-        while n_pieces > 0 && out.len() < effective_max_count && any_unopened {
+        while n_pieces > 0 && out.len() < effective_max_count && self.has_unopened_wanted() {
             if slow_in_late_tail && self.in_flight.len() >= effective_max_in_flight / 2 {
                 break;
             }
@@ -923,18 +967,21 @@ impl PiecePicker {
                     continue;
                 }
                 scan_iters_accum += 1;
-                let prio = self.piece_priorities.get(idx).copied().unwrap_or(1);
+                let raw_prio = self.piece_priorities.get(idx).copied().unwrap_or(1);
                 let avail = self.availability[idx];
                 let piece_idx = idx as u32;
-                if prio == 0
+                let parole_for_us = self.parole_pieces.get(&piece_idx) == Some(&peer_key);
+                if raw_prio == 0
                     || avail == 0
                     || self.have.has(piece_idx)
                     || self.in_flight.contains_key(&piece_idx)
                     || !peer_bf.has(piece_idx)
+                    || self.is_parole_blocked(piece_idx, peer_key)
                 {
                     offset += 1;
                     continue;
                 }
+                let prio = if parole_for_us { 8 } else { raw_prio };
                 if self.sequential_download {
                     if prio > best_prio {
                         best_prio = prio;
@@ -959,6 +1006,7 @@ impl PiecePicker {
                     if best_prio >= max_unopened_prio
                         && best_avail <= exact_min
                         && picks.len() >= pieces_want
+                        && !self.parole_pieces.values().any(|&a| a == peer_key)
                     {
                         break;
                     }
@@ -1017,14 +1065,18 @@ impl PiecePicker {
                 if let Some(&av) = self.availability.get(next_idx as usize) {
                     self.unopened_remove(av, next_prio);
                 }
+                self.unopened_wanted_count = self.unopened_wanted_count.saturating_sub(1);
                 if piece_sz == 0 {
                     self.have.set(next_idx);
+                    self.wanted_remaining_pieces = self.wanted_remaining_pieces.saturating_sub(1);
                     opened_any = true;
                     continue;
                 }
-                let owner = if !bootstrap_collab
-                    && peer_rate_bps >= 512 * 1024
-                    && peer_rate_bps.saturating_mul(4) >= piece_sz as u64
+                let is_parole_piece = self.parole_pieces.get(&next_idx) == Some(&peer_key);
+                let owner = if is_parole_piece
+                    || (!bootstrap_collab
+                        && peer_rate_bps >= 512 * 1024
+                        && peer_rate_bps.saturating_mul(4) >= piece_sz as u64)
                 {
                     Some(peer_key)
                 } else {
@@ -1057,6 +1109,7 @@ impl PiecePicker {
             self.assist_in_flight_blocks(peer_key, peer_bf, effective_max_count, now, &mut out);
         }
 
+        let any_unopened = self.has_unopened_wanted();
         // 2b. Predictive Straggler Preemption (EFT): when zero unopened pieces remain, a fast
         // peer preempts excess blocks held by a slower peer whose remaining ETA exceeds T_finish + margin,
         // emitting explicit BEP-3 Cancel tuples instead of blind duplicate hedging.
@@ -1082,7 +1135,7 @@ impl PiecePicker {
                 }
                 let mut preempt_candidates: Vec<(u64, Instant, u32, usize, u64)> = Vec::new();
                 for (&piece_idx, piece) in &self.in_flight {
-                    if !peer_bf.has(piece_idx) {
+                    if !peer_bf.has(piece_idx) || self.parole_pieces.contains_key(&piece_idx) {
                         continue;
                     }
                     for (b_idx, b) in piece.blocks.iter().enumerate() {
@@ -1228,7 +1281,7 @@ impl PiecePicker {
             let mut candidates: Vec<(Instant, u32, usize)> = Vec::new();
             let enforce_piece_idle = self.piece_sizes.len() > 2;
             for (&piece_idx, piece) in &self.in_flight {
-                if !peer_bf.has(piece_idx) {
+                if !peer_bf.has(piece_idx) || self.parole_pieces.contains_key(&piece_idx) {
                     continue;
                 }
                 if enforce_piece_idle {
@@ -1326,7 +1379,11 @@ impl PiecePicker {
         let mut order: Vec<(usize, u32)> = self
             .in_flight
             .iter()
-            .filter(|(&piece_idx, piece)| piece.unrequested_blocks > 0 && peer_bf.has(piece_idx))
+            .filter(|(&piece_idx, piece)| {
+                piece.unrequested_blocks > 0
+                    && peer_bf.has(piece_idx)
+                    && !self.is_parole_blocked(piece_idx, peer_key)
+            })
             .map(|(&piece_idx, piece)| (piece.unrequested_blocks, piece_idx))
             .collect();
         order.sort_unstable();
@@ -1346,6 +1403,17 @@ impl PiecePicker {
         index: u32,
         begin: u32,
         block: &[u8],
+    ) -> BlockOutcome {
+        self.on_block_at(peer_key, index, begin, block, Instant::now())
+    }
+
+    pub fn on_block_at(
+        &mut self,
+        peer_key: u64,
+        index: u32,
+        begin: u32,
+        block: &[u8],
+        now: Instant,
     ) -> BlockOutcome {
         let Some(piece) = self.in_flight.get_mut(&index) else {
             if self.have.has(index) {
@@ -1397,7 +1465,7 @@ impl PiecePicker {
         slot.received = true;
         slot.received_from = Some(peer_key);
         piece.received_blocks = piece.received_blocks.saturating_add(1);
-        piece.last_block_at = Instant::now();
+        piece.last_block_at = now;
 
         let cancel_peers: Vec<(u64, u32, u32)> = slot
             .requested_by
@@ -1433,6 +1501,7 @@ impl PiecePicker {
 
     pub fn commit_verified_piece(&mut self, index: u32) {
         let was_in_flight = self.in_flight.remove(&index).is_some();
+        self.parole_pieces.remove(&index);
         if !self.have.has(index) {
             let prio = self
                 .piece_priorities
@@ -1443,8 +1512,10 @@ impl PiecePicker {
                 if let Some(&av) = self.availability.get(index as usize) {
                     self.unopened_remove(av, prio);
                 }
+                self.unopened_wanted_count = self.unopened_wanted_count.saturating_sub(1);
             }
             if prio > 0 {
+                self.wanted_remaining_pieces = self.wanted_remaining_pieces.saturating_sub(1);
                 if let Some(&sz) = self.piece_sizes.get(index as usize) {
                     self.remaining_bytes = self.remaining_bytes.saturating_sub(sz as u64);
                 }
@@ -1460,6 +1531,7 @@ impl PiecePicker {
         } else {
             false
         };
+        self.parole_pieces.remove(&index);
         let prio = self
             .piece_priorities
             .get(index as usize)
@@ -1469,6 +1541,7 @@ impl PiecePicker {
             if let Some(&av) = self.availability.get(index as usize) {
                 self.unopened_add(av, prio);
             }
+            self.unopened_wanted_count = self.unopened_wanted_count.saturating_add(1);
         }
     }
 }
@@ -2491,5 +2564,90 @@ mod tests {
             second[0].index, 5,
             "prio 6 piece must be picked before cursor=20 prio 1 pieces"
         );
+    }
+
+    #[test]
+    fn o1_wanted_and_unopened_counters_match_full_scan_and_expiry_unifies() {
+        let n = 10usize;
+        let map = dummy_map(n, 32_768, n as u64 * 32_768);
+        let mut picker = PiecePicker::new(Bitfield::new(n), &map);
+        let full = Bitfield::full(n);
+        picker.on_peer_bitfield(&full);
+
+        let assert_parity = |pk: &PiecePicker| {
+            let scan_wanted_rem = (0..pk.piece_sizes.len())
+                .filter(|&i| pk.piece_priorities[i] > 0 && !pk.have.has(i as u32))
+                .count();
+            let scan_unopened = (0..pk.piece_sizes.len())
+                .filter(|&i| {
+                    pk.piece_priorities[i] > 0
+                        && !pk.have.has(i as u32)
+                        && !pk.in_flight.contains_key(&(i as u32))
+                })
+                .count();
+            assert_eq!(pk.wanted_remaining_pieces(), scan_wanted_rem);
+            assert_eq!(pk.unopened_wanted_count(), scan_unopened);
+            assert_eq!(pk.is_wanted_complete(), scan_wanted_rem == 0);
+            assert_eq!(pk.has_unopened_wanted(), scan_unopened > 0);
+        };
+
+        assert_parity(&picker);
+        // Skip pieces 6..10 -> 6 wanted remaining.
+        let mut prios = vec![1u8; n];
+        for p in &mut prios[6..] {
+            *p = 0;
+        }
+        picker.set_piece_priorities(prios);
+        assert_parity(&picker);
+        assert_eq!(picker.wanted_remaining_pieces(), 6);
+        assert_eq!(picker.effective_expiry_for_peer(), Duration::from_secs(30));
+
+        // Open all 6 wanted pieces (12 blocks total) -> 0 unopened, 6 in_flight -> endgame expiry (8s).
+        let t0 = Instant::now();
+        let reqs = picker.next_requests(1, &full, 12, t0);
+        assert_eq!(reqs.len(), 12);
+        assert_parity(&picker);
+        assert!(!picker.has_unopened_wanted());
+        assert_eq!(picker.in_flight_count(), 6);
+        assert_eq!(
+            picker.effective_expiry_for_peer(),
+            Duration::from_millis(8000)
+        );
+
+        // Commit 2 pieces -> 4 in_flight -> tight endgame expiry unifies to 2500ms!
+        let p0 = reqs[0].index;
+        let p1 = reqs.iter().find(|r| r.index != p0).unwrap().index;
+        picker.commit_verified_piece(p0);
+        picker.commit_verified_piece(p1);
+        assert_parity(&picker);
+        assert_eq!(picker.in_flight_count(), 4);
+        assert_eq!(
+            picker.effective_expiry_for_peer(),
+            Duration::from_millis(2500)
+        );
+
+        // Deterministic clock injection via on_block_at.
+        let p2 = reqs
+            .iter()
+            .find(|r| r.index != p0 && r.index != p1)
+            .unwrap()
+            .index;
+        let t1 = t0 + Duration::from_secs(5);
+        let outcome = picker.on_block_at(1, p2, 0, &[0xAB; 16_384], t1);
+        assert!(matches!(outcome, BlockOutcome::Pending { .. }));
+        assert_eq!(picker.in_flight.get(&p2).unwrap().last_block_at, t1);
+
+        // Fail p2 -> unopened jumps back to 1 and expiry returns to 30s.
+        picker.fail_piece(p2);
+        assert_parity(&picker);
+        assert_eq!(picker.unopened_wanted_count(), 1);
+        assert_eq!(picker.effective_expiry_for_peer(), Duration::from_secs(30));
+
+        // Parole isolates p2 exclusively to peer 7.
+        picker.set_piece_parole(p2, 7);
+        assert!(picker.next_requests(1, &full, 2, t1).is_empty());
+        let parole_reqs = picker.next_requests(7, &full, 2, t1);
+        assert_eq!(parole_reqs.len(), 2);
+        assert!(parole_reqs.iter().all(|r| r.index == p2));
     }
 }

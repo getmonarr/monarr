@@ -315,8 +315,9 @@ impl TorrentMetainfo {
         let info_hash_v2_hex = info_hash_v2.map(hex::encode);
 
         let name = info
-            .dict_get("name")
+            .dict_get("name.utf-8")
             .and_then(BencodeValue::as_str)
+            .or_else(|| info.dict_get("name").and_then(BencodeValue::as_str))
             .ok_or_else(|| MonarrError::Parse("torrent info missing UTF-8 'name'".into()))?
             .to_string();
         validate_path_component(&name, "name")?;
@@ -404,8 +405,10 @@ impl TorrentMetainfo {
                     .and_then(BencodeValue::as_str)
                     .is_some_and(|a| a.contains('p'));
                 let path_parts = entry
-                    .dict_get("path")
+                    .dict_get("path.utf-8")
                     .and_then(BencodeValue::as_list)
+                    .filter(|parts| !parts.is_empty() && parts.iter().all(|p| p.as_str().is_some()))
+                    .or_else(|| entry.dict_get("path").and_then(BencodeValue::as_list))
                     .ok_or_else(|| MonarrError::Parse("missing file path list".into()))?;
                 if path_parts.is_empty() {
                     return Err(MonarrError::Parse("empty file path list".into()));
@@ -677,6 +680,37 @@ impl TorrentMetainfo {
             }
         }
         urls
+    }
+
+    /// Return tracker announce tiers preserving BEP-12 tier grouping and precedence
+    /// (`announce-list` takes precedence over `announce` when non-empty).
+    pub fn announce_tiers(&self) -> Vec<Vec<String>> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut tiers: Vec<Vec<String>> = Vec::new();
+        for tier in &self.announce_list {
+            let mut clean_tier = Vec::new();
+            for raw in tier {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                    clean_tier.push(trimmed.to_string());
+                }
+            }
+            if !clean_tier.is_empty() {
+                tiers.push(clean_tier);
+            }
+        }
+        if !tiers.is_empty() {
+            return tiers;
+        }
+        if let Some(primary) = self
+            .announce
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return vec![vec![primary.to_string()]];
+        }
+        Vec::new()
     }
 
     /// Resolve file paths relative to `save_root` (accounting for single-file vs multi-file root dir).
@@ -1533,5 +1567,80 @@ mod tests {
         assert_eq!((verified2, total2), (3, 4));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bep12_announce_tiers_precedence_and_legacy_utf8_fallback() {
+        let piece_len = 16_384i64;
+        let payload = vec![0x42u8; piece_len as usize];
+        let hash = Sha1::digest(&payload);
+
+        let mut f1 = BTreeMap::new();
+        f1.insert(b"length".to_vec(), BencodeValue::Int(piece_len));
+        // Invalid UTF-8 bytes in legacy `path`, valid UTF-8 in `path.utf-8`.
+        f1.insert(
+            b"path".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(vec![0xFF, 0xFE, b'.', b'b'])]),
+        );
+        f1.insert(
+            b"path.utf-8".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Bytes(b"clean-utf8.bin".to_vec())]),
+        );
+
+        let mut info = BTreeMap::new();
+        info.insert(
+            b"files".to_vec(),
+            BencodeValue::List(vec![BencodeValue::Dict(f1)]),
+        );
+        // Invalid UTF-8 bytes in legacy `name`, valid UTF-8 in `name.utf-8`.
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(vec![0xFF, 0xFE]));
+        info.insert(
+            b"name.utf-8".to_vec(),
+            BencodeValue::Bytes(b"release-utf8".to_vec()),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(piece_len));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(hash.to_vec()));
+
+        let mut root = BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(b"https://primary.example/announce".to_vec()),
+        );
+        root.insert(
+            b"announce-list".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::List(vec![
+                    BencodeValue::Bytes(b"https://tier0-a.example/announce".to_vec()),
+                    BencodeValue::Bytes(b"https://tier0-b.example/announce".to_vec()),
+                ]),
+                BencodeValue::List(vec![BencodeValue::Bytes(
+                    b"https://tier1-a.example/announce".to_vec(),
+                )]),
+            ]),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+
+        let raw = BencodeValue::Dict(root).encode();
+        let meta = TorrentMetainfo::from_bytes(&raw).unwrap();
+        assert_eq!(meta.name, "release-utf8");
+        assert_eq!(meta.files.len(), 1);
+        assert_eq!(meta.files[0].relative_path, PathBuf::from("clean-utf8.bin"));
+
+        // BEP-12: `announce-list` takes precedence over `announce` in `announce_tiers()`.
+        let tiers = meta.announce_tiers();
+        assert_eq!(
+            tiers,
+            vec![
+                vec![
+                    "https://tier0-a.example/announce".to_string(),
+                    "https://tier0-b.example/announce".to_string(),
+                ],
+                vec!["https://tier1-a.example/announce".to_string()],
+            ]
+        );
+        // Existing `all_announce_urls()` remains intact (includes `announce` first).
+        let all = meta.all_announce_urls();
+        assert_eq!(all[0], "https://primary.example/announce");
+        assert_eq!(all.len(), 4);
     }
 }
