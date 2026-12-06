@@ -2979,8 +2979,27 @@ button.live-rate-pill.alt-on {
     grid-template-columns: minmax(0, 1fr);
   }
   .badge {
-    white-space: normal;
-    overflow-wrap: anywhere;
+    white-space: nowrap;
+    overflow-wrap: normal;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .badge:not(:has(svg)) {
+    display: inline-block;
+    vertical-align: middle;
+  }
+  .badge > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  table .badge,
+  .table-wrap .badge {
+    white-space: nowrap;
+    overflow-wrap: normal;
+    flex-shrink: 0;
   }
   .poster-grid {
     grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
