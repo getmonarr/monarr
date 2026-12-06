@@ -62,12 +62,323 @@ pub struct MetadataBatchReport {
     pub duration_ms: u64,
 }
 
+const SYNC_TAG_SYNCED: &str = "synced";
+const SYNC_TAG_DEFERRED_TMDB_UNCONFIGURED: &str = "deferred:tmdb_unconfigured";
+const SYNC_TAG_TERMINAL_UNMATCHED: &str = "terminal:unmatched";
+const SYNC_TAG_TERMINAL_UNMATCHED_PREFIX: &str = "terminal:unmatched:";
+const SYNC_TAG_RETRY_TRANSIENT: &str = "retry:transient";
+
+/// Cooldown for items that cannot be enriched until TMDB is configured or external IDs change (7 days).
+const UNCONFIGURED_COOLDOWN_SECS: i64 = 604_800;
+const TERMINAL_MISS_COOLDOWN_SECS: i64 = 604_800;
+/// Minimum retry delay when an explicit external ID returns HTTP 404 Not Found (24 hours).
+const EXPLICIT_NOT_FOUND_MIN_BACKOFF_SECS: i64 = 86_400;
+
+#[derive(Debug, Clone)]
+enum MetadataSyncOutcome {
+    Succeeded {
+        deferred_tmdb_artwork: bool,
+    },
+    DeferredTmdbUnconfigured,
+    TerminalMiss {
+        ext_fingerprint: String,
+    },
+    TransientFailure {
+        error: String,
+        min_backoff_secs: Option<i64>,
+    },
+}
+
 fn backoff_secs_for_failures(failure_count: i64) -> i64 {
     match failure_count {
         0 | 1 => 3600,
         2 => 21_600,
         3 => 86_400,
         _ => 604_800,
+    }
+}
+
+fn parse_prefixed_u64(raw: Option<&str>, prefix: &str) -> Option<u64> {
+    raw.map(str::trim)
+        .and_then(|s| s.strip_prefix(prefix))
+        .and_then(|rest| rest.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0)
+}
+
+/// Extract inline external IDs from `metadata_json` and `CatalogItem::external_id`.
+fn parse_inline_external_ids(
+    item: &CatalogItem,
+) -> (Option<u64>, Option<u64>, Option<u64>, Option<String>) {
+    let ext_raw = item.external_id.as_deref();
+    let tmdb_id = item
+        .metadata_json
+        .get("tmdb_id")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
+        .or_else(|| parse_prefixed_u64(ext_raw, "tmdb:"));
+    let tvdb_id = item
+        .metadata_json
+        .get("tvdb_id")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
+        .or_else(|| parse_prefixed_u64(ext_raw, "tvdb:"));
+    let tvmaze_id = item
+        .metadata_json
+        .get("tvmaze_id")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
+        .or_else(|| parse_prefixed_u64(ext_raw, "tvmaze:"));
+    let imdb_id = item
+        .metadata_json
+        .get("imdb_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            ext_raw
+                .map(str::trim)
+                .and_then(|s| {
+                    s.strip_prefix("imdb:")
+                        .or_else(|| s.starts_with("tt").then_some(s))
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        });
+    (tmdb_id, tvdb_id, tvmaze_id, imdb_id)
+}
+
+/// Resolve effective external IDs from `external_ids` rows with inline fallbacks.
+fn resolve_external_ids(
+    item: &CatalogItem,
+    ext_ids: &[ExternalIdRef],
+) -> (Option<u64>, Option<u64>, Option<u64>, Option<String>) {
+    let (inline_tmdb, inline_tvdb, inline_tvmaze, inline_imdb) = parse_inline_external_ids(item);
+    let tmdb_id = ext_ids
+        .iter()
+        .find(|e| e.scheme == ExternalIdScheme::Tmdb)
+        .and_then(|e| e.value.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .or(inline_tmdb);
+    let tvdb_id = ext_ids
+        .iter()
+        .find(|e| e.scheme == ExternalIdScheme::Tvdb)
+        .and_then(|e| e.value.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .or(inline_tvdb);
+    let tvmaze_id = ext_ids
+        .iter()
+        .find(|e| e.scheme == ExternalIdScheme::TvMaze)
+        .and_then(|e| e.value.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .or(inline_tvmaze);
+    let imdb_id = ext_ids
+        .iter()
+        .find(|e| e.scheme == ExternalIdScheme::Imdb)
+        .map(|e| e.value.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(inline_imdb);
+    (tmdb_id, tvdb_id, tvmaze_id, imdb_id)
+}
+
+/// Build a canonical fingerprint of an item's known external IDs for terminal-miss invalidation.
+fn item_external_id_fingerprint(item: &CatalogItem, ext_ids: &[ExternalIdRef]) -> String {
+    let (tmdb_id, tvdb_id, tvmaze_id, imdb_id) = resolve_external_ids(item, ext_ids);
+    let mut parts = Vec::new();
+    if let Some(id) = tmdb_id {
+        parts.push(format!("tmdb={id}"));
+    }
+    if let Some(id) = tvdb_id {
+        parts.push(format!("tvdb={id}"));
+    }
+    if let Some(id) = tvmaze_id {
+        parts.push(format!("tvmaze={id}"));
+    }
+    if let Some(id) = imdb_id {
+        parts.push(format!("imdb={id}"));
+    }
+    if parts.is_empty() {
+        if let Some(raw) = item
+            .external_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("ext={raw}"));
+        }
+    }
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join("|")
+    }
+}
+
+fn terminal_unmatched_fingerprint(etag: Option<&str>) -> Option<&str> {
+    let tag = etag?.trim();
+    if tag == SYNC_TAG_TERMINAL_UNMATCHED {
+        Some("")
+    } else {
+        tag.strip_prefix(SYNC_TAG_TERMINAL_UNMATCHED_PREFIX)
+    }
+}
+
+/// Determine whether poster, fanart, and overview are present across artwork rows and metadata JSON.
+fn item_artwork_flags(
+    item: &CatalogItem,
+    has_poster_row: bool,
+    has_fanart_row: bool,
+) -> (bool, bool, bool) {
+    let has_poster = has_poster_row
+        || item
+            .metadata_json
+            .get("poster_url")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+    let has_fanart = has_fanart_row
+        || item
+            .metadata_json
+            .get("fanart_url")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+    let has_overview = item
+        .metadata_json
+        .get("overview")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    (has_poster, has_fanart, has_overview)
+}
+
+/// Determine whether an item should currently be skipped by backfill retry/cooldown policy.
+fn should_defer_sync_state(
+    item: &CatalogItem,
+    sync_state: Option<&MetadataSyncStateRow>,
+    has_tmdb: bool,
+    ext_ids: &[ExternalIdRef],
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    let Some(st) = sync_state else {
+        return false;
+    };
+    if has_tmdb && st.etag.as_deref() == Some(SYNC_TAG_DEFERRED_TMDB_UNCONFIGURED) {
+        return false;
+    }
+    if let Some(stored_fp) = terminal_unmatched_fingerprint(st.etag.as_deref()) {
+        if item_external_id_fingerprint(item, ext_ids) != stored_fp {
+            return false;
+        }
+    }
+    let is_legacy_unclassified_miss = st.etag.is_none()
+        && st.failure_count > 0
+        && (!has_tmdb
+            || st.last_error.as_deref().is_some_and(|e| {
+                e.starts_with("no TMDB match found") || e.starts_with("unable to resolve TVMaze")
+            }));
+    if is_legacy_unclassified_miss {
+        return false;
+    }
+    st.next_retry_at.is_some_and(|next_dt| next_dt > now)
+}
+
+/// Map a classified metadata sync outcome into the persisted `metadata_sync_state` row.
+fn build_sync_state_row(
+    item_id: &str,
+    prev_sync: Option<&MetadataSyncStateRow>,
+    provider_used: Option<&str>,
+    updated_artwork_or_meta: bool,
+    refresh_interval_secs: u64,
+    now: chrono::DateTime<Utc>,
+    outcome: &MetadataSyncOutcome,
+) -> MetadataSyncStateRow {
+    let prev_failures = prev_sync.map_or(0, |s| s.failure_count);
+    let prev_provider = prev_sync.and_then(|s| s.provider_used.clone());
+    match outcome {
+        MetadataSyncOutcome::Succeeded {
+            deferred_tmdb_artwork,
+        } => {
+            let (delay, tag) = if *deferred_tmdb_artwork {
+                (
+                    UNCONFIGURED_COOLDOWN_SECS,
+                    SYNC_TAG_DEFERRED_TMDB_UNCONFIGURED,
+                )
+            } else {
+                (refresh_interval_secs.max(3600) as i64, SYNC_TAG_SYNCED)
+            };
+            MetadataSyncStateRow {
+                catalog_item_id: item_id.to_string(),
+                provider_used: provider_used.map(ToOwned::to_owned),
+                last_attempted_at: Some(now),
+                last_succeeded_at: Some(now),
+                next_retry_at: Some(now + ChronoDuration::seconds(delay)),
+                failure_count: 0,
+                last_error: None,
+                etag: Some(tag.to_string()),
+            }
+        }
+        MetadataSyncOutcome::DeferredTmdbUnconfigured => MetadataSyncStateRow {
+            catalog_item_id: item_id.to_string(),
+            provider_used: provider_used.map(ToOwned::to_owned).or(prev_provider),
+            last_attempted_at: Some(now),
+            last_succeeded_at: updated_artwork_or_meta.then_some(now),
+            next_retry_at: Some(now + ChronoDuration::seconds(UNCONFIGURED_COOLDOWN_SECS)),
+            failure_count: 0,
+            last_error: None,
+            etag: Some(SYNC_TAG_DEFERRED_TMDB_UNCONFIGURED.to_string()),
+        },
+        MetadataSyncOutcome::TerminalMiss { ext_fingerprint } => MetadataSyncStateRow {
+            catalog_item_id: item_id.to_string(),
+            provider_used: provider_used.map(ToOwned::to_owned).or(prev_provider),
+            last_attempted_at: Some(now),
+            last_succeeded_at: updated_artwork_or_meta.then_some(now),
+            next_retry_at: Some(now + ChronoDuration::seconds(TERMINAL_MISS_COOLDOWN_SECS)),
+            failure_count: 0,
+            last_error: None,
+            etag: Some(format!("{SYNC_TAG_TERMINAL_UNMATCHED}:{ext_fingerprint}")),
+        },
+        MetadataSyncOutcome::TransientFailure {
+            error,
+            min_backoff_secs,
+        } => {
+            let next_fails = prev_failures + 1;
+            let delay = backoff_secs_for_failures(next_fails).max(min_backoff_secs.unwrap_or(0));
+            MetadataSyncStateRow {
+                catalog_item_id: item_id.to_string(),
+                provider_used: prev_provider,
+                last_attempted_at: Some(now),
+                last_succeeded_at: None,
+                next_retry_at: Some(now + ChronoDuration::seconds(delay)),
+                failure_count: next_fails,
+                last_error: Some(error.clone()),
+                etag: Some(SYNC_TAG_RETRY_TRANSIENT.to_string()),
+            }
+        }
+    }
+}
+
+/// Resolve a TMDB ID via `/find/{external_id}` while preserving transient transport/API errors.
+async fn lookup_tmdb_by_external_id(
+    tmdb: &TmdbClient,
+    external_id: &str,
+    external_source: &str,
+    is_movie: bool,
+    transient_error: &mut Option<String>,
+) -> Option<u64> {
+    match tmdb.find_by_external_id(external_id, external_source).await {
+        Ok(found) => {
+            if is_movie {
+                found.movie_id
+            } else {
+                found.tv_id
+            }
+        }
+        Err(err) if !matches!(err, MonarrError::NotFound(_)) => {
+            if transient_error.is_none() {
+                *transient_error = Some(err.to_string());
+            }
+            None
+        }
+        Err(_) => None,
     }
 }
 
@@ -148,8 +459,13 @@ fn validate_path_within_roots(path: &Path, roots: &[PathBuf]) -> Result<()> {
 
 impl MediaManager {
     pub fn set_tmdb_api_key(&self, key: Option<SecretString>) {
-        let mut g = self.tmdb_api_key.write().unwrap_or_else(|e| e.into_inner());
-        *g = key.filter(|k| !k.expose_secret().trim().is_empty());
+        let clean = key.filter(|k| !k.expose_secret().trim().is_empty());
+        {
+            let mut g = self.tmdb_api_key.write().unwrap_or_else(|e| e.into_inner());
+            *g = clean.clone();
+        }
+        let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+        cfg.tmdb_api_key = clean;
     }
 
     pub fn has_tmdb_api_key(&self) -> bool {
@@ -158,6 +474,11 @@ impl MediaManager {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|k| !k.expose_secret().trim().is_empty())
+            || self
+                .media_cfg()
+                .tmdb_api_key
+                .as_ref()
+                .is_some_and(|k| !k.expose_secret().trim().is_empty())
     }
 
     pub fn tmdb_client(&self) -> Option<TmdbClient> {
@@ -243,6 +564,14 @@ impl MediaManager {
             .await
             .unwrap_or_default();
         let failed_count = states.iter().filter(|s| s.failure_count > 0).count();
+        let deferred_count = states
+            .iter()
+            .filter(|s| s.etag.as_deref() == Some(SYNC_TAG_DEFERRED_TMDB_UNCONFIGURED))
+            .count();
+        let unmatched_count = states
+            .iter()
+            .filter(|s| terminal_unmatched_fingerprint(s.etag.as_deref()).is_some())
+            .count();
         Ok(json!({
             "tmdb_configured": self.has_tmdb_api_key(),
             "tvmaze_enabled": true,
@@ -255,6 +584,8 @@ impl MediaManager {
             "coverage": coverage,
             "sync_state_count": states.len(),
             "sync_failed_count": failed_count,
+            "sync_deferred_count": deferred_count,
+            "sync_unmatched_count": unmatched_count,
         }))
     }
 
@@ -568,73 +899,63 @@ impl MediaManager {
             .get_metadata_sync_state(item_id)
             .await
             .unwrap_or(None);
-        if !force {
-            if let Some(ref st) = prev_sync {
-                if let Some(next_dt) = st.next_retry_at {
-                    if next_dt > now {
-                        return Ok(MetadataRefreshItemReport {
-                            catalog_item_id: item.id,
-                            title: item.title,
-                            kind: item.kind.as_str().to_string(),
-                            provider_used: st.provider_used.clone(),
-                            updated: false,
-                            poster_updated: false,
-                            fanart_updated: false,
-                            error: Some("deferred by retry backoff".to_string()),
-                        });
-                    }
-                }
-            }
+        let tmdb_client = self.tmdb_client();
+        let has_tmdb = tmdb_client.is_some();
+        let ext_ids = self
+            .db
+            .list_external_ids(&item.id)
+            .await
+            .unwrap_or_default();
+        if !force && should_defer_sync_state(&item, prev_sync.as_ref(), has_tmdb, &ext_ids, now) {
+            return Ok(MetadataRefreshItemReport {
+                catalog_item_id: item.id,
+                title: item.title,
+                kind: item.kind.as_str().to_string(),
+                provider_used: prev_sync.and_then(|s| s.provider_used),
+                updated: false,
+                poster_updated: false,
+                fanart_updated: false,
+                error: Some("deferred by retry backoff".to_string()),
+            });
         }
 
         let mut provider_used: Option<String> = None;
         let mut updated = false;
         let mut poster_updated = false;
         let mut fanart_updated = false;
-        let mut last_error: Option<String> = None;
+        let mut transient_error: Option<String> = None;
+        let mut explicit_id_not_found: Option<String> = None;
+        let mut terminal_miss = false;
 
-        let ext_ids = self
-            .db
-            .list_external_ids(&item.id)
-            .await
-            .unwrap_or_default();
-        let mut tmdb_id = ext_ids
-            .iter()
-            .find(|e| e.scheme == ExternalIdScheme::Tmdb)
-            .and_then(|e| e.value.parse::<u64>().ok())
-            .or_else(|| item.metadata_json.get("tmdb_id").and_then(Value::as_u64));
-        let tvdb_id = ext_ids
-            .iter()
-            .find(|e| e.scheme == ExternalIdScheme::Tvdb)
-            .and_then(|e| e.value.parse::<u64>().ok())
-            .or_else(|| item.metadata_json.get("tvdb_id").and_then(Value::as_u64));
-        let imdb_id = ext_ids
-            .iter()
-            .find(|e| e.scheme == ExternalIdScheme::Imdb)
-            .map(|e| e.value.clone())
-            .or_else(|| {
-                item.metadata_json
-                    .get("imdb_id")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-            });
+        let (mut tmdb_id, tvdb_id, tvmaze_id, imdb_id) = resolve_external_ids(&item, &ext_ids);
+        let had_explicit_tmdb_id = tmdb_id.is_some();
 
         match item.kind {
             MediaKind::Movie => {
-                if let Some(tmdb) = self.tmdb_client() {
+                if let Some(ref tmdb) = tmdb_client {
                     if tmdb_id.is_none() {
                         if let Some(ref iid) = imdb_id {
-                            if let Ok(found) = tmdb.find_by_external_id(iid, "imdb_id").await {
-                                tmdb_id = found.movie_id;
-                            }
+                            tmdb_id = lookup_tmdb_by_external_id(
+                                tmdb,
+                                iid,
+                                "imdb_id",
+                                true,
+                                &mut transient_error,
+                            )
+                            .await;
                         }
                     }
-                    if tmdb_id.is_none() {
-                        if let Ok(hits) = tmdb
+                    if tmdb_id.is_none() && transient_error.is_none() {
+                        match tmdb
                             .search_movie(&item.title, item.year.map(i32::from))
                             .await
                         {
-                            tmdb_id = hits.first().and_then(|h| h.tmdb_id);
+                            Ok(hits) => {
+                                tmdb_id = hits.first().and_then(|h| h.tmdb_id);
+                            }
+                            Err(err) => {
+                                transient_error = Some(err.to_string());
+                            }
                         }
                     }
 
@@ -650,19 +971,44 @@ impl MediaManager {
                                     fanart_updated = true;
                                 }
                             }
+                            Err(err @ MonarrError::NotFound(_)) => {
+                                if had_explicit_tmdb_id {
+                                    explicit_id_not_found = Some(err.to_string());
+                                } else {
+                                    terminal_miss = true;
+                                }
+                            }
                             Err(err) => {
-                                last_error = Some(err.to_string());
+                                transient_error = Some(err.to_string());
                             }
                         }
-                    } else {
-                        last_error =
-                            Some(format!("no TMDB match found for movie '{}'", item.title));
+                    } else if transient_error.is_none() {
+                        terminal_miss = true;
                     }
                 }
             }
             MediaKind::Tv => {
+                let mut skip_tvmaze_for_unconfigured_fanart = false;
+                if !force && !has_tmdb && tvmaze_id.is_some() {
+                    let existing_art = self
+                        .db
+                        .list_catalog_artwork_for_item(&item.id)
+                        .await
+                        .unwrap_or_default();
+                    let has_poster_row = existing_art
+                        .iter()
+                        .any(|a| a.kind == "poster" && a.season_number == -1);
+                    let has_fanart_row = existing_art
+                        .iter()
+                        .any(|a| a.kind == "fanart" && a.season_number == -1);
+                    let (has_poster, _has_fanart, has_overview) =
+                        item_artwork_flags(&item, has_poster_row, has_fanart_row);
+                    // TVMaze never provides backdrop/fanart; avoid redundant polls when only TMDB fanart is missing.
+                    skip_tvmaze_for_unconfigured_fanart = has_poster && has_overview;
+                }
+
                 #[cfg(feature = "tv")]
-                {
+                if !skip_tvmaze_for_unconfigured_fanart {
                     self.tvmaze_limiter.acquire().await;
                     match self.refresh_single_tv_show_tvmaze(&item).await {
                         Ok(ep_cnt) => {
@@ -672,34 +1018,48 @@ impl MediaManager {
                                 item = fresh;
                             }
                         }
+                        Err(MonarrError::NotFound(_)) => {}
                         Err(err) => {
-                            last_error = Some(err.to_string());
+                            transient_error = Some(err.to_string());
                         }
                     }
                 }
 
-                if let Some(tmdb) = self.tmdb_client() {
+                if let Some(ref tmdb) = tmdb_client {
                     if tmdb_id.is_none() {
                         if let Some(tid) = tvdb_id {
-                            if let Ok(found) =
-                                tmdb.find_by_external_id(&tid.to_string(), "tvdb_id").await
-                            {
-                                tmdb_id = found.tv_id;
-                            }
+                            tmdb_id = lookup_tmdb_by_external_id(
+                                tmdb,
+                                &tid.to_string(),
+                                "tvdb_id",
+                                false,
+                                &mut transient_error,
+                            )
+                            .await;
                         }
                     }
-                    if tmdb_id.is_none() {
+                    if tmdb_id.is_none() && transient_error.is_none() {
                         if let Some(ref iid) = imdb_id {
-                            if let Ok(found) = tmdb.find_by_external_id(iid, "imdb_id").await {
-                                tmdb_id = found.tv_id;
-                            }
+                            tmdb_id = lookup_tmdb_by_external_id(
+                                tmdb,
+                                iid,
+                                "imdb_id",
+                                false,
+                                &mut transient_error,
+                            )
+                            .await;
                         }
                     }
-                    if tmdb_id.is_none() {
-                        if let Ok(hits) =
-                            tmdb.search_tv(&item.title, item.year.map(i32::from)).await
-                        {
-                            tmdb_id = hits.first().and_then(|h| h.tmdb_id);
+                    if tmdb_id.is_none() && transient_error.is_none() {
+                        match tmdb.search_tv(&item.title, item.year.map(i32::from)).await {
+                            Ok(hits) => {
+                                tmdb_id = hits.first().and_then(|h| h.tmdb_id);
+                            }
+                            Err(err) => {
+                                if transient_error.is_none() {
+                                    transient_error = Some(err.to_string());
+                                }
+                            }
                         }
                     }
                     if let Some(tid) = tmdb_id {
@@ -717,12 +1077,23 @@ impl MediaManager {
                                     fanart_updated = true;
                                 }
                             }
+                            Err(err @ MonarrError::NotFound(_)) => {
+                                if provider_used.is_none() {
+                                    if had_explicit_tmdb_id {
+                                        explicit_id_not_found = Some(err.to_string());
+                                    } else {
+                                        terminal_miss = true;
+                                    }
+                                }
+                            }
                             Err(err) => {
-                                if last_error.is_none() {
-                                    last_error = Some(err.to_string());
+                                if provider_used.is_none() && transient_error.is_none() {
+                                    transient_error = Some(err.to_string());
                                 }
                             }
                         }
+                    } else if provider_used.is_none() && transient_error.is_none() {
+                        terminal_miss = true;
                     }
                 }
             }
@@ -789,7 +1160,7 @@ impl MediaManager {
                     .unwrap_or(None)
                     .is_none()
                 {
-                    let _ = self
+                    let ok = self
                         .db
                         .upsert_catalog_artwork(
                             &CatalogArtworkRow {
@@ -807,8 +1178,11 @@ impl MediaManager {
                             },
                             true,
                         )
-                        .await;
-                    poster_updated = true;
+                        .await
+                        .unwrap_or(false);
+                    if ok {
+                        poster_updated = true;
+                    }
                 }
             }
             if let Some(ref art) = px.art_path.filter(|s| !s.is_empty()) {
@@ -819,7 +1193,7 @@ impl MediaManager {
                     .unwrap_or(None)
                     .is_none()
                 {
-                    let _ = self
+                    let ok = self
                         .db
                         .upsert_catalog_artwork(
                             &CatalogArtworkRow {
@@ -837,42 +1211,74 @@ impl MediaManager {
                             },
                             true,
                         )
-                        .await;
-                    fanart_updated = true;
+                        .await
+                        .unwrap_or(false);
+                    if ok {
+                        fanart_updated = true;
+                    }
                 }
             }
         }
 
-        let prev_failures = prev_sync.as_ref().map_or(0, |s| s.failure_count);
-        let sync_row = if provider_used.is_some() || last_error.is_none() {
-            MetadataSyncStateRow {
-                catalog_item_id: item.id.clone(),
-                provider_used: provider_used.clone(),
-                last_attempted_at: Some(now),
-                last_succeeded_at: Some(now),
-                next_retry_at: Some(
-                    now + ChronoDuration::seconds(
-                        self.media_cfg().metadata_refresh_interval_secs.max(3600) as i64,
-                    ),
-                ),
-                failure_count: 0,
-                last_error: None,
-                etag: None,
+        let current_art = self
+            .db
+            .list_catalog_artwork_for_item(&item.id)
+            .await
+            .unwrap_or_default();
+        let has_poster_row = current_art
+            .iter()
+            .any(|a| a.kind == "poster" && a.season_number == -1);
+        let has_fanart_row = current_art
+            .iter()
+            .any(|a| a.kind == "fanart" && a.season_number == -1);
+        let (has_poster, has_fanart, has_overview) =
+            item_artwork_flags(&item, has_poster_row, has_fanart_row);
+        let still_missing = !has_poster || !has_fanart || !has_overview;
+
+        let outcome = if provider_used.is_some() {
+            MetadataSyncOutcome::Succeeded {
+                deferred_tmdb_artwork: !has_tmdb && still_missing,
+            }
+        } else if let Some(err) = transient_error {
+            MetadataSyncOutcome::TransientFailure {
+                error: err,
+                min_backoff_secs: None,
+            }
+        } else if let Some(err) = explicit_id_not_found {
+            MetadataSyncOutcome::TransientFailure {
+                error: err,
+                min_backoff_secs: Some(EXPLICIT_NOT_FOUND_MIN_BACKOFF_SECS),
+            }
+        } else if !has_tmdb && still_missing {
+            MetadataSyncOutcome::DeferredTmdbUnconfigured
+        } else if terminal_miss {
+            let ext_after = self
+                .db
+                .list_external_ids(&item.id)
+                .await
+                .unwrap_or_else(|_| ext_ids.clone());
+            MetadataSyncOutcome::TerminalMiss {
+                ext_fingerprint: item_external_id_fingerprint(&item, &ext_after),
             }
         } else {
-            let next_fails = prev_failures + 1;
-            let delay = backoff_secs_for_failures(next_fails);
-            MetadataSyncStateRow {
-                catalog_item_id: item.id.clone(),
-                provider_used: prev_sync.and_then(|s| s.provider_used),
-                last_attempted_at: Some(now),
-                last_succeeded_at: None,
-                next_retry_at: Some(now + ChronoDuration::seconds(delay)),
-                failure_count: next_fails,
-                last_error: last_error.clone(),
-                etag: None,
+            MetadataSyncOutcome::Succeeded {
+                deferred_tmdb_artwork: false,
             }
         };
+
+        let report_error = match &outcome {
+            MetadataSyncOutcome::TransientFailure { error, .. } => Some(error.clone()),
+            _ => None,
+        };
+        let sync_row = build_sync_state_row(
+            &item.id,
+            prev_sync.as_ref(),
+            provider_used.as_deref(),
+            updated || poster_updated || fanart_updated,
+            self.media_cfg().metadata_refresh_interval_secs,
+            now,
+            &outcome,
+        );
         let _ = self.db.upsert_metadata_sync_state(&sync_row).await;
 
         Ok(MetadataRefreshItemReport {
@@ -883,7 +1289,7 @@ impl MediaManager {
             updated,
             poster_updated,
             fanart_updated,
-            error: last_error,
+            error: report_error,
         })
     }
 
@@ -1247,6 +1653,20 @@ impl MediaManager {
             .into_iter()
             .map(|r| (r.catalog_item_id.clone(), r))
             .collect();
+        let has_tmdb = self.has_tmdb_api_key();
+        let mut ext_ids_by_item: HashMap<String, Vec<ExternalIdRef>> = HashMap::new();
+        if !force
+            && sync_map
+                .values()
+                .any(|s| terminal_unmatched_fingerprint(s.etag.as_deref()).is_some())
+        {
+            for ext in self.db.list_all_external_ids().await.unwrap_or_default() {
+                ext_ids_by_item
+                    .entry(ext.catalog_item_id.clone())
+                    .or_default()
+                    .push(ext);
+            }
+        }
 
         let now = Utc::now();
         let mut candidates: Vec<(bool, bool, CatalogItem)> = Vec::new();
@@ -1255,31 +1675,19 @@ impl MediaManager {
                 continue;
             }
             if !force {
-                if let Some(st) = sync_map.get(&it.id) {
-                    if let Some(next_dt) = st.next_retry_at {
-                        if next_dt > now {
-                            continue;
-                        }
-                    }
+                let item_ext_ids = ext_ids_by_item
+                    .get(&it.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if should_defer_sync_state(&it, sync_map.get(&it.id), has_tmdb, item_ext_ids, now) {
+                    continue;
                 }
             }
-            let has_poster = poster_set.contains(&it.id)
-                || it
-                    .metadata_json
-                    .get("poster_url")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
-            let has_fanart = fanart_set.contains(&it.id)
-                || it
-                    .metadata_json
-                    .get("fanart_url")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
-            let has_overview = it
-                .metadata_json
-                .get("overview")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
+            let (has_poster, has_fanart, has_overview) = item_artwork_flags(
+                &it,
+                poster_set.contains(&it.id),
+                fanart_set.contains(&it.id),
+            );
             let is_missing = !has_poster || !has_fanart || !has_overview;
             if missing_only && !is_missing {
                 continue;
@@ -1328,7 +1736,11 @@ impl MediaManager {
                     if rep.updated || rep.poster_updated || rep.fanart_updated {
                         updated += 1;
                     }
-                    if rep.error.is_some() && !rep.updated && !rep.poster_updated {
+                    if rep.error.is_some()
+                        && !rep.updated
+                        && !rep.poster_updated
+                        && !rep.fanart_updated
+                    {
                         failed += 1;
                     }
                     results.push(rep);
@@ -2270,6 +2682,494 @@ mod tests {
         assert!(
             err.to_string().contains("10 MiB limit"),
             "unexpected err: {err}"
+        );
+    }
+
+    async fn mock_tmdb_backfill_server() -> String {
+        let app = Router::new()
+            .route(
+                "/3/configuration",
+                get(|| async { Json(json!({ "images": { "secure_base_url": "https://image.tmdb.org/t/p/" } })) }),
+            )
+            .route(
+                "/3/find/{ext}",
+                get(|| async {
+                    Json(json!({
+                        "movie_results": [],
+                        "tv_results": []
+                    }))
+                }),
+            )
+            .route(
+                "/3/search/movie",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    let query = q.get("query").map(String::as_str).unwrap_or("");
+                    if query.to_ascii_lowercase().contains("fail500") {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"status_message": "boom"})),
+                        )
+                            .into_response();
+                    }
+                    if query.to_ascii_lowercase().contains("unmatchable") {
+                        return Json(json!({ "results": [] })).into_response();
+                    }
+                    Json(json!({
+                        "results": [{
+                            "id": 329865,
+                            "title": "Arrival",
+                            "release_date": "2016-11-11",
+                            "overview": "First contact linguistics.",
+                            "poster_path": "/arrival-poster.jpg",
+                            "backdrop_path": "/arrival-fanart.jpg"
+                        }]
+                    }))
+                    .into_response()
+                }),
+            )
+            .route(
+                "/3/search/tv",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    let query = q.get("query").map(String::as_str).unwrap_or("");
+                    if query.to_ascii_lowercase().contains("unmatchable") {
+                        return Json(json!({ "results": [] })).into_response();
+                    }
+                    Json(json!({
+                        "results": [{
+                            "id": 95396,
+                            "name": "Severance",
+                            "first_air_date": "2022-02-18",
+                            "overview": "Severed office workers.",
+                            "poster_path": "/sev-poster.jpg",
+                            "backdrop_path": "/sev-fanart.jpg"
+                        }]
+                    }))
+                    .into_response()
+                }),
+            )
+            .route(
+                "/3/movie/{id}",
+                get(|AxumPath(id): AxumPath<u64>| async move {
+                    if id == 999_999 {
+                        return (StatusCode::NOT_FOUND, Json(json!({"status_message": "missing"})))
+                            .into_response();
+                    }
+                    Json(json!({
+                        "id": id,
+                        "title": "Arrival",
+                        "release_date": "2016-11-11",
+                        "overview": "First contact linguistics.",
+                        "runtime": 116,
+                        "status": "Released",
+                        "poster_path": "/arrival-poster.jpg",
+                        "backdrop_path": "/arrival-fanart.jpg",
+                        "external_ids": {"imdb_id": "tt2543164"}
+                    }))
+                    .into_response()
+                }),
+            )
+            .route(
+                "/3/tv/{id}",
+                get(|AxumPath(id): AxumPath<u64>| async move {
+                    Json(json!({
+                        "id": id,
+                        "name": "Severance",
+                        "first_air_date": "2022-02-18",
+                        "overview": "Mark leads a team of office workers whose memories have been severed.",
+                        "episode_run_time": [50],
+                        "status": "Returning Series",
+                        "networks": [{"name": "Apple TV+"}],
+                        "genres": [{"name": "Drama"}],
+                        "poster_path": "/sev-poster.jpg",
+                        "backdrop_path": "/sev-fanart.jpg",
+                        "external_ids": {"tvdb_id": 371980, "imdb_id": "tt11280740"},
+                        "seasons": []
+                    }))
+                    .into_response()
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}/3")
+    }
+
+    fn make_test_manager(dir: &Path, tmdb_url: String) -> (Database, EventBus, MediaManager) {
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let transfers = TransferRouter::new(Default::default());
+        let cfg = MediaConfig {
+            tv_root: dir.join("tv"),
+            movie_root: dir.join("movies"),
+            tmdb_base_url: Some(tmdb_url),
+            artwork_sidecar_read: false,
+            ..Default::default()
+        };
+        let mgr = MediaManager::new(
+            cfg,
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            transfers,
+            events.clone(),
+        );
+        (db, events, mgr)
+    }
+
+    #[tokio::test]
+    async fn unconfigured_tmdb_defers_movies_and_tmdb_only_tv_artwork_without_failures() {
+        let tmdb_url = mock_tmdb_backfill_server().await;
+        let dir = tempdir().unwrap();
+        let (db, events, mgr) = make_test_manager(dir.path(), tmdb_url);
+        assert!(!mgr.has_tmdb_api_key());
+
+        let movie = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Arrival".to_string(),
+                year: Some(2016),
+                external_id: None,
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await
+            .unwrap();
+
+        // TV show already enriched by TVMaze (poster + overview + tvmaze_id), missing only TMDB fanart.
+        let mut tv = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Tv,
+                title: "Severance".to_string(),
+                year: Some(2022),
+                external_id: Some("tmdb:95396".to_string()),
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await
+            .unwrap();
+        tv.metadata_json = json!({
+            "tvmaze_id": 44933,
+            "tmdb_id": 95396,
+            "poster_url": "https://static.tvmaze.com/uploads/images/original_untouched/1/1.jpg",
+            "overview": "Severed workers."
+        });
+        db.upsert_catalog_item(&tv).await.unwrap();
+
+        // Legacy failed sync row from before F-011 classification while TMDB is unconfigured.
+        let mut tv_legacy = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Tv,
+                title: "Legacy Deferred Show".to_string(),
+                year: Some(2020),
+                external_id: None,
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await
+            .unwrap();
+        tv_legacy.metadata_json = json!({
+            "tvmaze_id": 88888,
+            "poster_url": "https://static.tvmaze.com/uploads/images/original_untouched/2/2.jpg",
+            "overview": "Existing summary."
+        });
+        db.upsert_catalog_item(&tv_legacy).await.unwrap();
+        db.upsert_metadata_sync_state(&MetadataSyncStateRow {
+            catalog_item_id: tv_legacy.id.clone(),
+            provider_used: None,
+            last_attempted_at: Some(Utc::now() - ChronoDuration::hours(1)),
+            last_succeeded_at: None,
+            next_retry_at: Some(Utc::now() + ChronoDuration::hours(5)),
+            failure_count: 2,
+            last_error: Some("unable to resolve TVMaze, TMDB, or TVDB episodes".to_string()),
+            etag: None,
+        })
+        .await
+        .unwrap();
+
+        let mut rx = events.subscribe();
+        let batch1 = mgr
+            .refresh_library_metadata(None, true, false, 25, false)
+            .await
+            .unwrap();
+        assert_eq!(batch1.processed, 3);
+        assert_eq!(batch1.failed, 0);
+        assert_eq!(batch1.updated, 0);
+
+        let ev = rx.try_recv().unwrap();
+        match ev {
+            MonarrEvent::MetadataBackfillUpdated {
+                processed, failed, ..
+            } => {
+                assert_eq!(processed, 3);
+                assert_eq!(failed, 0);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let status = mgr.metadata_status().await.unwrap();
+        assert_eq!(status["tmdb_configured"], false);
+        assert_eq!(status["sync_failed_count"], 0);
+        assert_eq!(status["sync_deferred_count"], 3);
+        assert_eq!(status["coverage"]["due_backfill_count"], 0);
+
+        for id in [&movie.id, &tv.id, &tv_legacy.id] {
+            let st = db.get_metadata_sync_state(id).await.unwrap().unwrap();
+            assert_eq!(st.failure_count, 0);
+            assert_eq!(st.last_error, None);
+            assert_eq!(
+                st.etag.as_deref(),
+                Some(SYNC_TAG_DEFERRED_TMDB_UNCONFIGURED)
+            );
+            assert!(st.next_retry_at.unwrap() > Utc::now() + ChronoDuration::days(6));
+        }
+
+        // Subsequent backfill (simulating restart) must process 0 items and emit 0 failures.
+        let batch2 = mgr
+            .refresh_library_metadata(None, true, false, 25, false)
+            .await
+            .unwrap();
+        assert_eq!(batch2.processed, 0);
+        assert_eq!(batch2.failed, 0);
+
+        // Once TMDB key is configured, previously deferred items immediately become due and enrich.
+        mgr.set_tmdb_api_key(Some(SecretString::new("tmdb-v3-test-key")));
+        assert!(mgr.has_tmdb_api_key());
+
+        let batch3 = mgr
+            .refresh_library_metadata(Some(MediaKind::Movie), true, false, 25, false)
+            .await
+            .unwrap();
+        assert_eq!(batch3.processed, 1);
+        assert_eq!(batch3.updated, 1);
+        assert_eq!(batch3.failed, 0);
+
+        let mov_st = db
+            .get_metadata_sync_state(&movie.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mov_st.etag.as_deref(), Some(SYNC_TAG_SYNCED));
+        assert_eq!(mov_st.failure_count, 0);
+    }
+
+    #[tokio::test]
+    async fn terminal_miss_records_long_cooldown_and_zero_failures_until_external_id_changes() {
+        let tmdb_url = mock_tmdb_backfill_server().await;
+        let dir = tempdir().unwrap();
+        let (db, _events, mgr) = make_test_manager(dir.path(), tmdb_url);
+        mgr.set_tmdb_api_key(Some(SecretString::new("tmdb-v3-test-key")));
+
+        let no_ext = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Unmatchable Missing ID".to_string(),
+                year: Some(1999),
+                external_id: None,
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await
+            .unwrap();
+
+        let mut stale_imdb = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Unmatchable Stale IMDB".to_string(),
+                year: Some(2001),
+                external_id: Some("imdb:tt9999999".to_string()),
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await
+            .unwrap();
+        stale_imdb.metadata_json = json!({ "imdb_id": "tt9999999" });
+        db.upsert_catalog_item(&stale_imdb).await.unwrap();
+
+        let legacy_miss = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Unmatchable Legacy".to_string(),
+                year: Some(2005),
+                external_id: None,
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await
+            .unwrap();
+        db.upsert_metadata_sync_state(&MetadataSyncStateRow {
+            catalog_item_id: legacy_miss.id.clone(),
+            provider_used: None,
+            last_attempted_at: Some(Utc::now() - ChronoDuration::hours(1)),
+            last_succeeded_at: None,
+            next_retry_at: Some(Utc::now() + ChronoDuration::hours(5)),
+            failure_count: 2,
+            last_error: Some("no TMDB match found for movie 'Unmatchable Legacy'".to_string()),
+            etag: None,
+        })
+        .await
+        .unwrap();
+
+        let transient = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Fail500 Transient".to_string(),
+                year: Some(2024),
+                external_id: None,
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await
+            .unwrap();
+
+        let batch1 = mgr
+            .refresh_library_metadata(Some(MediaKind::Movie), true, false, 25, false)
+            .await
+            .unwrap();
+        assert_eq!(batch1.processed, 4);
+        assert_eq!(batch1.updated, 0);
+        // Only the HTTP 500 transient error counts as a failure; terminal misses do not.
+        assert_eq!(batch1.failed, 1);
+
+        let status = mgr.metadata_status().await.unwrap();
+        assert_eq!(status["sync_failed_count"], 1);
+        assert_eq!(status["sync_unmatched_count"], 3);
+        assert_eq!(status["coverage"]["due_backfill_count"], 0);
+
+        for id in [&no_ext.id, &stale_imdb.id, &legacy_miss.id] {
+            let st = db.get_metadata_sync_state(id).await.unwrap().unwrap();
+            assert_eq!(st.failure_count, 0);
+            assert_eq!(st.last_error, None);
+            assert!(terminal_unmatched_fingerprint(st.etag.as_deref()).is_some());
+            assert!(st.next_retry_at.unwrap() > Utc::now() + ChronoDuration::days(6));
+        }
+
+        let tr_st = db
+            .get_metadata_sync_state(&transient.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tr_st.failure_count, 1);
+        assert_eq!(tr_st.etag.as_deref(), Some(SYNC_TAG_RETRY_TRANSIENT));
+
+        // Restart / next periodic run must process 0 items and emit 0 failures.
+        let batch2 = mgr
+            .refresh_library_metadata(Some(MediaKind::Movie), true, false, 25, false)
+            .await
+            .unwrap();
+        assert_eq!(batch2.processed, 0);
+        assert_eq!(batch2.failed, 0);
+
+        // Once a valid external ID is added to a terminal-miss item, it wakes up and resolves.
+        db.upsert_external_id(&ExternalIdRef {
+            catalog_item_id: no_ext.id.clone(),
+            scheme: ExternalIdScheme::Tmdb,
+            value: "329865".to_string(),
+        })
+        .await
+        .unwrap();
+
+        let batch3 = mgr
+            .refresh_library_metadata(Some(MediaKind::Movie), true, false, 25, false)
+            .await
+            .unwrap();
+        assert_eq!(batch3.processed, 1);
+        assert_eq!(batch3.updated, 1);
+        assert_eq!(batch3.failed, 0);
+
+        let resolved_st = db
+            .get_metadata_sync_state(&no_ext.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved_st.etag.as_deref(), Some(SYNC_TAG_SYNCED));
+        assert_eq!(resolved_st.failure_count, 0);
+    }
+
+    #[test]
+    fn sync_classification_helpers_track_fingerprints_and_tv_not_found_state() {
+        let now = Utc::now();
+        let tv_item = CatalogItem {
+            id: "tv-unmatched-1".to_string(),
+            kind: MediaKind::Tv,
+            title: "Missing Show".to_string(),
+            year: Some(2020),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".to_string(),
+            root_path: PathBuf::from("/tv/Missing Show"),
+            status: "wanted".to_string(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        let fp_none = item_external_id_fingerprint(&tv_item, &[]);
+        assert_eq!(fp_none, "none");
+
+        let miss_row = build_sync_state_row(
+            &tv_item.id,
+            None,
+            None,
+            false,
+            86_400,
+            now,
+            &MetadataSyncOutcome::TerminalMiss {
+                ext_fingerprint: fp_none,
+            },
+        );
+        assert_eq!(miss_row.failure_count, 0);
+        assert_eq!(miss_row.etag.as_deref(), Some("terminal:unmatched:none"));
+        assert!(should_defer_sync_state(
+            &tv_item,
+            Some(&miss_row),
+            true,
+            &[],
+            now
+        ));
+
+        // Adding a TVDB external ID changes the fingerprint and wakes the item from cooldown.
+        let ext = vec![ExternalIdRef {
+            catalog_item_id: tv_item.id.clone(),
+            scheme: ExternalIdScheme::Tvdb,
+            value: "371980".to_string(),
+        }];
+        assert!(!should_defer_sync_state(
+            &tv_item,
+            Some(&miss_row),
+            true,
+            &ext,
+            now
+        ));
+
+        // Explicit 404 on a provided ID keeps >= 24h backoff rather than 1h fail-looping.
+        let explicit_404_row = build_sync_state_row(
+            &tv_item.id,
+            None,
+            None,
+            false,
+            86_400,
+            now,
+            &MetadataSyncOutcome::TransientFailure {
+                error: "TMDB resource not found".to_string(),
+                min_backoff_secs: Some(EXPLICIT_NOT_FOUND_MIN_BACKOFF_SECS),
+            },
+        );
+        assert_eq!(explicit_404_row.failure_count, 1);
+        assert!(
+            explicit_404_row.next_retry_at.unwrap()
+                >= now + ChronoDuration::seconds(EXPLICIT_NOT_FOUND_MIN_BACKOFF_SECS - 5)
         );
     }
 }

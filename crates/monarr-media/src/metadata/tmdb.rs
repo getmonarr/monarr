@@ -277,6 +277,11 @@ impl TmdbClient {
                 "TMDB rejected API key (401 Unauthorized)".into(),
             ));
         }
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(MonarrError::NotFound(format!(
+                "TMDB resource not found for '{path}'"
+            )));
+        }
         if !resp.status().is_success() {
             return Err(MonarrError::Network(format!(
                 "TMDB returned HTTP {} for '{path}'",
