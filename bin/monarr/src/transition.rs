@@ -2045,6 +2045,13 @@ mod tests {
         }
     }
 
+    fn test_monarr_config(dir: &Path) -> MonarrConfig {
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = dir.to_path_buf();
+        cfg.bt_native.listen_addr = "127.0.0.1:0".to_string();
+        cfg
+    }
+
     #[tokio::test]
     async fn runtime_transition_lifecycle_discover_shadow_parity_cutover_and_rollback() {
         let base_tmp = std::env::temp_dir().join(format!("monarr-tx-test-{}", Uuid::new_v4()));
@@ -2102,8 +2109,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut cfg = MonarrConfig::default();
-        cfg.general.data_dir = data_dir.clone();
+        let cfg = test_monarr_config(&data_dir);
         let rt = MonarrRuntime::build(cfg).await.unwrap();
 
         // 1. Status starts Idle + first_boot_recommended
@@ -2185,8 +2191,7 @@ mod tests {
         let data_dir = base_tmp.join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
 
-        let mut cfg = MonarrConfig::default();
-        cfg.general.data_dir = data_dir.clone();
+        let cfg = test_monarr_config(&data_dir);
         let rt = MonarrRuntime::build(cfg).await.unwrap();
 
         rt.transition_discover(json!({
@@ -2258,8 +2263,7 @@ mod tests {
         let data_dir = base_tmp.join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
 
-        let mut cfg = MonarrConfig::default();
-        cfg.general.data_dir = data_dir.clone();
+        let mut cfg = test_monarr_config(&data_dir);
         cfg.clients.qbittorrent = Some(monarr_core::config::QbittorrentConfig {
             id: Some("qbittorrent".into()),
             url: "http://127.0.0.1:8080".into(),
@@ -2369,8 +2373,7 @@ mod tests {
 
         // 2. Without env vars, auto-generated key persists cleanly across restart
         {
-            let mut cfg1 = MonarrConfig::default();
-            cfg1.general.data_dir = data_dir.clone();
+            let cfg1 = test_monarr_config(&data_dir);
             let db1 = Database::open(&cfg1.resolved_db_path()).unwrap();
             let (vault1, src1) =
                 crate::runtime::init_persistent_vault(&data_dir, None, None).unwrap();
@@ -2403,8 +2406,7 @@ mod tests {
         }
 
         // Simulated restart with fresh MonarrRuntime::build on same data_dir
-        let mut cfg2 = MonarrConfig::default();
-        cfg2.general.data_dir = data_dir.clone();
+        let cfg2 = test_monarr_config(&data_dir);
         let rt2 = MonarrRuntime::build(cfg2).await.unwrap();
         assert!(rt2.vault_persistent);
         assert_eq!(rt2.vault_key_source, "data_dir");
@@ -2438,8 +2440,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut cfg = MonarrConfig::default();
-        cfg.general.data_dir = data_dir.clone();
+        let mut cfg = test_monarr_config(&data_dir);
         cfg.clients
             .tracker_routes
             .insert("custom-before.org".into(), TransferBackendKind::Qbittorrent);
@@ -2873,8 +2874,9 @@ root_path = "/data/media/feeds"
         );
         let cfg_path = data_dir.join("monarr.toml");
         std::fs::write(&cfg_path, &bootstrap_toml).unwrap();
-        let cfg =
+        let mut cfg =
             MonarrConfig::load_from_path(&cfg_path).expect("Dockerfile bootstrap TOML parses");
+        cfg.bt_native.listen_addr = "127.0.0.1:0".to_string();
         assert_eq!(cfg.web.bind_addr, "0.0.0.0:9797");
         assert!(cfg.web.allow_unauthenticated_non_loopback);
 

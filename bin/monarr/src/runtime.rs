@@ -466,6 +466,7 @@ pub struct MonarrRuntime {
 
 impl MonarrRuntime {
     pub async fn build(mut cfg: MonarrConfig) -> Result<Arc<Self>> {
+        cfg.rebase_default_data_paths();
         let db_path = cfg.resolved_db_path();
         let db = Database::open(&db_path)?;
         let telemetry_db = monarr_db::TelemetryDb::open_sibling(&db_path)?;
@@ -17971,7 +17972,11 @@ fn configured_download_roots_for_config(cfg: &MonarrConfig) -> Vec<std::path::Pa
         roots.push(cfg.usenet.download_dir.clone());
     }
     if roots.is_empty() {
-        let def = MonarrConfig::default();
+        let mut def = MonarrConfig::default();
+        if !cfg.general.data_dir.as_os_str().is_empty() {
+            def.general.data_dir = cfg.general.data_dir.clone();
+            def.rebase_default_data_paths();
+        }
         roots.extend(def.storage.download_roots);
         roots.push(def.bt_native.download_dir);
         roots.push(def.usenet.download_dir);
@@ -18853,10 +18858,16 @@ mod tests {
         }
     }
 
-    async fn build_test_runtime(dir: &std::path::Path) -> Arc<MonarrRuntime> {
+    fn test_monarr_config(dir: &std::path::Path) -> MonarrConfig {
         let mut cfg = MonarrConfig::default();
         cfg.general.data_dir = dir.to_path_buf();
         cfg.general.db_path = Some(dir.join("monarr.db"));
+        cfg.bt_native.listen_addr = "127.0.0.1:0".to_string();
+        cfg
+    }
+
+    async fn build_test_runtime(dir: &std::path::Path) -> Arc<MonarrRuntime> {
+        let mut cfg = test_monarr_config(dir);
         cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         MonarrRuntime::build(cfg).await.expect("build runtime")
     }
@@ -19168,9 +19179,7 @@ mod tests {
     #[tokio::test]
     async fn shadow_lock_enforces_domain_isolation_on_tags_and_add_library_item() {
         let tmp = TempDirGuard::new("monarr-shadow-radarr-tags");
-        let mut cfg = MonarrConfig::default();
-        cfg.general.data_dir = tmp.0.clone();
-        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        let mut cfg = test_monarr_config(&tmp.0);
         cfg.general.lock_runtime_mutations = true;
         cfg.general.allow_tv_mutations_in_shadow = false;
         cfg.general.allow_movie_mutations_in_shadow = false;
@@ -19412,9 +19421,7 @@ mod tests {
         });
 
         let tmp = TempDirGuard::new("monarr-discover-qbit");
-        let mut cfg = MonarrConfig::default();
-        cfg.general.data_dir = tmp.0.clone();
-        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        let mut cfg = test_monarr_config(&tmp.0);
         cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.clients.qbittorrent = Some(monarr_core::config::QbittorrentConfig {
             id: Some("qbit-main".to_string()),
@@ -19530,9 +19537,7 @@ mod tests {
     #[tokio::test]
     async fn control_plane_new_ops_respect_lock_policy_and_artwork_signing() {
         let tmp = TempDirGuard::new("monarr-cp-new-ops");
-        let mut cfg = MonarrConfig::default();
-        cfg.general.data_dir = tmp.0.clone();
-        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        let mut cfg = test_monarr_config(&tmp.0);
         cfg.general.lock_runtime_mutations = true;
         cfg.general.allow_tv_mutations_in_shadow = false;
         cfg.general.allow_movie_mutations_in_shadow = false;
@@ -20256,9 +20261,7 @@ mod tests {
     #[tokio::test]
     async fn phase1_runtime_status_postprocess_telemetry_and_invites_consolidations() {
         let tmp = TempDirGuard::new("monarr-phase1");
-        let mut cfg = MonarrConfig::default();
-        cfg.general.data_dir = tmp.0.clone();
-        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        let mut cfg = test_monarr_config(&tmp.0);
         cfg.modules.web = false;
         cfg.modules.media_subtitles = true;
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
@@ -20338,9 +20341,7 @@ mod tests {
     #[tokio::test]
     async fn phase2_module_counts_and_live_http_endpoints_match_profile() {
         let tmp = TempDirGuard::new("monarr-phase2");
-        let mut cfg = MonarrConfig::default();
-        cfg.general.data_dir = tmp.0.clone();
-        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        let mut cfg = test_monarr_config(&tmp.0);
         cfg.web.auth_token = Some(monarr_core::SecretString::new("p2-test-token"));
         let rt = MonarrRuntime::build(cfg.clone())
             .await
@@ -20462,9 +20463,7 @@ mod tests {
     #[tokio::test]
     async fn toggle_off_rejects_api_compat_and_mcp_with_structured_503_and_toggle_on_resumes() {
         let tmp = TempDirGuard::new("monarr-p4a-gating");
-        let mut cfg = MonarrConfig::default();
-        cfg.general.data_dir = tmp.0.clone();
-        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        let mut cfg = test_monarr_config(&tmp.0);
         cfg.web.auth_token = Some(monarr_core::SecretString::new("p4a-secret-token"));
         cfg.web.enable_mcp_http = true;
         cfg.web.enable_sonarr_compat = true;
@@ -21056,9 +21055,7 @@ mod tests {
             let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free port");
             probe.local_addr().unwrap().port()
         };
-        let mut cfg = MonarrConfig::default();
-        cfg.general.data_dir = tmp.0.clone();
-        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        let mut cfg = test_monarr_config(&tmp.0);
         cfg.web.bind_addr = format!("127.0.0.1:{free_port}");
         cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.globe.home_lat = Some(40.7128);
@@ -21535,9 +21532,7 @@ mod tests {
         });
 
         let tmp = TempDirGuard::new("monarr-globe-swr");
-        let mut cfg = MonarrConfig::default();
-        cfg.general.data_dir = tmp.0.clone();
-        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        let mut cfg = test_monarr_config(&tmp.0);
         cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         cfg.clients.qbittorrent = Some(monarr_core::config::QbittorrentConfig {
             id: None,
@@ -21756,9 +21751,7 @@ mod tests {
     #[tokio::test]
     async fn patch_config_rejects_approved_private_trackers_and_mcp_weakening() {
         let tmp = TempDirGuard::new("monarr-patch-policy");
-        let mut cfg = MonarrConfig::default();
-        cfg.general.data_dir = tmp.0.clone();
-        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        let mut cfg = test_monarr_config(&tmp.0);
         cfg.mcp.read_only = true;
         cfg.mcp.require_explicit_confirm_for_destructive = true;
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
@@ -21806,9 +21799,7 @@ mod tests {
             link
         };
 
-        let mut cfg = MonarrConfig::default();
-        cfg.general.data_dir = tmp.0.clone();
-        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        let mut cfg = test_monarr_config(&tmp.0);
         cfg.storage.download_roots = vec![dl_root.clone()];
         cfg.bt_native.download_dir = dl_root.clone();
         cfg.usenet.download_dir = dl_root.clone();

@@ -13,5 +13,6 @@ soak-run/
 docker/assistant/agy-guard
 docker/assistant/__pycache__/
 *.pyc
+monarr-data/
 
 

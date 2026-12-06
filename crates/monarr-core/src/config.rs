@@ -41,9 +41,11 @@ impl MonarrConfig {
             MonarrError::Config(format!("failed to read config '{}': {e}", path.display()))
         })?;
         warn_deprecated_toml_keys(&raw);
-        toml::from_str(&raw).map_err(|e| {
+        let mut cfg: Self = toml::from_str(&raw).map_err(|e| {
             MonarrError::Config(format!("failed to parse TOML '{}': {e}", path.display()))
-        })
+        })?;
+        cfg.rebase_default_data_paths();
+        Ok(cfg)
     }
 
     pub fn load_or_default(path: &Path) -> Result<Self> {
@@ -52,6 +54,79 @@ impl MonarrConfig {
         } else {
             Ok(Self::default())
         }
+    }
+
+    /// Re-anchor any sub-path still set to its stock `./monarr-data/<suffix>` default onto
+    /// `self.general.data_dir.join("<suffix>")` whenever `general.data_dir` is customized.
+    /// Any explicitly customized sub-path is preserved untouched.
+    pub fn rebase_default_data_paths(&mut self) {
+        let data_dir = &self.general.data_dir;
+        if data_dir.as_os_str().is_empty() || data_dir == Path::new("./monarr-data") {
+            return;
+        }
+
+        let rebase = |path: &mut PathBuf, default_literal: &str, suffix: &str| {
+            if path.as_path() == Path::new(default_literal) {
+                *path = data_dir.join(suffix);
+            }
+        };
+
+        rebase(
+            &mut self.bt_native.download_dir,
+            "./monarr-data/downloads/bt",
+            "downloads/bt",
+        );
+        rebase(
+            &mut self.bt_native.resume_dir,
+            "./monarr-data/bt-resume",
+            "bt-resume",
+        );
+        for root in &mut self.storage.download_roots {
+            rebase(root, "./monarr-data/downloads", "downloads");
+        }
+        for root in &mut self.storage.media_roots {
+            rebase(root, "./monarr-data/media", "media");
+        }
+        rebase(
+            &mut self.storage.staging_dir,
+            "./monarr-data/staging",
+            "staging",
+        );
+        rebase(
+            &mut self.media.tv_root,
+            "./monarr-data/media/tv",
+            "media/tv",
+        );
+        rebase(
+            &mut self.media.movie_root,
+            "./monarr-data/media/movies",
+            "media/movies",
+        );
+        rebase(
+            &mut self.media.music_root,
+            "./monarr-data/media/music",
+            "media/music",
+        );
+        rebase(
+            &mut self.media.book_root,
+            "./monarr-data/media/books",
+            "media/books",
+        );
+        rebase(
+            &mut self.crossseed.link_dir,
+            "./monarr-data/cross-seeds",
+            "cross-seeds",
+        );
+        rebase(
+            &mut self.usenet.download_dir,
+            "./monarr-data/downloads/usenet",
+            "downloads/usenet",
+        );
+        rebase(
+            &mut self.arr.feeds.root_path,
+            "./monarr-data/media/feeds",
+            "media/feeds",
+        );
     }
 
     pub fn resolved_db_path(&self) -> PathBuf {
@@ -3472,6 +3547,119 @@ prefer_cbz = true
         assert!(
             raw.contains("auto_detect_wan_home = false"),
             "monarr.example.toml must document auto_detect_wan_home = false"
+        );
+    }
+
+    #[test]
+    fn rebase_default_data_paths_anchors_stock_defaults_and_preserves_overrides() {
+        let custom = PathBuf::from("/custom/data");
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = custom.clone();
+        cfg.bt_native.download_dir = PathBuf::from("/mnt/fast/bt");
+        cfg.storage.download_roots = vec![
+            PathBuf::from("./monarr-data/downloads"),
+            PathBuf::from("/mnt/extra/downloads"),
+        ];
+        cfg.media.movie_root = PathBuf::from("/mnt/nas/movies");
+
+        cfg.rebase_default_data_paths();
+
+        // Explicitly customized paths remain untouched.
+        assert_eq!(cfg.bt_native.download_dir, PathBuf::from("/mnt/fast/bt"));
+        assert_eq!(cfg.media.movie_root, PathBuf::from("/mnt/nas/movies"));
+        assert_eq!(
+            cfg.storage.download_roots,
+            vec![
+                custom.join("downloads"),
+                PathBuf::from("/mnt/extra/downloads"),
+            ]
+        );
+
+        // Stock default sub-paths rebase under custom data_dir.
+        assert_eq!(cfg.bt_native.resume_dir, custom.join("bt-resume"));
+        assert_eq!(cfg.storage.media_roots, vec![custom.join("media")]);
+        assert_eq!(cfg.storage.staging_dir, custom.join("staging"));
+        assert_eq!(cfg.media.tv_root, custom.join("media/tv"));
+        assert_eq!(cfg.media.music_root, custom.join("media/music"));
+        assert_eq!(cfg.media.book_root, custom.join("media/books"));
+        assert_eq!(cfg.crossseed.link_dir, custom.join("cross-seeds"));
+        assert_eq!(cfg.usenet.download_dir, custom.join("downloads/usenet"));
+        assert_eq!(cfg.arr.feeds.root_path, custom.join("media/feeds"));
+
+        // Calling rebase a second time is idempotent.
+        let snapshot = serde_json::to_value(&cfg).expect("serialize rebased cfg");
+        cfg.rebase_default_data_paths();
+        assert_eq!(
+            serde_json::to_value(&cfg).expect("serialize rebased cfg again"),
+            snapshot
+        );
+    }
+
+    #[test]
+    fn rebase_default_data_paths_is_noop_for_default_or_empty_data_dir() {
+        let mut stock = MonarrConfig::default();
+        let before = serde_json::to_value(&stock).expect("serialize stock cfg");
+        stock.rebase_default_data_paths();
+        assert_eq!(
+            serde_json::to_value(&stock).expect("serialize stock cfg after rebase"),
+            before
+        );
+        assert_eq!(
+            stock.bt_native.resume_dir,
+            PathBuf::from("./monarr-data/bt-resume")
+        );
+
+        let mut empty_dir = MonarrConfig::default();
+        empty_dir.general.data_dir = PathBuf::new();
+        empty_dir.rebase_default_data_paths();
+        assert_eq!(
+            empty_dir.bt_native.resume_dir,
+            PathBuf::from("./monarr-data/bt-resume")
+        );
+        assert_eq!(
+            empty_dir.bt_native.download_dir,
+            PathBuf::from("./monarr-data/downloads/bt")
+        );
+    }
+
+    #[test]
+    fn load_from_path_rebases_default_subpaths_to_configured_data_dir() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "monarr-config-rebase-{}.toml",
+            uuid::Uuid::new_v4()
+        ));
+        let toml_body = r#"
+[general]
+data_dir = "/srv/monarr-data"
+
+[bt_native]
+download_dir = "/mnt/fast/bt"
+"#;
+        std::fs::write(&tmp_path, toml_body).expect("write temp config");
+        let loaded = MonarrConfig::load_from_path(&tmp_path).expect("load temp config");
+        let _ = std::fs::remove_file(&tmp_path);
+
+        assert_eq!(loaded.general.data_dir, PathBuf::from("/srv/monarr-data"));
+        assert_eq!(loaded.bt_native.download_dir, PathBuf::from("/mnt/fast/bt"));
+        assert_eq!(
+            loaded.bt_native.resume_dir,
+            PathBuf::from("/srv/monarr-data/bt-resume")
+        );
+        assert_eq!(
+            loaded.storage.staging_dir,
+            PathBuf::from("/srv/monarr-data/staging")
+        );
+        assert_eq!(
+            loaded.usenet.download_dir,
+            PathBuf::from("/srv/monarr-data/downloads/usenet")
+        );
+        assert_eq!(
+            loaded.crossseed.link_dir,
+            PathBuf::from("/srv/monarr-data/cross-seeds")
+        );
+        assert_eq!(
+            loaded.arr.feeds.root_path,
+            PathBuf::from("/srv/monarr-data/media/feeds")
         );
     }
 }
