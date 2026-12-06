@@ -3017,6 +3017,44 @@ pub mod sync {
     use super::rules::CollectionPresentationConfig;
     use super::*;
 
+    const PLEX_TRANSPORT_CALL_TIMEOUT: Duration = Duration::from_secs(15);
+    const PLEX_TRANSPORT_BATCH_TIMEOUT: Duration = Duration::from_secs(45);
+    const PLEX_TRANSPORT_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+
+    pub(super) async fn retry_transient_transport<T, F, Fut>(
+        op_name: &str,
+        timeout: Duration,
+        mut f: F,
+    ) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let mut attempt = 0usize;
+        loop {
+            let res = match tokio::time::timeout(timeout, f()).await {
+                Ok(r) => r,
+                Err(_) => Err(MonarrError::Network(format!(
+                    "plex transport '{op_name}' timed out after {}s",
+                    timeout.as_secs()
+                ))),
+            };
+            match res {
+                Ok(v) => return Ok(v),
+                Err(e @ MonarrError::Network(_)) if attempt == 0 => {
+                    attempt += 1;
+                    debug!(
+                        op = op_name,
+                        error = %e,
+                        "retrying transient plex transport error"
+                    );
+                    tokio::time::sleep(PLEX_TRANSPORT_RETRY_BACKOFF).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct TransportSectionInfo {
         pub key: String,
@@ -3326,7 +3364,11 @@ pub mod sync {
         presentation: &CollectionPresentationConfig,
         dry_run: bool,
     ) -> Result<CollectionDiffEntry> {
-        let live_cols = transport.list_collections(section_key).await?;
+        let live_cols =
+            retry_transient_transport("list_collections", PLEX_TRANSPORT_CALL_TIMEOUT, || {
+                transport.list_collections(section_key)
+            })
+            .await?;
         let target_norm = collection_name.trim().to_ascii_lowercase();
         let existing = live_cols
             .iter()
@@ -3354,7 +3396,11 @@ pub mod sync {
         };
 
         if let Some(col) = existing {
-            let live_members = transport.collection_items(&col.rating_key).await?;
+            let live_members =
+                retry_transient_transport("collection_items", PLEX_TRANSPORT_CALL_TIMEOUT, || {
+                    transport.collection_items(&col.rating_key)
+                })
+                .await?;
             let live_set: HashSet<&str> = live_members.iter().map(String::as_str).collect();
             for rk in &desired_rks {
                 if live_set.contains(rk.as_str()) {
@@ -3388,7 +3434,10 @@ pub mod sync {
             }
 
             if desired_rks.is_empty() && presentation.delete_if_empty {
-                transport.delete_collection(&col.rating_key).await?;
+                retry_transient_transport("delete_collection", PLEX_TRANSPORT_CALL_TIMEOUT, || {
+                    transport.delete_collection(&col.rating_key)
+                })
+                .await?;
                 diff.deleted = true;
                 replace_kometa_collection_members_batch(
                     db,
@@ -3402,35 +3451,59 @@ pub mod sync {
             }
 
             if !diff.to_add.is_empty() {
-                let mid = transport.machine_id().await?;
-                transport
-                    .add_items_to_collection(&mid, &col.rating_key, &diff.to_add)
+                let mid =
+                    retry_transient_transport("machine_id", PLEX_TRANSPORT_CALL_TIMEOUT, || {
+                        transport.machine_id()
+                    })
                     .await?;
+                retry_transient_transport(
+                    "add_items_to_collection",
+                    PLEX_TRANSPORT_BATCH_TIMEOUT,
+                    || transport.add_items_to_collection(&mid, &col.rating_key, &diff.to_add),
+                )
+                .await?;
             }
             for rk in &diff.to_remove {
-                transport
-                    .remove_item_from_collection(&col.rating_key, rk)
-                    .await?;
+                retry_transient_transport(
+                    "remove_item_from_collection",
+                    PLEX_TRANSPORT_CALL_TIMEOUT,
+                    || transport.remove_item_from_collection(&col.rating_key, rk),
+                )
+                .await?;
             }
             if presentation.summary.is_some()
                 || presentation.sort_title.is_some()
                 || presentation.collection_mode.is_some()
                 || presentation.collection_order.is_some()
             {
-                transport
-                    .update_collection_metadata(
-                        &col.rating_key,
-                        presentation.summary.as_deref(),
-                        presentation.sort_title.as_deref(),
-                        presentation.collection_mode,
-                        presentation.collection_order,
-                    )
-                    .await?;
+                retry_transient_transport(
+                    "update_collection_metadata",
+                    PLEX_TRANSPORT_CALL_TIMEOUT,
+                    || {
+                        transport.update_collection_metadata(
+                            &col.rating_key,
+                            presentation.summary.as_deref(),
+                            presentation.sort_title.as_deref(),
+                            presentation.collection_mode,
+                            presentation.collection_order,
+                        )
+                    },
+                )
+                .await?;
             }
             if !presentation.labels.is_empty() {
-                transport
-                    .sync_collection_labels(section_key, &col.rating_key, &presentation.labels)
-                    .await?;
+                retry_transient_transport(
+                    "sync_collection_labels",
+                    PLEX_TRANSPORT_CALL_TIMEOUT,
+                    || {
+                        transport.sync_collection_labels(
+                            section_key,
+                            &col.rating_key,
+                            &presentation.labels,
+                        )
+                    },
+                )
+                .await?;
             }
 
             let now = Utc::now();
@@ -3467,7 +3540,10 @@ pub mod sync {
             return Ok(diff);
         }
 
-        let mid = transport.machine_id().await?;
+        let mid = retry_transient_transport("machine_id", PLEX_TRANSPORT_CALL_TIMEOUT, || {
+            transport.machine_id()
+        })
+        .await?;
         let created = transport
             .create_collection(&mid, section_key, plex_type, collection_name, &desired_rks)
             .await?;
@@ -3479,20 +3555,34 @@ pub mod sync {
             || presentation.collection_mode.is_some()
             || presentation.collection_order.is_some()
         {
-            transport
-                .update_collection_metadata(
-                    &created.rating_key,
-                    presentation.summary.as_deref(),
-                    presentation.sort_title.as_deref(),
-                    presentation.collection_mode,
-                    presentation.collection_order,
-                )
-                .await?;
+            retry_transient_transport(
+                "update_collection_metadata",
+                PLEX_TRANSPORT_CALL_TIMEOUT,
+                || {
+                    transport.update_collection_metadata(
+                        &created.rating_key,
+                        presentation.summary.as_deref(),
+                        presentation.sort_title.as_deref(),
+                        presentation.collection_mode,
+                        presentation.collection_order,
+                    )
+                },
+            )
+            .await?;
         }
         if !presentation.labels.is_empty() {
-            transport
-                .sync_collection_labels(section_key, &created.rating_key, &presentation.labels)
-                .await?;
+            retry_transient_transport(
+                "sync_collection_labels",
+                PLEX_TRANSPORT_CALL_TIMEOUT,
+                || {
+                    transport.sync_collection_labels(
+                        section_key,
+                        &created.rating_key,
+                        &presentation.labels,
+                    )
+                },
+            )
+            .await?;
         }
 
         let now = Utc::now();
@@ -4234,6 +4324,8 @@ pub mod overlays {
             let existing_state = get_kometa_overlay_state(db, &plex_item.rating_key).await?;
 
             // Detect whether Plex poster changed externally or needs initial clean backup.
+            let max_w = style.canvas_width.clamp(400, 1200);
+            let max_h = style.canvas_height.clamp(600, 1800);
             let (rel_path, original_sha256, original_bytes_opt) = match existing_state.as_ref() {
                 Some(st)
                     if st.applied_plex_thumb_path.is_some()
@@ -4244,13 +4336,8 @@ pub mod overlays {
                     let thumb = plex_item.thumb_path.as_deref().ok_or_else(|| {
                         MonarrError::NotFound("plex item missing thumb_path".into())
                     })?;
-                    let (bytes, ct) = transport
-                        .fetch_overlay_source_poster(
-                            thumb,
-                            style.canvas_width.clamp(400, 1200),
-                            style.canvas_height.clamp(600, 1800),
-                        )
-                        .await?;
+                    let (bytes, ct) =
+                        fetch_overlay_poster_with_retry(transport, thumb, max_w, max_h).await?;
                     let rel = OverlayOriginalsStore::sanitized_rel_path(&plex_item.rating_key, &ct);
                     let sha = self.originals.write_atomic(&rel, &bytes)?;
                     (rel, sha, Some(bytes))
@@ -4295,13 +4382,9 @@ pub mod overlays {
                             let thumb = plex_item.thumb_path.as_deref().ok_or_else(|| {
                                 MonarrError::NotFound("plex item missing thumb_path".into())
                             })?;
-                            let (bytes, ct) = transport
-                                .fetch_overlay_source_poster(
-                                    thumb,
-                                    style.canvas_width.clamp(400, 1200),
-                                    style.canvas_height.clamp(600, 1800),
-                                )
-                                .await?;
+                            let (bytes, ct) =
+                                fetch_overlay_poster_with_retry(transport, thumb, max_w, max_h)
+                                    .await?;
                             let rel = OverlayOriginalsStore::sanitized_rel_path(
                                 &plex_item.rating_key,
                                 &ct,
@@ -4315,13 +4398,8 @@ pub mod overlays {
                     let thumb = plex_item.thumb_path.as_deref().ok_or_else(|| {
                         MonarrError::NotFound("plex item missing thumb_path".into())
                     })?;
-                    let (bytes, ct) = transport
-                        .fetch_overlay_source_poster(
-                            thumb,
-                            style.canvas_width.clamp(400, 1200),
-                            style.canvas_height.clamp(600, 1800),
-                        )
-                        .await?;
+                    let (bytes, ct) =
+                        fetch_overlay_poster_with_retry(transport, thumb, max_w, max_h).await?;
                     let rel = OverlayOriginalsStore::sanitized_rel_path(&plex_item.rating_key, &ct);
                     let sha = self.originals.write_atomic(&rel, &bytes)?;
                     (rel, sha, Some(bytes))
@@ -4348,9 +4426,18 @@ pub mod overlays {
             let rendered_jpeg = self
                 .render_poster(source_bytes, signals, style.clone())
                 .await?;
-            let new_thumb = transport
-                .upload_poster(&plex_item.rating_key, rendered_jpeg, "image/jpeg")
-                .await?;
+            let new_thumb = super::sync::retry_transient_transport(
+                "upload_poster",
+                Duration::from_secs(30),
+                || {
+                    transport.upload_poster(
+                        &plex_item.rating_key,
+                        rendered_jpeg.clone(),
+                        "image/jpeg",
+                    )
+                },
+            )
+            .await?;
 
             let now = Utc::now();
             upsert_kometa_overlay_state(
@@ -4411,10 +4498,29 @@ pub mod overlays {
                 return Ok(true);
             }
             let ct = validate_image_magic(&clean_bytes).unwrap_or("image/jpeg");
-            transport.upload_poster(rating_key, clean_bytes, ct).await?;
+            super::sync::retry_transient_transport(
+                "revert_upload_poster",
+                Duration::from_secs(30),
+                || transport.upload_poster(rating_key, clean_bytes.clone(), ct),
+            )
+            .await?;
             clear_kometa_overlay_applied(db, rating_key).await?;
             Ok(true)
         }
+    }
+
+    async fn fetch_overlay_poster_with_retry(
+        transport: &dyn PlexCollectionTransport,
+        thumb: &str,
+        max_w: u32,
+        max_h: u32,
+    ) -> Result<(Vec<u8>, String)> {
+        super::sync::retry_transient_transport(
+            "fetch_overlay_source_poster",
+            Duration::from_secs(15),
+            || transport.fetch_overlay_source_poster(thumb, max_w, max_h),
+        )
+        .await
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4968,6 +5074,7 @@ pub struct CollectionsEngine {
     cfg: Arc<RwLock<CollectionsModuleConfig>>,
     db: Database,
     http: reqwest::Client,
+    has_custom_http: bool,
     http_pool: HttpClientPool,
     events: Option<EventBus>,
     metadata_provider: Option<Arc<dyn connectors::CollectionMetadataProvider>>,
@@ -4990,6 +5097,7 @@ impl CollectionsEngine {
             cfg: Arc::new(RwLock::new(cfg)),
             db,
             http,
+            has_custom_http: false,
             http_pool,
             events: None,
             metadata_provider: None,
@@ -5041,13 +5149,96 @@ impl CollectionsEngine {
 
     pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
         self.http = client;
+        self.has_custom_http = true;
         self
     }
 
     pub fn with_http_pool(mut self, pool: HttpClientPool) -> Self {
         self.http = pool.standard().clone();
+        self.has_custom_http = false;
         self.http_pool = pool;
         self
+    }
+
+    fn plex_http_client_for_url(&self, base_url: &str) -> &reqwest::Client {
+        if !self.has_custom_http && validate_http_url(base_url, false).is_err() {
+            self.http_pool.no_proxy()
+        } else {
+            &self.http
+        }
+    }
+
+    async fn send_plex_http_with_retry<F>(
+        &self,
+        client: &reqwest::Client,
+        op_label: &str,
+        url: &str,
+        auth_err_prefix: &str,
+        mut build_req: F,
+    ) -> Result<reqwest::Response>
+    where
+        F: FnMut(&reqwest::Client) -> reqwest::RequestBuilder,
+    {
+        const PLEX_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+        const PLEX_HTTP_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+
+        let safe_url = redact_url_secrets(url);
+        let mut attempt = 0usize;
+        loop {
+            let mut req = build_req(client).timeout(PLEX_HTTP_TIMEOUT);
+            if attempt > 0 {
+                // Force a fresh TCP connection on retry to bypass stale keep-alive sockets.
+                req = req.header("Connection", "close");
+            }
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                        return Err(MonarrError::Policy(format!(
+                            "{auth_err_prefix} (HTTP {})",
+                            status.as_u16()
+                        )));
+                    }
+                    let is_transient_status = matches!(status.as_u16(), 408 | 502 | 503 | 504);
+                    if is_transient_status && attempt == 0 {
+                        attempt += 1;
+                        debug!(
+                            op = op_label,
+                            status = status.as_u16(),
+                            url = %safe_url,
+                            "retrying transient plex HTTP status"
+                        );
+                        tokio::time::sleep(PLEX_HTTP_RETRY_BACKOFF).await;
+                        continue;
+                    }
+                    if !status.is_success() {
+                        return Err(MonarrError::Network(format!(
+                            "{op_label} '{safe_url}' returned HTTP {}",
+                            status.as_u16()
+                        )));
+                    }
+                    return Ok(resp);
+                }
+                Err(e) => {
+                    let is_transient_err =
+                        e.is_connect() || e.is_timeout() || e.is_request() || e.is_body();
+                    if is_transient_err && attempt == 0 {
+                        attempt += 1;
+                        debug!(
+                            op = op_label,
+                            url = %safe_url,
+                            error = %e,
+                            "retrying transient plex HTTP transport error"
+                        );
+                        tokio::time::sleep(PLEX_HTTP_RETRY_BACKOFF).await;
+                        continue;
+                    }
+                    return Err(MonarrError::Network(format!(
+                        "{op_label} '{safe_url}' failed: {e}"
+                    )));
+                }
+            }
+        }
     }
 
     pub fn with_events(mut self, events: EventBus) -> Self {
@@ -5239,35 +5430,21 @@ impl CollectionsEngine {
         }
 
         let section_url = format!("{base_url}/library/sections/{section_id}/all");
+        let plex_http = self.plex_http_client_for_url(&base_url);
         let resp = self
-            .http
-            .get(&section_url)
-            .header("Accept", "application/json")
-            .header("X-Plex-Product", "Monarr")
-            .header("X-Plex-Token", plex_token)
-            .send()
-            .await
-            .map_err(|e| {
-                MonarrError::Network(format!(
-                    "plex section fetch '{}' failed: {e}",
-                    redact_url_secrets(&section_url)
-                ))
-            })?;
-
-        let status = resp.status();
-        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-            return Err(MonarrError::Policy(format!(
-                "plex authentication rejected (HTTP {})",
-                status.as_u16()
-            )));
-        }
-        if !status.is_success() {
-            return Err(MonarrError::Network(format!(
-                "plex section fetch '{}' returned HTTP {}",
-                redact_url_secrets(&section_url),
-                status.as_u16()
-            )));
-        }
+            .send_plex_http_with_retry(
+                plex_http,
+                "plex section fetch",
+                &section_url,
+                "plex authentication rejected",
+                |c| {
+                    c.get(&section_url)
+                        .header("Accept", "application/json")
+                        .header("X-Plex-Product", "Monarr")
+                        .header("X-Plex-Token", plex_token)
+                },
+            )
+            .await?;
 
         let payload: serde_json::Value = resp
             .json()
@@ -5317,40 +5494,26 @@ impl CollectionsEngine {
 
             let mut col_synced = false;
             for rk in &matched_rating_keys {
-                let put_resp = self
-                    .http
-                    .put(&section_url)
-                    .header("Accept", "application/json")
-                    .header("X-Plex-Product", "Monarr")
-                    .header("X-Plex-Token", plex_token)
-                    .query(&[
-                        ("type", plex_type),
-                        ("id", rk.as_str()),
-                        ("collection[0].tag.tag", col.name.as_str()),
-                        ("collection.locked", "1"),
-                    ])
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        MonarrError::Network(format!(
-                            "plex collection update '{}' failed: {e}",
-                            redact_url_secrets(&section_url)
-                        ))
-                    })?;
-
-                let put_status = put_resp.status();
-                if put_status == StatusCode::UNAUTHORIZED || put_status == StatusCode::FORBIDDEN {
-                    return Err(MonarrError::Policy(format!(
-                        "plex authentication rejected during collection sync (HTTP {})",
-                        put_status.as_u16()
-                    )));
-                }
-                if !put_status.is_success() {
-                    return Err(MonarrError::Network(format!(
-                        "plex collection update returned HTTP {}",
-                        put_status.as_u16()
-                    )));
-                }
+                let _put_resp = self
+                    .send_plex_http_with_retry(
+                        plex_http,
+                        "plex collection update",
+                        &section_url,
+                        "plex authentication rejected during collection sync",
+                        |c| {
+                            c.put(&section_url)
+                                .header("Accept", "application/json")
+                                .header("X-Plex-Product", "Monarr")
+                                .header("X-Plex-Token", plex_token)
+                                .query(&[
+                                    ("type", plex_type),
+                                    ("id", rk.as_str()),
+                                    ("collection[0].tag.tag", col.name.as_str()),
+                                    ("collection.locked", "1"),
+                                ])
+                        },
+                    )
+                    .await?;
                 items_tagged += 1;
                 col_synced = true;
             }
@@ -5423,7 +5586,11 @@ impl CollectionsEngine {
         let mediainfo_map = db::load_item_mediainfo_map(&self.db).await?;
         let tags_map = db::load_catalog_tags_map(&self.db).await?;
         let movie_cols = self.db.list_movie_collections().await?;
-        let sections = transport.list_sections().await?;
+        let sections =
+            sync::retry_transient_transport("list_sections", Duration::from_secs(15), || {
+                transport.list_sections()
+            })
+            .await?;
 
         let plex_by_cat: HashMap<&str, &PlexItemRow> = plex_items
             .iter()
@@ -7312,5 +7479,299 @@ collections:
         let req = OverlayWorkerRequest::from_parts(&make_test_png(800, 1200), sig, style, None);
         let jpeg_out = render_overlay_via_request(&req).unwrap();
         assert_eq!(validate_image_magic(&jpeg_out), Some("image/jpeg"));
+    }
+
+    #[tokio::test]
+    async fn sync_collections_to_plex_retries_transient_put_reset_and_rejects_auth() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let put_attempts = Arc::new(AtomicUsize::new(0));
+        let saw_retry_conn_close = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let auth_fail_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let put_cnt = Arc::clone(&put_attempts);
+        let conn_close_flag = Arc::clone(&saw_retry_conn_close);
+        let auth_flag = Arc::clone(&auth_fail_mode);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.starts_with("GET /library/sections/1/all") {
+                    let body = serde_json::json!({
+                        "MediaContainer": {
+                            "Metadata": [{ "ratingKey": "777", "title": "Dune: Part Two" }]
+                        }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                } else if first_line.starts_with("PUT /library/sections/1/all") {
+                    let attempt = put_cnt.fetch_add(1, Ordering::SeqCst) + 1;
+                    if auth_flag.load(Ordering::SeqCst) {
+                        let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                    } else if attempt == 1 {
+                        // Drop socket abruptly without HTTP response to simulate connection reset / stale socket.
+                        drop(sock);
+                    } else {
+                        if req.to_ascii_lowercase().contains("connection: close") {
+                            conn_close_flag.store(true, Ordering::SeqCst);
+                        }
+                        let resp =
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                    }
+                }
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("kometa_put_retry.db")).unwrap();
+        let mut uhd_item = make_item(
+            "mv-dune2",
+            MediaKind::Movie,
+            "Dune: Part Two",
+            Some(2024),
+            json!({}),
+        );
+        uhd_item.quality_profile = "uhd-remux".into();
+        db.upsert_catalog_item(&uhd_item).await.unwrap();
+
+        let kometa = CollectionsEngine::new(CollectionsModuleConfig::default(), db);
+        let plex_url = format!("http://{addr}");
+
+        // 1. First PUT fails with EOF/connection reset; single retry succeeds with Connection: close.
+        let rep = kometa
+            .sync_collections_to_plex(&plex_url, "tok-1", 1, Some(false))
+            .await
+            .unwrap();
+        assert_eq!(rep.items_tagged, 1); // 4K / UHD Movies
+        assert_eq!(put_attempts.load(Ordering::SeqCst), 2); // 1 failed PUT + 1 succeeded retry PUT
+        assert!(saw_retry_conn_close.load(Ordering::SeqCst));
+
+        // 2. HTTP 401 fails immediately without retrying.
+        put_attempts.store(0, Ordering::SeqCst);
+        auth_fail_mode.store(true, Ordering::SeqCst);
+        let err = kometa
+            .sync_collections_to_plex(&plex_url, "bad-tok", 1, Some(false))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)));
+        assert_eq!(put_attempts.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reconcile_collection_with_plex_retries_transient_put_network_error() {
+        struct FlakyPutTransport {
+            add_calls: AtomicUsize,
+            meta_calls: AtomicUsize,
+            label_calls: AtomicUsize,
+            fail_auth: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait]
+        impl PlexCollectionTransport for FlakyPutTransport {
+            async fn machine_id(&self) -> Result<String> {
+                Ok("mid-1".into())
+            }
+            async fn list_sections(&self) -> Result<Vec<TransportSectionInfo>> {
+                Ok(vec![])
+            }
+            async fn list_collections(
+                &self,
+                section_key: &str,
+            ) -> Result<Vec<TransportCollectionInfo>> {
+                Ok(vec![TransportCollectionInfo {
+                    rating_key: "col-99".into(),
+                    title: "Sci-Fi".into(),
+                    section_key: section_key.into(),
+                    child_count: 0,
+                }])
+            }
+            async fn collection_items(&self, _collection_rating_key: &str) -> Result<Vec<String>> {
+                Ok(vec![])
+            }
+            async fn create_collection(
+                &self,
+                _machine_id: &str,
+                _section_key: &str,
+                _plex_type: u8,
+                _title: &str,
+                _initial_rating_keys: &[String],
+            ) -> Result<TransportCollectionInfo> {
+                unreachable!()
+            }
+            async fn add_items_to_collection(
+                &self,
+                _machine_id: &str,
+                _collection_rating_key: &str,
+                rating_keys: &[String],
+            ) -> Result<usize> {
+                let n = self.add_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.fail_auth.load(Ordering::SeqCst) {
+                    return Err(MonarrError::Policy("plex auth rejected".into()));
+                }
+                if n == 1 {
+                    return Err(MonarrError::Network(
+                        "plex PUT 'http://127.0.0.1:32400/library/collections/col-99/items' failed: connection reset".into(),
+                    ));
+                }
+                Ok(rating_keys.len())
+            }
+            async fn remove_item_from_collection(
+                &self,
+                _collection_rating_key: &str,
+                _item_rating_key: &str,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn delete_collection(&self, _collection_rating_key: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn update_collection_metadata(
+                &self,
+                _collection_rating_key: &str,
+                _summary: Option<&str>,
+                _sort_title: Option<&str>,
+                _collection_mode: Option<i32>,
+                _collection_sort: Option<i32>,
+            ) -> Result<()> {
+                let n = self.meta_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    return Err(MonarrError::Network("transient metadata PUT error".into()));
+                }
+                Ok(())
+            }
+            async fn sync_collection_labels(
+                &self,
+                _section_key: &str,
+                _collection_rating_key: &str,
+                _labels: &[String],
+            ) -> Result<()> {
+                let n = self.label_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    return Err(MonarrError::Network("transient labels PUT error".into()));
+                }
+                Ok(())
+            }
+            async fn fetch_overlay_source_poster(
+                &self,
+                _thumb_path: &str,
+                _max_w: u32,
+                _max_h: u32,
+            ) -> Result<(Vec<u8>, String)> {
+                unreachable!()
+            }
+            async fn upload_poster(
+                &self,
+                _rating_key: &str,
+                _bytes: Vec<u8>,
+                _content_type: &str,
+            ) -> Result<Option<String>> {
+                unreachable!()
+            }
+            fn should_defer_maintenance(&self) -> Option<String> {
+                None
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("kometa_transport_retry.db")).unwrap();
+        let now = Utc::now();
+        let rule = KometaRuleRow {
+            id: "rule-scifi".into(),
+            name: "Sci-Fi".into(),
+            rule_kind: "collection".into(),
+            media_kind: "movie".into(),
+            enabled: true,
+            priority: 50,
+            plex_section_keys: vec!["1".into()],
+            include_channel_feeds: false,
+            builder_type: "smart_filter".into(),
+            builder_config_json: json!({}),
+            presentation_json: json!({}),
+            overlay_style_json: json!({}),
+            schedule_cron: None,
+            source_yaml_hash: None,
+            created_at: now,
+            updated_at: now,
+        };
+        upsert_kometa_rule(&db, &rule).await.unwrap();
+        let pres = CollectionPresentationConfig {
+            sync_mode: "sync".into(),
+            summary: Some("Best sci-fi".into()),
+            labels: vec!["Kometa".into()],
+            ..Default::default()
+        };
+        let desired = vec![PlexMatchedItem {
+            rating_key: "rk-1".into(),
+            section_key: "1".into(),
+            item_type: "movie".into(),
+            catalog_item_id: "cat-1".into(),
+            thumb_path: None,
+            match_source: "exact_guid".into(),
+        }];
+
+        let tx = FlakyPutTransport {
+            add_calls: AtomicUsize::new(0),
+            meta_calls: AtomicUsize::new(0),
+            label_calls: AtomicUsize::new(0),
+            fail_auth: std::sync::atomic::AtomicBool::new(false),
+        };
+        let diff = reconcile_collection_with_plex(
+            &db,
+            &tx,
+            &rule,
+            "Sci-Fi",
+            "1",
+            1,
+            &desired,
+            &[],
+            &pres,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(diff.to_add, vec!["rk-1".to_string()]);
+        assert_eq!(tx.add_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(tx.meta_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(tx.label_calls.load(Ordering::SeqCst), 2);
+
+        // Non-transient Policy error is never retried.
+        tx.add_calls.store(0, Ordering::SeqCst);
+        tx.fail_auth.store(true, Ordering::SeqCst);
+        let err = reconcile_collection_with_plex(
+            &db,
+            &tx,
+            &rule,
+            "Sci-Fi",
+            "1",
+            1,
+            &desired,
+            &[],
+            &pres,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)));
+        assert_eq!(tx.add_calls.load(Ordering::SeqCst), 1);
     }
 }

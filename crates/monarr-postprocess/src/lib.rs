@@ -41,10 +41,12 @@ pub use postprocess::{
 
 #[cfg(feature = "subtitles")]
 pub use providers::{
-    compute_opensubtitles_moviehash, evaluate_profile_for_file, rank_candidates, score_candidate,
-    search_providers_parallel, DownloadedSubtitle, EmbeddedTrackExtractor, GestdownProvider,
-    HearingImpairedPolicy, ItemSubtitleProfile, LanguageProfileItem, OpenSubtitlesV1Provider,
-    PodnapisiProvider, ProviderError, ProviderHealth, ProviderSearchOutput, ScoreBreakdown,
+    compute_opensubtitles_moviehash, compute_provider_backoff_secs, evaluate_profile_for_file,
+    rank_candidates, record_subtitle_provider_failure, record_subtitle_provider_success,
+    score_candidate, search_providers_parallel, search_providers_parallel_with_status,
+    DownloadedSubtitle, EmbeddedTrackExtractor, GestdownProvider, HearingImpairedPolicy,
+    ItemSubtitleProfile, LanguageProfileItem, OpenSubtitlesV1Provider, PodnapisiProvider,
+    ProviderError, ProviderHealth, ProviderSearchOutput, ProviderSearchSummary, ScoreBreakdown,
     ScoredSubtitleCandidate, SubdlProvider, SubtitleBlacklistRow, SubtitleCandidate,
     SubtitleHistoryRow, SubtitleLanguageProfile, SubtitleProvider, SubtitleProviderStateRow,
     SubtitleSearchQuery, SubtitleTrackRow, WantedLanguageSlot,

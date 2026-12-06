@@ -2,10 +2,10 @@ use crate::providers::{
     add_to_subtitle_blacklist, compute_opensubtitles_moviehash, delete_subtitle_track,
     evaluate_profile_for_file, get_subtitle_track, is_text_subtitle_codec,
     list_subtitle_blacklist_for_file, list_subtitle_tracks_for_file, record_subtitle_history,
-    resolve_effective_profile_for_item, search_providers_parallel,
-    update_subtitle_track_sync_state, upsert_subtitle_track, EmbeddedTrackExtractor,
-    SubtitleBlacklistRow, SubtitleCandidate, SubtitleHistoryRow, SubtitleProvider,
-    SubtitleSearchQuery, SubtitleTrackRow,
+    record_subtitle_provider_failure, resolve_effective_profile_for_item,
+    search_providers_parallel_with_status, update_subtitle_track_sync_state, upsert_subtitle_track,
+    EmbeddedTrackExtractor, ProviderError, SubtitleBlacklistRow, SubtitleCandidate,
+    SubtitleHistoryRow, SubtitleProvider, SubtitleSearchQuery, SubtitleTrackRow,
 };
 use crate::subtitles::{
     canonical_sidecar_filename, clean_ocr_errors, decode_subtitle_bytes_to_utf8,
@@ -13,7 +13,9 @@ use crate::subtitles::{
     read_subtitle_bounded, retime_srt_fps, shift_srt_timestamps, strip_sdh_hi_tags,
     validate_subtitle_content, write_sidecar_atomic, SidecarSubtitleFormat, MAX_SUBTITLE_BYTES,
 };
-use crate::worker::{JobContext, JobOutcome, PostProcessJobHandler, PostProcessJobRecord};
+use crate::worker::{
+    compute_job_stagger_secs, JobContext, JobOutcome, PostProcessJobHandler, PostProcessJobRecord,
+};
 use async_trait::async_trait;
 use chrono::Utc;
 use monarr_core::config::SubtitlesModuleConfig;
@@ -1238,6 +1240,14 @@ impl SubtitlePostProcessHandler {
 
         let dl = match prov.download(&cand, season, episode).await {
             Ok(d) => d,
+            Err(ProviderError::NotConfigured(reason)) => {
+                return JobOutcome::PermanentFail {
+                    reason: format!(
+                        "subtitle provider '{}' is not configured: {reason}",
+                        cand.provider
+                    ),
+                };
+            }
             Err(e) => {
                 return JobOutcome::Retry {
                     reason: format!("manual candidate download failed ({}): {e}", cand.provider),
@@ -1509,6 +1519,8 @@ impl SubtitlePostProcessHandler {
 
         let mut acquired = Vec::new();
         let mut errors = Vec::new();
+        let mut earliest_cooldown: Option<chrono::DateTime<Utc>> = None;
+        let mut total_searched = 0usize;
         let video_stem = ctx_data
             .video_path
             .file_stem()
@@ -1573,11 +1585,21 @@ impl SubtitlePostProcessHandler {
                 quality_label: ctx_data.quality_label.clone(),
             };
 
-            let (scored, diags) =
-                search_providers_parallel(&self.db, &self.providers, &q, Some(&profile)).await;
-            for (pid, err) in diags {
+            let search_summary = search_providers_parallel_with_status(
+                &self.db,
+                &self.providers,
+                &q,
+                Some(&profile),
+            )
+            .await;
+            total_searched += search_summary.searched_count;
+            if let Some(until) = search_summary.deferred_backoff_until {
+                earliest_cooldown = Some(earliest_cooldown.map_or(until, |cur| cur.min(until)));
+            }
+            for (pid, err) in search_summary.diagnostics {
                 errors.push(format!("{pid}: {err}"));
             }
+            let scored = search_summary.candidates;
 
             let eligible = scored.into_iter().filter(|s| {
                 if !s.meets_threshold {
@@ -1683,18 +1705,66 @@ impl SubtitlePostProcessHandler {
                             break;
                         }
                     }
+                    Err(ProviderError::NotConfigured(_)) => {}
                     Err(e) => {
-                        errors.push(format!("{}: {}", chosen.candidate.provider, e));
+                        let pid = &chosen.candidate.provider;
+                        let msg = e.to_string();
+                        if !matches!(e, ProviderError::RateLimited { .. } if pid == "opensubtitles")
+                        {
+                            let explicit = match &e {
+                                ProviderError::RateLimited {
+                                    retry_after,
+                                    daily_reset_at,
+                                    ..
+                                } => (*daily_reset_at).or_else(|| {
+                                    retry_after
+                                        .and_then(|d| chrono::Duration::from_std(d).ok())
+                                        .map(|d| Utc::now() + d)
+                                }),
+                                _ => None,
+                            };
+                            if let Ok(until) =
+                                record_subtitle_provider_failure(&self.db, pid, &msg, explicit)
+                                    .await
+                            {
+                                earliest_cooldown =
+                                    Some(earliest_cooldown.map_or(until, |cur| cur.min(until)));
+                            }
+                        }
+                        errors.push(format!("{pid}: {msg}"));
                     }
                 }
             }
         }
 
         if acquired.is_empty() && !errors.is_empty() {
+            let retry_after = earliest_cooldown.map(|until| {
+                let remaining = (until - Utc::now())
+                    .to_std()
+                    .unwrap_or(Duration::from_secs(1));
+                remaining.saturating_add(compute_job_stagger_secs(&job.id, 15))
+            });
             return JobOutcome::Retry {
                 reason: errors.join("; "),
-                retry_after: None,
+                retry_after,
             };
+        }
+
+        if acquired.is_empty() {
+            if let Some(until) = earliest_cooldown {
+                let remaining = (until - Utc::now())
+                    .to_std()
+                    .unwrap_or(Duration::from_secs(1));
+                let delay = remaining.saturating_add(compute_job_stagger_secs(&job.id, 15));
+                return JobOutcome::Defer {
+                    reason: if total_searched == 0 {
+                        "all configured subtitle providers in cooldown".to_string()
+                    } else {
+                        "configured subtitle provider in cooldown".to_string()
+                    },
+                    retry_after: delay,
+                };
+            }
         }
 
         JobOutcome::Succeeded {
@@ -2337,5 +2407,228 @@ Copy that, standing by.
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn subtitle_handler_skips_unconfigured_providers_and_defers_during_network_cooldown() {
+        use crate::providers::{
+            get_subtitle_provider_state, OpenSubtitlesV1Provider, PodnapisiProvider, SubdlProvider,
+            SubtitleLanguageProfile,
+        };
+        use crate::worker::{EnqueuePostprocessJob, PostProcessJobStatus, PostProcessWorker};
+        use monarr_core::config::PostProcessWorkerConfig;
+        use monarr_core::{CatalogItem, EventBus, MonarrEvent};
+        use monarr_db::MediaFileEntry;
+        use monarr_kernel::HttpClientPool;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_util::sync::CancellationToken;
+
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("subs_cooldown.db")).unwrap();
+        let now = Utc::now();
+
+        for (cid, mfid, fname) in [
+            ("mv-1", "mf-mv-1", "Dune.2021.mkv"),
+            ("mv-2", "mf-mv-2", "Arrival.2016.mkv"),
+        ] {
+            let vp = dir.path().join(fname);
+            std::fs::write(&vp, b"video-bytes").unwrap();
+            db.upsert_catalog_item(&CatalogItem {
+                id: cid.into(),
+                kind: MediaKind::Movie,
+                title: fname.into(),
+                year: Some(2021),
+                external_id: None,
+                monitored: true,
+                quality_profile: "default".into(),
+                root_path: dir.path().to_path_buf(),
+                status: "available".into(),
+                metadata_json: json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+            db.insert_media_file(&MediaFileEntry {
+                id: mfid.into(),
+                catalog_item_id: cid.into(),
+                path: vp,
+                size_bytes: 11,
+                dev: 1,
+                ino: if mfid == "mf-mv-1" { 10 } else { 11 },
+                quality_label: "1080p".into(),
+                score: 100,
+                source_info_hash: None,
+                imported_at: now,
+            })
+            .await
+            .unwrap();
+        }
+        crate::providers::upsert_subtitle_language_profile(
+            &db,
+            &SubtitleLanguageProfile::default(),
+        )
+        .await
+        .unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let fail_mode = Arc::new(AtomicBool::new(true));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits_srv = Arc::clone(&hits);
+        let fail_srv = Arc::clone(&fail_mode);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = if fail_srv.load(Ordering::SeqCst) {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    let xml = "<results></results>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let pool = HttpClientPool::new().unwrap();
+        let providers: Vec<Arc<dyn SubtitleProvider>> = vec![
+            Arc::new(OpenSubtitlesV1Provider::new(db.clone(), pool.clone())),
+            Arc::new(SubdlProvider::new(pool.clone())),
+            Arc::new(PodnapisiProvider::new(pool).with_base_url(format!("http://{addr}"), true)),
+        ];
+
+        let budget = ContainerMemoryBudget::from_cgroup_limit(None);
+        let admission = SharedAdmissionController::new(&budget);
+        let sync_engine = SubtitleSyncEngine::new(
+            admission.clone(),
+            budget.clone(),
+            &SubtitlesModuleConfig::default(),
+            "ffmpeg",
+        )
+        .with_bins("nonexistent-alass", "nonexistent-ffsubsync");
+        let handler = SubtitlePostProcessHandler::new(
+            db.clone(),
+            providers,
+            sync_engine,
+            admission.clone(),
+            "ffmpeg",
+        );
+
+        let events = EventBus::default();
+        let worker = PostProcessWorker::new(
+            db.clone(),
+            PostProcessWorkerConfig::default(),
+            admission,
+            budget,
+        )
+        .with_events(events.clone());
+        worker.register_handler(Arc::new(handler));
+
+        for (jid, cid, mfid, prio) in [
+            ("bazarr:fetch:mf-mv-1", "mv-1", "mf-mv-1", 80),
+            ("bazarr:fetch:mf-mv-2", "mv-2", "mf-mv-2", 70),
+        ] {
+            let mut job = EnqueuePostprocessJob::new(
+                jid,
+                "subtitles",
+                PostProcessJobKind::SubtitleFetch,
+                false,
+            );
+            job.catalog_item_id = Some(cid.into());
+            job.media_file_id = Some(mfid.into());
+            job.priority = prio;
+            worker.enqueue(&job).await.unwrap();
+        }
+
+        let cancel = CancellationToken::new();
+        // 1. Job 1 tries podnapisi (skips unconfigured opensubtitles/subdl) -> RetryWait with >=60s backoff.
+        assert!(worker.process_once(&cancel).await.unwrap());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let j1 = crate::worker::get_postprocess_job(&db, "bazarr:fetch:mf-mv-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(j1.status, PostProcessJobStatus::RetryWait);
+        assert_eq!(j1.attempts, 1);
+        let j1_err = j1.last_error.as_deref().unwrap_or("");
+        assert!(j1_err.contains("podnapisi"));
+        assert!(!j1_err.contains("opensubtitles"));
+        assert!(!j1_err.contains("subdl"));
+        assert!(
+            j1.next_run_at
+                .signed_duration_since(Utc::now())
+                .num_seconds()
+                >= 50
+        );
+
+        // 2. Job 2 runs during podnapisi cooldown -> 0 HTTP requests, Defer preserves attempts == 0.
+        assert!(worker.process_once(&cancel).await.unwrap());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let j2 = crate::worker::get_postprocess_job(&db, "bazarr:fetch:mf-mv-2")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(j2.status, PostProcessJobStatus::RetryWait);
+        assert_eq!(j2.attempts, 0);
+        assert!(
+            j2.next_run_at
+                .signed_duration_since(Utc::now())
+                .num_seconds()
+                >= 50
+        );
+
+        // Neither job emitted PostProcessCompleted error spam.
+        assert!(
+            !events.recent(20).iter().any(|ev| matches!(
+                ev,
+                MonarrEvent::PostProcessCompleted { summary, .. } if summary.contains("exhausted") || summary.contains("error")
+            )),
+            "transient provider cooldown must not spam PostProcessCompleted error events"
+        );
+
+        // 3. Once podnapisi recovers (returning 0 results), job succeeds cleanly without retrying unconfigured keys.
+        fail_mode.store(false, Ordering::SeqCst);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE subtitle_provider_state SET backoff_until = '2020-01-01T00:00:00Z' WHERE provider = 'podnapisi'",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "UPDATE postprocess_jobs SET next_run_at = '2020-01-01T00:00:00Z' WHERE id = 'bazarr:fetch:mf-mv-1'",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        assert!(worker.process_once(&cancel).await.unwrap());
+        let j1_done = crate::worker::get_postprocess_job(&db, "bazarr:fetch:mf-mv-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(j1_done.status, PostProcessJobStatus::Succeeded);
+        let pst = get_subtitle_provider_state(&db, "podnapisi")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pst.consecutive_fails, 0);
+        assert!(pst.backoff_until.is_none());
+
+        srv.abort();
     }
 }

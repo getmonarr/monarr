@@ -183,6 +183,11 @@ pub enum PostprocessCompletion {
         error: String,
         next_run_at: DateTime<Utc>,
     },
+    /// Re-park in `retry_wait` until `next_run_at` without burning an attempt (e.g. provider cooldown).
+    DeferWait {
+        error: String,
+        next_run_at: DateTime<Utc>,
+    },
     DeadLetter {
         error: String,
     },
@@ -200,6 +205,11 @@ pub enum JobOutcome {
     Retry {
         reason: String,
         retry_after: Option<Duration>,
+    },
+    /// Defer execution until `retry_after` without consuming `attempts` or emitting terminal events.
+    Defer {
+        reason: String,
+        retry_after: Duration,
     },
     PermanentFail {
         reason: String,
@@ -289,6 +299,17 @@ fn parse_utc(raw: &str) -> DateTime<Utc> {
 
 fn parse_opt_utc(raw: Option<String>) -> Option<DateTime<Utc>> {
     raw.as_deref().map(parse_utc)
+}
+
+/// Deterministic FNV-1a jitter/stagger in `1..=max_secs` seconds for a `job_id`.
+pub fn compute_job_stagger_secs(job_id: &str, max_secs: u64) -> Duration {
+    let cap = max_secs.max(1);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in job_id.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    Duration::from_secs(1 + (hash % cap))
 }
 
 /// Deterministic exponential backoff `min(30s * 2^(attempts-1), 6h) + 0..=15% jitter`.
@@ -778,6 +799,7 @@ pub async fn complete_postprocess_job(
         } else {
             ""
         };
+        let refund_attempt = matches!(completion, PostprocessCompletion::DeferWait { .. });
         let changed = match completion {
             PostprocessCompletion::Succeeded { result_json } => {
                 let res_s = serde_json::to_string(&result_json)
@@ -799,32 +821,40 @@ pub async fn complete_postprocess_job(
                     conn.execute(&sql, params![id, now_s, res_s])
                 }
             }
-            PostprocessCompletion::RetryWait { error, next_run_at } => {
+            PostprocessCompletion::RetryWait { error, next_run_at }
+            | PostprocessCompletion::DeferWait { error, next_run_at } => {
                 let next_s = fmt_utc(next_run_at);
-                let sql = format!(
-                    "UPDATE postprocess_jobs
-                     SET status = 'retry_wait',
-                         next_run_at = ?3,
-                         lease_owner = NULL,
-                         lease_expires_at = NULL,
-                         last_error = ?5,
-                         updated_at = ?2
-                     WHERE id = ?1{owner_clause}"
-                );
-                if let Some(ref b) = boot {
-                    conn.execute(&sql, params![id, now_s, next_s, b, error])
+                let attempts_expr = if refund_attempt {
+                    "MAX(0, attempts - 1)"
                 } else {
-                    conn.execute(
+                    "attempts"
+                };
+                if let Some(ref b) = boot {
+                    let sql = format!(
                         "UPDATE postprocess_jobs
                          SET status = 'retry_wait',
+                             attempts = {attempts_expr},
+                             next_run_at = ?3,
+                             lease_owner = NULL,
+                             lease_expires_at = NULL,
+                             last_error = ?5,
+                             updated_at = ?2
+                         WHERE id = ?1 AND lease_owner = ?4"
+                    );
+                    conn.execute(&sql, params![id, now_s, next_s, b, error])
+                } else {
+                    let sql = format!(
+                        "UPDATE postprocess_jobs
+                         SET status = 'retry_wait',
+                             attempts = {attempts_expr},
                              next_run_at = ?3,
                              lease_owner = NULL,
                              lease_expires_at = NULL,
                              last_error = ?4,
                              updated_at = ?2
-                         WHERE id = ?1",
-                        params![id, now_s, next_s, error],
-                    )
+                         WHERE id = ?1"
+                    );
+                    conn.execute(&sql, params![id, now_s, next_s, error])
                 }
             }
             PostprocessCompletion::DeadLetter { error } => {
@@ -1522,6 +1552,21 @@ impl PostProcessWorker {
                     )
                 }
             }
+            JobOutcome::Defer {
+                reason,
+                retry_after,
+            } => {
+                let next_run_at = Utc::now()
+                    + ChronoDuration::from_std(retry_after)
+                        .unwrap_or_else(|_| ChronoDuration::seconds(60));
+                (
+                    PostprocessCompletion::DeferWait {
+                        error: reason.clone(),
+                        next_run_at,
+                    },
+                    format!("deferred: {reason}"),
+                )
+            }
             JobOutcome::PermanentFail { reason } => (
                 PostprocessCompletion::DeadLetter {
                     error: reason.clone(),
@@ -2068,5 +2113,77 @@ mod tests {
         worker_cancel.cancel();
         worker_task.await.unwrap();
         registry.shutdown_all(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn worker_defer_preserves_attempts_and_emits_no_terminal_event() {
+        struct DeferHandler;
+
+        #[async_trait]
+        impl PostProcessJobHandler for DeferHandler {
+            fn module_id(&self) -> &'static str {
+                "subtitles"
+            }
+
+            fn job_kinds(&self) -> &'static [&'static str] {
+                &["subtitle_fetch"]
+            }
+
+            async fn execute(&self, _ctx: &JobContext, _job: &PostProcessJobRecord) -> JobOutcome {
+                JobOutcome::Defer {
+                    reason: "provider in cooldown".into(),
+                    retry_after: Duration::from_secs(120),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("defer.db")).unwrap();
+        let events = EventBus::default();
+        let worker = PostProcessWorker::new(
+            db.clone(),
+            PostProcessWorkerConfig::default(),
+            SharedAdmissionController::detect(),
+            ContainerMemoryBudget::from_cgroup_limit(None),
+        )
+        .with_events(events.clone());
+        worker.register_handler(Arc::new(DeferHandler));
+
+        let mut spec = EnqueuePostprocessJob::new(
+            "job-defer-1",
+            "subtitles",
+            PostProcessJobKind::SubtitleFetch,
+            false,
+        );
+        spec.max_attempts = 2;
+        worker.enqueue(&spec).await.unwrap();
+
+        let cancel = CancellationToken::new();
+        for _ in 0..3 {
+            // Re-make job due in DB as if cooldown elapsed, then verify Defer never consumes attempts.
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE postprocess_jobs SET next_run_at = '2020-01-01T00:00:00Z' WHERE id = 'job-defer-1'",
+                    [],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert!(worker.process_once(&cancel).await.unwrap());
+            let row = get_postprocess_job(&db, "job-defer-1")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.status, PostProcessJobStatus::RetryWait);
+            assert_eq!(row.attempts, 0);
+            assert_eq!(row.last_error.as_deref(), Some("provider in cooldown"));
+        }
+
+        assert!(
+            events.recent(10).is_empty(),
+            "Defer must not emit PostProcessCompleted events"
+        );
     }
 }

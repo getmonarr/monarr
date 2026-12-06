@@ -31,6 +31,8 @@ const DEFAULT_GESTDOWN_BASE: &str = "https://api.gestdown.info";
 const GESTDOWN_SHOW_CACHE_CAP: usize = 512;
 const MAX_API_JSON_BYTES: usize = 512 * 1024;
 const PROVIDER_SEARCH_TIMEOUT: Duration = Duration::from_secs(8);
+const PROVIDER_BACKOFF_BASE_SECS: i64 = 60;
+const PROVIDER_BACKOFF_MAX_SECS: i64 = 3600;
 const MOVIEHASH_CHUNK_BYTES: usize = 65_536;
 
 fn fmt_utc(dt: DateTime<Utc>) -> String {
@@ -1022,6 +1024,26 @@ pub async fn list_subtitle_history(
     .await
 }
 
+fn map_subtitle_provider_state_row(
+    r: &Row<'_>,
+) -> monarr_db::rusqlite::Result<SubtitleProviderStateRow> {
+    let reset_s: Option<String> = r.get(3)?;
+    let backoff_s: Option<String> = r.get(4)?;
+    let succ_s: Option<String> = r.get(7)?;
+    let upd_s: String = r.get(8)?;
+    Ok(SubtitleProviderStateRow {
+        provider: r.get(0)?,
+        enabled: r.get::<_, i64>(1)? != 0,
+        daily_remaining: r.get(2)?,
+        daily_reset_at: reset_s.as_deref().map(parse_utc),
+        backoff_until: backoff_s.as_deref().map(parse_utc),
+        consecutive_fails: r.get(5)?,
+        last_error: r.get(6)?,
+        last_success_at: succ_s.as_deref().map(parse_utc),
+        updated_at: parse_utc(&upd_s),
+    })
+}
+
 pub async fn get_subtitle_provider_state(
     db: &Database,
     provider: &str,
@@ -1033,23 +1055,7 @@ pub async fn get_subtitle_provider_state(
                     consecutive_fails, last_error, last_success_at, updated_at
              FROM subtitle_provider_state WHERE provider = ?1",
             params![prov],
-            |r| {
-                let reset_s: Option<String> = r.get(3)?;
-                let backoff_s: Option<String> = r.get(4)?;
-                let succ_s: Option<String> = r.get(7)?;
-                let upd_s: String = r.get(8)?;
-                Ok(SubtitleProviderStateRow {
-                    provider: r.get(0)?,
-                    enabled: r.get::<_, i64>(1)? != 0,
-                    daily_remaining: r.get(2)?,
-                    daily_reset_at: reset_s.as_deref().map(parse_utc),
-                    backoff_until: backoff_s.as_deref().map(parse_utc),
-                    consecutive_fails: r.get(5)?,
-                    last_error: r.get(6)?,
-                    last_success_at: succ_s.as_deref().map(parse_utc),
-                    updated_at: parse_utc(&upd_s),
-                })
-            },
+            map_subtitle_provider_state_row,
         )
         .optional()
         .map_err(|e| MonarrError::Database(e.to_string()))
@@ -1105,23 +1111,7 @@ pub async fn list_subtitle_provider_states(db: &Database) -> Result<Vec<Subtitle
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         let rows = stmt
-            .query_map([], |r| {
-                let reset_s: Option<String> = r.get(3)?;
-                let backoff_s: Option<String> = r.get(4)?;
-                let succ_s: Option<String> = r.get(7)?;
-                let upd_s: String = r.get(8)?;
-                Ok(SubtitleProviderStateRow {
-                    provider: r.get(0)?,
-                    enabled: r.get::<_, i64>(1)? != 0,
-                    daily_remaining: r.get(2)?,
-                    daily_reset_at: reset_s.as_deref().map(parse_utc),
-                    backoff_until: backoff_s.as_deref().map(parse_utc),
-                    consecutive_fails: r.get(5)?,
-                    last_error: r.get(6)?,
-                    last_success_at: succ_s.as_deref().map(parse_utc),
-                    updated_at: parse_utc(&upd_s),
-                })
-            })
+            .query_map([], map_subtitle_provider_state_row)
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         let mut out = Vec::new();
         for r in rows {
@@ -1132,8 +1122,128 @@ pub async fn list_subtitle_provider_states(db: &Database) -> Result<Vec<Subtitle
     .await
 }
 
-// ---------------------------------------------------------------------------
-// OpenSubtitles 64-bit moviehash (streaming 64 KiB head + 64 KiB tail)
+/// Exponential cooldown in seconds for transient external provider failures (`60s` -> `3600s`).
+pub fn compute_provider_backoff_secs(consecutive_fails: i32) -> i64 {
+    let exp = u32::try_from(consecutive_fails.saturating_sub(1))
+        .unwrap_or(0)
+        .min(6);
+    PROVIDER_BACKOFF_BASE_SECS
+        .saturating_mul(1i64 << exp)
+        .min(PROVIDER_BACKOFF_MAX_SECS)
+}
+
+/// Atomically record a transient/rate-limit failure in `subtitle_provider_state` with exponential
+/// backoff and return the effective `backoff_until` timestamp.
+pub async fn record_subtitle_provider_failure(
+    db: &Database,
+    provider: &str,
+    err_msg: &str,
+    explicit_backoff_until: Option<DateTime<Utc>>,
+) -> Result<DateTime<Utc>> {
+    let prov = provider.to_string();
+    let msg = err_msg.to_string();
+    db.with_conn(move |conn| {
+        let now = Utc::now();
+        let prev: Option<SubtitleProviderStateRow> = conn
+            .query_row(
+                "SELECT provider, enabled, daily_remaining, daily_reset_at, backoff_until,
+                        consecutive_fails, last_error, last_success_at, updated_at
+                 FROM subtitle_provider_state WHERE provider = ?1",
+                params![prov],
+                map_subtitle_provider_state_row,
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        let (enabled, daily_remaining, daily_reset_at, prev_backoff, prev_fails, last_success_at) =
+            match prev {
+                Some(p) => (
+                    p.enabled,
+                    p.daily_remaining,
+                    p.daily_reset_at,
+                    p.backoff_until,
+                    p.consecutive_fails,
+                    p.last_success_at,
+                ),
+                None => (true, None, None, None, 0, None),
+            };
+        let new_fails = prev_fails.saturating_add(1).max(1);
+        let computed = explicit_backoff_until.unwrap_or_else(|| {
+            now + ChronoDuration::seconds(compute_provider_backoff_secs(new_fails))
+        });
+        let eff_backoff = match prev_backoff {
+            Some(prev_u) if prev_u > computed => prev_u,
+            _ => computed,
+        };
+
+        conn.execute(
+            "INSERT INTO subtitle_provider_state (
+                provider, enabled, daily_remaining, daily_reset_at, backoff_until,
+                consecutive_fails, last_error, last_success_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(provider) DO UPDATE SET
+                enabled = excluded.enabled,
+                daily_remaining = excluded.daily_remaining,
+                daily_reset_at = excluded.daily_reset_at,
+                backoff_until = excluded.backoff_until,
+                consecutive_fails = excluded.consecutive_fails,
+                last_error = excluded.last_error,
+                last_success_at = excluded.last_success_at,
+                updated_at = excluded.updated_at",
+            params![
+                prov,
+                i64::from(enabled),
+                daily_remaining,
+                daily_reset_at.map(fmt_utc),
+                Some(fmt_utc(eff_backoff)),
+                new_fails,
+                Some(msg),
+                last_success_at.map(fmt_utc),
+                fmt_utc(now),
+            ],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(eff_backoff)
+    })
+    .await
+}
+
+/// Clear transient failure/backoff state on provider recovery without writing on already-clean runs.
+pub async fn record_subtitle_provider_success(db: &Database, provider: &str) -> Result<()> {
+    let prov = provider.to_string();
+    db.with_conn(move |conn| {
+        let existing: Option<(i32, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT consecutive_fails, backoff_until, last_error
+                 FROM subtitle_provider_state WHERE provider = ?1",
+                params![prov],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        let Some((fails, backoff, err)) = existing else {
+            return Ok(());
+        };
+        if fails == 0 && backoff.is_none() && err.is_none() {
+            return Ok(());
+        }
+        let now_s = fmt_utc(Utc::now());
+        conn.execute(
+            "UPDATE subtitle_provider_state
+             SET backoff_until = NULL,
+                 consecutive_fails = 0,
+                 last_error = NULL,
+                 last_success_at = ?2,
+                 updated_at = ?2
+             WHERE provider = ?1",
+            params![prov, now_s],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(())
+    })
+    .await
+}
 // ---------------------------------------------------------------------------
 
 /// Compute the canonical OpenSubtitles 64-bit `moviehash` and byte size using a single
@@ -1284,6 +1394,9 @@ pub trait SubtitleProvider: Send + Sync {
     }
     fn requires_auth(&self) -> bool {
         false
+    }
+    fn is_configured(&self) -> bool {
+        true
     }
     async fn search(
         &self,
@@ -2113,7 +2226,12 @@ impl OpenSubtitlesV1Provider {
     }
 
     pub fn current_api_key(&self) -> Option<String> {
-        self.api_key.read().ok().and_then(|g| g.clone())
+        self.api_key
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     }
 
     async fn ensure_jwt_token(
@@ -2262,6 +2380,10 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
         true
     }
 
+    fn is_configured(&self) -> bool {
+        self.current_api_key().is_some()
+    }
+
     async fn search(
         &self,
         q: &SubtitleSearchQuery,
@@ -2348,12 +2470,18 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
             .header("Api-Key", &api_key)
             .header(USER_AGENT, concat!("Monarr v", env!("CARGO_PKG_VERSION")))
             .header(ACCEPT, "application/json")
+            .timeout(PROVIDER_SEARCH_TIMEOUT)
             .send()
             .await
             .map_err(|e| ProviderError::Network(e.to_string()))?;
 
         let status = resp.status();
         let (hdr_rem, hdr_reset) = Self::parse_rate_limit_headers(resp.headers());
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err(ProviderError::AuthFailed(format!(
+                "OpenSubtitles search rejected credentials (HTTP {status})"
+            )));
+        }
         if status.as_u16() == 429 || status.as_u16() == 406 {
             let until = hdr_reset.unwrap_or_else(|| Utc::now() + ChronoDuration::minutes(15));
             self.persist_quota_state(
@@ -2684,7 +2812,12 @@ impl SubdlProvider {
     }
 
     fn current_api_key(&self) -> Option<String> {
-        self.api_key.read().ok().and_then(|g| g.clone())
+        self.api_key
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
     }
 }
 
@@ -2700,6 +2833,10 @@ impl SubtitleProvider for SubdlProvider {
 
     fn requires_auth(&self) -> bool {
         true
+    }
+
+    fn is_configured(&self) -> bool {
+        self.current_api_key().is_some()
     }
 
     async fn search(
@@ -2754,9 +2891,16 @@ impl SubtitleProvider for SubdlProvider {
             .pool
             .no_proxy()
             .get(validated)
+            .timeout(PROVIDER_SEARCH_TIMEOUT)
             .send()
             .await
             .map_err(|e| ProviderError::Network(e.to_string()))?;
+        if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+            return Err(ProviderError::AuthFailed(format!(
+                "Subdl search rejected API key (HTTP {})",
+                resp.status()
+            )));
+        }
         if resp.status().as_u16() == 429 {
             return Err(ProviderError::RateLimited {
                 provider: "subdl".into(),
@@ -3043,6 +3187,7 @@ impl SubtitleProvider for PodnapisiProvider {
             .pool
             .no_proxy()
             .get(validated)
+            .timeout(PROVIDER_SEARCH_TIMEOUT)
             .send()
             .await
             .map_err(|e| ProviderError::Network(e.to_string()))?;
@@ -3635,47 +3780,61 @@ pub fn build_mediainfo_summary_from_tracks(
     }
 }
 
-/// Parallel multi-provider search fan-out with per-provider timeout & blacklist filtering.
-pub async fn search_providers_parallel(
+/// Outcome of [`search_providers_parallel_with_status`] including cooldown awareness.
+#[derive(Debug, Clone)]
+pub struct ProviderSearchSummary {
+    pub candidates: Vec<ScoredSubtitleCandidate>,
+    pub diagnostics: Vec<(String, String)>,
+    pub searched_count: usize,
+    pub deferred_backoff_until: Option<DateTime<Utc>>,
+}
+
+/// Parallel multi-provider search fan-out with configuration gating, persisted cooldown
+/// backoff tracking, per-provider timeout, and blacklist filtering.
+pub async fn search_providers_parallel_with_status(
     db: &Database,
     providers: &[Arc<dyn SubtitleProvider>],
     query: &SubtitleSearchQuery,
     profile: Option<&SubtitleLanguageProfile>,
-) -> (Vec<ScoredSubtitleCandidate>, Vec<(String, String)>) {
+) -> ProviderSearchSummary {
     let states = list_subtitle_provider_states(db).await.unwrap_or_default();
     let now = Utc::now();
     let is_movie = matches!(query.media_kind, MediaKind::Movie);
 
-    let active: Vec<Arc<dyn SubtitleProvider>> = providers
-        .iter()
-        .filter(|p| {
-            if is_movie && !p.supports_movies() {
-                return false;
+    let mut active: Vec<Arc<dyn SubtitleProvider>> = Vec::new();
+    let mut deferred_backoff_until: Option<DateTime<Utc>> = None;
+
+    for p in providers {
+        if !p.is_configured() {
+            continue;
+        }
+        if is_movie && !p.supports_movies() {
+            continue;
+        }
+        if !is_movie && !p.supports_episodes() {
+            continue;
+        }
+        if let Some(st) = states.iter().find(|s| s.provider == p.id()) {
+            if !st.enabled {
+                continue;
             }
-            if !is_movie && !p.supports_episodes() {
-                return false;
+            if let Some(until) = st.backoff_until.filter(|u| *u > now) {
+                deferred_backoff_until =
+                    Some(deferred_backoff_until.map_or(until, |cur| cur.min(until)));
+                continue;
             }
-            if let Some(st) = states.iter().find(|s| s.provider == p.id()) {
-                if !st.enabled {
-                    return false;
-                }
-                if st.backoff_until.is_some_and(|u| u > now) {
-                    return false;
-                }
-            }
-            true
-        })
-        .cloned()
-        .collect();
+        }
+        active.push(Arc::clone(p));
+    }
 
     let futs = active.into_iter().map(|prov| {
         let q = query.clone();
         async move {
             let pid = prov.id().to_string();
             match tokio::time::timeout(PROVIDER_SEARCH_TIMEOUT, prov.search(&q)).await {
-                Ok(Ok(out)) => Ok(out.candidates),
-                Ok(Err(e)) => Err((pid, e.to_string())),
-                Err(_) => Err((pid, "provider search timed out".to_string())),
+                Ok(Ok(out)) => (pid, Ok(out.candidates)),
+                Ok(Err(e)) => (pid, Err(Some(e))),
+                Err(_) => (pid, Err(None)),
             }
         }
     });
@@ -3683,10 +3842,69 @@ pub async fn search_providers_parallel(
     let results = join_all(futs).await;
     let mut all_candidates = Vec::new();
     let mut diagnostics = Vec::new();
-    for res in results {
+    let mut searched_count = 0usize;
+
+    for (pid, res) in results {
         match res {
-            Ok(cands) => all_candidates.extend(cands),
-            Err(diag) => diagnostics.push(diag),
+            Ok(cands) => {
+                searched_count += 1;
+                let _ = record_subtitle_provider_success(db, &pid).await;
+                all_candidates.extend(cands);
+            }
+            Err(Some(ProviderError::NotConfigured(_))) => {
+                // Skip unconfigured optional providers without recording errors or backoff.
+            }
+            Err(Some(ProviderError::RateLimited {
+                retry_after,
+                daily_reset_at,
+                message,
+                ..
+            })) => {
+                searched_count += 1;
+                let msg = format!("rate limited: {message}");
+                let explicit = daily_reset_at.or_else(|| {
+                    retry_after
+                        .and_then(|d| ChronoDuration::from_std(d).ok())
+                        .map(|d| Utc::now() + d)
+                });
+                let until = if pid == "opensubtitles" {
+                    // OpenSubtitlesV1Provider already persists quota state on 406/429.
+                    explicit.unwrap_or_else(|| Utc::now() + ChronoDuration::minutes(15))
+                } else {
+                    record_subtitle_provider_failure(db, &pid, &msg, explicit)
+                        .await
+                        .unwrap_or_else(|_| {
+                            explicit.unwrap_or_else(|| Utc::now() + ChronoDuration::minutes(5))
+                        })
+                };
+                deferred_backoff_until =
+                    Some(deferred_backoff_until.map_or(until, |cur| cur.min(until)));
+                diagnostics.push((pid, msg));
+            }
+            Err(Some(err)) => {
+                searched_count += 1;
+                let msg = err.to_string();
+                let until = record_subtitle_provider_failure(db, &pid, &msg, None)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Utc::now() + ChronoDuration::seconds(PROVIDER_BACKOFF_BASE_SECS)
+                    });
+                deferred_backoff_until =
+                    Some(deferred_backoff_until.map_or(until, |cur| cur.min(until)));
+                diagnostics.push((pid, msg));
+            }
+            Err(None) => {
+                searched_count += 1;
+                let msg = "provider search timed out".to_string();
+                let until = record_subtitle_provider_failure(db, &pid, &msg, None)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Utc::now() + ChronoDuration::seconds(PROVIDER_BACKOFF_BASE_SECS)
+                    });
+                deferred_backoff_until =
+                    Some(deferred_backoff_until.map_or(until, |cur| cur.min(until)));
+                diagnostics.push((pid, msg));
+            }
         }
     }
 
@@ -3694,7 +3912,23 @@ pub async fn search_providers_parallel(
         .await
         .unwrap_or_default();
     let scored = rank_candidates(query, all_candidates, profile, &blacklist);
-    (scored, diagnostics)
+    ProviderSearchSummary {
+        candidates: scored,
+        diagnostics,
+        searched_count,
+        deferred_backoff_until,
+    }
+}
+
+/// Parallel multi-provider search fan-out with per-provider timeout & blacklist filtering.
+pub async fn search_providers_parallel(
+    db: &Database,
+    providers: &[Arc<dyn SubtitleProvider>],
+    query: &SubtitleSearchQuery,
+    profile: Option<&SubtitleLanguageProfile>,
+) -> (Vec<ScoredSubtitleCandidate>, Vec<(String, String)>) {
+    let summary = search_providers_parallel_with_status(db, providers, query, profile).await;
+    (summary.candidates, summary.diagnostics)
 }
 
 #[cfg(test)]
@@ -4409,6 +4643,160 @@ mod tests {
             .await
             .unwrap();
         assert!(dl.content.contains("Gestdown Hello"));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn unconfigured_providers_are_excluded_without_errors_and_network_errors_back_off() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("provider_backoff.db")).unwrap();
+        let pool = HttpClientPool::new().unwrap();
+
+        let pod_hits = Arc::new(AtomicUsize::new(0));
+        let fail_mode = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits_srv = Arc::clone(&pod_hits);
+        let fail_srv = Arc::clone(&fail_mode);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = if fail_srv.load(Ordering::SeqCst) {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    let xml = "<results><subtitle><pid>p1</pid><title>Show</title><release>Show.2025.1080p</release><language>en</language><flags></flags><downloads>10</downloads></subtitle></results>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        xml.len(),
+                        xml
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let os = OpenSubtitlesV1Provider::new(db.clone(), pool.clone());
+        let subdl = SubdlProvider::new(pool.clone()).with_api_key(Some("   ".into()));
+        let pod = PodnapisiProvider::new(pool).with_base_url(format!("http://{addr}"), true);
+        assert!(!os.is_configured());
+        assert!(!subdl.is_configured());
+        assert!(pod.is_configured());
+
+        let providers: Vec<Arc<dyn SubtitleProvider>> =
+            vec![Arc::new(os), Arc::new(subdl), Arc::new(pod)];
+
+        let q = SubtitleSearchQuery {
+            media_file_id: "mf-b".into(),
+            catalog_item_id: "ci-b".into(),
+            media_kind: MediaKind::Movie,
+            title: "Show".into(),
+            year: Some(2025),
+            season: None,
+            episode: None,
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            language: "en".into(),
+            forced: false,
+            hi_policy: HearingImpairedPolicy::Exclude,
+            moviehash: None,
+            moviebytesize: None,
+            video_path: None,
+            release_name: None,
+            release_group: None,
+            edition: None,
+            quality_label: None,
+        };
+
+        // 1. First search: opensubtitles/subdl excluded silently; only podnapisi runs and fails -> 60s backoff.
+        let s1 = search_providers_parallel_with_status(&db, &providers, &q, None).await;
+        assert_eq!(s1.searched_count, 1);
+        assert_eq!(s1.diagnostics.len(), 1);
+        assert_eq!(s1.diagnostics[0].0, "podnapisi");
+        assert!(s1.deferred_backoff_until.is_some());
+        assert_eq!(pod_hits.load(Ordering::SeqCst), 1);
+        assert!(get_subtitle_provider_state(&db, "opensubtitles")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(get_subtitle_provider_state(&db, "subdl")
+            .await
+            .unwrap()
+            .is_none());
+        let st1 = get_subtitle_provider_state(&db, "podnapisi")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(st1.consecutive_fails, 1);
+        assert!(st1.backoff_until.is_some());
+
+        // 2. Subsequent search while in cooldown makes 0 HTTP requests and reports deferred cooldown.
+        let s2 = search_providers_parallel_with_status(&db, &providers, &q, None).await;
+        assert_eq!(s2.searched_count, 0);
+        assert!(s2.diagnostics.is_empty());
+        assert!(s2.deferred_backoff_until.is_some());
+        assert_eq!(pod_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Expire cooldown -> second failure doubles backoff to 120s.
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE subtitle_provider_state SET backoff_until = '2020-01-01T00:00:00Z' WHERE provider = 'podnapisi'",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let s3 = search_providers_parallel_with_status(&db, &providers, &q, None).await;
+        assert_eq!(s3.searched_count, 1);
+        assert_eq!(s3.diagnostics.len(), 1);
+        let st2 = get_subtitle_provider_state(&db, "podnapisi")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(st2.consecutive_fails, 2);
+        let delta_secs = st2
+            .backoff_until
+            .unwrap()
+            .signed_duration_since(Utc::now())
+            .num_seconds();
+        assert!((100..=125).contains(&delta_secs));
+
+        // 4. Provider recovers -> resets consecutive_fails and clears backoff_until.
+        fail_mode.store(false, Ordering::SeqCst);
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE subtitle_provider_state SET backoff_until = '2020-01-01T00:00:00Z' WHERE provider = 'podnapisi'",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let s4 = search_providers_parallel_with_status(&db, &providers, &q, None).await;
+        assert_eq!(s4.searched_count, 1);
+        assert!(s4.diagnostics.is_empty());
+        assert_eq!(s4.candidates.len(), 1);
+        let st3 = get_subtitle_provider_state(&db, "podnapisi")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(st3.consecutive_fails, 0);
+        assert!(st3.backoff_until.is_none());
+        assert!(st3.last_error.is_none());
 
         srv.abort();
     }
