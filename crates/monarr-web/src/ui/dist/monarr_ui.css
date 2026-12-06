@@ -2489,6 +2489,7 @@ span.trunc { display: inline-block; vertical-align: bottom; }
 }
 
 @media (max-width: 900px), (pointer: coarse) {
+  .brand-btn,
   .rail-item,
   .btn,
   .btn.sm,
@@ -2513,6 +2514,10 @@ span.trunc { display: inline-block; vertical-align: bottom; }
   .globe-search-item {
     min-height: 44px;
     height: auto;
+  }
+  .brand-btn,
+  .check-row {
+    min-width: 44px;
   }
   .btn,
   .btn.sm,
