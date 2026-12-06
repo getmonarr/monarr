@@ -135,6 +135,11 @@ impl InFlightPiece {
 
 pub struct PiecePicker {
     have: Bitfield,
+    piece_count: usize,
+    piece_length: u64,
+    total_size: u64,
+    is_pure_v2: bool,
+    compacted: bool,
     piece_sizes: Vec<usize>,
     piece_priorities: Vec<u8>,
     sequential_download: bool,
@@ -188,6 +193,11 @@ impl PiecePicker {
         let unopened_count = (0..count).filter(|&i| !have.has(i as u32)).count() as u32;
         Self {
             have,
+            piece_count: count,
+            piece_length: map.piece_length,
+            total_size: map.total_size,
+            is_pure_v2: map.is_pure_v2,
+            compacted: false,
             piece_sizes,
             piece_priorities: vec![1; count],
             sequential_download: false,
@@ -255,8 +265,77 @@ impl PiecePicker {
         &self.piece_priorities
     }
 
+    pub fn is_compacted(&self) -> bool {
+        self.compacted
+    }
+
+    /// Approximate heap bytes currently held by working vectors (`availability`,
+    /// `piece_priorities`, `piece_sizes`, `unopened_avail_hist`).
+    pub fn working_vecs_heap_bytes(&self) -> usize {
+        self.availability.capacity() * std::mem::size_of::<u32>()
+            + self.piece_priorities.capacity() * std::mem::size_of::<u8>()
+            + self.piece_sizes.capacity() * std::mem::size_of::<usize>()
+            + self.unopened_avail_hist.capacity() * std::mem::size_of::<u32>()
+    }
+
+    fn piece_size_at(&self, idx: usize) -> usize {
+        if let Some(&sz) = self.piece_sizes.get(idx) {
+            return sz;
+        }
+        if idx >= self.piece_count || self.total_size == 0 {
+            return 0;
+        }
+        let start = (idx as u64).saturating_mul(self.piece_length);
+        if start >= self.total_size {
+            return 0;
+        }
+        (self.total_size - start).min(self.piece_length) as usize
+    }
+
+    /// Drop working download vectors (`availability`, `piece_priorities`, `unopened_avail_hist`,
+    /// and for non-pure-v2 torrents `piece_sizes`) once a torrent reaches 100% completion so
+    /// idle cold seeds retain only their compact `Bitfield` (< 2 KiB per seed).
+    pub fn compact_for_seeding(&mut self) -> bool {
+        if !self.have.is_complete() || !self.in_flight.is_empty() {
+            return false;
+        }
+        self.availability = Vec::new();
+        self.piece_priorities = Vec::new();
+        self.unopened_avail_hist = Vec::new();
+        self.unopened_prio_counts = [0; 9];
+        self.parole_pieces = HashMap::new();
+        self.peer_rates = HashMap::new();
+        self.pending_timeout_cancels = Vec::new();
+        if !self.is_pure_v2 {
+            self.piece_sizes = Vec::new();
+        }
+        self.wanted_remaining_pieces = 0;
+        self.unopened_wanted_count = 0;
+        self.remaining_bytes = 0;
+        self.min_unopened_avail = 0;
+        self.known_min_avail = 1;
+        self.compacted = true;
+        true
+    }
+
+    /// Re-expand working vectors lazily (e.g. on recheck, priority change, or super-seeding).
+    pub fn ensure_expanded(&mut self) {
+        if !self.compacted {
+            return;
+        }
+        let count = self.piece_count;
+        if !self.is_pure_v2 && self.piece_sizes.len() != count {
+            self.piece_sizes = (0..count).map(|i| self.piece_size_at(i)).collect();
+        }
+        self.availability = vec![0; count];
+        self.piece_priorities = vec![1; count];
+        self.compacted = false;
+        self.recompute_wanted_accounting();
+    }
+
     pub fn set_piece_priorities(&mut self, mut priorities: Vec<u8>) {
-        let count = self.piece_sizes.len();
+        self.ensure_expanded();
+        let count = self.piece_count;
         priorities.resize(count, 1);
         self.piece_priorities = priorities;
 
@@ -358,7 +437,10 @@ impl PiecePicker {
 
     /// Return the first missing wanted piece index not already in-flight or in `skip`.
     pub fn next_missing_unclaimed_piece(&self, skip: &HashSet<u32>) -> Option<u32> {
-        for idx in 0..self.piece_sizes.len() {
+        if self.compacted && self.have.is_complete() {
+            return None;
+        }
+        for idx in 0..self.piece_count {
             let p = idx as u32;
             if self.piece_priorities.get(idx).copied().unwrap_or(1) > 0
                 && !self.have.has(p)
@@ -376,7 +458,7 @@ impl PiecePicker {
     }
 
     pub fn piece_states(&self) -> Vec<u8> {
-        (0..self.piece_sizes.len())
+        (0..self.piece_count)
             .map(|i| {
                 let p = i as u32;
                 if self.have.has(p) {
@@ -540,10 +622,13 @@ impl PiecePicker {
     }
 
     pub fn verified_bytes(&self) -> u64 {
+        if self.compacted && self.have.is_complete() {
+            return self.total_size;
+        }
         let mut total = 0u64;
-        for (idx, sz) in self.piece_sizes.iter().enumerate() {
+        for idx in 0..self.piece_count {
             if self.have.has(idx as u32) {
-                total = total.saturating_add(*sz as u64);
+                total = total.saturating_add(self.piece_size_at(idx) as u64);
             }
         }
         total
@@ -1525,6 +1610,7 @@ impl PiecePicker {
     }
 
     pub fn fail_piece(&mut self, index: u32) {
+        self.ensure_expanded();
         let was_in_flight = if let Some(piece) = self.in_flight.remove(&index) {
             self.release_piece_buf(piece.data);
             true
@@ -2649,5 +2735,43 @@ mod tests {
         let parole_reqs = picker.next_requests(7, &full, 2, t1);
         assert_eq!(parole_reqs.len(), 2);
         assert!(parole_reqs.iter().all(|r| r.index == p2));
+    }
+
+    #[test]
+    fn cold_seed_compact_drops_working_vecs_and_expands_on_recheck_or_priority() {
+        let piece_count = 4_000usize;
+        let piece_len = 262_144u64;
+        let total_size = piece_count as u64 * piece_len;
+        let map = dummy_map(piece_count, piece_len, total_size);
+        let mut picker = PiecePicker::new(Bitfield::full(piece_count), &map);
+        assert!(!picker.is_compacted());
+        assert!(picker.working_vecs_heap_bytes() > 32 * 1024);
+
+        // Compacting a 100% complete seed drops availability, piece_priorities, piece_sizes,
+        // and unopened_avail_hist down to 0 heap bytes while preserving bitfield + accounting.
+        assert!(picker.compact_for_seeding());
+        assert!(picker.is_compacted());
+        assert_eq!(picker.working_vecs_heap_bytes(), 0);
+        assert!(picker.is_complete());
+        assert_eq!(picker.verified_bytes(), total_size);
+        assert_eq!(picker.piece_states().len(), piece_count);
+        assert!(picker.piece_states().iter().all(|&s| s == 2));
+        assert!(picker
+            .next_missing_unclaimed_piece(&HashSet::new())
+            .is_none());
+
+        // Priority change lazily re-expands working vectors cleanly.
+        picker.set_piece_priorities(vec![1; piece_count]);
+        assert!(!picker.is_compacted());
+        assert_eq!(picker.piece_availability().len(), piece_count);
+        assert_eq!(picker.piece_priorities().len(), piece_count);
+        assert_eq!(picker.verified_bytes(), total_size);
+
+        // Re-compacting and then expanding explicitly works cleanly too.
+        assert!(picker.compact_for_seeding());
+        assert!(picker.is_compacted());
+        picker.ensure_expanded();
+        assert!(!picker.is_compacted());
+        assert_eq!(picker.piece_availability().len(), piece_count);
     }
 }

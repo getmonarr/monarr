@@ -138,12 +138,22 @@ struct DhtRateLimiter {
     max_burst: f64,
     tokens: f64,
     last: Instant,
+    dials: Option<Arc<BtTuningDials>>,
 }
 
 impl DhtRateLimiter {
+    #[cfg(test)]
     fn new(rate_bps: u64) -> Self {
-        let rate = rate_bps as f64;
-        let max_burst = if rate_bps == 0 {
+        Self::with_dials(rate_bps, None)
+    }
+
+    fn with_dials(rate_bps: u64, dials: Option<Arc<BtTuningDials>>) -> Self {
+        let eff_rate = dials
+            .as_ref()
+            .map(|d| d.dht_upload_rate_limit_bps.load(Ordering::Relaxed))
+            .unwrap_or(rate_bps);
+        let rate = eff_rate as f64;
+        let max_burst = if eff_rate == 0 {
             0.0
         } else {
             (rate * 0.5).max(1024.0)
@@ -153,10 +163,28 @@ impl DhtRateLimiter {
             max_burst,
             tokens: max_burst,
             last: Instant::now(),
+            dials,
+        }
+    }
+
+    fn sync_dynamic_rate(&mut self) {
+        let Some(ref d) = self.dials else {
+            return;
+        };
+        let target = d.dht_upload_rate_limit_bps.load(Ordering::Relaxed) as f64;
+        if (target - self.rate_bps).abs() > f64::EPSILON {
+            self.rate_bps = target;
+            self.max_burst = if target <= 0.0 {
+                0.0
+            } else {
+                (target * 0.5).max(1024.0)
+            };
+            self.tokens = self.tokens.min(self.max_burst);
         }
     }
 
     fn try_consume(&mut self, bytes: usize, now: Instant) -> bool {
+        self.sync_dynamic_rate();
         if self.rate_bps <= 0.0 {
             return true;
         }
@@ -723,10 +751,23 @@ pub fn spawn_dht_loop(
         dht_socket_running.store(false, Ordering::SeqCst);
         return Ok(());
     }
-    let sock = crate::net_guard::bind_udp_socket(
+    let sock = match crate::net_guard::bind_udp_socket(
         "0.0.0.0:0".parse().expect("valid dht bind addr"),
         opts.bind_interface.as_deref(),
-    )?;
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            if e.to_string()
+                .to_ascii_lowercase()
+                .contains("vpn kill-switch")
+            {
+                telemetry
+                    .vpn_kill_switch_blocks
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            return Err(e);
+        }
+    };
     dht_socket_running.store(true, Ordering::SeqCst);
     let guard = DhtRunningGuard(Arc::clone(&dht_socket_running));
     let mut node_id = random_node_id();
@@ -742,7 +783,8 @@ pub fn spawn_dht_loop(
         let mut last_lookup_at: HashMap<[u8; 20], Instant> = HashMap::new();
         let mut tx_seq: u32 = 1;
         let mut bootstrap_sent: usize = 0;
-        let mut rate_limiter = DhtRateLimiter::new(dht_upload_rate_limit_bps);
+        let mut rate_limiter =
+            DhtRateLimiter::with_dials(dht_upload_rate_limit_bps, Some(Arc::clone(&dials)));
 
         if !strict_private_mode.load(Ordering::SeqCst) && !cancel.is_cancelled() {
             let mut dns_set: tokio::task::JoinSet<Vec<SocketAddr>> = tokio::task::JoinSet::new();
@@ -1388,5 +1430,32 @@ mod tests {
         assert_eq!(table.len(), MAX_ROUTING_NODES);
         assert!(!table.contains(&oldest_addr));
         assert!(table.contains(&fresh2.addr));
+    }
+
+    #[test]
+    fn dht_rate_limiter_actuates_dht_upload_rate_limit_bps_dynamically() {
+        let dials = Arc::new(BtTuningDials::default());
+        dials
+            .dht_upload_rate_limit_bps
+            .store(20_000, Ordering::Relaxed);
+        let mut limiter = DhtRateLimiter::with_dials(20_000, Some(Arc::clone(&dials)));
+        let t0 = limiter.last;
+        // Initial burst = 10,000 B -> 5,000 B succeeds immediately.
+        assert!(limiter.try_consume(5_000, t0));
+
+        // Dynamically shrink dial to 2,048 B/s -> max_burst clamps to 1,024 B immediately.
+        dials
+            .dht_upload_rate_limit_bps
+            .store(2_048, Ordering::Relaxed);
+        assert!(
+            !limiter.try_consume(1_500, t0),
+            "shrinking dht_upload_rate_limit_bps must immediately bound burst"
+        );
+        assert!(limiter.try_consume(1_024, t0));
+        assert!(!limiter.try_consume(100, t0));
+
+        // Setting dial to 0 disables rate limiting immediately.
+        dials.dht_upload_rate_limit_bps.store(0, Ordering::Relaxed);
+        assert!(limiter.try_consume(50_000, t0));
     }
 }

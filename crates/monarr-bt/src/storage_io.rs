@@ -1,3 +1,4 @@
+use crate::dials::BtTuningDials;
 use crate::merkle::{compute_piece_merkle_root, compute_single_piece_file_merkle_root};
 use crate::metainfo::{TorrentMetainfo, TorrentVersion};
 use crate::partfile::PartfileStore;
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -343,7 +344,7 @@ pub struct PieceMap {
     pub total_size: u64,
     pub piece_length: u64,
     pub piece_count: usize,
-    pub pieces_v1: Vec<[u8; 20]>,
+    pub pieces_v1: Arc<[[u8; 20]]>,
     pub v2_pieces: Vec<V2PieceSlot>,
     pub is_pure_v2: bool,
 }
@@ -357,6 +358,17 @@ impl PieceMap {
         meta: &TorrentMetainfo,
         save_path: &Path,
         layout: TransferContentLayout,
+    ) -> Self {
+        Self::from_metainfo_with_layout_and_pieces(meta, save_path, layout, None)
+    }
+
+    /// Build a `PieceMap`, optionally sharing an existing `Arc<[[u8; 20]]>` slice to avoid
+    /// duplicating SHA-1 piece hashes between `PieceMap` and `TorrentRuntimeEntry`.
+    pub fn from_metainfo_with_layout_and_pieces(
+        meta: &TorrentMetainfo,
+        save_path: &Path,
+        layout: TransferContentLayout,
+        shared_pieces_v1: Option<Arc<[[u8; 20]]>>,
     ) -> Self {
         let mut cursor = 0u64;
         let resolved = meta.resolved_file_paths_with_layout(save_path, layout);
@@ -377,7 +389,9 @@ impl PieceMap {
             })
             .collect();
         let piece_length = meta.piece_length.max(1);
-        let is_pure_v2 = meta.pieces_v1.is_empty() && meta.protocol_version == TorrentVersion::V2;
+        let pieces_v1: Arc<[[u8; 20]]> =
+            shared_pieces_v1.unwrap_or_else(|| Arc::from(meta.pieces_v1.as_slice()));
+        let is_pure_v2 = pieces_v1.is_empty() && meta.protocol_version == TorrentVersion::V2;
         let mut v2_pieces = Vec::new();
         if is_pure_v2 {
             for mf in &files {
@@ -408,8 +422,12 @@ impl PieceMap {
         }
         let piece_count = if is_pure_v2 {
             v2_pieces.len()
+        } else if !pieces_v1.is_empty() {
+            pieces_v1.len()
+        } else if meta.total_size > 0 && meta.piece_length > 0 {
+            meta.total_size.div_ceil(piece_length) as usize
         } else {
-            meta.pieces_v1.len()
+            0
         };
         let canonical_save_root = Arc::new(OnceLock::new());
         let root_probe = if save_path.as_os_str().is_empty() {
@@ -427,10 +445,29 @@ impl PieceMap {
             total_size: meta.total_size,
             piece_length,
             piece_count,
-            pieces_v1: meta.pieces_v1.clone(),
+            pieces_v1,
             v2_pieces,
             is_pure_v2,
         }
+    }
+
+    /// Return a compacted copy with `pieces_v1` dropped to an empty shared slice while
+    /// preserving `piece_count` and file geometry for cold seeding.
+    pub fn without_pieces_v1(&self) -> Self {
+        let mut copy = self.clone();
+        copy.pieces_v1 = Arc::from(&[][..]);
+        copy
+    }
+
+    /// Return a copy with `pieces_v1` populated from a shared `Arc<[[u8; 20]]>` (e.g. reloaded
+    /// lazily from `torrents/{hash}.torrent` on `Recheck`).
+    pub fn with_pieces_v1(&self, pieces_v1: Arc<[[u8; 20]]>) -> Self {
+        let mut copy = self.clone();
+        if !copy.is_pure_v2 && !pieces_v1.is_empty() {
+            copy.piece_count = pieces_v1.len();
+        }
+        copy.pieces_v1 = pieces_v1;
+        copy
     }
 
     /// Returns the cached canonicalized `save_root` path, lazily computing it once `save_root` exists.
@@ -2066,14 +2103,247 @@ fn ensure_no_symlink_escape_with_canon(
     Ok(())
 }
 
+/// Snapshot of live disk I/O latency EMAs, hash verification depth, and dynamic write queue
+/// utilization exposed by `DiskIoEngine::io_metrics`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiskIoMetricsSnapshot {
+    pub read_latency_us_ema: u64,
+    pub write_latency_us_ema: u64,
+    pub fsync_latency_us_ema: u64,
+    pub hash_queue_depth: u64,
+    pub write_queue_in_use_bytes: u64,
+    pub write_queue_limit_bytes: u64,
+    pub write_workers_active: u64,
+    pub write_workers_target: u64,
+    pub read_ops_total: u64,
+    pub write_ops_total: u64,
+    pub fsync_ops_total: u64,
+}
+
+#[derive(Default)]
+struct DiskIoMetrics {
+    read_latency_us_ema: AtomicU64,
+    write_latency_us_ema: AtomicU64,
+    fsync_latency_us_ema: AtomicU64,
+    hash_queue_depth: AtomicU64,
+    read_ops_total: AtomicU64,
+    write_ops_total: AtomicU64,
+    fsync_ops_total: AtomicU64,
+}
+
+impl DiskIoMetrics {
+    fn record_ema(slot: &AtomicU64, sample_us: u64) {
+        let mut prev = slot.load(Ordering::Relaxed);
+        loop {
+            let next = if prev == 0 {
+                sample_us.max(1)
+            } else {
+                (prev.saturating_mul(7).saturating_add(sample_us)) / 8
+            };
+            match slot.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(cur) => prev = cur,
+            }
+        }
+    }
+
+    fn record_read(&self, elapsed: Duration) {
+        let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        Self::record_ema(&self.read_latency_us_ema, us);
+        self.read_ops_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_write(&self, elapsed: Duration) {
+        let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        Self::record_ema(&self.write_latency_us_ema, us);
+        self.write_ops_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_fsync(&self, elapsed: Duration) {
+        let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        Self::record_ema(&self.fsync_latency_us_ema, us);
+        self.fsync_ops_total.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct HashQueueGuard(Arc<DiskIoMetrics>);
+
+impl HashQueueGuard {
+    fn enter(metrics: &Arc<DiskIoMetrics>) -> Self {
+        metrics.hash_queue_depth.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(metrics))
+    }
+}
+
+impl Drop for HashQueueGuard {
+    fn drop(&mut self) {
+        self.0.hash_queue_depth.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Dynamic byte-budget gate actuated by `dials.write_queue_max_mib` so shrinking the dial
+/// immediately bounds pending write bytes without recreating `DiskIoEngine`.
+struct DynamicWriteBudget {
+    in_use: Mutex<usize>,
+    notify: Notify,
+    fallback_max_bytes: usize,
+    dials: Option<Arc<BtTuningDials>>,
+}
+
+impl DynamicWriteBudget {
+    fn new(fallback_max_bytes: usize, dials: Option<Arc<BtTuningDials>>) -> Self {
+        Self {
+            in_use: Mutex::new(0),
+            notify: Notify::new(),
+            fallback_max_bytes: fallback_max_bytes.max(1024 * 1024),
+            dials,
+        }
+    }
+
+    fn limit_bytes(&self) -> usize {
+        if let Some(ref d) = self.dials {
+            let mib = d.write_queue_max_mib.load(Ordering::Relaxed);
+            if mib > 0 {
+                return (mib as usize).saturating_mul(1024 * 1024);
+            }
+        }
+        self.fallback_max_bytes
+    }
+
+    fn in_use_bytes(&self) -> usize {
+        self.in_use.lock().map(|g| *g).unwrap_or(0)
+    }
+
+    fn notify_limit_changed(&self) {
+        self.notify.notify_waiters();
+    }
+
+    async fn acquire(self: &Arc<Self>, bytes: usize) -> Result<WriteBudgetGuard> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut in_use = self
+                    .in_use
+                    .lock()
+                    .map_err(|_| MonarrError::Internal("write budget mutex poisoned".into()))?;
+                let limit = self.limit_bytes();
+                let need = bytes.clamp(1, limit);
+                if in_use.saturating_add(need) <= limit {
+                    *in_use = in_use.saturating_add(need);
+                    return Ok(WriteBudgetGuard {
+                        budget: Arc::clone(self),
+                        bytes: need,
+                    });
+                }
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            }
+        }
+    }
+}
+
+/// RAII permit releasing reserved bytes back to `DynamicWriteBudget` on drop.
+pub struct WriteBudgetGuard {
+    budget: Arc<DynamicWriteBudget>,
+    bytes: usize,
+}
+
+impl Drop for WriteBudgetGuard {
+    fn drop(&mut self) {
+        if let Ok(mut in_use) = self.budget.in_use.lock() {
+            *in_use = in_use.saturating_sub(self.bytes);
+        }
+        self.budget.notify.notify_waiters();
+    }
+}
+
+/// Dynamic concurrency gate actuated by `dials.write_workers_target`.
+struct DynamicWorkerGate {
+    in_flight: Mutex<usize>,
+    notify: Notify,
+    fallback_max_workers: usize,
+    dials: Option<Arc<BtTuningDials>>,
+}
+
+impl DynamicWorkerGate {
+    fn new(fallback_max_workers: usize, dials: Option<Arc<BtTuningDials>>) -> Self {
+        Self {
+            in_flight: Mutex::new(0),
+            notify: Notify::new(),
+            fallback_max_workers: fallback_max_workers.clamp(1, 16),
+            dials,
+        }
+    }
+
+    fn target_workers(&self) -> usize {
+        if let Some(ref d) = self.dials {
+            let target = d.write_workers_target.load(Ordering::Relaxed);
+            if target > 0 {
+                return (target as usize).clamp(1, 16);
+            }
+        }
+        self.fallback_max_workers
+    }
+
+    fn active_workers(&self) -> usize {
+        self.in_flight.lock().map(|g| *g).unwrap_or(0)
+    }
+
+    fn notify_limit_changed(&self) {
+        self.notify.notify_waiters();
+    }
+
+    async fn acquire(self: &Arc<Self>) -> Result<WriteWorkerGuard> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut active = self
+                    .in_flight
+                    .lock()
+                    .map_err(|_| MonarrError::Internal("write worker mutex poisoned".into()))?;
+                let limit = self.target_workers();
+                if *active < limit {
+                    *active = active.saturating_add(1);
+                    return Ok(WriteWorkerGuard {
+                        gate: Arc::clone(self),
+                    });
+                }
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            }
+        }
+    }
+}
+
+struct WriteWorkerGuard {
+    gate: Arc<DynamicWorkerGate>,
+}
+
+impl Drop for WriteWorkerGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.gate.in_flight.lock() {
+            *active = active.saturating_sub(1);
+        }
+        self.gate.notify.notify_waiters();
+    }
+}
+
 #[derive(Clone)]
 pub struct DiskIoEngine {
     cache: Arc<ShardedBlockCache>,
     pool: Arc<FileHandlePool>,
     piece_buf_pool: Arc<PieceBufferPool>,
-    write_byte_sem: Arc<Semaphore>,
-    write_worker_sem: Arc<Semaphore>,
-    write_queue_max_bytes: usize,
+    write_budget: Arc<DynamicWriteBudget>,
+    write_workers: Arc<DynamicWorkerGate>,
+    io_metrics: Arc<DiskIoMetrics>,
     preallocation_mode: Arc<AtomicU8>,
 }
 
@@ -2090,6 +2360,7 @@ impl DiskIoEngine {
             WRITE_QUEUE_MAX_BYTES,
             recommended_file_pool_capacity(),
             None,
+            None,
         )
     }
 
@@ -2099,6 +2370,7 @@ impl DiskIoEngine {
             WRITE_QUEUE_MAX_BYTES,
             recommended_file_pool_capacity(),
             Some(counters),
+            None,
         )
     }
 
@@ -2112,6 +2384,22 @@ impl DiskIoEngine {
             write_queue_max_bytes,
             recommended_file_pool_capacity(),
             Some(counters),
+            None,
+        )
+    }
+
+    pub fn with_counters_limits_and_dials(
+        max_cache_bytes: usize,
+        write_queue_max_bytes: usize,
+        counters: Arc<BtTelemetryCounters>,
+        dials: Arc<BtTuningDials>,
+    ) -> Self {
+        Self::build(
+            max_cache_bytes,
+            write_queue_max_bytes,
+            recommended_file_pool_capacity(),
+            Some(counters),
+            Some(dials),
         )
     }
 
@@ -2126,6 +2414,7 @@ impl DiskIoEngine {
             write_queue_max_bytes,
             max_open_files.clamp(MIN_OPEN_FILES, MAX_OPEN_FILES_CAP),
             counters,
+            None,
         )
     }
 
@@ -2134,6 +2423,7 @@ impl DiskIoEngine {
         write_queue_max_bytes: usize,
         max_open_files: usize,
         counters: Option<Arc<BtTelemetryCounters>>,
+        dials: Option<Arc<BtTuningDials>>,
     ) -> Self {
         let write_max = write_queue_max_bytes.max(4 * 1024 * 1024);
         let pool_bytes = (write_max / 2).max(32 * 1024 * 1024);
@@ -2141,10 +2431,33 @@ impl DiskIoEngine {
             cache: Arc::new(ShardedBlockCache::new(max_cache_bytes.max(64 * 1024))),
             pool: Arc::new(FileHandlePool::new(max_open_files, counters)),
             piece_buf_pool: Arc::new(PieceBufferPool::with_byte_cap(32, pool_bytes)),
-            write_byte_sem: Arc::new(Semaphore::new(write_max)),
-            write_worker_sem: Arc::new(Semaphore::new(WRITE_WORKERS)),
-            write_queue_max_bytes: write_max,
+            write_budget: Arc::new(DynamicWriteBudget::new(write_max, dials.clone())),
+            write_workers: Arc::new(DynamicWorkerGate::new(WRITE_WORKERS, dials)),
+            io_metrics: Arc::new(DiskIoMetrics::default()),
             preallocation_mode: Arc::new(AtomicU8::new(PreallocationMode::Sparse.to_u8())),
+        }
+    }
+
+    /// Wake any waiters blocked on dynamic write queue or write worker dials after a dial change.
+    pub fn notify_dials_changed(&self) {
+        self.write_budget.notify_limit_changed();
+        self.write_workers.notify_limit_changed();
+    }
+
+    /// Snapshot live disk read/write/fsync latency EMAs, hash queue depth, and write queue state.
+    pub fn io_metrics(&self) -> DiskIoMetricsSnapshot {
+        DiskIoMetricsSnapshot {
+            read_latency_us_ema: self.io_metrics.read_latency_us_ema.load(Ordering::Relaxed),
+            write_latency_us_ema: self.io_metrics.write_latency_us_ema.load(Ordering::Relaxed),
+            fsync_latency_us_ema: self.io_metrics.fsync_latency_us_ema.load(Ordering::Relaxed),
+            hash_queue_depth: self.io_metrics.hash_queue_depth.load(Ordering::Relaxed),
+            write_queue_in_use_bytes: self.write_budget.in_use_bytes() as u64,
+            write_queue_limit_bytes: self.write_budget.limit_bytes() as u64,
+            write_workers_active: self.write_workers.active_workers() as u64,
+            write_workers_target: self.write_workers.target_workers() as u64,
+            read_ops_total: self.io_metrics.read_ops_total.load(Ordering::Relaxed),
+            write_ops_total: self.io_metrics.write_ops_total.load(Ordering::Relaxed),
+            fsync_ops_total: self.io_metrics.fsync_ops_total.load(Ordering::Relaxed),
         }
     }
 
@@ -2168,16 +2481,15 @@ impl DiskIoEngine {
     }
 
     pub fn write_queue_max_bytes(&self) -> usize {
-        self.write_queue_max_bytes
+        self.write_budget.limit_bytes()
     }
 
-    pub async fn acquire_write_budget(&self, bytes: usize) -> Result<OwnedSemaphorePermit> {
-        let permits = bytes.clamp(1, self.write_queue_max_bytes) as u32;
-        self.write_byte_sem
-            .clone()
-            .acquire_many_owned(permits)
-            .await
-            .map_err(|e| MonarrError::Internal(format!("write budget semaphore closed: {e}")))
+    pub fn write_queue_in_use_bytes(&self) -> usize {
+        self.write_budget.in_use_bytes()
+    }
+
+    pub async fn acquire_write_budget(&self, bytes: usize) -> Result<WriteBudgetGuard> {
+        self.write_budget.acquire(bytes).await
     }
 
     pub async fn preallocate_files(&self, map: Arc<PieceMap>) -> Result<()> {
@@ -2234,6 +2546,7 @@ impl DiskIoEngine {
     /// Issue `file.sync_data()` on every existing file in `map` to guarantee
     /// durability on ext4/XFS before completion is announced or persisted.
     pub async fn sync_torrent_files(&self, map: Arc<PieceMap>) -> Result<()> {
+        let io_metrics = Arc::clone(&self.io_metrics);
         tokio::task::spawn_blocking(move || -> Result<()> {
             let canon_root = map.canonical_save_root().map(Path::to_path_buf);
             for f in &map.files {
@@ -2250,7 +2563,9 @@ impl DiskIoEngine {
                 }
                 let file = open_existing_nofollow(&f.path, true)
                     .or_else(|_| open_existing_nofollow(&f.path, false))?;
+                let started = Instant::now();
                 file.sync_data()?;
+                io_metrics.record_fsync(started.elapsed());
             }
             Ok(())
         })
@@ -2364,7 +2679,9 @@ impl DiskIoEngine {
             None
         };
 
+        let io_metrics = Arc::clone(&self.io_metrics);
         tokio::task::spawn_blocking(move || -> Result<Bytes> {
+            let read_started = Instant::now();
             let canon_root = map.canonical_save_root().map(Path::to_path_buf);
             if let Some(ra_len) = single_file_ra {
                 let s = &slices[0];
@@ -2376,6 +2693,7 @@ impl DiskIoEngine {
                 )?;
                 let mut ra_buf = vec![0u8; ra_len];
                 read_exact_at_file(&file, s.file_offset, &mut ra_buf)?;
+                io_metrics.record_read(read_started.elapsed());
                 // Zero-copy read-ahead: one buffer ownership transfer into `Bytes`, sliced into
                 // 16 KiB views without extra heap allocations or memcpy.
                 let ra = Bytes::from(ra_buf);
@@ -2450,6 +2768,7 @@ impl DiskIoEngine {
                 read_exact_at_file(&file, slice.file_offset, &mut out[pos..pos + slice.len])?;
                 pos += slice.len;
             }
+            io_metrics.record_read(read_started.elapsed());
             let bytes = Bytes::from(out);
             cache.insert(key, bytes.clone());
             Ok(bytes)
@@ -2547,7 +2866,9 @@ impl DiskIoEngine {
             })?;
             let piece_len = map.piece_length as usize;
             let is_single_piece_file = map.is_single_piece_v2_file(piece);
+            let hash_guard = HashQueueGuard::enter(&self.io_metrics);
             let (d, ok) = tokio::task::spawn_blocking(move || {
+                let _hash_guard = hash_guard;
                 let got = if is_single_piece_file {
                     compute_single_piece_file_merkle_root(&data)
                 } else {
@@ -2582,9 +2903,11 @@ impl DiskIoEngine {
             let expected_hash = *map
                 .expected_hash(piece)
                 .ok_or_else(|| MonarrError::Storage(format!("missing hash for piece {piece}")))?;
-            // Hash before acquiring disk write_worker_sem so ZFS flush latency never serializes SHA-1
-            // verification and corrupt pieces release their buffer without consuming a disk worker slot.
+            // Hash before acquiring dynamic write worker slot so ZFS flush latency never serializes
+            // SHA-1 verification and corrupt pieces release their buffer without consuming a disk worker slot.
+            let hash_guard = HashQueueGuard::enter(&self.io_metrics);
             let (d, ok) = tokio::task::spawn_blocking(move || {
+                let _hash_guard = hash_guard;
                 let ok = Sha1::digest(&data).as_slice() == expected_hash;
                 (data, ok)
             })
@@ -2637,12 +2960,7 @@ impl DiskIoEngine {
             return Ok(());
         }
 
-        let _worker_permit = self
-            .write_worker_sem
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|e| MonarrError::Internal(format!("write worker semaphore closed: {e}")))?;
+        let _worker_permit = self.write_workers.acquire().await?;
 
         if delete_gate
             .as_ref()
@@ -2657,8 +2975,10 @@ impl DiskIoEngine {
 
         let pool = Arc::clone(&self.pool);
         let cache = Arc::clone(&self.cache);
+        let io_metrics = Arc::clone(&self.io_metrics);
 
         tokio::task::spawn_blocking(move || -> Result<()> {
+            let write_started = Instant::now();
             let del_read = delete_gate.as_ref().and_then(|g| g.read().ok());
             if del_read.as_deref().copied() == Some(true) {
                 drop(del_read);
@@ -2729,6 +3049,7 @@ impl DiskIoEngine {
                 }
                 // Invalidate any stale cached blocks for this `(info_hash, piece)` after writing.
                 cache.invalidate_piece(&info_hash, piece);
+                io_metrics.record_write(write_started.elapsed());
                 Ok(())
             })();
             drop(del_read);
@@ -4034,7 +4355,7 @@ mod tests {
             total_size: cursor,
             piece_length: 16_384,
             piece_count: (cursor / 16_384) as usize,
-            pieces_v1: Vec::new(),
+            pieces_v1: Arc::from(&[][..]),
             v2_pieces: Vec::new(),
             is_pure_v2: false,
         };
@@ -4160,5 +4481,99 @@ mod tests {
         disk.preallocate_files_with_mode(Arc::clone(&map), Vec::new(), PreallocationMode::Auto)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dynamic_write_queue_max_mib_8_blocks_over_8mib_and_tracks_io_metrics() {
+        let dials = Arc::new(BtTuningDials::default());
+        dials.write_queue_max_mib.store(8, Ordering::Relaxed);
+        dials.write_workers_target.store(2, Ordering::Relaxed);
+        let counters = Arc::new(BtTelemetryCounters::default());
+        let disk = DiskIoEngine::with_counters_limits_and_dials(
+            4 * 1024 * 1024,
+            48 * 1024 * 1024,
+            counters,
+            Arc::clone(&dials),
+        );
+
+        // Dynamic dial immediately overrides the 48 MiB fallback limit down to 8 MiB.
+        assert_eq!(disk.write_queue_max_bytes(), 8 * 1024 * 1024);
+
+        let g1 = disk.acquire_write_budget(5 * 1024 * 1024).await.unwrap();
+        let g2 = disk.acquire_write_budget(3 * 1024 * 1024).await.unwrap();
+        assert_eq!(disk.write_queue_in_use_bytes(), 8 * 1024 * 1024);
+
+        // Acquiring another 1 MiB (> 8 MiB total) MUST block while the 8 MiB cap holds.
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(80),
+            disk.acquire_write_budget(1024 * 1024),
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "expected >8 MiB write acquisition to block when write_queue_max_mib=8"
+        );
+
+        // Dynamically raising write_queue_max_mib to 16 immediately unblocks the acquisition.
+        dials.write_queue_max_mib.store(16, Ordering::Relaxed);
+        disk.notify_dials_changed();
+        let g3 = tokio::time::timeout(
+            Duration::from_millis(200),
+            disk.acquire_write_budget(4 * 1024 * 1024),
+        )
+        .await
+        .expect("raising write_queue_max_mib should unblock waiter")
+        .unwrap();
+        assert_eq!(disk.write_queue_in_use_bytes(), 12 * 1024 * 1024);
+        drop((g1, g2, g3));
+        assert_eq!(disk.write_queue_in_use_bytes(), 0);
+
+        // Write, sync, and read a real piece to verify disk I/O latency EMA & hash queue tracking.
+        let td = tempfile::tempdir().unwrap();
+        let payload = vec![0x5Au8; 32_768];
+        let hash: [u8; 20] = Sha1::digest(&payload).into();
+        let meta = TorrentMetainfo {
+            info_hash_v1: [0x22; 20],
+            info_hash_v1_hex: hex::encode([0x22; 20]),
+            info_hash_v2: None,
+            info_hash_v2_hex: None,
+            protocol_version: TorrentVersion::V1,
+            name: "metrics.bin".to_string(),
+            announce: None,
+            announce_list: Vec::new(),
+            url_list: Vec::new(),
+            is_private: false,
+            piece_length: 32_768,
+            pieces_v1: vec![hash],
+            piece_layers: BTreeMap::new(),
+            total_size: 32_768,
+            files: vec![crate::metainfo::MetainfoFile {
+                relative_path: PathBuf::from("metrics.bin"),
+                length: 32_768,
+                is_padding: false,
+                pieces_root: None,
+            }],
+            is_single_file: true,
+            comment: None,
+            created_by: None,
+            source: None,
+        };
+        let map = Arc::new(PieceMap::from_metainfo(&meta, td.path()));
+        disk.write_verified_piece([0x22; 20], Arc::clone(&map), 0, payload.clone())
+            .await
+            .unwrap();
+        disk.sync_torrent_files(Arc::clone(&map)).await.unwrap();
+        let read_back = disk
+            .read_block([0x22; 20], Arc::clone(&map), 0, 0, 16_384)
+            .await
+            .unwrap();
+        assert_eq!(&read_back[..], &payload[..16_384]);
+
+        let m = disk.io_metrics();
+        assert!(m.write_ops_total >= 1 && m.write_latency_us_ema >= 1);
+        assert!(m.fsync_ops_total >= 1 && m.fsync_latency_us_ema >= 1);
+        assert!(m.read_ops_total >= 1 && m.read_latency_us_ema >= 1);
+        assert_eq!(m.hash_queue_depth, 0);
+        assert_eq!(m.write_workers_target, 2);
     }
 }
