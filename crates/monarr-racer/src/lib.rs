@@ -4205,4 +4205,389 @@ mod tests {
         assert!(eng.process_announce(ann.clone()).is_some());
         assert!(eng.process_announce(ann).is_none());
     }
+
+    #[derive(Clone, Default)]
+    struct WarnCaptureSubscriber {
+        warns: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl WarnCaptureSubscriber {
+        fn snapshot(&self) -> Vec<String> {
+            self.warns.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+    }
+
+    struct FieldConcatVisitor(String);
+
+    impl tracing::field::Visit for FieldConcatVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if !self.0.is_empty() {
+                self.0.push(' ');
+            }
+            self.0.push_str(&format!("{}={:?}", field.name(), value));
+        }
+    }
+
+    impl tracing::Subscriber for WarnCaptureSubscriber {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() <= tracing::Level::WARN {
+                let mut visitor = FieldConcatVisitor(String::new());
+                event.record(&mut visitor);
+                self.warns
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(visitor.0);
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    async fn read_line_with_timeout<R: AsyncBufReadExt + Unpin>(
+        lines: &mut tokio::io::Lines<R>,
+        timeout: Duration,
+    ) -> String {
+        tokio::time::timeout(timeout, lines.next_line())
+            .await
+            .expect("timed out reading IRC client line")
+            .expect("stream read error")
+            .expect("unexpected EOF from IRC client")
+    }
+
+    async fn spawn_duplex_irc_session(
+        net_cfg: IrcNetworkConfig,
+    ) -> (
+        Arc<RacerEngine>,
+        WarnCaptureSubscriber,
+        CancellationToken,
+        tokio::task::JoinHandle<std::result::Result<(), String>>,
+        tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    ) {
+        use tracing::instrument::WithSubscriber;
+
+        let eng = Arc::new(RacerEngine::new(
+            RacerConfig {
+                listen_only: true,
+                irc_networks: vec![net_cfg.clone()],
+                ..Default::default()
+            },
+            EventBus::default(),
+        ));
+        let host: Arc<dyn crate::irc::IrcHost> = eng.clone();
+        let spec = SupervisedNetworkSpec::from_config(net_cfg);
+        let cancel = CancellationToken::new();
+        let (client_stream, server_stream) = tokio::io::duplex(8192);
+        let warns = WarnCaptureSubscriber::default();
+        let warns_dispatch = tracing::Dispatch::new(warns.clone());
+
+        let io_cancel = cancel.clone();
+        let io_task = tokio::spawn(
+            async move { crate::irc::handle_irc_io(client_stream, &spec, &host, &io_cancel).await }
+                .with_subscriber(warns_dispatch),
+        );
+
+        let (srv_r, srv_w) = tokio::io::split(server_stream);
+        let mut srv_lines = BufReader::new(srv_r).lines();
+
+        assert_eq!(
+            read_line_with_timeout(&mut srv_lines, Duration::from_secs(1)).await,
+            format!(
+                "NICK {}",
+                eng.status_snapshot()["networks"][0]["nick"]
+                    .as_str()
+                    .unwrap()
+            )
+        );
+        let nick = eng.status_snapshot()["networks"][0]["nick"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            read_line_with_timeout(&mut srv_lines, Duration::from_secs(1)).await,
+            format!("USER {nick} 0 * :{nick}")
+        );
+
+        (eng, warns, cancel, io_task, srv_lines, srv_w)
+    }
+
+    #[tokio::test]
+    async fn f013_nickserv_waits_for_vhost_before_joining_without_473_or_warnings() {
+        let net_cfg = IrcNetworkConfig {
+            name: "btn".into(),
+            tracker_preset: Some("btn".into()),
+            server: "127.0.0.1".into(),
+            port: 6697,
+            use_tls: false,
+            nick: "testusr".into(),
+            nickserv_password: Some(SecretString::new("ns_secret")),
+            join_on_invite_only: false,
+            channels: vec!["#BTN-Announce".into(), "#BTN".into()],
+            announce_bot: Some("Barney".into()),
+            ..Default::default()
+        };
+        let (eng, warns, cancel, io_task, mut srv_lines, mut srv_w) =
+            spawn_duplex_irc_session(net_cfg).await;
+
+        srv_w
+            .write_all(b":killua-ng.irc.broadcasthe.net 001 testusr :Welcome\r\n")
+            .await
+            .unwrap();
+        srv_w.flush().await.unwrap();
+        assert_eq!(
+            read_line_with_timeout(&mut srv_lines, Duration::from_secs(1)).await,
+            "PRIVMSG NickServ :IDENTIFY ns_secret"
+        );
+
+        // NickServ confirms BEFORE vHost 396 arrives; client must wait >1s for vHost/services settle.
+        srv_w
+            .write_all(
+                b":NickServ!services@irc.test NOTICE testusr :Password accepted - you are now recognized.\r\n",
+            )
+            .await
+            .unwrap();
+        srv_w.flush().await.unwrap();
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1200), srv_lines.next_line())
+                .await
+                .is_err(),
+            "JOIN must not fire at 1.2s before vHost (396) settles"
+        );
+
+        // At 1.2s, vHost 396 + services SAJOIN/INVITE complete; both channels join with 0 473s and 0 WARNs.
+        srv_w
+            .write_all(
+                b":killua-ng.irc.broadcasthe.net 396 testusr testusr.member.example :is now your displayed host\r\n\
+                  :testusr!u@testusr.member.example JOIN :#btn\r\n\
+                  :BroBot!bot@irc.test INVITE testusr :#btn-announce\r\n",
+            )
+            .await
+            .unwrap();
+        srv_w.flush().await.unwrap();
+
+        assert_eq!(
+            read_line_with_timeout(&mut srv_lines, Duration::from_secs(1)).await,
+            "JOIN #btn-announce"
+        );
+        srv_w
+            .write_all(b":testusr!u@testusr.member.example JOIN :#btn-announce\r\n")
+            .await
+            .unwrap();
+        srv_w.flush().await.unwrap();
+
+        // Wait past the 1s post-396 pending_join_at deadline to confirm no redundant JOIN #BTN fires.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1200), srv_lines.next_line())
+                .await
+                .is_err(),
+            "no redundant JOIN #BTN should be sent after SAJOIN"
+        );
+
+        let joined: Vec<String> =
+            serde_json::from_value(eng.status_snapshot()["networks"][0]["joined_channels"].clone())
+                .unwrap();
+        assert!(joined.iter().any(|c| c.eq_ignore_ascii_case("#btn")));
+        assert!(joined
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("#btn-announce")));
+        assert!(
+            warns.snapshot().is_empty(),
+            "expected 0 warnings during NickServ/vHost sequence, got: {:?}",
+            warns.snapshot()
+        );
+
+        cancel.cancel();
+        let _ = io_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn f013_transient_473_during_vhost_invite_settle_emits_zero_warnings_and_joins() {
+        let net_cfg = IrcNetworkConfig {
+            name: "btn".into(),
+            tracker_preset: Some("btn".into()),
+            server: "127.0.0.1".into(),
+            port: 6697,
+            use_tls: false,
+            nick: "testusr".into(),
+            join_on_invite_only: false,
+            channels: vec!["#BTN-Announce".into(), "#BTN".into()],
+            announce_bot: Some("Barney".into()),
+            ..Default::default()
+        };
+        let (eng, warns, cancel, io_task, mut srv_lines, mut srv_w) =
+            spawn_duplex_irc_session(net_cfg).await;
+
+        // Server welcomes immediately; client sends JOIN before vHost/INVITE/SAJOIN settle.
+        srv_w
+            .write_all(b":killua-ng.irc.broadcasthe.net 001 testusr :Welcome\r\n")
+            .await
+            .unwrap();
+        srv_w.flush().await.unwrap();
+
+        assert_eq!(
+            read_line_with_timeout(&mut srv_lines, Duration::from_secs(1)).await,
+            "JOIN #BTN-Announce"
+        );
+        assert_eq!(
+            read_line_with_timeout(&mut srv_lines, Duration::from_secs(1)).await,
+            "JOIN #BTN"
+        );
+
+        // Reproduce exact NAS 473 responses before vHost/INVITE/SAJOIN completes 1s later.
+        srv_w
+            .write_all(
+                b":killua-ng.irc.broadcasthe.net 473 testusr #btn-announce :Cannot join channel (invite only)\r\n\
+                  :killua-ng.irc.broadcasthe.net 473 testusr #btn :Cannot join channel (invite only)\r\n",
+            )
+            .await
+            .unwrap();
+        srv_w.flush().await.unwrap();
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            warns.snapshot().is_empty(),
+            "transient 473 must not emit immediate WARN: {:?}",
+            warns.snapshot()
+        );
+
+        // 1s later: vHost 396 applies, server SAJOINs #btn, and BroBot INVITEs #btn-announce.
+        srv_w
+            .write_all(
+                b":killua-ng.irc.broadcasthe.net 396 testusr testusr.member.example :is now your displayed host\r\n\
+                  :testusr!u@testusr.member.example JOIN :#btn\r\n\
+                  :BroBot!bot@irc.test INVITE testusr :#btn-announce\r\n",
+            )
+            .await
+            .unwrap();
+        srv_w.flush().await.unwrap();
+
+        // Clearing join_sent on 473 allows the subsequent INVITE to send JOIN #btn-announce.
+        assert_eq!(
+            read_line_with_timeout(&mut srv_lines, Duration::from_secs(1)).await,
+            "JOIN #btn-announce"
+        );
+        srv_w
+            .write_all(b":testusr!u@testusr.member.example JOIN :#btn-announce\r\n")
+            .await
+            .unwrap();
+        srv_w.flush().await.unwrap();
+
+        // Wait past the 6s warning grace window; deferred warnings were cancelled on JOIN.
+        tokio::time::sleep(Duration::from_millis(5300)).await;
+
+        let joined: Vec<String> =
+            serde_json::from_value(eng.status_snapshot()["networks"][0]["joined_channels"].clone())
+                .unwrap();
+        assert!(joined.iter().any(|c| c.eq_ignore_ascii_case("#btn")));
+        assert!(joined
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case("#btn-announce")));
+        assert!(
+            warns.snapshot().is_empty(),
+            "expected 0 warnings after transient 473 + vHost/INVITE join, got: {:?}",
+            warns.snapshot()
+        );
+
+        cancel.cancel();
+        let _ = io_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn f013_473_retries_after_396_vhost_and_warns_only_when_persistently_unjoined() {
+        let net_cfg = IrcNetworkConfig {
+            name: "btn".into(),
+            tracker_preset: Some("btn".into()),
+            server: "127.0.0.1".into(),
+            port: 6697,
+            use_tls: false,
+            nick: "testusr".into(),
+            join_on_invite_only: false,
+            channels: vec!["#BTN-Announce".into(), "#locked".into()],
+            ..Default::default()
+        };
+        let (_eng, warns, cancel, io_task, mut srv_lines, mut srv_w) =
+            spawn_duplex_irc_session(net_cfg).await;
+
+        srv_w
+            .write_all(b":irc.test 001 testusr :Welcome\r\n")
+            .await
+            .unwrap();
+        srv_w.flush().await.unwrap();
+
+        assert_eq!(
+            read_line_with_timeout(&mut srv_lines, Duration::from_secs(1)).await,
+            "JOIN #BTN-Announce"
+        );
+        assert_eq!(
+            read_line_with_timeout(&mut srv_lines, Duration::from_secs(1)).await,
+            "JOIN #locked"
+        );
+
+        srv_w
+            .write_all(
+                b":irc.test 473 testusr #btn-announce :Cannot join channel (invite only)\r\n\
+                  :irc.test 473 testusr #locked :Cannot join channel (invite only)\r\n",
+            )
+            .await
+            .unwrap();
+        srv_w.flush().await.unwrap();
+
+        // vHost 396 arrives without INVITE/SAJOIN: client retries JOIN once after 1s settle.
+        srv_w
+            .write_all(b":irc.test 396 testusr testusr.member.example :is now your displayed host\r\n")
+            .await
+            .unwrap();
+        srv_w.flush().await.unwrap();
+
+        assert_eq!(
+            read_line_with_timeout(&mut srv_lines, Duration::from_secs(2)).await,
+            "JOIN #BTN-Announce"
+        );
+        assert_eq!(
+            read_line_with_timeout(&mut srv_lines, Duration::from_secs(2)).await,
+            "JOIN #locked"
+        );
+
+        // #btn-announce now succeeds under vHost, while #locked remains persistently 473.
+        srv_w
+            .write_all(
+                b":testusr!u@testusr.member.example JOIN :#btn-announce\r\n\
+                  :irc.test 473 testusr #locked :Cannot join channel (invite only)\r\n",
+            )
+            .await
+            .unwrap();
+        srv_w.flush().await.unwrap();
+
+        // Wait until the 6s grace deadline expires and verify #locked logs exactly 1 WARN.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(7);
+        while warns.snapshot().is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let captured = warns.snapshot();
+        assert_eq!(
+            captured.len(),
+            1,
+            "expected exactly 1 WARN for persistently unjoined #locked, got: {captured:?}"
+        );
+        assert!(captured[0].contains("473") && captured[0].contains("#locked"));
+
+        cancel.cancel();
+        let _ = io_task.await.unwrap();
+    }
 }

@@ -29,6 +29,11 @@ pub const IRC_PING_INTERVAL: Duration = Duration::from_secs(60);
 pub const IRC_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 pub const MAX_CHANNEL_HISTORY_KEYS: usize = 256;
 pub const MAX_CHANNEL_HISTORY_LINES: usize = 50;
+const IRC_POST_AUTH_JOIN_DELAY: Duration = Duration::from_secs(1);
+const IRC_NICKSERV_PRE_VHOST_JOIN_DELAY: Duration = Duration::from_secs(2);
+const IRC_PENDING_AUTH_FALLBACK_DELAY: Duration = Duration::from_secs(4);
+const IRC_TRANSIENT_473_SETTLE_WINDOW: Duration = Duration::from_secs(5);
+const IRC_TRANSIENT_473_WARN_GRACE: Duration = Duration::from_secs(6);
 
 /// Proof that an outbound IRC `PRIVMSG` originated from an authenticated inbound email reply.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -760,6 +765,219 @@ enum SaslState {
     Completed,
 }
 
+struct DeferredJoinWarning {
+    code: String,
+    channel: String,
+    line: String,
+    deadline: tokio::time::Instant,
+}
+
+/// Tracks per-connection channel join, auth/vHost settle, and deferred 473/477 warning state.
+#[derive(Default)]
+struct ChannelJoinState {
+    welcomed: bool,
+    welcomed_at: Option<tokio::time::Instant>,
+    has_nickserv_auth: bool,
+    nickserv_identified: bool,
+    has_pending_auth: bool,
+    post_auth_vhost_applied: bool,
+    join_sent: BTreeSet<String>,
+    joined_channels: BTreeSet<String>,
+    retry_after_473: BTreeSet<String>,
+    retried_473_channels: BTreeSet<String>,
+    deferred_join_warnings: HashMap<String, DeferredJoinWarning>,
+    pending_join_at: Option<tokio::time::Instant>,
+}
+
+impl ChannelJoinState {
+    fn schedule_after_sasl_end(&mut self, join_on_invite_only: bool) {
+        if self.welcomed
+            && !join_on_invite_only
+            && self.join_sent.is_empty()
+            && self.pending_join_at.is_none()
+        {
+            let delay = if self.has_pending_auth {
+                IRC_PENDING_AUTH_FALLBACK_DELAY
+            } else {
+                Duration::ZERO
+            };
+            self.pending_join_at = Some(tokio::time::Instant::now() + delay);
+        }
+    }
+
+    fn schedule_post_settle_join(&mut self, delay: Duration, allow_extend_within_cap: bool) {
+        let now = tokio::time::Instant::now();
+        let mut target = now + delay;
+        if allow_extend_within_cap {
+            if let Some(w) = self.welcomed_at {
+                target = target.min(w + IRC_PENDING_AUTH_FALLBACK_DELAY);
+            }
+            if self.pending_join_at.is_some() || !self.retry_after_473.is_empty() {
+                self.pending_join_at = Some(target);
+            }
+        } else if let Some(existing) = self.pending_join_at {
+            self.pending_join_at = Some(existing.min(target));
+        } else if !self.retry_after_473.is_empty() {
+            self.pending_join_at = Some(target);
+        }
+    }
+
+    fn on_vhost_applied(&mut self, join_on_invite_only: bool) {
+        // Only treat 396 as post-auth vHost once NickServ (if configured) has identified,
+        // so an initial connect cloak does not shortcut pending NickServ/services setup.
+        let auth_settled = !self.has_nickserv_auth || self.nickserv_identified;
+        if auth_settled && !self.post_auth_vhost_applied {
+            self.post_auth_vhost_applied = true;
+            if !join_on_invite_only {
+                self.schedule_post_settle_join(IRC_POST_AUTH_JOIN_DELAY, true);
+            }
+        }
+    }
+
+    fn on_nickserv_identified(&mut self, join_on_invite_only: bool) {
+        self.nickserv_identified = true;
+        if !join_on_invite_only {
+            let delay = if self.post_auth_vhost_applied {
+                IRC_POST_AUTH_JOIN_DELAY
+            } else {
+                IRC_NICKSERV_PRE_VHOST_JOIN_DELAY
+            };
+            self.schedule_post_settle_join(delay, false);
+        }
+    }
+
+    fn on_join_blocked(
+        &mut self,
+        network_name: &str,
+        code: &str,
+        chan: &str,
+        clean_line: String,
+        join_on_invite_only: bool,
+    ) -> bool {
+        let key = chan.to_ascii_lowercase();
+        // Clear in-flight state so a subsequent INVITE or post-396 retry can still JOIN.
+        self.join_sent.remove(&key);
+        if !matches!(code, "473" | "477") {
+            return false;
+        }
+        debug!(
+            network = %network_name,
+            code = %code,
+            channel = %chan,
+            line = %clean_line,
+            "transient IRC channel join blocked; waiting for vHost/NickServ/INVITE settle"
+        );
+        let now = tokio::time::Instant::now();
+        self.deferred_join_warnings
+            .entry(key.clone())
+            .or_insert_with(|| DeferredJoinWarning {
+                code: code.to_string(),
+                channel: chan.to_string(),
+                line: clean_line,
+                deadline: now + IRC_TRANSIENT_473_WARN_GRACE,
+            });
+        let in_settle_window = (self.has_nickserv_auth && !self.nickserv_identified)
+            || !self.post_auth_vhost_applied
+            || self
+                .welcomed_at
+                .is_some_and(|w| now.duration_since(w) < IRC_TRANSIENT_473_SETTLE_WINDOW);
+        if !join_on_invite_only
+            && !self.joined_channels.contains(&key)
+            && !self.retried_473_channels.contains(&key)
+            && in_settle_window
+        {
+            self.retry_after_473.insert(key);
+        }
+        true
+    }
+
+    fn on_self_joined(&mut self, chan: &str) {
+        let key = chan.to_ascii_lowercase();
+        self.joined_channels.insert(key.clone());
+        self.deferred_join_warnings.remove(&key);
+        self.retry_after_473.remove(&key);
+        self.retried_473_channels.remove(&key);
+    }
+
+    fn on_self_removed(&mut self, chan: &str) {
+        let key = chan.to_ascii_lowercase();
+        self.join_sent.remove(&key);
+        self.joined_channels.remove(&key);
+        self.deferred_join_warnings.remove(&key);
+        self.retry_after_473.remove(&key);
+        self.retried_473_channels.remove(&key);
+    }
+
+    fn next_deferred_warn_at(&self) -> Option<tokio::time::Instant> {
+        self.deferred_join_warnings
+            .values()
+            .map(|entry| entry.deadline)
+            .min()
+    }
+
+    fn emit_expired_warnings(&mut self, network_name: &str) {
+        let now = tokio::time::Instant::now();
+        let expired: Vec<String> = self
+            .deferred_join_warnings
+            .iter()
+            .filter(|(_, entry)| entry.deadline <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in expired {
+            if let Some(entry) = self.deferred_join_warnings.remove(&key) {
+                if !self.joined_channels.contains(&key) {
+                    warn!(
+                        network = %network_name,
+                        code = %entry.code,
+                        channel = %entry.channel,
+                        line = %entry.line,
+                        "IRC server notice/error"
+                    );
+                }
+            }
+        }
+    }
+
+    async fn send_pending_joins<W: AsyncWrite + Unpin>(
+        &mut self,
+        write_half: &mut W,
+        net: &IrcNetworkConfig,
+        delayed_log: bool,
+    ) -> std::result::Result<(), String> {
+        let mut wrote_any = false;
+        for chan in &net.channels {
+            if has_irc_control_chars(chan) || chan.trim().is_empty() {
+                warn!(network = %net.name, "refusing to JOIN invalid IRC channel containing control chars");
+                continue;
+            }
+            if is_blocked_btn_autojoin_channel(chan) {
+                warn!(network = %net.name, channel = %chan, "refusing to auto-join #BTN-Support (BTN policy forbids idle/bot presence)");
+                continue;
+            }
+            if let Some((base_chan, _)) = parse_channel_and_key(chan) {
+                let key = base_chan.to_ascii_lowercase();
+                if !self.joined_channels.contains(&key)
+                    && !self.retried_473_channels.contains(&key)
+                    && self.join_sent.insert(key.clone())
+                {
+                    if self.retry_after_473.remove(&key) {
+                        self.retried_473_channels.insert(key);
+                    }
+                    let safe_chan = send_channel_join(write_half, chan).await?;
+                    wrote_any = true;
+                    if delayed_log {
+                        info!(network = %net.name, channel = %safe_chan, "sent single delayed IRC JOIN");
+                    }
+                }
+            }
+        }
+        if wrote_any {
+            write_half.flush().await.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
 fn parse_cap_subcommand<'a>(tokens: &'a [&'a str]) -> Option<(&'a str, Vec<&'a str>)> {
     let cap_idx = if tokens.first().copied() == Some("CAP") {
         0
@@ -970,10 +1188,7 @@ where
         .or_else(|| shared_definitions().find_by_tracker_key(&net.name));
     let outbound_flood_bucket = TokenBucket::new(60, 4);
 
-    let mut welcomed = false;
-    let mut join_sent: BTreeSet<String> = BTreeSet::new();
-    let mut joined_channels: BTreeSet<String> = BTreeSet::new();
-    let mut pending_join_at: Option<tokio::time::Instant> = None;
+    let mut join_state = ChannelJoinState::default();
     let mut next_outbound_at: Option<tokio::time::Instant> = None;
     let mut last_rx = tokio::time::Instant::now();
     let mut ping_sent_at: Option<tokio::time::Instant> = None;
@@ -994,6 +1209,7 @@ where
         } else {
             last_rx + IRC_READ_IDLE_TIMEOUT
         };
+        let next_deferred_warn_at = join_state.next_deferred_warn_at();
         let line_opt = tokio::select! {
             _ = cancel.cancelled() => {
                 let _ = write_half.write_all(b"QUIT\r\n").await;
@@ -1012,37 +1228,28 @@ where
                 return Err(reason);
             }
             _ = async {
-                match pending_join_at {
+                match join_state.pending_join_at {
                     Some(deadline) => tokio::time::sleep_until(deadline).await,
                     None => std::future::pending::<()>().await,
                 }
             } => {
-                pending_join_at = None;
-                if !matches!(sasl_state, SaslState::NotUsed | SaslState::Completed) {
-                    continue;
+                join_state.pending_join_at = None;
+                if !net.join_on_invite_only
+                    && matches!(sasl_state, SaslState::NotUsed | SaslState::Completed)
+                {
+                    join_state
+                        .send_pending_joins(&mut write_half, net, true)
+                        .await?;
                 }
-                let mut wrote_any = false;
-                for chan in &net.channels {
-                    if has_irc_control_chars(chan) || chan.trim().is_empty() {
-                        warn!(network = %net.name, "refusing to JOIN invalid IRC channel containing control chars");
-                        continue;
-                    }
-                    if is_blocked_btn_autojoin_channel(chan) {
-                        warn!(network = %net.name, channel = %chan, "refusing to auto-join #BTN-Support (BTN policy forbids idle/bot presence)");
-                        continue;
-                    }
-                    if let Some((base_chan, _)) = parse_channel_and_key(chan) {
-                        let key = base_chan.to_ascii_lowercase();
-                        if !joined_channels.contains(&key) && join_sent.insert(key) {
-                            let safe_chan = send_channel_join(&mut write_half, chan).await?;
-                            wrote_any = true;
-                            info!(network = %net.name, channel = %safe_chan, "sent single delayed IRC JOIN");
-                        }
-                    }
+                continue;
+            }
+            _ = async {
+                match next_deferred_warn_at {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
                 }
-                if wrote_any {
-                    write_half.flush().await.map_err(|e| e.to_string())?;
-                }
+            } => {
+                join_state.emit_expired_warnings(&net.name);
                 continue;
             }
             _ = async {
@@ -1219,6 +1426,7 @@ where
                         .map_err(|e| e.to_string())?;
                     write_half.flush().await.map_err(|e| e.to_string())?;
                     sasl_state = SaslState::Completed;
+                    join_state.schedule_after_sasl_end(net.join_on_invite_only);
                     continue;
                 }
             }
@@ -1234,9 +1442,7 @@ where
                         .map_err(|e| e.to_string())?;
                     write_half.flush().await.map_err(|e| e.to_string())?;
                     sasl_state = SaslState::Completed;
-                    if welcomed && !net.join_on_invite_only && join_sent.is_empty() {
-                        pending_join_at = Some(tokio::time::Instant::now());
-                    }
+                    join_state.schedule_after_sasl_end(net.join_on_invite_only);
                 }
                 Some(fail_code) => {
                     warn!(network = %net.name, code = %fail_code, "SASL authentication failed; disconnecting for backoff");
@@ -1255,11 +1461,11 @@ where
             continue;
         }
 
-        if !welcomed && matches!(cmd_tok, Some("001" | "376" | "422")) {
-            welcomed = true;
+        if !join_state.welcomed && matches!(cmd_tok, Some("001" | "376" | "422")) {
+            join_state.welcomed = true;
+            join_state.welcomed_at = Some(tokio::time::Instant::now());
             host.set_connected(&net.name, true, None);
             host.emit_connection_changed(&spec.network_id, &net.name, true, None);
-            let mut has_pending_auth = false;
             if let Some(ref pw) = net.nickserv_password {
                 let pw_str = sanitize_irc_field(pw.expose_secret().trim());
                 if !pw_str.is_empty() {
@@ -1268,7 +1474,8 @@ where
                         &format!("PRIVMSG NickServ :IDENTIFY {pw_str}"),
                     )
                     .await?;
-                    has_pending_auth = true;
+                    join_state.has_nickserv_auth = true;
+                    join_state.has_pending_auth = true;
                     info!(network = %net.name, "sent NickServ IDENTIFY");
                 }
             }
@@ -1286,7 +1493,7 @@ where
                 } else if has_irc_control_chars(bot_raw) {
                     warn!(network = %net.name, "blocked IRC invite_bot containing control characters");
                 } else if !safe_bot.is_empty() && !safe_cmd.is_empty() {
-                    has_pending_auth = true;
+                    join_state.has_pending_auth = true;
                     if host.allow_invite(&net.name, net.max_invites_per_hour) {
                         write_irc_line(&mut write_half, &format!("PRIVMSG {safe_bot} :{safe_cmd}"))
                             .await?;
@@ -1299,25 +1506,13 @@ where
             if !net.join_on_invite_only {
                 if !matches!(sasl_state, SaslState::NotUsed | SaslState::Completed) {
                     // Defer channel JOIN until SASL 903 + CAP END completes.
-                } else if has_pending_auth {
-                    pending_join_at = Some(tokio::time::Instant::now() + Duration::from_secs(4));
+                } else if join_state.has_pending_auth {
+                    join_state.pending_join_at =
+                        Some(tokio::time::Instant::now() + IRC_PENDING_AUTH_FALLBACK_DELAY);
                 } else {
-                    for chan in &net.channels {
-                        if has_irc_control_chars(chan) || chan.trim().is_empty() {
-                            warn!(network = %net.name, "refusing to JOIN invalid IRC channel containing control chars");
-                            continue;
-                        }
-                        if is_blocked_btn_autojoin_channel(chan) {
-                            warn!(network = %net.name, channel = %chan, "refusing to auto-join #BTN-Support (BTN policy forbids idle/bot presence)");
-                            continue;
-                        }
-                        if let Some((base_chan, _)) = parse_channel_and_key(chan) {
-                            let key = base_chan.to_ascii_lowercase();
-                            if join_sent.insert(key) {
-                                let _ = send_channel_join(&mut write_half, chan).await?;
-                            }
-                        }
-                    }
+                    join_state
+                        .send_pending_joins(&mut write_half, net, false)
+                        .await?;
                 }
             }
             write_half.flush().await.map_err(|e| e.to_string())?;
@@ -1327,10 +1522,7 @@ where
         if cmd_tok == Some("396") {
             let clean_line = redact_irc_line(&strip_irc_formatting(&line), spec);
             info!(network = %net.name, line = %clean_line, "IRC vHost/cloak applied");
-            if let Some(existing) = pending_join_at {
-                pending_join_at =
-                    Some(existing.min(tokio::time::Instant::now() + Duration::from_secs(1)));
-            }
+            join_state.on_vhost_applied(net.join_on_invite_only);
             continue;
         }
 
@@ -1376,6 +1568,21 @@ where
         if let Some(code) = cmd_tok.filter(|c| matches!(*c, "471" | "473" | "474" | "475" | "477"))
         {
             let clean_line = redact_irc_line(&strip_irc_formatting(&line), spec);
+            let chan_opt = tokens
+                .get(3)
+                .map(|t| t.trim_start_matches(':'))
+                .filter(|c| !c.is_empty() && (c.starts_with('#') || c.starts_with('&')));
+            if let Some(chan) = chan_opt {
+                if join_state.on_join_blocked(
+                    &net.name,
+                    code,
+                    chan,
+                    clean_line.clone(),
+                    net.join_on_invite_only,
+                ) {
+                    continue;
+                }
+            }
             warn!(network = %net.name, code = %code, line = %clean_line, "IRC server notice/error");
             continue;
         }
@@ -1404,11 +1611,7 @@ where
                         || low.contains("logged in")
                         || low.contains("now recognized"))
                 {
-                    if let Some(existing) = pending_join_at {
-                        pending_join_at = Some(
-                            existing.min(tokio::time::Instant::now() + Duration::from_secs(1)),
-                        );
-                    }
+                    join_state.on_nickserv_identified(net.join_on_invite_only);
                 }
             }
             continue;
@@ -1436,7 +1639,7 @@ where
                 });
             if chan_match {
                 let key = safe_chan.to_ascii_lowercase();
-                if !joined_channels.contains(&key) && join_sent.insert(key) {
+                if !join_state.joined_channels.contains(&key) && join_state.join_sent.insert(key) {
                     write_irc_line(&mut write_half, &format!("JOIN {safe_chan}")).await?;
                     write_half.flush().await.map_err(|e| e.to_string())?;
                     info!(network = %net.name, channel = %safe_chan, "joined invited IRC channel");
@@ -1453,7 +1656,7 @@ where
                 if let Some(chan_raw) = tokens.get(2) {
                     let chan = chan_raw.trim_start_matches(':').to_string();
                     if !chan.is_empty() {
-                        joined_channels.insert(chan.to_ascii_lowercase());
+                        join_state.on_self_joined(&chan);
                         host.set_channel_joined(&net.name, &chan, true);
                         host.record_channel_line(
                             &net.name,
@@ -1481,8 +1684,7 @@ where
             if is_self {
                 if let Some(chan_raw) = tokens.get(2) {
                     let chan = chan_raw.trim_start_matches(':');
-                    join_sent.remove(&chan.to_ascii_lowercase());
-                    joined_channels.remove(&chan.to_ascii_lowercase());
+                    join_state.on_self_removed(chan);
                     host.set_channel_joined(&net.name, chan, false);
                 }
             }
@@ -1493,8 +1695,7 @@ where
             if let (Some(chan_raw), Some(target)) = (tokens.get(2), tokens.get(3)) {
                 if target.eq_ignore_ascii_case(&net.nick) {
                     let chan = chan_raw.trim_start_matches(':');
-                    join_sent.remove(&chan.to_ascii_lowercase());
-                    joined_channels.remove(&chan.to_ascii_lowercase());
+                    join_state.on_self_removed(chan);
                     host.set_channel_joined(&net.name, chan, false);
                     warn!(network = %net.name, channel = %chan, "kicked from IRC channel");
                 }
