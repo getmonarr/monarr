@@ -17,6 +17,11 @@ const QBIT_GLOBE_PER_TORRENT_TIMEOUT: std::time::Duration = std::time::Duration:
 const QBIT_GLOBE_FANOUT_BUDGET: std::time::Duration = std::time::Duration::from_millis(1200);
 const MAX_GLOBE_PEER_TORRENTS: usize = 24;
 const GLOBE_PEER_FETCH_CONCURRENCY: usize = 12;
+const QBIT_GLOBAL_LIMITS_FRESH_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+const QBIT_GLOBAL_LIMITS_STALE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(300);
+const QBIT_GLOBAL_LIMITS_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+const QBIT_GLOBAL_LIMITS_RATE_PRESERVE_MAX_AGE: std::time::Duration =
+    std::time::Duration::from_secs(60);
 
 #[derive(Debug, Default, Deserialize)]
 struct QbitPropertiesJson {
@@ -136,6 +141,23 @@ fn map_qbit_peer_country(p: &QbitPeerJson) -> Option<String> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         })
+}
+
+fn apply_global_limits_patch(
+    dst: &mut GlobalSpeedLimits,
+    dl_bps: Option<u64>,
+    ul_bps: Option<u64>,
+    toggle_alt: Option<bool>,
+) {
+    if let Some(dl) = dl_bps {
+        dst.download_limit_bps = dl;
+    }
+    if let Some(ul) = ul_bps {
+        dst.upload_limit_bps = ul;
+    }
+    if let Some(alt) = toggle_alt {
+        dst.alt_speed_enabled = alt;
+    }
 }
 
 impl QbittorrentBackend {
@@ -685,29 +707,104 @@ impl QbittorrentBackend {
         Ok(())
     }
 
-    pub(crate) async fn get_global_limits_impl(&self) -> Result<GlobalSpeedLimits> {
-        self.ensure_auth().await?;
-        let dl_str = self
-            .get_json_or_text_with_retry("/api/v2/transfer/downloadLimit")
-            .await?;
-        let ul_str = self
-            .get_json_or_text_with_retry("/api/v2/transfer/uploadLimit")
-            .await?;
-        let alt_str = self
-            .get_json_or_text_with_retry("/api/v2/transfer/speedLimitsMode")
-            .await
-            .unwrap_or_else(|_| "0".to_string());
-        let cached = self
-            .cached_global_limits(std::time::Duration::from_secs(60))
-            .await;
+    async fn best_cached_global_limits(
+        &self,
+        max_age: std::time::Duration,
+    ) -> Option<GlobalSpeedLimits> {
+        let sync_entry = {
+            let st = self.sync_state.read().await;
+            if st.initialized {
+                st.last_sync
+                    .filter(|at| at.elapsed() <= max_age)
+                    .map(|at| (at, st.server_state.clone()))
+            } else {
+                None
+            }
+        };
+        let local_entry = {
+            let guard = self.global_limits_cache.read().await;
+            guard
+                .as_ref()
+                .filter(|(at, _)| at.elapsed() <= max_age)
+                .cloned()
+        };
+        match (sync_entry, local_entry) {
+            (Some((s_at, s_val)), Some((l_at, l_val))) => {
+                if l_at >= s_at {
+                    Some(l_val)
+                } else {
+                    Some(s_val)
+                }
+            }
+            (Some((_, s_val)), None) => Some(s_val),
+            (None, Some((_, l_val))) => Some(l_val),
+            (None, None) => None,
+        }
+    }
 
-        Ok(GlobalSpeedLimits {
-            download_limit_bps: dl_str.trim().parse::<u64>().unwrap_or(0),
-            upload_limit_bps: ul_str.trim().parse::<u64>().unwrap_or(0),
-            alt_speed_enabled: alt_str.trim() == "1",
-            current_dl_rate_bps: cached.as_ref().map_or(0, |c| c.current_dl_rate_bps),
-            current_ul_rate_bps: cached.as_ref().map_or(0, |c| c.current_ul_rate_bps),
+    async fn fetch_and_cache_global_limits_live(&self) -> Result<GlobalSpeedLimits> {
+        let fetch_res = tokio::time::timeout(QBIT_GLOBAL_LIMITS_FETCH_TIMEOUT, async {
+            self.ensure_auth().await?;
+            tokio::try_join!(
+                self.get_json_or_text_with_retry("/api/v2/transfer/downloadLimit"),
+                self.get_json_or_text_with_retry("/api/v2/transfer/uploadLimit"),
+                async {
+                    Ok::<_, MonarrError>(
+                        self.get_json_or_text_with_retry("/api/v2/transfer/speedLimitsMode")
+                            .await
+                            .unwrap_or_else(|_| "0".to_string()),
+                    )
+                },
+            )
         })
+        .await;
+
+        let err = match fetch_res {
+            Ok(Ok((dl_str, ul_str, alt_str))) => {
+                let cached = self
+                    .cached_global_limits(QBIT_GLOBAL_LIMITS_RATE_PRESERVE_MAX_AGE)
+                    .await;
+                let limits = GlobalSpeedLimits {
+                    download_limit_bps: dl_str.trim().parse::<u64>().unwrap_or(0),
+                    upload_limit_bps: ul_str.trim().parse::<u64>().unwrap_or(0),
+                    alt_speed_enabled: alt_str.trim() == "1",
+                    current_dl_rate_bps: cached.as_ref().map_or(0, |c| c.current_dl_rate_bps),
+                    current_ul_rate_bps: cached.as_ref().map_or(0, |c| c.current_ul_rate_bps),
+                };
+                {
+                    let mut st = self.sync_state.write().await;
+                    st.server_state.download_limit_bps = limits.download_limit_bps;
+                    st.server_state.upload_limit_bps = limits.upload_limit_bps;
+                    st.server_state.alt_speed_enabled = limits.alt_speed_enabled;
+                }
+                *self.global_limits_cache.write().await =
+                    Some((std::time::Instant::now(), limits.clone()));
+                return Ok(limits);
+            }
+            Ok(Err(err)) => err,
+            Err(_) => MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: "qBittorrent get_global_limits timed out after 4s".into(),
+            },
+        };
+        if let Some(stale) = self
+            .best_cached_global_limits(QBIT_GLOBAL_LIMITS_STALE_MAX_AGE)
+            .await
+        {
+            Ok(stale)
+        } else {
+            Err(err)
+        }
+    }
+
+    pub(crate) async fn get_global_limits_impl(&self) -> Result<GlobalSpeedLimits> {
+        if let Some(cached) = self
+            .best_cached_global_limits(QBIT_GLOBAL_LIMITS_FRESH_TTL)
+            .await
+        {
+            return Ok(cached);
+        }
+        self.fetch_and_cache_global_limits_live().await
     }
 
     pub(crate) async fn set_global_limits_impl(
@@ -745,7 +842,17 @@ impl QbittorrentBackend {
                     .await?;
             }
         }
-        self.get_global_limits_impl().await
+        {
+            let mut st = self.sync_state.write().await;
+            apply_global_limits_patch(&mut st.server_state, dl_bps, ul_bps, toggle_alt);
+        }
+        {
+            let mut cache = self.global_limits_cache.write().await;
+            if let Some((_, ref mut cached)) = *cache {
+                apply_global_limits_patch(cached, dl_bps, ul_bps, toggle_alt);
+            }
+        }
+        self.fetch_and_cache_global_limits_live().await
     }
 
     pub(crate) async fn list_all_peers_impl(&self) -> Result<Vec<TorrentPeerBatch>> {
@@ -1250,6 +1357,369 @@ mod tests {
         assert_eq!(
             seen_filters.lock().unwrap().as_slice(),
             &[Some("active".to_string())]
+        );
+    }
+
+    fn make_test_qbit_client(url: String) -> QbittorrentBackend {
+        use monarr_core::config::QbittorrentConfig;
+        use monarr_core::SecretString;
+
+        QbittorrentBackend::new(QbittorrentConfig {
+            id: None,
+            url,
+            username: String::new(),
+            password: SecretString::new(""),
+            default_category: None,
+            read_only: false,
+            allowed_write_categories: Vec::new(),
+            audit_concurrency: 2,
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn get_global_limits_uses_fresh_cache_preserves_rates_and_falls_back_to_stale() {
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        use tokio::net::TcpListener;
+
+        let get_hits = Arc::new(AtomicUsize::new(0));
+        let error_mode = Arc::new(AtomicBool::new(false));
+
+        let mk_handler = |val: &'static str| {
+            let hits = Arc::clone(&get_hits);
+            let err = Arc::clone(&error_mode);
+            move || {
+                let hits = Arc::clone(&hits);
+                let err = Arc::clone(&err);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if err.load(Ordering::SeqCst) {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "down".to_string())
+                    } else {
+                        (StatusCode::OK, val.to_string())
+                    }
+                }
+            }
+        };
+
+        let app = Router::new()
+            .route("/api/v2/transfer/downloadLimit", get(mk_handler("1200000")))
+            .route("/api/v2/transfer/uploadLimit", get(mk_handler("600000")))
+            .route("/api/v2/transfer/speedLimitsMode", get(mk_handler("1")));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = make_test_qbit_client(format!("http://{addr}"));
+
+        // Seed sync_state as 25s old (> 15s fresh TTL, <= 60s rate preservation window).
+        {
+            let mut st = client.sync_state.write().await;
+            st.initialized = true;
+            st.rid = 7;
+            st.last_sync = Some(Instant::now() - Duration::from_secs(25));
+            st.server_state = GlobalSpeedLimits {
+                download_limit_bps: 500,
+                upload_limit_bps: 600,
+                alt_speed_enabled: false,
+                current_dl_rate_bps: 45_000,
+                current_ul_rate_bps: 12_500,
+            };
+        }
+
+        // 1. Live fetch populates local cache & updates server_state limits without touching initialized/rid.
+        let live = client.get_global_limits_impl().await.unwrap();
+        assert_eq!(live.download_limit_bps, 1_200_000);
+        assert_eq!(live.upload_limit_bps, 600_000);
+        assert!(live.alt_speed_enabled);
+        assert_eq!(live.current_dl_rate_bps, 45_000);
+        assert_eq!(live.current_ul_rate_bps, 12_500);
+        assert_eq!(get_hits.load(Ordering::SeqCst), 3);
+        {
+            let st = client.sync_state.read().await;
+            assert!(st.initialized);
+            assert_eq!(st.rid, 7);
+            assert_eq!(st.server_state.download_limit_bps, 1_200_000);
+            assert_eq!(st.server_state.upload_limit_bps, 600_000);
+            assert!(st.server_state.alt_speed_enabled);
+        }
+
+        // 2. Within 15s TTL, returns fresh cache with 0 HTTP calls even when qBit fails.
+        error_mode.store(true, Ordering::SeqCst);
+        let fresh = client.get_global_limits_impl().await.unwrap();
+        assert_eq!(fresh.download_limit_bps, 1_200_000);
+        assert_eq!(fresh.current_dl_rate_bps, 45_000);
+        assert_eq!(get_hits.load(Ordering::SeqCst), 3);
+
+        // 3. Stale local cache (> 15s, <= 300s) is returned as fallback when live fetch errors.
+        {
+            let mut st = client.sync_state.write().await;
+            st.last_sync = Some(Instant::now() - Duration::from_secs(90));
+        }
+        if let Some((ref mut at, _)) = *client.global_limits_cache.write().await {
+            *at = Instant::now() - Duration::from_secs(30);
+        }
+        let stale = client.get_global_limits_impl().await.unwrap();
+        assert_eq!(stale.download_limit_bps, 1_200_000);
+        assert_eq!(stale.upload_limit_bps, 600_000);
+        assert!(stale.alt_speed_enabled);
+        assert!(get_hits.load(Ordering::SeqCst) > 3);
+
+        // 4. Fresh sync_state cache (<= 15s) serves directly without HTTP when local cache is empty.
+        *client.global_limits_cache.write().await = None;
+        {
+            let mut st = client.sync_state.write().await;
+            st.last_sync = Some(Instant::now());
+            st.server_state.download_limit_bps = 9_999_999;
+        }
+        let hits_before = get_hits.load(Ordering::SeqCst);
+        let from_sync = client.get_global_limits_impl().await.unwrap();
+        assert_eq!(from_sync.download_limit_bps, 9_999_999);
+        assert_eq!(get_hits.load(Ordering::SeqCst), hits_before);
+
+        // 5. Stale sync_state cache (<= 300s) serves fallback when local cache is empty and qBit fails.
+        {
+            let mut st = client.sync_state.write().await;
+            st.last_sync = Some(Instant::now() - Duration::from_secs(120));
+        }
+        let stale_sync = client.get_global_limits_impl().await.unwrap();
+        assert_eq!(stale_sync.download_limit_bps, 9_999_999);
+        assert!(get_hits.load(Ordering::SeqCst) > hits_before);
+    }
+
+    #[tokio::test]
+    async fn get_global_limits_cold_and_unreachable_returns_bounded_error() {
+        use axum::routing::get;
+        use axum::Router;
+        use std::time::{Duration, Instant};
+        use tokio::net::TcpListener;
+
+        // Part A: connection refused on closed port fails immediately with cold cache.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let cold_closed = make_test_qbit_client(format!("http://{closed_addr}"));
+        let t0 = Instant::now();
+        let err_closed = cold_closed.get_global_limits_impl().await.unwrap_err();
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert!(matches!(err_closed, MonarrError::Transfer { .. }));
+
+        // Part B: hanging server is bounded by the 4s timeout (never >12s).
+        let hang = || async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            "100"
+        };
+        let app = Router::new()
+            .route("/api/v2/transfer/downloadLimit", get(hang))
+            .route("/api/v2/transfer/uploadLimit", get(hang))
+            .route("/api/v2/transfer/speedLimitsMode", get(hang));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cold_hang = make_test_qbit_client(format!("http://{addr}"));
+        let t1 = Instant::now();
+        let err_hang = cold_hang.get_global_limits_impl().await.unwrap_err();
+        let elapsed = t1.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(3800) && elapsed < Duration::from_millis(5000),
+            "expected ~4s bounded timeout, got {elapsed:?}"
+        );
+        assert!(err_hang.to_string().contains("timed out"), "err={err_hang}");
+        assert!(!cold_hang.sync_state.read().await.initialized);
+        assert!(cold_hang.global_limits_cache.read().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn set_global_limits_updates_cached_limit_fields_without_touching_initialized() {
+        use axum::routing::{get, post};
+        use axum::{Form, Router};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+        use tokio::net::TcpListener;
+
+        let state = Arc::new(Mutex::new((1_000_000u64, 2_000_000u64, false)));
+        let get_hits = Arc::new(AtomicUsize::new(0));
+        let fail_gets = Arc::new(AtomicBool::new(false));
+
+        let mk_get = |extract: fn((u64, u64, bool)) -> String| {
+            let state = Arc::clone(&state);
+            let hits = Arc::clone(&get_hits);
+            let fail = Arc::clone(&fail_gets);
+            move || {
+                let state = Arc::clone(&state);
+                let hits = Arc::clone(&hits);
+                let fail = Arc::clone(&fail);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    if fail.load(Ordering::SeqCst) {
+                        (StatusCode::INTERNAL_SERVER_ERROR, String::new())
+                    } else {
+                        (StatusCode::OK, extract(*state.lock().unwrap()))
+                    }
+                }
+            }
+        };
+
+        let app = Router::new()
+            .route(
+                "/api/v2/transfer/downloadLimit",
+                get(mk_get(|(dl, _, _)| dl.to_string())),
+            )
+            .route(
+                "/api/v2/transfer/uploadLimit",
+                get(mk_get(|(_, ul, _)| ul.to_string())),
+            )
+            .route(
+                "/api/v2/transfer/speedLimitsMode",
+                get(mk_get(|(_, _, alt)| {
+                    if alt { "1" } else { "0" }.to_string()
+                })),
+            )
+            .route(
+                "/api/v2/transfer/setDownloadLimit",
+                post({
+                    let state = Arc::clone(&state);
+                    move |Form(form): Form<HashMap<String, String>>| {
+                        let state = Arc::clone(&state);
+                        async move {
+                            if let Some(v) = form.get("limit").and_then(|s| s.parse::<u64>().ok()) {
+                                state.lock().unwrap().0 = v;
+                            }
+                            "Ok."
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/transfer/setUploadLimit",
+                post({
+                    let state = Arc::clone(&state);
+                    move |Form(form): Form<HashMap<String, String>>| {
+                        let state = Arc::clone(&state);
+                        async move {
+                            if let Some(v) = form.get("limit").and_then(|s| s.parse::<u64>().ok()) {
+                                state.lock().unwrap().1 = v;
+                            }
+                            "Ok."
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/transfer/toggleSpeedLimitsMode",
+                post({
+                    let state = Arc::clone(&state);
+                    move || {
+                        let state = Arc::clone(&state);
+                        async move {
+                            let mut g = state.lock().unwrap();
+                            g.2 = !g.2;
+                            "Ok."
+                        }
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = make_test_qbit_client(format!("http://{addr}"));
+
+        // Warm 15s fresh cache first while sync_state is uninitialized.
+        let initial = client.get_global_limits_impl().await.unwrap();
+        assert_eq!(initial.download_limit_bps, 1_000_000);
+        assert!(!client.sync_state.read().await.initialized);
+
+        // Set new limits: must NOT return stale cached 1_000_000 and must NOT flip initialized.
+        let updated = client
+            .set_global_limits_impl(Some(5_000_000), Some(3_000_000), Some(true))
+            .await
+            .unwrap();
+        assert_eq!(updated.download_limit_bps, 5_000_000);
+        assert_eq!(updated.upload_limit_bps, 3_000_000);
+        assert!(updated.alt_speed_enabled);
+        {
+            let st = client.sync_state.read().await;
+            assert!(!st.initialized);
+            assert_eq!(st.rid, 0);
+            assert_eq!(st.server_state.download_limit_bps, 5_000_000);
+            assert_eq!(st.server_state.upload_limit_bps, 3_000_000);
+            assert!(st.server_state.alt_speed_enabled);
+        }
+
+        // Immediate read reflects updated limits from fresh cache with 0 extra HTTP GETs.
+        let hits_after_set = get_hits.load(Ordering::SeqCst);
+        let immediate = client.get_global_limits_impl().await.unwrap();
+        assert_eq!(immediate.download_limit_bps, 5_000_000);
+        assert_eq!(immediate.upload_limit_bps, 3_000_000);
+        assert!(immediate.alt_speed_enabled);
+        assert_eq!(get_hits.load(Ordering::SeqCst), hits_after_set);
+
+        // Even when sync_state is freshly initialized, set_global_limits updates both caches and preserves rates.
+        {
+            let mut st = client.sync_state.write().await;
+            st.initialized = true;
+            st.rid = 9;
+            st.last_sync = Some(Instant::now());
+            st.server_state.current_dl_rate_bps = 77_777;
+            st.server_state.current_ul_rate_bps = 88_888;
+        }
+        let updated2 = client
+            .set_global_limits_impl(Some(7_500_000), None, Some(false))
+            .await
+            .unwrap();
+        assert_eq!(updated2.download_limit_bps, 7_500_000);
+        assert_eq!(updated2.upload_limit_bps, 3_000_000);
+        assert!(!updated2.alt_speed_enabled);
+        assert_eq!(updated2.current_dl_rate_bps, 77_777);
+        assert_eq!(updated2.current_ul_rate_bps, 88_888);
+
+        let hits_after_set2 = get_hits.load(Ordering::SeqCst);
+        let immediate2 = client.get_global_limits_impl().await.unwrap();
+        assert_eq!(immediate2.download_limit_bps, 7_500_000);
+        assert!(!immediate2.alt_speed_enabled);
+        assert_eq!(immediate2.current_dl_rate_bps, 77_777);
+        assert_eq!(get_hits.load(Ordering::SeqCst), hits_after_set2);
+
+        // If post-POST GET fails, patched caches still serve the updated limit via fallback.
+        fail_gets.store(true, Ordering::SeqCst);
+        let updated3 = client
+            .set_global_limits_impl(Some(9_000_000), None, None)
+            .await
+            .unwrap();
+        assert_eq!(updated3.download_limit_bps, 9_000_000);
+        assert_eq!(
+            client
+                .sync_state
+                .read()
+                .await
+                .server_state
+                .download_limit_bps,
+            9_000_000
+        );
+        assert_eq!(
+            client
+                .get_global_limits_impl()
+                .await
+                .unwrap()
+                .download_limit_bps,
+            9_000_000
         );
     }
 }

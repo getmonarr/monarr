@@ -165,6 +165,7 @@ type QbitVersionCache = Arc<RwLock<Option<(Instant, ClientVersionInfo)>>>;
 type QbitPeersCache = Arc<tokio::sync::Mutex<Option<(Instant, Vec<TorrentPeerBatch>)>>>;
 type RouterVersionCache = Arc<RwLock<Option<(Instant, Vec<ClientVersionInfo>)>>>;
 type QbitTransferSnapshotCache = Arc<RwLock<Option<(Instant, Vec<TransferInfo>)>>>;
+type QbitGlobalLimitsCache = Arc<RwLock<Option<(Instant, GlobalSpeedLimits)>>>;
 
 struct ResetBoolOnDrop(Arc<AtomicBool>);
 
@@ -191,6 +192,7 @@ pub struct QbittorrentBackend {
     transfer_refresh_cooldown: Arc<RwLock<Option<Instant>>>,
     transfer_refresh_inflight: Arc<AtomicBool>,
     globe_peers_cache: QbitPeersCache,
+    global_limits_cache: QbitGlobalLimitsCache,
     sync_state: Arc<RwLock<qbit_sync::QbitSyncState>>,
 }
 
@@ -353,6 +355,7 @@ impl QbittorrentBackend {
             transfer_refresh_cooldown: Arc::new(RwLock::new(None)),
             transfer_refresh_inflight: Arc::new(AtomicBool::new(false)),
             globe_peers_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            global_limits_cache: Arc::new(RwLock::new(None)),
             sync_state: Arc::new(RwLock::new(qbit_sync::QbitSyncState::default())),
         })
     }
@@ -379,6 +382,9 @@ impl QbittorrentBackend {
             }
             if let Ok(mut cd) = self.transfer_refresh_cooldown.try_write() {
                 *cd = None;
+            }
+            if let Ok(mut glc) = self.global_limits_cache.try_write() {
+                *glc = None;
             }
         }
         *g = next;
@@ -1876,6 +1882,17 @@ impl TransferRouter {
             .collect()
     }
 
+    async fn active_backends_default_first(&self) -> Vec<Arc<dyn TransferBackend>> {
+        let default_kind = self.kind();
+        let backends = self.active_backends().await;
+        let mut ordered = Vec::with_capacity(backends.len());
+        if let Some(primary) = backends.iter().find(|b| b.kind() == default_kind) {
+            ordered.push(Arc::clone(primary));
+        }
+        ordered.extend(backends.into_iter().filter(|b| b.kind() != default_kind));
+        ordered
+    }
+
     pub fn set_approved_native_trackers(&self, domains: Vec<String>) {
         let mut guard = self
             .approved_native_trackers
@@ -2488,14 +2505,7 @@ impl TransferBackend for TransferRouter {
     }
 
     async fn get_global_limits(&self) -> Result<GlobalSpeedLimits> {
-        let default_kind = self.kind();
-        let backends = self.active_backends().await;
-        if let Some(b) = backends.iter().find(|b| b.kind() == default_kind) {
-            if let Ok(limits) = b.get_global_limits().await {
-                return Ok(limits);
-            }
-        }
-        for b in backends {
+        for b in self.active_backends_default_first().await {
             if let Ok(limits) = b.get_global_limits().await {
                 return Ok(limits);
             }
@@ -2512,16 +2522,7 @@ impl TransferBackend for TransferRouter {
         ul_bps: Option<u64>,
         toggle_alt: Option<bool>,
     ) -> Result<GlobalSpeedLimits> {
-        let default_kind = self.kind();
-        let backends = self.active_backends().await;
-        if let Some(b) = backends.iter().find(|b| b.kind() == default_kind) {
-            match b.set_global_limits(dl_bps, ul_bps, toggle_alt).await {
-                Ok(limits) => return Ok(limits),
-                Err(e @ MonarrError::Policy(_)) => return Err(e),
-                Err(_) => {}
-            }
-        }
-        for b in backends {
+        for b in self.active_backends_default_first().await {
             match b.set_global_limits(dl_bps, ul_bps, toggle_alt).await {
                 Ok(limits) => return Ok(limits),
                 Err(e @ MonarrError::Policy(_)) => return Err(e),
@@ -5782,5 +5783,173 @@ mod tests {
             .unwrap();
         assert_eq!(body, "{}");
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn transfer_router_global_limits_invokes_failing_default_backend_once() {
+        #[derive(Clone)]
+        enum Mode {
+            Ok(GlobalSpeedLimits),
+            TransferErr(&'static str),
+            PolicyErr(&'static str),
+        }
+
+        struct LimitsMockBackend {
+            kind: TransferBackendKind,
+            name: &'static str,
+            get_calls: Arc<AtomicUsize>,
+            set_calls: Arc<AtomicUsize>,
+            get_mode: Arc<StdRwLock<Mode>>,
+            set_mode: Arc<StdRwLock<Mode>>,
+        }
+
+        impl LimitsMockBackend {
+            fn new(
+                kind: TransferBackendKind,
+                name: &'static str,
+                get_mode: Mode,
+                set_mode: Mode,
+            ) -> Self {
+                Self {
+                    kind,
+                    name,
+                    get_calls: Arc::new(AtomicUsize::new(0)),
+                    set_calls: Arc::new(AtomicUsize::new(0)),
+                    get_mode: Arc::new(StdRwLock::new(get_mode)),
+                    set_mode: Arc::new(StdRwLock::new(set_mode)),
+                }
+            }
+
+            fn eval_mode(&self, mode: &StdRwLock<Mode>) -> Result<GlobalSpeedLimits> {
+                match &*mode.read().unwrap() {
+                    Mode::Ok(l) => Ok(l.clone()),
+                    Mode::TransferErr(msg) => Err(MonarrError::Transfer {
+                        backend: self.name.into(),
+                        message: (*msg).into(),
+                    }),
+                    Mode::PolicyErr(msg) => Err(MonarrError::Policy((*msg).into())),
+                }
+            }
+        }
+
+        #[async_trait]
+        impl TransferBackend for LimitsMockBackend {
+            fn kind(&self) -> TransferBackendKind {
+                self.kind
+            }
+            fn name(&self) -> &str {
+                self.name
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(Vec::new())
+            }
+            async fn get_transfer(&self, _: &str) -> Result<Option<TransferInfo>> {
+                Ok(None)
+            }
+            async fn add_transfer(&self, _: AddTransferRequest) -> Result<TransferInfo> {
+                unreachable!()
+            }
+            async fn control_transfer(
+                &self,
+                _: &str,
+                _: TransferAction,
+                _: DeletePolicy,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn get_global_limits(&self) -> Result<GlobalSpeedLimits> {
+                self.get_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                self.eval_mode(&self.get_mode)
+            }
+            async fn set_global_limits(
+                &self,
+                _dl_bps: Option<u64>,
+                _ul_bps: Option<u64>,
+                _toggle_alt: Option<bool>,
+            ) -> Result<GlobalSpeedLimits> {
+                self.set_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                self.eval_mode(&self.set_mode)
+            }
+        }
+
+        let native_limits = GlobalSpeedLimits {
+            download_limit_bps: 420_000,
+            upload_limit_bps: 210_000,
+            alt_speed_enabled: true,
+            current_dl_rate_bps: 0,
+            current_ul_rate_bps: 0,
+        };
+        let qbit1 = Arc::new(LimitsMockBackend::new(
+            TransferBackendKind::Qbittorrent,
+            "qbit-1",
+            Mode::TransferErr("qbit1 down"),
+            Mode::TransferErr("qbit1 set down"),
+        ));
+        let qbit2 = Arc::new(LimitsMockBackend::new(
+            TransferBackendKind::Qbittorrent,
+            "qbit-2",
+            Mode::Ok(GlobalSpeedLimits::default()),
+            Mode::Ok(GlobalSpeedLimits::default()),
+        ));
+        let native = Arc::new(LimitsMockBackend::new(
+            TransferBackendKind::NativeBt,
+            "native-bt",
+            Mode::Ok(native_limits.clone()),
+            Mode::Ok(native_limits.clone()),
+        ));
+
+        let router = TransferRouter::new(ExternalClientsConfig {
+            default_backend: TransferBackendKind::Qbittorrent,
+            ..Default::default()
+        });
+        router.register_backend(qbit1.clone()).await;
+        router.register_backend(qbit2.clone()).await;
+        router.register_backend(native.clone()).await;
+
+        // 1. Failing default backend is invoked once, default_kind skipped in fallback, native succeeds.
+        let got = router.get_global_limits().await.unwrap();
+        assert_eq!(got.download_limit_bps, 420_000);
+        assert_eq!(qbit1.get_calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(qbit2.get_calls.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(native.get_calls.load(AtomicOrdering::SeqCst), 1);
+
+        let set = router
+            .set_global_limits(Some(100), Some(200), Some(true))
+            .await
+            .unwrap();
+        assert_eq!(set.upload_limit_bps, 210_000);
+        assert_eq!(qbit1.set_calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(qbit2.set_calls.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(native.set_calls.load(AtomicOrdering::SeqCst), 1);
+
+        // 2. When all backends fail, each unique candidate (primary once + non-default fallback once) is invoked once.
+        *native.get_mode.write().unwrap() = Mode::TransferErr("native down");
+        *native.set_mode.write().unwrap() = Mode::TransferErr("native set down");
+        assert!(matches!(
+            router.get_global_limits().await,
+            Err(MonarrError::Transfer { .. })
+        ));
+        assert_eq!(qbit1.get_calls.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(native.get_calls.load(AtomicOrdering::SeqCst), 2);
+
+        assert!(matches!(
+            router.set_global_limits(None, None, None).await,
+            Err(MonarrError::Transfer { .. })
+        ));
+        assert_eq!(qbit1.set_calls.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(native.set_calls.load(AtomicOrdering::SeqCst), 2);
+
+        // 3. Policy error from default backend short-circuits set_global_limits immediately without fallback.
+        *qbit1.set_mode.write().unwrap() = Mode::PolicyErr("read_only");
+        let policy_err = router
+            .set_global_limits(Some(500), None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(policy_err, MonarrError::Policy(_)));
+        assert_eq!(qbit1.set_calls.load(AtomicOrdering::SeqCst), 3);
+        assert_eq!(native.set_calls.load(AtomicOrdering::SeqCst), 2);
     }
 }
