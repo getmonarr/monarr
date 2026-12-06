@@ -1033,6 +1033,17 @@ impl GuardianEngine {
         )
     }
 
+    pub async fn list_orphans(
+        &self,
+        state: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<OrphanRecycleRecord>> {
+        self.store()
+            .list_orphan_recycle(state, limit, offset)
+            .await
+    }
+
     pub async fn scan_orphans_full(&self, extra_skip_dirs: &[PathBuf]) -> Result<OrphanScanReport> {
         let cfg = self.config();
         self.orphan_manager()

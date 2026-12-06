@@ -494,6 +494,27 @@ impl ControlPlane for ParityMockControl {
         Ok(json!({ "dry_run": dry_run.unwrap_or(true), "tags_added": 2 }))
     }
 
+    async fn guardian_list_orphans(
+        &self,
+        state: Option<String>,
+        _limit: usize,
+        _offset: usize,
+    ) -> Result<Value> {
+        let mut items = vec![json!({
+            "id": "orp-1",
+            "original_path": "/data/orphans/foo.mkv",
+            "state": "detected"
+        })];
+        if let Some(want) = state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            items.retain(|o| {
+                o.get("state")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(want))
+            });
+        }
+        Ok(json!({ "total": items.len(), "items": items }))
+    }
+
     async fn guardian_scan_orphans(&self) -> Result<Value> {
         Ok(json!({ "found": 1, "orphans": [{ "id": "orp-1", "path": "/data/orphans/foo.mkv" }] }))
     }

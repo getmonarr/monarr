@@ -2279,6 +2279,9 @@ async fn api_guardian_automation_run(
 #[derive(Debug, Default, Deserialize)]
 struct OrphansQuery {
     state: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    refresh: Option<bool>,
 }
 
 async fn api_guardian_orphans_list(
@@ -2289,38 +2292,53 @@ async fn api_guardian_orphans_list(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st.control.guardian_scan_orphans().await {
-        Ok(mut v) => {
-            if let Some(want_state) = q.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                if let Some(arr) = v
-                    .get("items")
-                    .or_else(|| v.get("orphans"))
-                    .and_then(Value::as_array)
-                    .cloned()
-                {
-                    let filtered: Vec<Value> = arr
-                        .into_iter()
-                        .filter(|o| {
-                            o.get("state")
-                                .and_then(Value::as_str)
-                                .is_some_and(|s| s.eq_ignore_ascii_case(want_state))
-                        })
-                        .collect();
-                    let count = filtered.len();
-                    return Json(json!({ "total": count, "items": filtered })).into_response();
-                }
-            }
-            if let Some(obj) = v.as_object_mut() {
-                if !obj.contains_key("items") {
-                    if let Some(orphans) = obj.get("orphans").cloned() {
-                        obj.insert("items".to_string(), orphans);
+    let want_state = q
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if q.refresh == Some(true) {
+        return match st.control.guardian_scan_orphans().await {
+            Ok(mut v) => {
+                if let Some(ref want) = want_state {
+                    if let Some(arr) = v
+                        .get("items")
+                        .or_else(|| v.get("orphans"))
+                        .and_then(Value::as_array)
+                        .cloned()
+                    {
+                        let filtered: Vec<Value> = arr
+                            .into_iter()
+                            .filter(|o| {
+                                o.get("state")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(want))
+                            })
+                            .collect();
+                        let count = filtered.len();
+                        return Json(json!({ "total": count, "items": filtered })).into_response();
                     }
                 }
+                if let Some(obj) = v.as_object_mut() {
+                    if !obj.contains_key("items") {
+                        if let Some(orphans) = obj.get("orphans").cloned() {
+                            obj.insert("items".to_string(), orphans);
+                        }
+                    }
+                }
+                Json(v).into_response()
             }
-            Json(v).into_response()
-        }
-        Err(e) => monarr_err_response(&e),
+            Err(e) => monarr_err_response(&e),
+        };
     }
+    let limit = q.limit.unwrap_or(200).clamp(1, 1000);
+    let offset = q.offset.unwrap_or(0);
+    json_control_result(
+        st.control
+            .guardian_list_orphans(want_state, limit, offset)
+            .await,
+    )
 }
 
 async fn api_guardian_orphans_scan(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
