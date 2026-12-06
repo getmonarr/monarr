@@ -61,14 +61,18 @@ pub fn CmdPalette() -> impl IntoView {
         let open = app.cmd_open.get();
         let q = query.get().trim().to_string();
         let incog = app.incognito.get();
-        if !open || !app.auth.get_untracked().is_admin || q.len() < 2 {
+        let livetv_compiled = app.is_module_compiled("live-tv");
+        if !open || !app.auth.get_untracked().is_admin || !livetv_compiled || q.len() < 2 {
             livetv_channels.set(Vec::new());
             return;
         }
         let seq = livetv_search_seq.get_untracked().wrapping_add(1);
         livetv_search_seq.set(seq);
         let cb = Closure::once(move || {
-            if livetv_search_seq.get_untracked() != seq || !app.cmd_open.get_untracked() {
+            if !livetv_compiled
+                || livetv_search_seq.get_untracked() != seq
+                || !app.cmd_open.get_untracked()
+            {
                 return;
             }
             let include_adult = if incog { "false" } else { "true" };
@@ -94,6 +98,7 @@ pub fn CmdPalette() -> impl IntoView {
     let entries = move || -> Vec<CmdEntry> {
         let q = query.get().trim().to_lowercase();
         let is_admin = app.auth.get().is_admin;
+        let livetv_compiled = app.is_module_compiled("live-tv");
         let mut all = Vec::new();
 
         let routes: Vec<(&str, &str, Route)> = if is_admin {
@@ -250,6 +255,9 @@ pub fn CmdPalette() -> impl IntoView {
         };
 
         for (title, sub, r) in routes {
+            if !livetv_compiled && matches!(r, Route::Ops(OpsTab::LiveTv(_))) {
+                continue;
+            }
             all.push(CmdEntry {
                 group: "Workspace",
                 title: title.to_string(),
@@ -304,33 +312,35 @@ pub fn CmdPalette() -> impl IntoView {
                     });
                 }
             }
-            let incog = app.incognito.get();
-            for ch in livetv_channels.get().iter().take(8) {
-                if incog && b_field(ch, &["is_adult", "adult"]) {
-                    continue;
+            if livetv_compiled {
+                let incog = app.incognito.get();
+                for ch in livetv_channels.get().iter().take(8) {
+                    if incog && b_field(ch, &["is_adult", "adult"]) {
+                        continue;
+                    }
+                    let name = s_field(ch, &["name", "title"]);
+                    let id = s_field(ch, &["id"]).to_string();
+                    if name.is_empty() || id.is_empty() {
+                        continue;
+                    }
+                    let chno = f_field(ch, &["channel_number", "number"]);
+                    let grp = s_field(ch, &["group_name", "group_title"]);
+                    let sub = if chno > 0.0 && !grp.is_empty() {
+                        format!("Ch {chno} · {grp}")
+                    } else if chno > 0.0 {
+                        format!("Ch {chno} · Live TV Studio")
+                    } else if !grp.is_empty() {
+                        format!("{grp} · Live TV Studio")
+                    } else {
+                        "Live TV Channel".to_string()
+                    };
+                    all.push(CmdEntry {
+                        group: "Live TV",
+                        title: name.to_string(),
+                        subtitle: sub,
+                        action: CmdAction::LiveTvChannel(id),
+                    });
                 }
-                let name = s_field(ch, &["name", "title"]);
-                let id = s_field(ch, &["id"]).to_string();
-                if name.is_empty() || id.is_empty() {
-                    continue;
-                }
-                let chno = f_field(ch, &["channel_number", "number"]);
-                let grp = s_field(ch, &["group_name", "group_title"]);
-                let sub = if chno > 0.0 && !grp.is_empty() {
-                    format!("Ch {chno} · {grp}")
-                } else if chno > 0.0 {
-                    format!("Ch {chno} · Live TV Studio")
-                } else if !grp.is_empty() {
-                    format!("{grp} · Live TV Studio")
-                } else {
-                    "Live TV Channel".to_string()
-                };
-                all.push(CmdEntry {
-                    group: "Live TV",
-                    title: name.to_string(),
-                    subtitle: sub,
-                    action: CmdAction::LiveTvChannel(id),
-                });
             }
         }
 
@@ -467,7 +477,9 @@ pub fn CmdPalette() -> impl IntoView {
                                     <tr><td><kbd>"g p"</kbd></td><td>"Pipeline (Transfers)"</td></tr>
                                     <tr><td><kbd>"g g"</kbd></td><td>"Swarm Globe"</td></tr>
                                     <tr><td><kbd>"g x"</kbd></td><td>"Operations (HnR Guardian & BTN)"</td></tr>
-                                    <tr><td><kbd>"g v"</kbd></td><td>"Operations (Live TV Dashboard)"</td></tr>
+                                    <Show when=move || app.is_module_compiled("live-tv")>
+                                        <tr><td><kbd>"g v"</kbd></td><td>"Operations (Live TV Dashboard)"</td></tr>
+                                    </Show>
                                     <tr><td><kbd>"g s"</kbd></td><td>"Settings (Indexers & Scorer)"</td></tr>
                                     <tr><td><kbd>"g t"</kbd></td><td>"Settings (Transition Studio)"</td></tr>
                                     <tr><td><kbd>"Shift+I"</kbd></td><td>"Toggle Incognito Screenshot Mask"</td></tr>

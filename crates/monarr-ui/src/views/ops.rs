@@ -6,7 +6,7 @@ use crate::components::modals::ui_kit as k;
 use crate::components::primitives::{
     EmptyState, KpiCard, SensitiveText, StatusBadge, StructuredData,
 };
-use crate::state::{AppState, DangerConfirmReq, LiveTvSubTab, OpsTab, Route};
+use crate::state::{AppState, DangerConfirmReq, LiveTvSubTab, OpsTab, Route, SettingsTab};
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -22,25 +22,31 @@ pub fn OpsView(tab: Signal<OpsTab>) -> impl IntoView {
                 <div class="subnav-tabs">
                     {[(OpsTab::Guardian, "HnR Guardian & BTN"),
                       (OpsTab::Automation, "Automation, IRC & Retention"),
-                      (OpsTab::Plex, "Plex Server"),
-                      (OpsTab::LiveTv(LiveTvSubTab::Dashboard), "Live TV")]
+                      (OpsTab::Plex, "Plex Server")]
                         .into_iter()
                         .map(|(t, lbl)| {
                             view! {
                                 <button
-                                    class=move || {
-                                        let active = match (tab.get(), t) {
-                                            (OpsTab::LiveTv(_), OpsTab::LiveTv(_)) => true,
-                                            (a, b) => a == b,
-                                        };
-                                        if active { "subnav-tab active" } else { "subnav-tab" }
-                                    }
+                                    class=move || if tab.get() == t { "subnav-tab active" } else { "subnav-tab" }
                                     type="button"
                                     on:click=move |_| app.navigate(Route::Ops(t))
                                 >{lbl}</button>
                             }
                         })
                         .collect_view()}
+                    <Show when=move || app.is_module_compiled("live-tv")>
+                        <button
+                            class=move || {
+                                if matches!(tab.get(), OpsTab::LiveTv(_)) {
+                                    "subnav-tab active"
+                                } else {
+                                    "subnav-tab"
+                                }
+                            }
+                            type="button"
+                            on:click=move |_| app.navigate(Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Dashboard)))
+                        >"Live TV"</button>
+                    </Show>
                 </div>
             </div>
 
@@ -49,6 +55,43 @@ pub fn OpsView(tab: Signal<OpsTab>) -> impl IntoView {
                 OpsTab::Automation => view! { <AutomationWorkspace /> }.into_any(),
                 OpsTab::Plex => view! { <PlexWorkspace /> }.into_any(),
                 OpsTab::LiveTv(sub) => {
+                    if !app.is_module_compiled("live-tv") {
+                        if app.modules.get().is_empty() {
+                            return view! {
+                                <div class="page-wrap">
+                                    <EmptyState
+                                        title="Checking Live TV module status...".to_string()
+                                        detail="Waiting for runtime module manifest before initializing Live TV.".to_string()
+                                    />
+                                </div>
+                            }
+                            .into_any();
+                        }
+                        return view! {
+                            <div class="page-wrap">
+                                <div class="banner warn" role="alert">
+                                    <div class="flex wrap">
+                                        <StatusBadge tone="warn" label="Live TV Not Compiled".to_string() />
+                                        <span class="field-hint">
+                                            "This build excludes the live-tv module. Live TV streams, EPG, and HDHomeRun/XC endpoints are offline."
+                                        </span>
+                                    </div>
+                                    <button
+                                        class="btn sm primary"
+                                        type="button"
+                                        on:click=move |_| app.navigate(Route::Settings(SettingsTab::Setup))
+                                    >
+                                        "Open Setup & Modules"
+                                    </button>
+                                </div>
+                                <EmptyState
+                                    title="Live TV module is not compiled in this build".to_string()
+                                    detail="Use HnR Guardian, Automation, or Plex Server above, or deploy a build with the live-tv feature enabled.".to_string()
+                                />
+                            </div>
+                        }
+                        .into_any();
+                    }
                     let sub_sig = Signal::derive(move || match tab.get() {
                         OpsTab::LiveTv(cur) => cur,
                         _ => sub,

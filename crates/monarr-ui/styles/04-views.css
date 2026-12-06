@@ -52,6 +52,9 @@
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 .alpha-btn:hover:not(:disabled) { background: var(--accent-bg); color: var(--accent-fg); }
 .alpha-btn.active { background: var(--accent); color: var(--ink-on-accent); }
@@ -518,6 +521,9 @@
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   font-size: 12px;
+  min-width: 0;
+  max-width: 100%;
   word-break: break-all;
+  overflow-wrap: anywhere;
   color: var(--ink-1);
 }

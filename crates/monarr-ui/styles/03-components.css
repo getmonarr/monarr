@@ -85,6 +85,8 @@ input[type="text"], input[type="password"], input[type="search"],
 input[type="url"], input[type="number"], input[type="date"],
 select, textarea {
   min-height: var(--ctrl-h);
+  min-width: 0;
+  max-width: 100%;
   padding: 6px 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
@@ -92,6 +94,13 @@ select, textarea {
   color: var(--ink-1);
   font-size: 13.5px;
   transition: border-color 0.12s ease;
+}
+.field > input,
+.field > select,
+.field > textarea {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
 }
 input:focus, select:focus, textarea:focus {
   outline: none;
@@ -221,6 +230,7 @@ textarea {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  max-width: 100%;
   padding: 2px 8px;
   border-radius: var(--radius-pill);
   font-size: 12px;
@@ -399,7 +409,9 @@ tbody tr:last-child td { border-bottom: none; }
 .stack { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--gap-section); }
 .three-col { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--gap-grid); }
-.auto-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: var(--gap-grid); }
+.auto-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(290px, 100%), 1fr)); gap: var(--gap-grid); }
+.trunc { min-width: 0; max-width: 100%; }
+span.trunc { display: inline-block; vertical-align: bottom; }
 
 /* Modals, Drawers, Popovers, Command Palette & Toasts */
 .backdrop {

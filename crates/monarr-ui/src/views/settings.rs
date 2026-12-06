@@ -932,7 +932,7 @@ fn SetupWorkspace() -> impl IntoView {
                         <div class="card-title">"Local *arr Discovery & Read-Only Shadow Port"</div>
                         <div class="card-sub">"Probe companion services and ingest catalogs, profiles, CFs & indexers safely"</div>
                     </div>
-                    <div class="flex">
+                    <div class="flex wrap">
                         <button class="btn sm" type="button" on:click=move |_| app.navigate(Route::Settings(SettingsTab::Transition))>"Open Transition Studio"</button>
                         <button class="btn sm" type="button" on:click=move |_| app.trigger_refresh()>"Scan Stack"</button>
                         <button class="btn sm primary" type="button" on:click=move |_| {
@@ -999,7 +999,7 @@ fn SetupWorkspace() -> impl IntoView {
                                                 <div class="field-hint" style="color:var(--danger-fg);">{last_err}</div>
                                             })}
                                         </div>
-                                        <div class="flex">
+                                        <div class="flex wrap">
                                             {if is_web {
                                                 view! {
                                                     <StatusBadge tone="accent" label="Core (Always On)".to_string() />

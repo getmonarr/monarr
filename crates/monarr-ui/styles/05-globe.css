@@ -238,6 +238,9 @@
 .globe-swatch.is-home { background: var(--ink-1); }
 
 .globe-priv-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   padding: 3px 9px;
   border-radius: var(--radius-pill);
   font-size: 11.5px;

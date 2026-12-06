@@ -164,6 +164,10 @@ pub fn LiveTvWorkspace(sub: Signal<LiveTvSubTab>) -> impl IntoView {
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
+        if !app.is_module_compiled("live-tv") {
+            module_unavail.set(true);
+            return;
+        }
         spawn_local(async move {
             match api_get("/api/v1/livetv/telemetry").await {
                 Ok(_) => module_unavail.set(false),
@@ -2625,7 +2629,7 @@ fn LiveTvEndpoints() -> impl IntoView {
                                     view! {
                                         <div class="subbox stack">
                                             <div class="row">
-                                                <div>
+                                                <div style="min-width:0;">
                                                     <div style="font-weight:600;font-size:13.5px;">{title}</div>
                                                     <div class="field-hint">{sub}</div>
                                                 </div>
@@ -2793,7 +2797,7 @@ fn LiveTvEndpoints() -> impl IntoView {
                             let priv_ip = b_field(&s, &["allow_private_ip"]);
                             view! {
                                 <div class="subbox row">
-                                    <div style="min-width:0;">
+                                    <div class="stack" style="gap:3px;min-width:0;flex:1;">
                                         <div class="flex wrap">
                                             <strong>{name}</strong>
                                             <span class="badge mono">{kind}</span>
@@ -2802,7 +2806,7 @@ fn LiveTvEndpoints() -> impl IntoView {
                                         </div>
                                         <SensitiveText text=host class="field-hint mono trunc".to_string() />
                                     </div>
-                                    <div class="flex">
+                                    <div class="flex wrap">
                                         <button
                                             class="btn xs"
                                             type="button"
@@ -2953,7 +2957,7 @@ fn LiveTvEndpoints() -> impl IntoView {
                             let priv_ip = b_field(&es, &["allow_private_ip"]);
                             view! {
                                 <div class="subbox row">
-                                    <div style="min-width:0;">
+                                    <div class="stack" style="gap:3px;min-width:0;flex:1;">
                                         <div class="flex wrap">
                                             <strong>{name}</strong>
                                             <span class="badge mono">{format!("{chs} ch · {progs} progs")}</span>
@@ -2961,7 +2965,7 @@ fn LiveTvEndpoints() -> impl IntoView {
                                         </div>
                                         <SensitiveText text=hint class="field-hint mono trunc".to_string() />
                                     </div>
-                                    <div class="flex">
+                                    <div class="flex wrap">
                                         <button
                                             class="btn xs"
                                             type="button"
@@ -3153,7 +3157,7 @@ fn LiveTvEndpoints() -> impl IntoView {
                         }).collect_view()}
                     </div>
 
-                    <div class="flex wrap" style="padding-top:4px;">
+                    <div class="flex wrap" style="padding-top:4px;min-width:0;">
                         <span class="field-hint">"Stream Profiles:"</span>
                         {move || stream_profiles.get().into_iter().map(|sp| {
                             let n = s_field(&sp, &["name"]).to_string();
@@ -3300,7 +3304,7 @@ fn LiveTvEndpoints() -> impl IntoView {
                             let revoked = !s_field(&c, &["revoked_at"]).is_empty();
                             view! {
                                 <div class="subbox row">
-                                    <div style="min-width:0;">
+                                    <div class="stack" style="gap:3px;min-width:0;flex:1;">
                                         <div class="flex wrap">
                                             <strong>{name}</strong>
                                             <span class="badge mono"><SensitiveText text=format!("{prefix}...") /></span>
@@ -3316,7 +3320,7 @@ fn LiveTvEndpoints() -> impl IntoView {
                                             </div>
                                         })}
                                     </div>
-                                    <div class="flex">
+                                    <div class="flex wrap">
                                         <button
                                             class="btn xs"
                                             type="button"
