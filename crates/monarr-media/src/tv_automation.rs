@@ -836,19 +836,25 @@ impl MediaManager {
 
             let observed_at = chrono::Utc::now();
             for dec in &decisions {
-                for nid in &dec.target_node_ids {
-                    if let Some(ep_node) = nodes.iter().find(|n| &n.id == nid) {
-                        let _ = crate::release_metrics::record_tv_release_observation(
-                            &self.db,
-                            item,
-                            ep_node,
-                            "rss",
-                            &dec.candidate.indexer_id,
-                            &dec.candidate.title,
-                            observed_at,
-                        )
-                        .await;
-                    }
+                let target_nodes: Vec<&CatalogNode> = dec
+                    .target_node_ids
+                    .iter()
+                    .filter_map(|nid| nodes.iter().find(|n| &n.id == nid))
+                    .collect();
+                if crate::release_metrics::is_spanning_season_pack(target_nodes.iter().copied()) {
+                    continue;
+                }
+                for ep_node in target_nodes {
+                    let _ = crate::release_metrics::record_tv_release_observation(
+                        &self.db,
+                        item,
+                        ep_node,
+                        "rss",
+                        &dec.candidate.indexer_id,
+                        &dec.candidate.title,
+                        observed_at,
+                    )
+                    .await;
                 }
             }
 
@@ -1236,8 +1242,12 @@ impl MediaManager {
             &scene_mappings,
             meta.use_scene_numbering,
         );
-        for nid in &resolved_node_ids {
-            if let Some(ep) = nodes.iter().find(|n| &n.id == nid) {
+        let resolved_nodes: Vec<&CatalogNode> = resolved_node_ids
+            .iter()
+            .filter_map(|nid| nodes.iter().find(|n| &n.id == nid))
+            .collect();
+        if !crate::release_metrics::is_spanning_season_pack(resolved_nodes.iter().copied()) {
+            for ep in resolved_nodes {
                 let _ = crate::release_metrics::record_tv_release_observation(
                     &self.db, item, ep, "irc", tracker, title, at,
                 )

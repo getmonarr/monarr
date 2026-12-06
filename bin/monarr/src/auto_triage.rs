@@ -608,9 +608,25 @@ pub fn spawn_auto_triage_watcher(
     })
 }
 
+#[cfg(target_os = "linux")]
+fn parse_linux_vm_rss_bytes(raw: &str) -> Option<u64> {
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
 fn read_process_rss_bytes() -> u64 {
     #[cfg(target_os = "linux")]
     {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            if let Some(bytes) = parse_linux_vm_rss_bytes(&status) {
+                return bytes;
+            }
+        }
         if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
             let pages: u64 = statm
                 .split_whitespace()
@@ -620,6 +636,20 @@ fn read_process_rss_bytes() -> u64 {
             return pages.saturating_mul(4096);
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        let pid = std::process::id().to_string();
+        if let Ok(out) = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(kb) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
+                    return kb.saturating_mul(1024);
+                }
+            }
+        }
+    }
     0
 }
 
@@ -627,6 +657,12 @@ fn count_open_fds() -> usize {
     #[cfg(target_os = "linux")]
     {
         if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
+            return entries.count();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(entries) = std::fs::read_dir("/dev/fd") {
             return entries.count();
         }
     }
@@ -1010,5 +1046,14 @@ mod tests {
         })
         .expect("healthy indexer should resolve indexer_down fingerprint");
         assert_eq!(idx_rec.fingerprint, "indexer_down:btn-rpc");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_rss_and_open_fds_report_nonzero_on_host() {
+        let rss = read_process_rss_bytes();
+        let fds = count_open_fds();
+        assert!(rss > 0, "expected positive process RSS bytes, got {rss}");
+        assert!(fds > 0, "expected positive open FD count, got {fds}");
     }
 }

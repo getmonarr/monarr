@@ -9,6 +9,86 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 use uuid::Uuid;
 
+/// Upper bound (30 days) for a fresh episode release lag observation; anything older is
+/// historical archive/backfill and must not skew live drop-lag medians or RSS windows.
+pub const MAX_FRESH_RELEASE_LAG_MINUTES: f64 = 30.0 * 24.0 * 60.0;
+
+/// Maximum lead time (12 hours) for a valid pre-air/timezone early release observation;
+/// larger negative deltas (multi-day screeners, mismatched broadcast vs streaming dates)
+/// are treated as pre-air outliers.
+pub const MAX_PRE_AIR_LEAD_MINUTES: f64 = 12.0 * 60.0;
+
+const BACKFILL_CREATED_GRACE_HOURS: i64 = 6;
+const METRIC_FETCH_LIMIT: usize = 2000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObservationClass {
+    Fresh,
+    PreAirEarly,
+    PreAirOutlier,
+    HistoricalBackfill,
+}
+
+impl ObservationClass {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::PreAirEarly => "pre_air_early",
+            Self::PreAirOutlier => "pre_air_outlier",
+            Self::HistoricalBackfill => "historical_backfill",
+        }
+    }
+}
+
+fn classify_observation_fields(
+    air_utc: DateTime<Utc>,
+    seen_at: DateTime<Utc>,
+    lag_minutes: f64,
+    item_created_at: Option<DateTime<Utc>>,
+) -> ObservationClass {
+    if !lag_minutes.is_finite() || lag_minutes > MAX_FRESH_RELEASE_LAG_MINUTES {
+        return ObservationClass::HistoricalBackfill;
+    }
+    if let Some(created_at) = item_created_at {
+        // Episode already aired >6h before Monarr began tracking the series, and was only
+        // discovered after tracking started -> historical backfill import, not live release lag.
+        if seen_at >= created_at
+            && air_utc < created_at - ChronoDuration::hours(BACKFILL_CREATED_GRACE_HOURS)
+        {
+            return ObservationClass::HistoricalBackfill;
+        }
+    }
+    if lag_minutes < -MAX_PRE_AIR_LEAD_MINUTES {
+        return ObservationClass::PreAirOutlier;
+    }
+    if lag_minutes < 0.0 {
+        return ObservationClass::PreAirEarly;
+    }
+    ObservationClass::Fresh
+}
+
+/// Returns true when a multi-episode match spans more than 24 hours of air dates,
+/// indicating a retrospective season-pack compilation rather than a single drop window.
+pub fn is_spanning_season_pack<'a>(nodes: impl IntoIterator<Item = &'a CatalogNode>) -> bool {
+    let mut count = 0usize;
+    let mut min_air: Option<DateTime<Utc>> = None;
+    let mut max_air: Option<DateTime<Utc>> = None;
+    for n in nodes {
+        count += 1;
+        if let Some(air) = n.air_or_release_at {
+            min_air = Some(min_air.map_or(air, |m| m.min(air)));
+            max_air = Some(max_air.map_or(air, |m| m.max(air)));
+        }
+    }
+    if count <= 2 {
+        return false;
+    }
+    match (min_air, max_air) {
+        (Some(lo), Some(hi)) => hi.signed_duration_since(lo) > ChronoDuration::hours(24),
+        _ => false,
+    }
+}
+
 /// Infer the primary broadcast / release origin IANA timezone for a TV network.
 /// Using IANA zones automatically handles EST/EDT, PST/PDT, GMT/BST, etc.
 pub fn infer_network_origin_tz(network: Option<&str>) -> Tz {
@@ -79,10 +159,16 @@ pub async fn record_tv_release_observation(
     let Some(air_utc) = node.air_or_release_at else {
         return Ok(());
     };
+    let lag_minutes = (seen_at.signed_duration_since(air_utc).num_seconds() as f64) / 60.0;
+    if matches!(
+        classify_observation_fields(air_utc, seen_at, lag_minutes, Some(item.created_at)),
+        ObservationClass::HistoricalBackfill | ObservationClass::PreAirOutlier
+    ) {
+        return Ok(());
+    }
     let network = item_network(item);
     let tz = infer_network_origin_tz(network.as_deref());
     let (scheduled_local_iso, is_dst) = compute_tz_dst_info(air_utc, tz);
-    let lag_minutes = (seen_at.signed_duration_since(air_utc).num_seconds() as f64) / 60.0;
 
     let parsed = parse_episode_title(release_title);
     let season = node
@@ -132,7 +218,28 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
-fn network_lag_map(metrics: &[ReleaseTimingMetric]) -> HashMap<String, f64> {
+fn filter_fresh_metrics<'a>(
+    metrics: &'a [ReleaseTimingMetric],
+    items: &[CatalogItem],
+) -> Vec<&'a ReleaseTimingMetric> {
+    let created_by_item: HashMap<&str, DateTime<Utc>> = items
+        .iter()
+        .map(|i| (i.id.as_str(), i.created_at))
+        .collect();
+    metrics
+        .iter()
+        .filter(|m| {
+            classify_observation_fields(
+                m.scheduled_air_utc,
+                m.first_seen_utc,
+                m.lag_minutes,
+                created_by_item.get(m.catalog_item_id.as_str()).copied(),
+            ) == ObservationClass::Fresh
+        })
+        .collect()
+}
+
+fn network_lag_map(metrics: &[&ReleaseTimingMetric]) -> HashMap<String, f64> {
     let mut grouped: HashMap<String, Vec<f64>> = HashMap::new();
     for m in metrics {
         let key = m
@@ -187,10 +294,11 @@ pub async fn next_adaptive_rss_delay(
         );
     }
     let metrics = db
-        .list_release_timing_metrics(500)
+        .list_release_timing_metrics(METRIC_FETCH_LIMIT)
         .await
         .unwrap_or_default();
-    let lag_by_net = network_lag_map(&metrics);
+    let fresh_metrics = filter_fresh_metrics(&metrics, items);
+    let lag_by_net = network_lag_map(&fresh_metrics);
     let canary_only = !cfg.tv_canary_item_ids.is_empty();
 
     let mut active_shows = Vec::new();
@@ -240,10 +348,54 @@ pub async fn next_adaptive_rss_delay(
 }
 
 pub async fn summarize_release_metrics(db: &Database, items: &[CatalogItem]) -> Result<Value> {
-    let metrics = db.list_release_timing_metrics(500).await?;
+    let metrics = db.list_release_timing_metrics(METRIC_FETCH_LIMIT).await?;
+    let created_by_item: HashMap<&str, DateTime<Utc>> = items
+        .iter()
+        .map(|i| (i.id.as_str(), i.created_at))
+        .collect();
+
+    let mut fresh: Vec<&ReleaseTimingMetric> = Vec::new();
+    let mut pre_air_early: Vec<&ReleaseTimingMetric> = Vec::new();
+    let mut pre_air_outliers: Vec<&ReleaseTimingMetric> = Vec::new();
+    let mut backfill: Vec<&ReleaseTimingMetric> = Vec::new();
+    let mut excluded_rows: Vec<(ObservationClass, &ReleaseTimingMetric)> = Vec::new();
+
+    let mut pre_air_count_by_net: HashMap<String, usize> = HashMap::new();
+    let mut backfill_count_by_net: HashMap<String, usize> = HashMap::new();
+    let mut pre_air_by_net_map: BTreeMap<String, Vec<&ReleaseTimingMetric>> = BTreeMap::new();
+
+    for m in &metrics {
+        let net_key = m.network.clone().unwrap_or_else(|| "Unknown".to_string());
+        let cls = classify_observation_fields(
+            m.scheduled_air_utc,
+            m.first_seen_utc,
+            m.lag_minutes,
+            created_by_item.get(m.catalog_item_id.as_str()).copied(),
+        );
+        match cls {
+            ObservationClass::Fresh => fresh.push(m),
+            ObservationClass::PreAirEarly => {
+                *pre_air_count_by_net.entry(net_key.clone()).or_default() += 1;
+                pre_air_by_net_map.entry(net_key).or_default().push(m);
+                pre_air_early.push(m);
+                excluded_rows.push((cls, m));
+            }
+            ObservationClass::PreAirOutlier => {
+                *pre_air_count_by_net.entry(net_key).or_default() += 1;
+                pre_air_outliers.push(m);
+                excluded_rows.push((cls, m));
+            }
+            ObservationClass::HistoricalBackfill => {
+                *backfill_count_by_net.entry(net_key).or_default() += 1;
+                backfill.push(m);
+                excluded_rows.push((cls, m));
+            }
+        }
+    }
+
     let mut by_net_map: BTreeMap<String, Vec<&ReleaseTimingMetric>> = BTreeMap::new();
     let mut by_series_map: BTreeMap<String, Vec<&ReleaseTimingMetric>> = BTreeMap::new();
-    for m in &metrics {
+    for &m in &fresh {
         let net_key = m.network.clone().unwrap_or_else(|| "Unknown".to_string());
         by_net_map.entry(net_key).or_default().push(m);
         by_series_map
@@ -257,21 +409,28 @@ pub async fn summarize_release_metrics(db: &Database, items: &[CatalogItem]) -> 
         .map(|(network, rows)| {
             let mut lags: Vec<f64> = rows.iter().map(|r| r.lag_minutes).collect();
             lags.sort_by(|a, b| a.total_cmp(b));
+            let avg_lag = lags.iter().sum::<f64>() / (lags.len() as f64);
             let dst_count = rows.iter().filter(|r| r.is_dst).count();
             let std_count = rows.len() - dst_count;
             let tz = rows
                 .first()
                 .map(|r| r.origin_tz.clone())
                 .unwrap_or_else(|| infer_network_origin_tz(Some(&network)).name().to_string());
+            let pre_air_samples = pre_air_count_by_net.get(&network).copied().unwrap_or(0);
+            let backfill_excluded_samples =
+                backfill_count_by_net.get(&network).copied().unwrap_or(0);
             json!({
                 "network": network,
                 "origin_tz": tz,
                 "samples": rows.len(),
                 "dst_samples": dst_count,
                 "standard_samples": std_count,
+                "pre_air_samples": pre_air_samples,
+                "backfill_excluded_samples": backfill_excluded_samples,
                 "p25_lag_minutes": round1(percentile_sorted(&lags, 0.25)),
                 "median_lag_minutes": round1(percentile_sorted(&lags, 0.5)),
                 "p75_lag_minutes": round1(percentile_sorted(&lags, 0.75)),
+                "avg_lag_minutes": round1(avg_lag),
             })
         })
         .collect();
@@ -281,17 +440,39 @@ pub async fn summarize_release_metrics(db: &Database, items: &[CatalogItem]) -> 
         .map(|(series, rows)| {
             let mut lags: Vec<f64> = rows.iter().map(|r| r.lag_minutes).collect();
             lags.sort_by(|a, b| a.total_cmp(b));
+            let avg_lag = lags.iter().sum::<f64>() / (lags.len() as f64);
             json!({
                 "series_title": series,
                 "network": rows.first().and_then(|r| r.network.clone()),
                 "origin_tz": rows.first().map(|r| r.origin_tz.clone()),
                 "samples": rows.len(),
                 "median_lag_minutes": round1(percentile_sorted(&lags, 0.5)),
+                "avg_lag_minutes": round1(avg_lag),
             })
         })
         .collect();
 
-    let lag_by_net = network_lag_map(&metrics);
+    let pre_air_by_network: Vec<Value> = pre_air_by_net_map
+        .into_iter()
+        .map(|(network, rows)| {
+            let mut leads: Vec<f64> = rows.iter().map(|r| -r.lag_minutes).collect();
+            leads.sort_by(|a, b| a.total_cmp(b));
+            let median_lead = round1(percentile_sorted(&leads, 0.5));
+            let tz = rows
+                .first()
+                .map(|r| r.origin_tz.clone())
+                .unwrap_or_else(|| infer_network_origin_tz(Some(&network)).name().to_string());
+            json!({
+                "network": network,
+                "origin_tz": tz,
+                "samples": rows.len(),
+                "median_lead_minutes": median_lead,
+                "median_raw_lag_minutes": round1(-median_lead),
+            })
+        })
+        .collect();
+
+    let lag_by_net = network_lag_map(&fresh);
     let now = Utc::now();
     let horizon_end = now + ChronoDuration::hours(48);
     let horizon_start = now - ChronoDuration::hours(6);
@@ -356,7 +537,7 @@ pub async fn summarize_release_metrics(db: &Database, items: &[CatalogItem]) -> 
             .cmp(&b.get("predicted_drop_utc").and_then(Value::as_str))
     });
 
-    let recent_observations: Vec<Value> = metrics
+    let recent_observations: Vec<Value> = fresh
         .iter()
         .take(25)
         .map(|m| {
@@ -378,12 +559,37 @@ pub async fn summarize_release_metrics(db: &Database, items: &[CatalogItem]) -> 
         })
         .collect();
 
+    let excluded_observations: Vec<Value> = excluded_rows
+        .iter()
+        .take(25)
+        .map(|(cls, m)| {
+            json!({
+                "classification": cls.as_str(),
+                "series_title": m.series_title,
+                "network": m.network,
+                "season": m.season,
+                "episode": m.episode,
+                "lag_minutes": round1(m.lag_minutes),
+                "scheduled_local": m.scheduled_local_iso,
+                "first_seen_utc": m.first_seen_utc.to_rfc3339(),
+            })
+        })
+        .collect();
+
     Ok(json!({
-        "total_observations": metrics.len(),
+        "total_observations": fresh.len(),
+        "raw_total_observations": metrics.len(),
+        "fresh_window_max_minutes": MAX_FRESH_RELEASE_LAG_MINUTES,
+        "pre_air_lead_max_minutes": MAX_PRE_AIR_LEAD_MINUTES,
+        "backfill_observations_excluded": backfill.len(),
+        "pre_air_observations_count": pre_air_early.len(),
+        "pre_air_outlier_observations_excluded": pre_air_outliers.len(),
         "by_network": by_network,
         "by_series": by_series,
+        "pre_air_by_network": pre_air_by_network,
         "upcoming_windows": upcoming_windows,
         "recent_observations": recent_observations,
+        "excluded_observations": excluded_observations,
     }))
 }
 
@@ -499,8 +705,402 @@ mod tests {
             Duration::from_secs(cfg.rss_quiet_interval_secs)
         );
 
-        let summary = summarize_release_metrics(&db, &[item]).await.unwrap();
+        let summary = summarize_release_metrics(&db, &[item.clone()])
+            .await
+            .unwrap();
         assert_eq!(summary["total_observations"], 1);
         assert_eq!(summary["by_network"][0]["median_lag_minutes"], 30.0);
+    }
+
+    fn make_test_item(
+        id: &str,
+        title: &str,
+        network: &str,
+        created_at: DateTime<Utc>,
+    ) -> CatalogItem {
+        CatalogItem {
+            id: id.into(),
+            kind: MediaKind::Tv,
+            title: title.into(),
+            year: Some(2024),
+            external_id: Some(id.into()),
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: std::path::PathBuf::from(format!("/data/tv/{title}")),
+            status: "continuing".into(),
+            metadata_json: json!({ "network": network }),
+            created_at,
+            updated_at: created_at,
+        }
+    }
+
+    #[tokio::test]
+    async fn summarize_excludes_historical_backfill_and_negative_outliers() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let created = now - ChronoDuration::days(5);
+
+        let abc_item = make_test_item("sonarr:1", "Fresh Show", "ABC (US)", created);
+        let netflix_item = make_test_item("sonarr:2", "Stream Show", "Netflix", created);
+        let bbc_item = make_test_item("sonarr:3", "Doctor Who (2005)", "BBC One", created);
+        let showtime_item = make_test_item(
+            "sonarr:4",
+            "Early Cable",
+            "Paramount+ with Showtime",
+            created,
+        );
+        let disney_item = make_test_item("sonarr:5", "Early Stream", "Disney+", created);
+
+        for it in [
+            &abc_item,
+            &netflix_item,
+            &bbc_item,
+            &showtime_item,
+            &disney_item,
+        ] {
+            db.upsert_catalog_item(it).await.unwrap();
+        }
+
+        // Upcoming episodes within next 6 hours to verify expected_lag_minutes fallback & learned values.
+        for (idx, it) in [
+            &abc_item,
+            &netflix_item,
+            &bbc_item,
+            &showtime_item,
+            &disney_item,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let ep = CatalogNode {
+                id: format!("{}:upcoming", it.id),
+                catalog_item_id: it.id.clone(),
+                parent_node_id: None,
+                node_kind: CatalogNodeKind::Episode,
+                index_number: Some(9),
+                secondary_index: Some((idx + 1) as i32),
+                title: "Upcoming".into(),
+                air_or_release_at: Some(now + ChronoDuration::hours(3)),
+                monitored: true,
+                status: NodeStatus::Wanted,
+                cutoff_met: false,
+                domain_meta: json!({}),
+                created_at: created,
+                updated_at: created,
+            };
+            db.upsert_catalog_node(&ep).await.unwrap();
+        }
+
+        // Insert pre-existing dirty DB rows simulating the production NAS state.
+        let dirty_and_fresh = vec![
+            // Fresh ABC observations: 30m and 40m -> median 35m (or 40m depending on rounded index)
+            ReleaseTimingMetric {
+                id: "m-abc-1".into(),
+                source: "irc".into(),
+                tracker: "btn".into(),
+                catalog_item_id: abc_item.id.clone(),
+                series_title: abc_item.title.clone(),
+                network: Some("ABC (US)".into()),
+                origin_tz: "America/New_York".into(),
+                season: Some(1),
+                episode: Some(1),
+                release_title: "Fresh.Show.S01E01".into(),
+                release_group: Some("NTb".into()),
+                scheduled_air_utc: now - ChronoDuration::days(2),
+                scheduled_local_iso: (now - ChronoDuration::days(2)).to_rfc3339(),
+                first_seen_utc: now - ChronoDuration::days(2) + ChronoDuration::minutes(30),
+                lag_minutes: 30.0,
+                is_dst: false,
+            },
+            ReleaseTimingMetric {
+                id: "m-abc-2".into(),
+                source: "irc".into(),
+                tracker: "btn".into(),
+                catalog_item_id: abc_item.id.clone(),
+                series_title: abc_item.title.clone(),
+                network: Some("ABC (US)".into()),
+                origin_tz: "America/New_York".into(),
+                season: Some(1),
+                episode: Some(2),
+                release_title: "Fresh.Show.S01E02".into(),
+                release_group: Some("NTb".into()),
+                scheduled_air_utc: now - ChronoDuration::days(1),
+                scheduled_local_iso: (now - ChronoDuration::days(1)).to_rfc3339(),
+                first_seen_utc: now - ChronoDuration::days(1) + ChronoDuration::minutes(40),
+                lag_minutes: 40.0,
+                is_dst: false,
+            },
+            // Fresh Netflix observation: 15m
+            ReleaseTimingMetric {
+                id: "m-nf-fresh".into(),
+                source: "rss".into(),
+                tracker: "btn".into(),
+                catalog_item_id: netflix_item.id.clone(),
+                series_title: netflix_item.title.clone(),
+                network: Some("Netflix".into()),
+                origin_tz: "America/Los_Angeles".into(),
+                season: Some(2),
+                episode: Some(1),
+                release_title: "Stream.Show.S02E01".into(),
+                release_group: Some("FLUX".into()),
+                scheduled_air_utc: now - ChronoDuration::hours(12),
+                scheduled_local_iso: (now - ChronoDuration::hours(12)).to_rfc3339(),
+                first_seen_utc: now - ChronoDuration::hours(12) + ChronoDuration::minutes(15),
+                lag_minutes: 15.0,
+                is_dst: false,
+            },
+            // Backfill Netflix (>30 days): 3.65M min
+            ReleaseTimingMetric {
+                id: "m-nf-old".into(),
+                source: "rss".into(),
+                tracker: "btn".into(),
+                catalog_item_id: netflix_item.id.clone(),
+                series_title: netflix_item.title.clone(),
+                network: Some("Netflix".into()),
+                origin_tz: "America/Los_Angeles".into(),
+                season: Some(1),
+                episode: Some(1),
+                release_title: "Stream.Show.S01E01".into(),
+                release_group: Some("FLUX".into()),
+                scheduled_air_utc: now - ChronoDuration::minutes(3_649_504),
+                scheduled_local_iso: (now - ChronoDuration::minutes(3_649_504)).to_rfc3339(),
+                first_seen_utc: now - ChronoDuration::hours(2),
+                lag_minutes: 3_649_504.1,
+                is_dst: false,
+            },
+            // Backfill BBC One (Doctor Who 2005): ~10.33M min
+            ReleaseTimingMetric {
+                id: "m-bbc-old".into(),
+                source: "rss".into(),
+                tracker: "btn".into(),
+                catalog_item_id: bbc_item.id.clone(),
+                series_title: bbc_item.title.clone(),
+                network: Some("BBC One".into()),
+                origin_tz: "Europe/London".into(),
+                season: Some(1),
+                episode: Some(1),
+                release_title: "Doctor.Who.2005.S01E01".into(),
+                release_group: Some("BTN".into()),
+                scheduled_air_utc: now - ChronoDuration::minutes(10_330_222),
+                scheduled_local_iso: (now - ChronoDuration::minutes(10_330_222)).to_rfc3339(),
+                first_seen_utc: now - ChronoDuration::hours(1),
+                lag_minutes: 10_330_222.3,
+                is_dst: false,
+            },
+            // Backfill within 30d window, but episode aired 3 days BEFORE item.created_at and seen after
+            ReleaseTimingMetric {
+                id: "m-abc-precreated".into(),
+                source: "rss".into(),
+                tracker: "btn".into(),
+                catalog_item_id: abc_item.id.clone(),
+                series_title: abc_item.title.clone(),
+                network: Some("ABC (US)".into()),
+                origin_tz: "America/New_York".into(),
+                season: Some(0),
+                episode: Some(1),
+                release_title: "Fresh.Show.S00E01".into(),
+                release_group: Some("NTb".into()),
+                scheduled_air_utc: created - ChronoDuration::days(3),
+                scheduled_local_iso: (created - ChronoDuration::days(3)).to_rfc3339(),
+                first_seen_utc: created + ChronoDuration::hours(2),
+                lag_minutes: 4_440.0,
+                is_dst: false,
+            },
+            // Extreme pre-air outlier: -3858.1 min
+            ReleaseTimingMetric {
+                id: "m-showtime-neg".into(),
+                source: "irc".into(),
+                tracker: "btn".into(),
+                catalog_item_id: showtime_item.id.clone(),
+                series_title: showtime_item.title.clone(),
+                network: Some("Paramount+ with Showtime".into()),
+                origin_tz: "America/New_York".into(),
+                season: Some(1),
+                episode: Some(1),
+                release_title: "Early.Cable.S01E01".into(),
+                release_group: Some("NTb".into()),
+                scheduled_air_utc: now + ChronoDuration::hours(64),
+                scheduled_local_iso: (now + ChronoDuration::hours(64)).to_rfc3339(),
+                first_seen_utc: now,
+                lag_minutes: -3858.1,
+                is_dst: false,
+            },
+            // Moderate pre-air / timezone early drop: -218.1 min
+            ReleaseTimingMetric {
+                id: "m-disney-early".into(),
+                source: "irc".into(),
+                tracker: "btn".into(),
+                catalog_item_id: disney_item.id.clone(),
+                series_title: disney_item.title.clone(),
+                network: Some("Disney+".into()),
+                origin_tz: "America/Los_Angeles".into(),
+                season: Some(1),
+                episode: Some(1),
+                release_title: "Early.Stream.S01E01".into(),
+                release_group: Some("FLUX".into()),
+                scheduled_air_utc: now + ChronoDuration::minutes(218),
+                scheduled_local_iso: (now + ChronoDuration::minutes(218)).to_rfc3339(),
+                first_seen_utc: now,
+                lag_minutes: -218.1,
+                is_dst: false,
+            },
+        ];
+        for m in &dirty_and_fresh {
+            db.record_release_timing_metric(m).await.unwrap();
+        }
+
+        let all_items = vec![abc_item, netflix_item, bbc_item, showtime_item, disney_item];
+        let summary = summarize_release_metrics(&db, &all_items).await.unwrap();
+
+        assert_eq!(summary["total_observations"], 3);
+        assert_eq!(summary["raw_total_observations"], 8);
+        assert_eq!(summary["backfill_observations_excluded"], 3);
+        assert_eq!(summary["pre_air_observations_count"], 1);
+        assert_eq!(summary["pre_air_outlier_observations_excluded"], 1);
+
+        let by_net = summary["by_network"].as_array().unwrap();
+        assert_eq!(
+            by_net.len(),
+            2,
+            "only ABC (US) and Netflix have fresh stats"
+        );
+        assert_eq!(by_net[0]["network"], "ABC (US)");
+        assert_eq!(by_net[0]["samples"], 2);
+        assert_eq!(by_net[0]["median_lag_minutes"], 40.0);
+        assert_eq!(by_net[0]["avg_lag_minutes"], 35.0);
+        assert_eq!(by_net[0]["backfill_excluded_samples"], 1);
+        assert_eq!(by_net[1]["network"], "Netflix");
+        assert_eq!(by_net[1]["samples"], 1);
+        assert_eq!(by_net[1]["median_lag_minutes"], 15.0);
+        assert_eq!(by_net[1]["backfill_excluded_samples"], 1);
+
+        // No negative or multi-million medians anywhere in by_network / by_series
+        for row in by_net {
+            let med = row["median_lag_minutes"].as_f64().unwrap();
+            assert!((0.0..=MAX_FRESH_RELEASE_LAG_MINUTES).contains(&med));
+        }
+        for row in summary["by_series"].as_array().unwrap() {
+            let med = row["median_lag_minutes"].as_f64().unwrap();
+            assert!((0.0..=MAX_FRESH_RELEASE_LAG_MINUTES).contains(&med));
+        }
+
+        // Pre-air early drop surfaced cleanly with positive lead magnitude
+        let pre_air = summary["pre_air_by_network"].as_array().unwrap();
+        assert_eq!(pre_air.len(), 1);
+        assert_eq!(pre_air[0]["network"], "Disney+");
+        assert_eq!(pre_air[0]["median_lead_minutes"], 218.1);
+        assert_eq!(pre_air[0]["median_raw_lag_minutes"], -218.1);
+
+        // Recent observations contain only fresh observations
+        assert_eq!(summary["recent_observations"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            summary["excluded_observations"].as_array().unwrap().len(),
+            5
+        );
+
+        // Upcoming windows must never use -3858.1, -218.1, or 10.33M min
+        let windows = summary["upcoming_windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 5);
+        for w in windows {
+            let exp = w["expected_lag_minutes"].as_f64().unwrap();
+            assert!(
+                (0.0..=60.0).contains(&exp),
+                "unexpected expected_lag_minutes {exp} for {}",
+                w["network"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn record_tv_release_observation_guards_backfill_pre_air_and_spanning_packs() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let created = now - ChronoDuration::days(2);
+        let item = make_test_item("sonarr:99", "Guard Show", "BBC One", created);
+        db.upsert_catalog_item(&item).await.unwrap();
+
+        let make_ep = |ep_num: i32, air: DateTime<Utc>| CatalogNode {
+            id: format!("sonarr:99:s01e{ep_num:02}"),
+            catalog_item_id: item.id.clone(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(ep_num),
+            title: format!("Ep {ep_num}"),
+            air_or_release_at: Some(air),
+            monitored: true,
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: json!({}),
+            created_at: created,
+            updated_at: created,
+        };
+
+        // 1. Historical >30 days -> ignored at ingestion
+        let ancient = make_ep(1, now - ChronoDuration::days(365));
+        record_tv_release_observation(&db, &item, &ancient, "rss", "btn", "Guard.S01E01", now)
+            .await
+            .unwrap();
+
+        // 2. Aired 1 day before catalog item was created, seen after created -> ignored
+        let pre_created = make_ep(2, created - ChronoDuration::days(1));
+        record_tv_release_observation(&db, &item, &pre_created, "rss", "btn", "Guard.S01E02", now)
+            .await
+            .unwrap();
+
+        // 3. Extreme negative pre-air leak (-48h < -12h) -> ignored
+        let extreme_early = make_ep(3, now + ChronoDuration::hours(48));
+        record_tv_release_observation(
+            &db,
+            &item,
+            &extreme_early,
+            "irc",
+            "btn",
+            "Guard.S01E03",
+            now,
+        )
+        .await
+        .unwrap();
+
+        // 4. Moderate pre-air (-3h) -> persisted as pre_air_early without polluting fresh stats
+        let moderate_early = make_ep(4, now + ChronoDuration::hours(3));
+        record_tv_release_observation(
+            &db,
+            &item,
+            &moderate_early,
+            "irc",
+            "btn",
+            "Guard.S01E04",
+            now,
+        )
+        .await
+        .unwrap();
+
+        // 5. Fresh observation (+25 min) -> persisted and summarized
+        let fresh = make_ep(5, now - ChronoDuration::minutes(25));
+        record_tv_release_observation(&db, &item, &fresh, "irc", "btn", "Guard.S01E05", now)
+            .await
+            .unwrap();
+
+        let rows = db.list_release_timing_metrics(50).await.unwrap();
+        assert_eq!(rows.len(), 2);
+
+        let summary = summarize_release_metrics(&db, &[item.clone()])
+            .await
+            .unwrap();
+        assert_eq!(summary["total_observations"], 1);
+        assert_eq!(summary["pre_air_observations_count"], 1);
+        assert_eq!(summary["by_network"][0]["median_lag_minutes"], 25.0);
+
+        // Spanning season-pack detection (>2 episodes spanning >24h) vs same-day streaming drop
+        let week1 = make_ep(1, now - ChronoDuration::days(21));
+        let week2 = make_ep(2, now - ChronoDuration::days(14));
+        let week3 = make_ep(3, now - ChronoDuration::days(7));
+        assert!(is_spanning_season_pack([&week1, &week2, &week3]));
+
+        let drop_a = make_ep(1, now);
+        let drop_b = make_ep(2, now);
+        let drop_c = make_ep(3, now);
+        assert!(!is_spanning_season_pack([&drop_a, &drop_b, &drop_c]));
     }
 }

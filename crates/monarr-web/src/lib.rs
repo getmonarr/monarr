@@ -438,7 +438,12 @@ impl WebTelemetryState {
         false
     }
 
+    #[allow(dead_code)]
     fn snapshot(&self) -> Value {
+        self.snapshot_with_rss(read_process_rss_bytes_cached())
+    }
+
+    fn snapshot_with_rss(&self, rss_bytes: Option<u64>) -> Value {
         let guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let mut routes: Vec<Value> = guard
             .routes
@@ -485,7 +490,7 @@ impl WebTelemetryState {
         json!({
             "uptime_secs": self.started_at.elapsed().as_secs(),
             "started_utc": self.started_utc,
-            "process_rss_bytes": read_linux_rss_bytes(),
+            "process_rss_bytes": rss_bytes,
             "http": {
                 "total_requests": self.total_requests.load(Ordering::Relaxed),
                 "in_flight": self.in_flight.load(Ordering::Relaxed),
@@ -875,6 +880,341 @@ fn truncate_ascii(raw: &str, max_chars: usize) -> String {
     raw.chars().take(max_chars).collect()
 }
 
+fn normalize_api_v1_route(segs: &[&str]) -> Option<String> {
+    if segs.len() < 4 || segs[0] != "api" || segs[1] != "v1" {
+        return None;
+    }
+    match segs[2] {
+        "artwork" => Some("/api/v1/artwork/:id".to_string()),
+        "posters" if segs.len() == 4 => Some("/api/v1/posters/:id".to_string()),
+        "tv-alerts" if segs.len() == 5 && segs[3] != "clear-all" && segs[4] == "clear" => {
+            Some("/api/v1/tv-alerts/:id/clear".to_string())
+        }
+        "web"
+            if segs.len() == 6
+                && segs[3] == "errors"
+                && segs[4] != "config"
+                && matches!(segs[5], "remediate" | "dismiss") =>
+        {
+            Some(format!("/api/v1/web/errors/:id/{}", segs[5]))
+        }
+        "modules" if segs.len() == 5 && segs[4] == "toggle" => {
+            Some("/api/v1/modules/:id/toggle".to_string())
+        }
+        "naming" => match segs.len() {
+            4 => Some("/api/v1/naming/:kind".to_string()),
+            5 if segs[4] == "preview" => Some("/api/v1/naming/:kind/preview".to_string()),
+            _ => None,
+        },
+        "secrets" if !matches!(segs[3], "visibility" | "extract-passkey") => match segs.len() {
+            4 => Some("/api/v1/secrets/:key".to_string()),
+            5 if segs[4] == "test" => Some("/api/v1/secrets/:key/test".to_string()),
+            _ => None,
+        },
+        "indexers" if !matches!(segs[3], "presets" | "sync" | "telemetry") => match segs.len() {
+            4 => Some("/api/v1/indexers/:id".to_string()),
+            5 => Some(format!("/api/v1/indexers/:id/{}", segs[4])),
+            _ => None,
+        },
+        "transfers"
+            if !matches!(
+                segs[3],
+                "limits"
+                    | "routing"
+                    | "bt-telemetry"
+                    | "bt-dials"
+                    | "bt-strict-mode"
+                    | "migrate"
+                    | "ban-peers"
+            ) =>
+        {
+            match segs.len() {
+                4 => Some("/api/v1/transfers/:id".to_string()),
+                5 => Some(format!("/api/v1/transfers/:id/{}", segs[4])),
+                _ => None,
+            }
+        }
+        "library" if !matches!(segs[3], "wall" | "discover" | "bulk-delete") => match segs.len() {
+            4 => Some("/api/v1/library/:id".to_string()),
+            5 => Some(format!("/api/v1/library/:id/{}", segs[4])),
+            6 if segs[4] == "nodes" => Some("/api/v1/library/:id/nodes/:node_id".to_string()),
+            6 if segs[4] == "files" => Some("/api/v1/library/:id/files/:file_id".to_string()),
+            6 if segs[4] == "artwork" => Some(format!("/api/v1/library/:id/artwork/{}", segs[5])),
+            7 if segs[4] == "nodes" && segs[6] == "priority" => {
+                Some("/api/v1/library/:id/nodes/:node_id/priority".to_string())
+            }
+            7 if segs[4] == "files" && segs[6] == "probe" => {
+                Some("/api/v1/library/:id/files/:file_id/probe".to_string())
+            }
+            _ => None,
+        },
+        "tv" if !matches!(
+            segs[3],
+            "bulk-edit" | "rss-sync" | "refresh-metadata" | "release-metrics"
+        ) =>
+        {
+            match segs.len() {
+                4 => Some("/api/v1/tv/:id".to_string()),
+                5 if segs[4] == "monitor" => Some("/api/v1/tv/:id/monitor".to_string()),
+                7 if segs[4] == "seasons" && segs[6] == "monitored" => {
+                    Some("/api/v1/tv/:id/seasons/:season/monitored".to_string())
+                }
+                _ => None,
+            }
+        }
+        "movies" => match segs.len() {
+            5 if segs[3] == "collections" => Some("/api/v1/movies/collections/:id".to_string()),
+            5 if segs[3] == "exclusions" => Some("/api/v1/movies/exclusions/:id".to_string()),
+            4 if !matches!(
+                segs[3],
+                "discover" | "rss-sync" | "refresh-metadata" | "collections" | "exclusions"
+            ) =>
+            {
+                Some("/api/v1/movies/:id".to_string())
+            }
+            _ => None,
+        },
+        "horizon" => match segs.len() {
+            6 if segs[3] == "conflicts" && segs[5] == "resolve" => {
+                Some("/api/v1/horizon/conflicts/:id/resolve".to_string())
+            }
+            6 if segs[3] == "titles" && matches!(segs[5], "track" | "state") => {
+                Some(format!("/api/v1/horizon/titles/:id/{}", segs[5]))
+            }
+            _ => None,
+        },
+        "assistant"
+            if segs.len() == 6
+                && segs[3] == "incidents"
+                && !matches!(segs[4], "dismiss" | "retry")
+                && matches!(segs[5], "verification" | "merge") =>
+        {
+            Some(format!("/api/v1/assistant/incidents/:id/{}", segs[5]))
+        }
+        "livetv" => match (segs[3], segs.len()) {
+            ("sources", 5) => Some("/api/v1/livetv/sources/:id".to_string()),
+            ("sources", 6) if segs[5] == "sync" => {
+                Some("/api/v1/livetv/sources/:id/sync".to_string())
+            }
+            ("stream-profiles", 5) => Some("/api/v1/livetv/stream-profiles/:id".to_string()),
+            ("groups", 5) => Some("/api/v1/livetv/groups/:id".to_string()),
+            ("channels", 5) if segs[4] != "page" => Some("/api/v1/livetv/channels/:id".to_string()),
+            ("channels", 6) if matches!(segs[5], "streams" | "failover" | "reconnect") => {
+                Some(format!("/api/v1/livetv/channels/:id/{}", segs[5]))
+            }
+            ("profiles", 5) => Some("/api/v1/livetv/profiles/:id".to_string()),
+            ("profiles", 6) if segs[5] == "channels" => {
+                Some("/api/v1/livetv/profiles/:id/channels".to_string())
+            }
+            ("rules", 5) if segs[4] != "apply" => Some("/api/v1/livetv/rules/:id".to_string()),
+            ("epg", 6) if segs[4] == "sources" => {
+                Some("/api/v1/livetv/epg/sources/:id".to_string())
+            }
+            ("epg", 7) if segs[4] == "sources" && segs[6] == "sync" => {
+                Some("/api/v1/livetv/epg/sources/:id/sync".to_string())
+            }
+            ("clients", 5) => Some("/api/v1/livetv/clients/:id".to_string()),
+            ("clients", 6) if matches!(segs[5], "rotate" | "revoke") => {
+                Some(format!("/api/v1/livetv/clients/:id/{}", segs[5]))
+            }
+            ("sessions", 6) if segs[5] == "kick" => {
+                Some("/api/v1/livetv/sessions/:id/kick".to_string())
+            }
+            _ => None,
+        },
+        "youtube" => match (segs[3], segs.len()) {
+            ("channels", 5) if segs[4] != "bulk-select" => {
+                Some("/api/v1/youtube/channels/:id".to_string())
+            }
+            ("channels", 6) if segs[5] == "poll" => {
+                Some("/api/v1/youtube/channels/:id/poll".to_string())
+            }
+            ("videos", 6) if segs[5] == "action" => {
+                Some("/api/v1/youtube/videos/:id/action".to_string())
+            }
+            ("presets", 5) => Some("/api/v1/youtube/presets/:id".to_string()),
+            _ => None,
+        },
+        "subtitles" => match (segs[3], segs.len()) {
+            ("profiles" | "providers" | "items" | "tracks", 5) => {
+                Some(format!("/api/v1/subtitles/{}/:id", segs[3]))
+            }
+            ("providers", 6) if segs[5] == "test" => {
+                Some("/api/v1/subtitles/providers/:id/test".to_string())
+            }
+            ("items", 6) if matches!(segs[5], "profile" | "tracks" | "search") => {
+                Some(format!("/api/v1/subtitles/items/:id/{}", segs[5]))
+            }
+            ("files", 6) if matches!(segs[5], "search" | "download" | "upload") => {
+                Some(format!("/api/v1/subtitles/files/:id/{}", segs[5]))
+            }
+            ("tracks", 6) if matches!(segs[5], "sync" | "blacklist") => {
+                Some(format!("/api/v1/subtitles/tracks/:id/{}", segs[5]))
+            }
+            _ => None,
+        },
+        "racer" => match (segs[3], segs.len()) {
+            ("filters", 5) if segs[4] != "test" => Some("/api/v1/racer/filters/:id".to_string()),
+            ("filters", 6) if segs[5] == "actions" => {
+                Some("/api/v1/racer/filters/:id/actions".to_string())
+            }
+            ("networks" | "actions", 5) => Some(format!("/api/v1/racer/{}/:id", segs[3])),
+            ("networks", 6) if segs[5] == "reconnect" => {
+                Some("/api/v1/racer/networks/:id/reconnect".to_string())
+            }
+            ("actions", 6) if segs[5] == "test" => {
+                Some("/api/v1/racer/actions/:id/test".to_string())
+            }
+            ("announces", 6) if segs[5] == "replay" => {
+                Some("/api/v1/racer/announces/:id/replay".to_string())
+            }
+            _ => None,
+        },
+        "feeds" if segs[3] == "rss" => match segs.len() {
+            5 if segs[4] != "items" => Some("/api/v1/feeds/rss/:id".to_string()),
+            6 if segs[4] != "items" && segs[5] == "poll" => {
+                Some("/api/v1/feeds/rss/:id/poll".to_string())
+            }
+            7 if segs[4] == "items" && segs[6] == "action" => {
+                Some("/api/v1/feeds/rss/items/:id/action".to_string())
+            }
+            _ => None,
+        },
+        "guardian" => match (segs[3], segs.len()) {
+            ("rules", 5) => Some("/api/v1/guardian/rules/:kind".to_string()),
+            ("rules", 6) => Some("/api/v1/guardian/rules/:kind/:id".to_string()),
+            ("orphans", 6) if segs[5] == "restore" => {
+                Some("/api/v1/guardian/orphans/:id/restore".to_string())
+            }
+            _ => None,
+        },
+        "collections" => match (segs[3], segs.len()) {
+            ("rules", 5) => Some("/api/v1/collections/rules/:id".to_string()),
+            ("overlays", 6) if segs[4] == "preview" => {
+                Some("/api/v1/collections/overlays/preview/:id".to_string())
+            }
+            _ => None,
+        },
+        "retention" => match (segs[3], segs.len()) {
+            ("rules", 5) => Some("/api/v1/retention/rules/:id".to_string()),
+            ("items", 6) if segs[5] == "exempt" => {
+                Some("/api/v1/retention/items/:id/exempt".to_string())
+            }
+            _ => None,
+        },
+        "policy" if matches!(segs[3], "configs" | "bundles") => match segs.len() {
+            5 => Some(format!("/api/v1/policy/{}/:id", segs[3])),
+            6 if segs[5] == "sync" => Some(format!("/api/v1/policy/{}/:id/sync", segs[3])),
+            _ => None,
+        },
+        "bt" if segs.len() == 5 && matches!(segs[3], "categories" | "tags") => {
+            Some(format!("/api/v1/bt/{}/:id", segs[3]))
+        }
+        "requests" if !matches!(segs[3], "quota" | "discover") => match segs.len() {
+            4 => Some("/api/v1/requests/:id".to_string()),
+            5 if matches!(segs[4], "approve" | "decline") => {
+                Some(format!("/api/v1/requests/:id/{}", segs[4]))
+            }
+            _ => None,
+        },
+        "request" => match segs.len() {
+            4 => Some("/api/v1/request/:id".to_string()),
+            5 if matches!(segs[4], "approve" | "decline") => {
+                Some(format!("/api/v1/request/:id/{}", segs[4]))
+            }
+            _ => None,
+        },
+        "issues" if segs.len() == 5 => Some(format!("/api/v1/issues/:id/{}", segs[4])),
+        "users" if segs.len() == 4 => Some("/api/v1/users/:id".to_string()),
+        "auth" => match (segs[3], segs.len()) {
+            ("users" | "invites", 5) => Some(format!("/api/v1/auth/{}/:id", segs[3])),
+            ("plex", 6) if segs[4] == "pin" => Some("/api/v1/auth/plex/pin/:id".to_string()),
+            _ => None,
+        },
+        "notifications" => match (segs[3], segs.len()) {
+            ("channels", 5) => Some("/api/v1/notifications/channels/:id".to_string()),
+            ("channels", 6) if segs[5] == "test" => {
+                Some("/api/v1/notifications/channels/:id/test".to_string())
+            }
+            (id, 4) if id != "test" && id != "channels" => {
+                Some("/api/v1/notifications/:id".to_string())
+            }
+            _ => None,
+        },
+        "discover" if segs.len() == 5 && !matches!(segs[3], "genres" | "search") => {
+            Some(format!("/api/v1/discover/{}/:id", segs[3]))
+        }
+        "plex" if segs.len() == 6 && segs[3] == "auth" && segs[4] == "pin" => {
+            Some("/api/v1/plex/auth/pin/:id".to_string())
+        }
+        "import-lists" => match segs.len() {
+            4 => Some("/api/v1/import-lists/:id".to_string()),
+            5 if segs[4] == "sync" => Some("/api/v1/import-lists/:id/sync".to_string()),
+            _ => None,
+        },
+        "import-exclusions" if segs.len() == 4 => Some("/api/v1/import-exclusions/:id".to_string()),
+        "postprocess"
+            if segs.len() == 6 && segs[3] == "jobs" && matches!(segs[5], "retry" | "cancel") =>
+        {
+            Some(format!("/api/v1/postprocess/jobs/:id/{}", segs[5]))
+        }
+        "profiles"
+            if segs.len() == 5
+                && matches!(segs[3], "delay" | "release" | "quality" | "custom-formats") =>
+        {
+            Some(format!("/api/v1/profiles/{}/:id", segs[3]))
+        }
+        _ => None,
+    }
+}
+
+fn normalize_media_or_torznab_route(segs: &[&str]) -> Option<String> {
+    match segs.first().copied()? {
+        "torznab"
+            if segs.len() == 3 && segs[1] != "all" && matches!(segs[2], "api" | "download") =>
+        {
+            Some(format!("/torznab/:id/{}", segs[2]))
+        }
+        "media" => match segs.get(1).copied() {
+            Some("stream") if segs.len() == 3 => Some("/media/stream/:id".to_string()),
+            Some("progress") if segs.len() == 3 => Some("/media/progress/:id".to_string()),
+            Some("Videos") => match segs.len() {
+                4 => Some(format!("/media/Videos/:id/{}", segs[3])),
+                5 if segs[3] == "subtitles" => {
+                    Some("/media/Videos/:id/subtitles/:index".to_string())
+                }
+                5 if segs[3] == "hls" => {
+                    if matches!(segs[4], "start" | "master.m3u8") {
+                        Some(format!("/media/Videos/:id/hls/{}", segs[4]))
+                    } else {
+                        Some("/media/Videos/:id/hls/:segment".to_string())
+                    }
+                }
+                _ => None,
+            },
+            Some("hls") if segs.get(2).copied() == Some("sessions") => match segs.len() {
+                4 => Some("/media/hls/sessions/:id".to_string()),
+                5 if matches!(segs[4], "seek" | "stop") => {
+                    Some(format!("/media/hls/sessions/:id/{}", segs[4]))
+                }
+                _ => None,
+            },
+            Some("Users") if segs.len() == 5 && segs[3] == "Items" && segs[4] == "Resume" => {
+                Some("/media/Users/:id/Items/Resume".to_string())
+            }
+            Some("Sessions") => match segs.len() {
+                3 => Some("/media/Sessions/:id".to_string()),
+                5 if segs[3] == "Playing" && matches!(segs[4], "Seek" | "Stopped") => {
+                    Some(format!("/media/Sessions/:id/Playing/{}", segs[4]))
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn normalize_route_path(path: &str) -> String {
     if path == "/" {
         return "/".to_string();
@@ -965,6 +1305,12 @@ fn normalize_route_path(path: &str) -> String {
             }
             _ => {}
         }
+    }
+
+    if let Some(norm) =
+        normalize_api_v1_route(&segs).or_else(|| normalize_media_or_torznab_route(&segs))
+    {
+        return truncate_ascii(&norm, 120);
     }
 
     let mut parts = Vec::new();
@@ -1093,10 +1439,106 @@ fn is_request_authenticated_for_telemetry(cfg: &WebConfig, req: &axum::extract::
     false
 }
 
+#[cfg(target_os = "linux")]
+fn parse_linux_vm_rss_bytes(raw: &str) -> Option<u64> {
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
 fn read_linux_rss_bytes() -> Option<u64> {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        if let Some(bytes) = parse_linux_vm_rss_bytes(&status) {
+            return Some(bytes);
+        }
+    }
     let raw = std::fs::read_to_string("/proc/self/statm").ok()?;
     let rss_pages = raw.split_whitespace().nth(1)?.parse::<u64>().ok()?;
     Some(rss_pages.saturating_mul(4096))
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_RSS_CACHE_TTL: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "macos")]
+static MACOS_RSS_CACHE: LazyLock<Mutex<Option<(Instant, u64)>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+#[cfg(target_os = "macos")]
+fn read_macos_ps_rss_bytes() -> Option<u64> {
+    let pid = std::process::id().to_string();
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let kb = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(kb.saturating_mul(1024))
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_rss_cached_only() -> Option<u64> {
+    let guard = MACOS_RSS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, bytes)) = *guard {
+        if at.elapsed() < MACOS_RSS_CACHE_TTL {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn read_process_rss_bytes_cached() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        read_linux_rss_bytes()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(cached) = read_macos_rss_cached_only() {
+            return Some(cached);
+        }
+        let fresh = read_macos_ps_rss_bytes()?;
+        let mut guard = MACOS_RSS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((Instant::now(), fresh));
+        Some(fresh)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// Async process RSS lookup: reads `/proc` directly on Linux and runs the cached
+/// safe `ps` fallback inside `spawn_blocking` on macOS so async handlers never block.
+async fn read_process_rss_bytes_async() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        read_linux_rss_bytes()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(cached) = read_macos_rss_cached_only() {
+            return Some(cached);
+        }
+        tokio::task::spawn_blocking(read_process_rss_bytes_cached)
+            .await
+            .ok()
+            .flatten()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
 }
 
 type LiveWebConfig = Option<Arc<tokio::sync::RwLock<WebConfig>>>;
@@ -2905,7 +3347,8 @@ async fn api_web_telemetry(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    Json(tel.snapshot()).into_response()
+    let rss_bytes = read_process_rss_bytes_async().await;
+    Json(tel.snapshot_with_rss(rss_bytes)).into_response()
 }
 
 async fn api_web_telemetry_client_error(
@@ -7342,10 +7785,33 @@ async fn proxy_json_get(url: String, timeout_secs: u64) -> Value {
         .send()
         .await
     {
-        Ok(resp) => match resp.json::<Value>().await {
-            Ok(v) => v,
-            Err(e) => json!({ "ok": false, "error": format!("invalid JSON from upstream: {e}") }),
-        },
+        Ok(resp) => {
+            let status = resp.status();
+            match resp.json::<Value>().await {
+                Ok(mut v) => {
+                    if !status.is_success() {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.entry("ok").or_insert(Value::Bool(false));
+                            if !obj.contains_key("error") {
+                                obj.insert(
+                                    "error".to_string(),
+                                    json!(format!("HTTP {}", status.as_u16())),
+                                );
+                            }
+                        } else {
+                            return json!({
+                                "ok": false,
+                                "error": format!("upstream HTTP {}", status.as_u16()),
+                            });
+                        }
+                    }
+                    v
+                }
+                Err(e) => {
+                    json!({ "ok": false, "error": format!("invalid JSON from upstream: {e}") })
+                }
+            }
+        }
         Err(e) => json!({ "ok": false, "error": format!("unreachable: {e}") }),
     }
 }
@@ -7376,6 +7842,17 @@ async fn proxy_json_post(url: String, payload: Value, timeout_secs: u64) -> (Sta
     }
 }
 
+fn sidecar_payload_ok(payload: &Value) -> bool {
+    if let Some(ok) = payload.get("ok").and_then(Value::as_bool) {
+        return ok;
+    }
+    payload.is_object() && payload.get("error").is_none_or(|err| err.is_null())
+}
+
+/// Probe `monarr-assistant` (`/health`) and the optional living-room `tv_gateway` (`/v1/alerts/active`).
+/// Top-level `ok` reflects `assistant_ok` (false when the primary assistant sidecar is unreachable or
+/// unhealthy; true when healthy even if the optional `tv_alerts` gateway is absent), while additive
+/// `assistant_ok`, `tv_alerts_ok`, `all_ok`, and `degraded` expose full per-sidecar state.
 async fn api_assistant_status(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -7383,8 +7860,15 @@ async fn api_assistant_status(State(st): State<WebAppState>, headers: HeaderMap)
     let a_url = format!("{}/health", resolved_assistant_url(&st.cfg));
     let tv_url = format!("{}/v1/alerts/active", resolved_tv_gateway_url(&st.cfg));
     let (assistant, tv_alerts) = tokio::join!(proxy_json_get(a_url, 5), proxy_json_get(tv_url, 5));
+    let assistant_ok = sidecar_payload_ok(&assistant);
+    let tv_alerts_ok = sidecar_payload_ok(&tv_alerts);
+    let degraded = !assistant_ok || !tv_alerts_ok;
     Json(json!({
-        "ok": true,
+        "ok": assistant_ok,
+        "degraded": degraded,
+        "all_ok": assistant_ok && tv_alerts_ok,
+        "assistant_ok": assistant_ok,
+        "tv_alerts_ok": tv_alerts_ok,
         "assistant": assistant,
         "tv_alerts": tv_alerts,
     }))
@@ -13550,6 +14034,266 @@ mod tests {
             500
         ));
         assert!(should_capture_http_site_error("/api/v1/library", 200));
+
+        // Per-ID route normalization across artwork, library, tv, tv-alerts, errors, livetv, media
+        assert_eq!(
+            normalize_route_path("/api/v1/artwork/sonarr%3A371980"),
+            "/api/v1/artwork/:id"
+        );
+        assert_eq!(
+            normalize_route_path("/api/v1/artwork/radarr:123"),
+            "/api/v1/artwork/:id"
+        );
+        assert_eq!(
+            normalize_route_path("/api/v1/posters/col-2026"),
+            "/api/v1/posters/:id"
+        );
+        assert_eq!(
+            normalize_route_path("/api/v1/library/sonarr%3A10/nodes"),
+            "/api/v1/library/:id/nodes"
+        );
+        assert_eq!(
+            normalize_route_path("/api/v1/library/sonarr:10/artwork/candidates"),
+            "/api/v1/library/:id/artwork/candidates"
+        );
+        assert_eq!(
+            normalize_route_path("/api/v1/library/wall"),
+            "/api/v1/library/wall"
+        );
+        assert_eq!(
+            normalize_route_path("/api/v1/tv/sonarr:400/monitor"),
+            "/api/v1/tv/:id/monitor"
+        );
+        assert_eq!(
+            normalize_route_path("/api/v1/tv/release-metrics"),
+            "/api/v1/tv/release-metrics"
+        );
+        assert_eq!(
+            normalize_route_path("/api/v1/tv-alerts/alert-abc/clear"),
+            "/api/v1/tv-alerts/:id/clear"
+        );
+        assert_eq!(
+            normalize_route_path("/api/v1/tv-alerts/clear-all"),
+            "/api/v1/tv-alerts/clear-all"
+        );
+        assert_eq!(
+            normalize_route_path("/api/v1/web/errors/http-slow:get:1b682bd5/dismiss"),
+            "/api/v1/web/errors/:id/dismiss"
+        );
+        assert_eq!(
+            normalize_route_path("/api/v1/web/errors/config"),
+            "/api/v1/web/errors/config"
+        );
+        assert_eq!(
+            normalize_route_path("/api/v1/livetv/channels/page"),
+            "/api/v1/livetv/channels/page"
+        );
+        assert_eq!(
+            normalize_route_path("/api/v1/livetv/channels/ch-hbo-1"),
+            "/api/v1/livetv/channels/:id"
+        );
+        assert_eq!(
+            normalize_route_path("/media/Videos/file-123/stream"),
+            "/media/Videos/:id/stream"
+        );
+        assert_eq!(
+            normalize_route_path("/media/stream/file-123"),
+            "/media/stream/:id"
+        );
+        assert_eq!(
+            normalize_route_path("/media/LiveTv/Channels"),
+            "/media/LiveTv/Channels"
+        );
+    }
+
+    #[tokio::test]
+    async fn web_telemetry_aggregates_artwork_routes_and_reports_host_rss() {
+        let state = WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("tel-norm-secret")),
+                ..Default::default()
+            },
+            control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let app = build_router(state, None);
+
+        // Hit 75 distinct artwork IDs; they must collapse to a single telemetry bucket
+        // instead of saturating the 60-entry `routes` summary list.
+        for i in 0..75 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/artwork/sonarr%3A{i}"))
+                        .header(header::AUTHORIZATION, "Bearer tel-norm-secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+
+        let tel_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/web/telemetry")
+                    .header(header::AUTHORIZATION, "Bearer tel-norm-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tel_resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(tel_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+
+        let routes = body["routes"].as_array().unwrap();
+        let artwork_entries: Vec<&Value> = routes
+            .iter()
+            .filter(|r| r["route"] == "GET /api/v1/artwork/:id")
+            .collect();
+        assert_eq!(artwork_entries.len(), 1);
+        assert_eq!(artwork_entries[0]["count"], 75);
+        assert!(
+            routes.iter().all(|r| r["route"] != "other"),
+            "collapsed artwork routes must not overflow telemetry route slots"
+        );
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let rss = body["process_rss_bytes"].as_u64().unwrap_or(0);
+            assert!(rss > 0, "expected positive process_rss_bytes, got {rss}");
+        }
+    }
+
+    #[tokio::test]
+    async fn api_assistant_status_reflects_sidecar_health() {
+        async fn spawn_mock_server(
+            status: StatusCode,
+            payload: Value,
+        ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+            let router = Router::new().fallback(move || {
+                let p = payload.clone();
+                async move { (status, Json(p)) }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+            (addr, handle)
+        }
+
+        async fn fetch_status(
+            assistant_url: String,
+            tv_gateway_url: String,
+        ) -> (StatusCode, Value) {
+            let state = WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("asst-secret")),
+                    assistant_url: Some(assistant_url),
+                    tv_gateway_url: Some(tv_gateway_url),
+                    ..Default::default()
+                },
+                control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+                mcp: None,
+                events: EventBus::default(),
+            };
+            let app = build_router(state, None);
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/assistant/status")
+                        .header(header::AUTHORIZATION, "Bearer asst-secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let st = resp.status();
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            (st, body)
+        }
+
+        // Bind-and-drop listeners to reserve unreachable ports without hitting a live daemon.
+        let dead_l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_a = dead_l1.local_addr().unwrap();
+        drop(dead_l1);
+        let dead_l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_tv = dead_l2.local_addr().unwrap();
+        drop(dead_l2);
+
+        // 1. Both sidecars unreachable -> ok=false, degraded=true
+        let (st1, b1) = fetch_status(format!("http://{dead_a}"), format!("http://{dead_tv}")).await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(b1["ok"], false);
+        assert_eq!(b1["degraded"], true);
+        assert_eq!(b1["all_ok"], false);
+        assert_eq!(b1["assistant_ok"], false);
+        assert_eq!(b1["tv_alerts_ok"], false);
+        assert_eq!(b1["assistant"]["ok"], false);
+        assert_eq!(b1["tv_alerts"]["ok"], false);
+
+        // 2. Assistant healthy, optional tv_alerts unreachable -> ok=true, degraded=true
+        let (ok_a_addr, ok_a_srv) = spawn_mock_server(
+            StatusCode::OK,
+            json!({ "ok": true, "active_backend": "agy", "active_ready": true }),
+        )
+        .await;
+        let (st2, b2) =
+            fetch_status(format!("http://{ok_a_addr}"), format!("http://{dead_tv}")).await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(b2["ok"], true);
+        assert_eq!(b2["degraded"], true);
+        assert_eq!(b2["all_ok"], false);
+        assert_eq!(b2["assistant_ok"], true);
+        assert_eq!(b2["tv_alerts_ok"], false);
+
+        // 3. Assistant unhealthy (HTTP 503), tv_alerts healthy (HTTP 200 without `ok` key) -> ok=false
+        let (bad_a_addr, bad_a_srv) =
+            spawn_mock_server(StatusCode::SERVICE_UNAVAILABLE, json!({ "detail": "down" })).await;
+        let (ok_tv_addr, ok_tv_srv) =
+            spawn_mock_server(StatusCode::OK, json!({ "alerts": [], "count": 0 })).await;
+        let (st3, b3) = fetch_status(
+            format!("http://{bad_a_addr}"),
+            format!("http://{ok_tv_addr}"),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK);
+        assert_eq!(b3["ok"], false);
+        assert_eq!(b3["degraded"], true);
+        assert_eq!(b3["all_ok"], false);
+        assert_eq!(b3["assistant_ok"], false);
+        assert_eq!(b3["tv_alerts_ok"], true);
+
+        // 4. Both sidecars healthy -> ok=true, degraded=false, all_ok=true
+        let (st4, b4) = fetch_status(
+            format!("http://{ok_a_addr}"),
+            format!("http://{ok_tv_addr}"),
+        )
+        .await;
+        assert_eq!(st4, StatusCode::OK);
+        assert_eq!(b4["ok"], true);
+        assert_eq!(b4["degraded"], false);
+        assert_eq!(b4["all_ok"], true);
+        assert_eq!(b4["assistant_ok"], true);
+        assert_eq!(b4["tv_alerts_ok"], true);
+
+        ok_a_srv.abort();
+        bad_a_srv.abort();
+        ok_tv_srv.abort();
     }
 
     #[tokio::test]
