@@ -151,28 +151,63 @@ fn GuardianWorkspace() -> impl IntoView {
                     </div>
                     <button class="btn sm" type="button" on:click=move |_| {
                         spawn_local(async move {
-                            let _ = api_post("/api/v1/storage/scan", json!({})).await;
-                            app.toast("ok", "Disk inode scan complete");
-                            app.trigger_refresh();
+                            match api_post("/api/v1/storage/scan", json!({})).await {
+                                Ok(_) => {
+                                    app.toast("ok", "Disk inode scan complete");
+                                    app.trigger_refresh();
+                                }
+                                Err(e) => app.toast("danger", format!("Inode scan failed: {e}")),
+                            }
                         });
                     }>"Scan Inodes"</button>
                     <button class="btn sm" type="button" on:click=move |_| {
+                        let pol = delete_policy.get_untracked();
                         spawn_local(async move {
-                            let _ = api_post("/api/v1/guardian/prune", json!({ "dry_run": true })).await;
-                            app.toast("ok", "Dry-run prune complete");
-                            app.trigger_refresh();
+                            match api_post("/api/v1/guardian/prune", json!({ "dry_run": true, "delete_policy": pol })).await {
+                                Ok(_) => {
+                                    app.toast("ok", "Dry-run prune complete");
+                                    app.trigger_refresh();
+                                }
+                                Err(e) => app.toast("danger", format!("Dry-run prune failed: {e}")),
+                            }
                         });
                     }>"Dry-Run Prune"</button>
                     <button class="btn sm danger" type="button" on:click=move |_| {
                         let pol = delete_policy.get_untracked();
+                        let a = audit.get_untracked();
+                        let proposals = arr_field(&a, &["proposals", "pending_prunes"]);
+                        let target_cnt = proposals.len();
+                        let proposal_hl_cnt = proposals
+                            .iter()
+                            .filter(|p| i_field(p, &["shared_hardlinks", "nlink", "links"]) > 1)
+                            .count();
+                        let total_hl_prot = i_field(&a, &["protected_hardlink_count"]);
+                        let policy_desc = match pol.as_str() {
+                            "torrent_only" => "torrent_only (removes torrent entries only; keeps all disk files)",
+                            "force_delete" => "force_delete (deletes torrent and disk files)",
+                            _ => "safe_hardlink (removes torrent and unshared files; preserves shared nlink > 1 inodes)",
+                        };
+                        let hl_warn = if proposal_hl_cnt > 0 {
+                            format!(
+                                " Hardlink warning: {proposal_hl_cnt} proposal(s) have shared hardlinks (nlink > 1); {total_hl_prot} hardlink-protected transfer(s) in audit."
+                            )
+                        } else if total_hl_prot > 0 {
+                            format!(
+                                " Hardlink safety: {total_hl_prot} transfer(s) with nlink > 1 remain protected from disk unlinking."
+                            )
+                        } else {
+                            " Hardlink safety: shared library/cross-seed inodes (nlink > 1) are verified before unlinking.".to_string()
+                        };
                         app.danger_confirm.set(Some(DangerConfirmReq {
-                            title: "Execute Live HnR Guardian Prune".to_string(),
-                            subtitle: format!("Policy: {pol}"),
-                            blast_summary: "Only prunes transfers with zero HnR obligations, met share limits, and safe hardlink policy.".to_string(),
+                            title: format!("Execute Live HnR Guardian Prune ({target_cnt} eligible)"),
+                            subtitle: format!("Targets: {target_cnt} eligible proposal(s) · Effective policy: {pol}"),
+                            blast_summary: format!(
+                                "Scope: {target_cnt} eligible transfer(s) with zero HnR obligations and met share limits. Effective DeletePolicy: {policy_desc}.{hl_warn}"
+                            ),
                             confirm_label: "Execute Live Prune".to_string(),
                             endpoint: "/api/v1/guardian/prune".to_string(),
                             method: "POST".to_string(),
-                            payload: json!({ "dry_run": false, "policy": pol }),
+                            payload: json!({ "dry_run": false, "delete_policy": pol }),
                             on_done_msg: "Live prune executed".to_string(),
                         }));
                     }>"Live Prune"</button>
@@ -287,7 +322,12 @@ fn GuardianWorkspace() -> impl IntoView {
                                         <div class="card-sub">"Monarr never auto-deletes without explicit approval"</div>
                                     </div>
                                     <div class="flex wrap" style="min-width:0;max-width:100%;">
-                                        <select class="input-sm" style="max-width:100%;min-width:0;" on:change=move |ev| delete_policy.set(event_target_value(&ev))>
+                                        <select
+                                            class="input-sm"
+                                            style="max-width:100%;min-width:0;"
+                                            prop:value=move || delete_policy.get()
+                                            on:change=move |ev| delete_policy.set(event_target_value(&ev))
+                                        >
                                             <option value="safe_hardlink">"safe_hardlink (preserve shared library inodes)"</option>
                                             <option value="torrent_only">"torrent_only (keep disk files)"</option>
                                         </select>
@@ -297,17 +337,44 @@ fn GuardianWorkspace() -> impl IntoView {
                                             disabled=move || selected_prunes.get().is_empty()
                                             on:click=move |_| {
                                                 let hashes: Vec<String> = selected_prunes.get_untracked().into_iter().collect();
+                                                if hashes.is_empty() {
+                                                    return;
+                                                }
                                                 let pol = delete_policy.get_untracked();
                                                 let cnt = hashes.len();
+                                                let a = audit.get_untracked();
+                                                let proposals = arr_field(&a, &["proposals", "pending_prunes"]);
+                                                let hardlink_cnt = proposals
+                                                    .iter()
+                                                    .filter(|p| {
+                                                        let h = s_field(p, &["info_hash", "hash"]);
+                                                        hashes.iter().any(|sel| sel == h)
+                                                            && i_field(p, &["shared_hardlinks", "nlink", "links"]) > 1
+                                                    })
+                                                    .count();
+                                                let policy_desc = match pol.as_str() {
+                                                    "torrent_only" => "torrent_only (removes torrent entries only; keeps all disk files)",
+                                                    "force_delete" => "force_delete (deletes torrent and disk files)",
+                                                    _ => "safe_hardlink (deletes only unshared files; preserves nlink > 1 shared inodes)",
+                                                };
+                                                let hl_warn = if hardlink_cnt > 0 {
+                                                    format!(
+                                                        " Hardlink warning: {hardlink_cnt} of {cnt} selected transfer(s) report shared hardlinks (nlink > 1)."
+                                                    )
+                                                } else {
+                                                    " Hardlink safety: 0 selected transfer(s) report nlink > 1; shared library/cross-seed inodes remain protected.".to_string()
+                                                };
                                                 app.danger_confirm.set(Some(DangerConfirmReq {
                                                     title: format!("Approve {cnt} Prune Proposal(s)"),
-                                                    subtitle: format!("Policy: {pol}"),
-                                                    blast_summary: "Removes selected approved transfers under the chosen hardlink-safe delete policy.".to_string(),
-                                                    confirm_label: "Approve & Prune".to_string(),
+                                                    subtitle: format!("Selected targets: {cnt} · Effective policy: {pol}"),
+                                                    blast_summary: format!(
+                                                        "Targets: {cnt} selected info_hash(es). Effective DeletePolicy: {policy_desc}.{hl_warn}"
+                                                    ),
+                                                    confirm_label: format!("Approve & Prune ({cnt})"),
                                                     endpoint: "/api/v1/guardian/prune".to_string(),
                                                     method: "POST".to_string(),
-                                                    payload: json!({ "dry_run": false, "hashes": hashes, "policy": pol }),
-                                                    on_done_msg: "Approved prunes executed".to_string(),
+                                                    payload: json!({ "dry_run": false, "info_hashes": hashes, "delete_policy": pol }),
+                                                    on_done_msg: format!("Approved {cnt} prune(s) executed"),
                                                 }));
                                             }
                                         >{move || format!("Approve Selected ({})", selected_prunes.get().len())}</button>

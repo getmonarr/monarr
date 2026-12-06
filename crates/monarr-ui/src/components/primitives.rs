@@ -106,7 +106,7 @@ pub fn RawJsonDetails(
     view! {
         <details class="debug-raw">
             <summary>{label}</summary>
-            <pre class="code-block" style="max-height:260px;margin-top:6px;">{pretty}</pre>
+            <pre class="code-block sensitive-text" style="max-height:260px;margin-top:6px;">{pretty}</pre>
         </details>
     }
     .into_any()
@@ -198,7 +198,7 @@ pub fn StructuredData(
                                                 view! {
                                                     <div class="row" style="font-size:12.5px;">
                                                         <span class="trunc sensitive-text">{line}</span>
-                                                        {(!sub.is_empty()).then(|| view! { <span class="badge">{sub}</span> })}
+                                                        {(!sub.is_empty()).then(|| view! { <span class="badge sensitive-text">{sub}</span> })}
                                                     </div>
                                                 }
                                             }).collect_view()}
@@ -248,7 +248,7 @@ pub fn StructuredData(
                         view! {
                             <div class="subbox row">
                                 <span class="trunc sensitive-text" style="font-weight:500;">{line}</span>
-                                {(!sub.is_empty()).then(|| view! { <span class="badge">{sub}</span> })}
+                                {(!sub.is_empty()).then(|| view! { <span class="badge sensitive-text">{sub}</span> })}
                             </div>
                         }
                     }).collect_view()}

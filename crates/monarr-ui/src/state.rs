@@ -555,6 +555,7 @@ impl AppState {
             if next { "true" } else { "false" },
             true,
         );
+        sync_globe_privacy_mask(next);
     }
 
     pub fn trigger_refresh(&self) {
@@ -625,5 +626,20 @@ impl AppState {
         POSTPROCESS_CAPABLE_MODULES
             .iter()
             .any(|id| self.is_module_running(id))
+    }
+}
+
+pub fn sync_globe_privacy_mask(enabled: bool) {
+    let w = crate::api::window();
+    if let Ok(globe) = js_sys::Reflect::get(&w, &wasm_bindgen::JsValue::from_str("MonarrGlobe")) {
+        if !globe.is_undefined() && !globe.is_null() {
+            if let Ok(set_fn) =
+                js_sys::Reflect::get(&globe, &wasm_bindgen::JsValue::from_str("setPrivacyMask"))
+            {
+                if let Some(f) = wasm_bindgen::JsCast::dyn_ref::<js_sys::Function>(&set_fn) {
+                    let _ = f.call1(&globe, &wasm_bindgen::JsValue::from_bool(enabled));
+                }
+            }
+        }
     }
 }

@@ -437,12 +437,15 @@ pub fn CmdPalette() -> impl IntoView {
                                 .enumerate()
                                 .map(|(idx, item)| {
                                     let cls = if idx == sel { "cmd-item selected" } else { "cmd-item" };
+                                    let is_sensitive = matches!(item.group, "Library" | "Transfer");
+                                    let title_cls = if is_sensitive { "trunc sensitive-text" } else { "trunc" };
+                                    let sub_cls = if is_sensitive { "trunc field-hint sensitive-text" } else { "trunc field-hint" };
                                     let act = item.action.clone();
                                     view! {
                                         <button class=cls type="button" on:click=move |_| run_action(act.clone())>
                                             <div style="min-width:0;text-align:left;">
-                                                <div class="trunc" style="font-weight:600;font-size:13.5px;">{item.title}</div>
-                                                <div class="trunc field-hint">{item.subtitle}</div>
+                                                <div class=title_cls style="font-weight:600;font-size:13.5px;">{item.title}</div>
+                                                <div class=sub_cls>{item.subtitle}</div>
                                             </div>
                                             <span class="badge">{item.group}</span>
                                         </button>

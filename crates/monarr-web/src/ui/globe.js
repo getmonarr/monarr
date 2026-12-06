@@ -2077,7 +2077,19 @@
         terminator: true,
         labels: true,
       };
-      this.privacyMask = false;
+      this.privacyMask = document.documentElement?.dataset?.incognito === 'true';
+      this._armedBanToken = null;
+      this._armedBanTimer = 0;
+      if (typeof MutationObserver !== 'undefined' && document.documentElement) {
+        this._incognitoObserver = new MutationObserver(() => {
+          const active = document.documentElement.dataset.incognito === 'true';
+          this.setPrivacyMask(active);
+        });
+        this._incognitoObserver.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ['data-incognito'],
+        });
+      }
       this.autoOrbit = false;
       this.reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
       this.dropPinMode = false;
@@ -2251,6 +2263,9 @@
       this.dropPinMode = false;
       this.hoverKey = null;
       this.selectedKey = null;
+      clearTimeout(this._armedBanTimer);
+      this._armedBanTimer = 0;
+      this._armedBanToken = null;
       this._homeFarSide = null;
       this._lastThemeLight = null;
       this._lastTermBucket = -1;
@@ -2307,6 +2322,7 @@
       }
 
       this._resize();
+      this.privacyMask = document.documentElement?.dataset?.incognito === 'true';
       if (!this._everMounted) {
         this._everMounted = true;
         this.dist = this._idealDefaultDist();
@@ -2826,12 +2842,18 @@
       this._syncControls();
     }
 
-    togglePrivacy() {
-      this.privacyMask = !this.privacyMask;
+    setPrivacyMask(enabled) {
+      const next = Boolean(enabled);
+      if (this.privacyMask === next) return;
+      this.privacyMask = next;
       this._markDirty();
       this._syncControls();
       this._renderInspector();
       this._renderTable();
+    }
+
+    togglePrivacy() {
+      this.setPrivacyMask(!this.privacyMask);
     }
 
     toggleLivePause() {
@@ -3012,11 +3034,24 @@
     }
 
     async saveHome(lat, lon, label) {
+      const latNum = Number(lat);
+      const lonNum = Number(lon);
+      if (
+        lat === '' ||
+        lon === '' ||
+        lat == null ||
+        lon == null ||
+        !Number.isFinite(latNum) ||
+        !Number.isFinite(lonNum)
+      ) {
+        this._toast('Disable Privacy Mask or enter valid coordinates before saving Home', 'warn');
+        return;
+      }
       try {
         const res = await this._apiJson('/api/v1/globe/home', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ lat: Number(lat), lon: Number(lon), label: String(label || 'Local Node') }),
+          body: JSON.stringify({ lat: latNum, lon: lonNum, label: String(label || 'Local Node') }),
         });
         this.home = res;
         this.dropPinMode = false;
@@ -3026,7 +3061,12 @@
         this.settingsOpen = false;
         const p = document.getElementById('globe-settings-popover');
         if (p) p.classList.add('hidden');
-        this._toast(`Home Anchor placed at ${res.label} (${res.lat.toFixed(2)}, ${res.lon.toFixed(2)})`, 'ok');
+        this._toast(
+          this.privacyMask
+            ? 'Home Anchor updated (Masked)'
+            : `Home Anchor placed at ${res.label} (${res.lat.toFixed(2)}, ${res.lon.toFixed(2)})`,
+          'ok'
+        );
         this.flyHome();
         this._syncControls();
       } catch (e) {
@@ -4154,7 +4194,8 @@
       } else if (hit.peer) {
         const p = hit.peer;
         const bk = backendNiceName(p.backend);
-        lines.push(`${bk}${p.network_label ? ' · ' + p.network_label : ''}`);
+        const netLabel = p.network_label ? (this.privacyMask ? 'Masked ASN' : p.network_label) : '';
+        lines.push(`${bk}${netLabel ? ' · ' + netLabel : ''}`);
         lines.push(`${p.client || 'Peer'} · ↓ ${fmtRate(p.dl_bps)} · ↑ ${fmtRate(p.ul_bps)}`);
         lines.push(`${Math.round((p.progress || 0) * 100)}% · ${p.rtt_ms != null ? p.rtt_ms + ' ms' : p.flags || 'Connected'}`);
       }
@@ -4188,11 +4229,17 @@
       const hit = this._pickAt(cssX, cssY);
       this.selectItem(hit ? hit.key : null);
       if (hit) {
-        this._announce(`Selected ${hit.area_label}`);
+        const announced = this.privacyMask ? (hit.peer?.country_code || 'Masked Region') : hit.area_label;
+        this._announce(`Selected ${announced}`);
       }
     }
 
     selectItem(key) {
+      if (this.selectedKey !== key) {
+        clearTimeout(this._armedBanTimer);
+        this._armedBanTimer = 0;
+        this._armedBanToken = null;
+      }
       this.selectedKey = key;
       this._markDirty();
       this._renderInspector();
@@ -4239,8 +4286,8 @@
         sub.textContent = it.isCluster
           ? `${it.count} colocated peers · Zero-IP privacy active`
           : it.isHistory
-          ? `Historical Flow Bucket · ${it.peer?.geo_key || ''}`
-          : `${it.peer?.torrent_name || ''} · ${backendNiceName(it.peer?.backend)}`;
+          ? `Historical Flow Bucket · ${this.privacyMask ? 'Masked' : (it.peer?.geo_key || '')}`
+          : `${this.privacyMask ? 'Masked Torrent' : (it.peer?.torrent_name || '')} · ${backendNiceName(it.peer?.backend)}`;
       }
       if (!body) return;
       body.replaceChildren();
@@ -4270,7 +4317,8 @@
           btn.type = 'button';
           btn.className = 'btn sm';
           btn.style.justifyContent = 'space-between';
-          const net = p.network_label ? ` · ${p.network_label}` : '';
+          const netVal = p.network_label ? (this.privacyMask ? 'Masked ASN' : p.network_label) : '';
+          const net = netVal ? ` · ${netVal}` : '';
           btn.textContent = `${p.client || backendNiceName(p.backend)}${net} · ↓${fmtRate(p.dl_bps)} ↑${fmtRate(p.ul_bps)}`;
           btn.onclick = () => {
             this.flyToLatLon(it.lat, it.lon, 1.85);
@@ -4287,7 +4335,7 @@
         const p = it.peer;
         addRow('Privacy Mode', 'Zero-IP (No raw IP stored)');
         addRow('Backend', backendNiceName(p.backend));
-        if (p.network_label) addRow('Network / ASN', p.network_label);
+        if (p.network_label) addRow('Network / ASN', this.privacyMask ? 'Masked ASN' : p.network_label);
         addRow('Client', p.client || 'Unknown');
         addRow('Progress', Math.round((p.progress || 0) * 100) + '%');
         addRow('Download Rate', fmtRate(p.dl_bps));
@@ -4330,9 +4378,33 @@
         actions.style.marginTop = '10px';
         const banBtn = document.createElement('button');
         banBtn.type = 'button';
-        banBtn.className = 'btn sm bad';
-        banBtn.textContent = 'Ban Peer (Token)';
-        banBtn.onclick = () => this.banPeerToken(p.peer_token);
+        banBtn.className = 'btn sm danger';
+        const isArmed = this._armedBanToken === p.peer_token;
+        banBtn.textContent = isArmed ? 'Click again to ban' : 'Ban Peer (Token)';
+        banBtn.setAttribute('aria-pressed', isArmed ? 'true' : 'false');
+        banBtn.onclick = () => {
+          if (this._armedBanToken === p.peer_token) {
+            clearTimeout(this._armedBanTimer);
+            this._armedBanTimer = 0;
+            this._armedBanToken = null;
+            this.banPeerToken(p.peer_token);
+          } else {
+            clearTimeout(this._armedBanTimer);
+            this._armedBanToken = p.peer_token;
+            banBtn.textContent = 'Click again to ban';
+            banBtn.setAttribute('aria-pressed', 'true');
+            this._armedBanTimer = setTimeout(() => {
+              if (this._armedBanToken === p.peer_token) {
+                this._armedBanToken = null;
+                this._armedBanTimer = 0;
+                if (banBtn.isConnected) {
+                  banBtn.textContent = 'Ban Peer (Token)';
+                  banBtn.setAttribute('aria-pressed', 'false');
+                }
+              }
+            }, 4000);
+          }
+        };
         const filtBtn = document.createElement('button');
         filtBtn.type = 'button';
         filtBtn.className = 'btn sm';
@@ -4433,7 +4505,9 @@
           : `${it.peer?.client || 'Peer'} (${backendNiceName(it.peer?.backend)})`;
         const c3 = document.createElement('td');
         c3.className = 'small muted';
-        c3.textContent = it.isCluster ? 'Cluster' : (it.peer?.network_label || '-');
+        c3.textContent = it.isCluster
+          ? 'Cluster'
+          : (it.peer?.network_label ? (this.privacyMask ? 'Masked ASN' : it.peer.network_label) : '-');
         const c4 = document.createElement('td');
         c4.className = 'mono small';
         c4.textContent = it.isHistory ? fmtBytes(it.downloaded_bytes) : fmtRate(it.dl_bps);
@@ -4708,8 +4782,12 @@
       if (sel) {
         const cur = this.hashFilter;
         const wantOpts = [['', `All Active Torrents (${this.torrents.length})`]];
-        for (const t of this.torrents) {
-          wantOpts.push([t.info_hash, `${t.name.slice(0, 40)} (${t.peer_count})`]);
+        for (let i = 0; i < this.torrents.length; i++) {
+          const t = this.torrents[i];
+          const label = this.privacyMask
+            ? `Torrent #${i + 1} (${t.peer_count} peers)`
+            : `${t.name.slice(0, 40)} (${t.peer_count})`;
+          wantOpts.push([t.info_hash, label]);
         }
         const needsRebuild =
           sel.options.length !== wantOpts.length ||
@@ -4754,12 +4832,25 @@
       }
       const navDot = document.getElementById('nav-globe-dot');
       if (navDot) navDot.classList.toggle('live', totalMapped > 0);
+      const homeSearchIn = document.getElementById('globe-home-search');
       const homeLabelIn = document.getElementById('globe-home-label');
       const homeLatIn = document.getElementById('globe-home-lat');
       const homeLonIn = document.getElementById('globe-home-lon');
-      if (homeLabelIn && document.activeElement !== homeLabelIn) homeLabelIn.value = this.home.label || 'Local Node';
-      if (homeLatIn && document.activeElement !== homeLatIn) homeLatIn.value = String(this.home.lat ?? 40.71);
-      if (homeLonIn && document.activeElement !== homeLonIn) homeLonIn.value = String(this.home.lon ?? -74.01);
+      for (const el of [homeSearchIn, homeLabelIn, homeLatIn, homeLonIn]) {
+        if (!el) continue;
+        el.style.filter = this.privacyMask ? 'blur(6px)' : '';
+      }
+      if (homeLabelIn && document.activeElement !== homeLabelIn) {
+        homeLabelIn.value = this.privacyMask ? 'Home (Masked)' : (this.home.label || 'Local Node');
+      }
+      if (homeLatIn && document.activeElement !== homeLatIn) {
+        homeLatIn.value = this.privacyMask ? '' : String(this.home.lat ?? 40.71);
+        homeLatIn.placeholder = this.privacyMask ? 'Masked' : 'Lat';
+      }
+      if (homeLonIn && document.activeElement !== homeLonIn) {
+        homeLonIn.value = this.privacyMask ? '' : String(this.home.lon ?? -74.01);
+        homeLonIn.placeholder = this.privacyMask ? 'Masked' : 'Lon';
+      }
 
       const presetsEl = document.getElementById('globe-home-presets');
       if (presetsEl && presetsEl.childElementCount === 0) {

@@ -1778,8 +1778,9 @@ struct ControlTransferBody {
 #[derive(Debug, Deserialize)]
 struct PruneBody {
     dry_run: Option<bool>,
+    #[serde(alias = "policy")]
     delete_policy: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "hashes")]
     info_hashes: Option<Vec<String>>,
 }
 
@@ -5753,6 +5754,14 @@ async fn api_guardian_prune(
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if let Some(ref hashes) = body.info_hashes {
+        if hashes.is_empty() || hashes.iter().all(|h| h.trim().is_empty()) {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "info_hashes must contain at least one non-empty hash when specified",
+            );
+        }
     }
     let policy = body.delete_policy.as_deref().map(|s| match s {
         "torrent_only" => DeletePolicy::TorrentOnly,
@@ -16831,6 +16840,162 @@ mod tests {
         .unwrap();
         assert_eq!(hist_body["limit"], 200);
         assert_eq!(hist_body["entries"][0]["action"], "pruned");
+    }
+
+    #[test]
+    fn prune_body_deserializes_canonical_legacy_aliases_and_additive_fields() {
+        let canonical: PruneBody = serde_json::from_str(
+            r#"{"dry_run":false,"delete_policy":"torrent_only","info_hashes":["h1","h2"],"future_field":true}"#,
+        )
+        .unwrap();
+        assert_eq!(canonical.dry_run, Some(false));
+        assert_eq!(canonical.delete_policy.as_deref(), Some("torrent_only"));
+        assert_eq!(
+            canonical.info_hashes,
+            Some(vec!["h1".to_string(), "h2".to_string()])
+        );
+
+        let aliased: PruneBody = serde_json::from_str(
+            r#"{"dry_run":false,"policy":"torrent_only","hashes":["legacy1"]}"#,
+        )
+        .unwrap();
+        assert_eq!(aliased.dry_run, Some(false));
+        assert_eq!(aliased.delete_policy.as_deref(), Some("torrent_only"));
+        assert_eq!(aliased.info_hashes, Some(vec!["legacy1".to_string()]));
+
+        let empty_sel: PruneBody =
+            serde_json::from_str(r#"{"dry_run":false,"info_hashes":[]}"#).unwrap();
+        assert_eq!(empty_sel.info_hashes, Some(vec![]));
+    }
+
+    #[tokio::test]
+    async fn guardian_prune_accepts_legacy_aliases_and_rejects_empty_selection() {
+        struct GuardianAliasControl;
+        #[async_trait]
+        impl ControlPlane for GuardianAliasControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(
+                &self,
+                _id: ModuleId,
+                _enabled: bool,
+            ) -> Result<ModuleDescriptor> {
+                Err(MonarrError::Policy("not used".into()))
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn guardian_prune_selected(
+                &self,
+                dry_run: Option<bool>,
+                policy: Option<DeletePolicy>,
+                info_hashes: Option<Vec<String>>,
+            ) -> Result<Value> {
+                Ok(json!({
+                    "dry_run": dry_run.unwrap_or(true),
+                    "policy_used": policy.unwrap_or(DeletePolicy::SafeHardlink),
+                    "pruned": info_hashes,
+                }))
+            }
+        }
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("g-tok")),
+                    ..Default::default()
+                },
+                control: Arc::new(GuardianAliasControl),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // Legacy aliases `hashes` + `policy` are accepted additively.
+        let alias_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/guardian/prune")
+                    .header(header::AUTHORIZATION, "Bearer g-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"dry_run":false,"policy":"torrent_only","hashes":["legacy1"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alias_resp.status(), StatusCode::OK);
+        let alias_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(alias_resp.into_body(), 16384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(alias_body["dry_run"], false);
+        assert_eq!(alias_body["policy_used"], "torrent_only");
+        assert_eq!(alias_body["pruned"], json!(["legacy1"]));
+
+        // Explicit empty `info_hashes: []` must fail closed with HTTP 400.
+        for bad_payload in [
+            r#"{"dry_run":false,"delete_policy":"torrent_only","info_hashes":[]}"#,
+            r#"{"dry_run":false,"policy":"torrent_only","hashes":[]}"#,
+            r#"{"dry_run":false,"delete_policy":"torrent_only","info_hashes":["   "]}"#,
+        ] {
+            let empty_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/guardian/prune")
+                        .header(header::AUTHORIZATION, "Bearer g-tok")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(bad_payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                empty_resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for payload {bad_payload}"
+            );
+        }
+
+        // Omitted `info_hashes` remains valid for full live prune.
+        let all_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/guardian/prune")
+                    .header(header::AUTHORIZATION, "Bearer g-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"dry_run":false,"delete_policy":"torrent_only"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(all_resp.status(), StatusCode::OK);
+        let all_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(all_resp.into_body(), 16384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(all_body["policy_used"], "torrent_only");
+        assert!(all_body["pruned"].is_null());
     }
 
     #[tokio::test]

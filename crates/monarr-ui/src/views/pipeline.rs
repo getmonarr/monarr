@@ -10,7 +10,34 @@ use crate::components::primitives::{
 use crate::state::{AppState, DetailTarget, ISearchTarget, PipelineTab, Route};
 use leptos::prelude::*;
 use serde_json::{json, Value};
-use wasm_bindgen_futures::spawn_local;
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::{spawn_local, JsFuture};
+
+const MAX_TORRENT_FILE_BYTES: usize = 32 * 1024 * 1024;
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
 
 #[component]
 pub fn PipelineView(tab: Signal<PipelineTab>) -> impl IntoView {
@@ -63,6 +90,42 @@ fn TransfersWorkspace() -> impl IntoView {
     let add_open = RwSignal::new(false);
     let magnet_in = RwSignal::new(String::new());
     let cat_in = RwSignal::new(String::new());
+    let paused_in = RwSignal::new(false);
+    let torrent_b64 = RwSignal::new(Option::<String>::None);
+    let torrent_filename = RwSignal::new(String::new());
+    let torrent_reading = RwSignal::new(false);
+    let drag_over = RwSignal::new(false);
+
+    let read_torrent_file = move |file: web_sys::File| {
+        let fname = file.name();
+        if (file.size() as usize) > MAX_TORRENT_FILE_BYTES {
+            app.toast("warn", "Torrent file exceeds 32 MiB limit");
+            return;
+        }
+        torrent_reading.set(true);
+        let promise = file.array_buffer();
+        spawn_local(async move {
+            match JsFuture::from(promise).await {
+                Ok(buf) => {
+                    let bytes = js_sys::Uint8Array::new(&buf).to_vec();
+                    if bytes.is_empty() {
+                        torrent_b64.set(None);
+                        torrent_filename.set(String::new());
+                        app.toast("warn", "Selected .torrent file is empty");
+                    } else {
+                        torrent_b64.set(Some(encode_base64(&bytes)));
+                        torrent_filename.set(fname);
+                    }
+                }
+                Err(e) => {
+                    torrent_b64.set(None);
+                    torrent_filename.set(String::new());
+                    app.toast("danger", format!("Failed to read .torrent file: {e:?}"));
+                }
+            }
+            torrent_reading.set(false);
+        });
+    };
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
@@ -147,9 +210,18 @@ fn TransfersWorkspace() -> impl IntoView {
         <div class="page-wrap">
             <div class="toolbar">
                 <div class="toolbar-group">
-                    <button class="btn sm primary" type="button" on:click=move |_| add_open.set(true)>
+                    <button class="btn sm primary" type="button" on:click=move |_| {
+                        add_open.set(true);
+                        if bt_telemetry.get_untracked().is_null() && app.is_module_running("bt-native") {
+                            spawn_local(async move {
+                                if let Ok(v) = api_get("/api/v1/transfers/bt-telemetry").await {
+                                    bt_telemetry.set(v);
+                                }
+                            });
+                        }
+                    }>
                         <Icon kind=IconKind::Plus size=14 />
-                        <span>"Add Magnet"</span>
+                        <span>"Add Transfer"</span>
                     </button>
                     <Show when=move || app.is_module_running("bt-native")>
                         <button
@@ -196,8 +268,28 @@ fn TransfersWorkspace() -> impl IntoView {
                         <div class="card-title">"Native BT Engine — Telemetry & Tuning Dials"</div>
                         <div class="flex">
                             <button class="btn xs" type="button" on:click=move |_| load_bt_panel()>"Refresh"</button>
-                            <button class="btn xs" type="button" on:click=move |_| { spawn_local(async move { let _ = api_post("/api/v1/transfers/bt-dials/commit", json!({})).await; app.toast("ok", "Dials committed"); }); }>"Commit"</button>
-                            <button class="btn xs warning" type="button" on:click=move |_| { spawn_local(async move { let _ = api_post("/api/v1/transfers/bt-dials/rollback", json!({})).await; app.toast("ok", "Dials rolled back"); }); }>"Rollback"</button>
+                            <button class="btn xs" type="button" on:click=move |_| {
+                                spawn_local(async move {
+                                    match api_post("/api/v1/transfers/bt-dials/commit", json!({})).await {
+                                        Ok(_) => {
+                                            app.toast("ok", "Dials committed");
+                                            load_bt_panel();
+                                        }
+                                        Err(e) => app.toast("danger", format!("Commit failed: {e}")),
+                                    }
+                                });
+                            }>"Commit"</button>
+                            <button class="btn xs warning" type="button" on:click=move |_| {
+                                spawn_local(async move {
+                                    match api_post("/api/v1/transfers/bt-dials/rollback", json!({})).await {
+                                        Ok(_) => {
+                                            app.toast("ok", "Dials rolled back");
+                                            load_bt_panel();
+                                        }
+                                        Err(e) => app.toast("danger", format!("Rollback failed: {e}")),
+                                    }
+                                });
+                            }>"Rollback"</button>
                         </div>
                     </div>
                     <div class="two-col">
@@ -303,14 +395,47 @@ fn TransfersWorkspace() -> impl IntoView {
                         <div class="drawer-backdrop" on:click=move |_| inspected_hash.set(None)>
                             <aside class="drawer-panel" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
                                 <div class="drawer-head">
-                                    <div><h3>"Transfer Inspector"</h3><div class="mono field-hint">{hash.clone()}</div></div>
+                                    <div><h3>"Transfer Inspector"</h3><div class="mono field-hint sensitive-text">{hash.clone()}</div></div>
                                     <button class="btn sm" type="button" on:click=move |_| inspected_hash.set(None)>"Close"</button>
                                 </div>
                                 <div class="drawer-body">
                                     <div class="flex wrap">
-                                        <button class="btn sm" type="button" on:click=move |_| { let h = h_p.clone(); spawn_local(async move { let _ = api_post(&format!("/api/v1/transfers/{}/control", url_encode(&h)), json!({ "action": "pause" })).await; app.trigger_refresh(); }); }>"Pause"</button>
-                                        <button class="btn sm primary" type="button" on:click=move |_| { let h = h_r.clone(); spawn_local(async move { let _ = api_post(&format!("/api/v1/transfers/{}/control", url_encode(&h)), json!({ "action": "resume" })).await; app.trigger_refresh(); }); }>"Resume"</button>
-                                        <button class="btn sm" type="button" on:click=move |_| { let h = h_c.clone(); spawn_local(async move { let _ = api_post(&format!("/api/v1/transfers/{}/control", url_encode(&h)), json!({ "action": "recheck" })).await; app.toast("ok", "Recheck started"); }); }>"Recheck"</button>
+                                        <button class="btn sm" type="button" on:click=move |_| {
+                                            let h = h_p.clone();
+                                            spawn_local(async move {
+                                                match api_post(&format!("/api/v1/transfers/{}/control", url_encode(&h)), json!({ "action": "pause" })).await {
+                                                    Ok(_) => {
+                                                        app.toast("ok", "Transfer paused");
+                                                        app.trigger_refresh();
+                                                    }
+                                                    Err(e) => app.toast("danger", format!("Pause failed: {e}")),
+                                                }
+                                            });
+                                        }>"Pause"</button>
+                                        <button class="btn sm primary" type="button" on:click=move |_| {
+                                            let h = h_r.clone();
+                                            spawn_local(async move {
+                                                match api_post(&format!("/api/v1/transfers/{}/control", url_encode(&h)), json!({ "action": "resume" })).await {
+                                                    Ok(_) => {
+                                                        app.toast("ok", "Transfer resumed");
+                                                        app.trigger_refresh();
+                                                    }
+                                                    Err(e) => app.toast("danger", format!("Resume failed: {e}")),
+                                                }
+                                            });
+                                        }>"Resume"</button>
+                                        <button class="btn sm" type="button" on:click=move |_| {
+                                            let h = h_c.clone();
+                                            spawn_local(async move {
+                                                match api_post(&format!("/api/v1/transfers/{}/control", url_encode(&h)), json!({ "action": "recheck" })).await {
+                                                    Ok(_) => {
+                                                        app.toast("ok", "Recheck started");
+                                                        app.trigger_refresh();
+                                                    }
+                                                    Err(e) => app.toast("danger", format!("Recheck failed: {e}")),
+                                                }
+                                            });
+                                        }>"Recheck"</button>
                                         <button class="btn sm danger" type="button" on:click=move |_| {
                                             app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
                                                 title: "Blocklist & Remove Transfer".to_string(),
@@ -333,26 +458,171 @@ fn TransfersWorkspace() -> impl IntoView {
             </Show>
 
             <Show when=move || add_open.get()>
-                <div class="backdrop" on:click=move |_| add_open.set(false)>
-                    <div class="modal-card narrow" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
-                        <div class="modal-head"><h3>"Add Magnet or Torrent URL"</h3><button class="btn sm" type="button" on:click=move |_| add_open.set(false)>"Close"</button></div>
-                        <div class="modal-body">
-                            <input type="text" placeholder="magnet:?xt=urn:btih:..." prop:value=move || magnet_in.get() on:input=move |ev| magnet_in.set(event_target_value(&ev)) />
-                            <input type="text" placeholder="Category (optional, e.g. tv-sonarr)" prop:value=move || cat_in.get() on:input=move |ev| cat_in.set(event_target_value(&ev)) />
-                            <button class="btn primary" type="button" on:click=move |_| {
-                                let m = magnet_in.get_untracked();
-                                let c = cat_in.get_untracked();
-                                if m.trim().is_empty() { return; }
-                                spawn_local(async move {
-                                    match api_post("/api/v1/transfers", json!({ "uri": m, "category": c })).await {
-                                        Ok(_) => { add_open.set(false); magnet_in.set(String::new()); app.toast("ok", "Transfer added"); app.trigger_refresh(); }
-                                        Err(e) => app.toast("danger", e.to_string()),
-                                    }
-                                });
-                            }>"Add Transfer"</button>
+                {move || {
+                    let public_disc_off = bt_telemetry
+                        .get()
+                        .get("public_discovery_compiled")
+                        .and_then(Value::as_bool)
+                        == Some(false);
+                    view! {
+                        <div class="backdrop" on:click=move |_| add_open.set(false)>
+                            <div class="modal-card narrow" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
+                                <div class="modal-head">
+                                    <h3>{if public_disc_off { "Add .torrent File (Primary)" } else { "Add Torrent or Magnet" }}</h3>
+                                    <button class="btn sm" type="button" on:click=move |_| add_open.set(false)>"Close"</button>
+                                </div>
+                                <div class="modal-body">
+                                    {public_disc_off.then(|| view! {
+                                        <div class="banner info">
+                                            <span>"Private-tracker build: Monarr BT public discovery (DHT/BEP-9) is disabled. Upload a .torrent file as the primary method; magnet links are only accepted by backends with public discovery."</span>
+                                        </div>
+                                    })}
+                                    <div
+                                        class="subbox stack"
+                                        style=move || {
+                                            if drag_over.get() {
+                                                "border:1px dashed var(--accent);background:var(--surface-2);gap:8px;"
+                                            } else {
+                                                "border:1px dashed var(--border);gap:8px;"
+                                            }
+                                        }
+                                        on:dragover=move |ev: web_sys::DragEvent| {
+                                            ev.prevent_default();
+                                            drag_over.set(true);
+                                        }
+                                        on:dragleave=move |_| drag_over.set(false)
+                                        on:drop=move |ev: web_sys::DragEvent| {
+                                            ev.prevent_default();
+                                            drag_over.set(false);
+                                            if let Some(file) = ev
+                                                .data_transfer()
+                                                .and_then(|dt| dt.files())
+                                                .and_then(|fl| fl.get(0))
+                                            {
+                                                read_torrent_file(file);
+                                            }
+                                        }
+                                    >
+                                        <div class="row">
+                                            <span class="field-label">
+                                                {if public_disc_off { ".torrent File (Primary)" } else { ".torrent File" }}
+                                            </span>
+                                            {public_disc_off.then(|| view! { <span class="badge ok">"Primary"</span> })}
+                                        </div>
+                                        <input
+                                            type="file"
+                                            accept=".torrent,application/x-bittorrent"
+                                            on:change=move |ev| {
+                                                if let Some(input) = ev
+                                                    .target()
+                                                    .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+                                                {
+                                                    if let Some(file) = input.files().and_then(|fl| fl.get(0)) {
+                                                        read_torrent_file(file);
+                                                    }
+                                                }
+                                            }
+                                        />
+                                        <div class="field-hint">
+                                            {move || {
+                                                if torrent_reading.get() {
+                                                    "Reading .torrent file...".to_string()
+                                                } else if !torrent_filename.get().is_empty() {
+                                                    format!("Loaded: {}", torrent_filename.get())
+                                                } else {
+                                                    "Drop a .torrent file here or browse from disk.".to_string()
+                                                }
+                                            }}
+                                        </div>
+                                        <Show when=move || torrent_b64.get().is_some()>
+                                            <button
+                                                class="btn xs"
+                                                type="button"
+                                                on:click=move |_| {
+                                                    torrent_b64.set(None);
+                                                    torrent_filename.set(String::new());
+                                                }
+                                            >"Clear .torrent File"</button>
+                                        </Show>
+                                    </div>
+                                    <div class="stack" style="gap:4px;">
+                                        <label class="field-label">
+                                            {if public_disc_off { "Magnet URI (External / Public Backends Only)" } else { "Or Magnet URI" }}
+                                        </label>
+                                        <input
+                                            type="text"
+                                            placeholder="magnet:?xt=urn:btih:..."
+                                            prop:value=move || magnet_in.get()
+                                            on:input=move |ev| magnet_in.set(event_target_value(&ev))
+                                        />
+                                    </div>
+                                    <input
+                                        type="text"
+                                        placeholder="Category (optional, e.g. tv-sonarr)"
+                                        prop:value=move || cat_in.get()
+                                        on:input=move |ev| cat_in.set(event_target_value(&ev))
+                                    />
+                                    <label class="check-row">
+                                        <input
+                                            type="checkbox"
+                                            prop:checked=move || paused_in.get()
+                                            on:change=move |ev| paused_in.set(event_target_checked(&ev))
+                                        />
+                                        <span>"Start paused"</span>
+                                    </label>
+                                    <button
+                                        class="btn primary"
+                                        type="button"
+                                        disabled=move || torrent_reading.get()
+                                        on:click=move |_| {
+                                            let b64 = torrent_b64.get_untracked();
+                                            let m = magnet_in.get_untracked();
+                                            let m_trim = m.trim();
+                                            let c = cat_in.get_untracked();
+                                            let c_trim = c.trim();
+                                            let paused = paused_in.get_untracked();
+
+                                            let mut body = serde_json::Map::new();
+                                            if let Some(encoded) = b64.filter(|s| !s.is_empty()) {
+                                                body.insert("torrent_base64".to_string(), Value::String(encoded));
+                                            } else if m_trim.len() >= 7 && m_trim[..7].eq_ignore_ascii_case("magnet:") {
+                                                body.insert("magnet".to_string(), Value::String(m_trim.to_string()));
+                                            } else if !m_trim.is_empty() {
+                                                app.toast("warn", "Enter a valid magnet: URI or upload a .torrent file");
+                                                return;
+                                            } else {
+                                                app.toast("warn", "Upload a .torrent file or enter a magnet: URI");
+                                                return;
+                                            }
+                                            if !c_trim.is_empty() {
+                                                body.insert("category".to_string(), Value::String(c_trim.to_string()));
+                                            }
+                                            if paused {
+                                                body.insert("paused".to_string(), Value::Bool(true));
+                                            }
+
+                                            spawn_local(async move {
+                                                match api_post("/api/v1/transfers", Value::Object(body)).await {
+                                                    Ok(_) => {
+                                                        add_open.set(false);
+                                                        magnet_in.set(String::new());
+                                                        cat_in.set(String::new());
+                                                        paused_in.set(false);
+                                                        torrent_b64.set(None);
+                                                        torrent_filename.set(String::new());
+                                                        app.toast("ok", "Transfer added");
+                                                        app.trigger_refresh();
+                                                    }
+                                                    Err(e) => app.toast("danger", e.to_string()),
+                                                }
+                                            });
+                                        }
+                                    >"Add Transfer"</button>
+                                </div>
+                            </div>
                         </div>
-                    </div>
-                </div>
+                    }
+                }}
             </Show>
         </div>
     }
@@ -730,9 +1000,13 @@ fn CrossSeedWorkspace() -> impl IntoView {
                 <div class="toolbar-group">
                     <button class="btn sm" type="button" on:click=move |_| {
                         spawn_local(async move {
-                            let _ = api_post("/api/v1/crossseed/search", json!({ "dry_run": true })).await;
-                            app.toast("ok", "Cross-seed dry-run search complete");
-                            app.trigger_refresh();
+                            match api_post("/api/v1/crossseed/search", json!({ "dry_run": true })).await {
+                                Ok(_) => {
+                                    app.toast("ok", "Cross-seed dry-run search complete");
+                                    app.trigger_refresh();
+                                }
+                                Err(e) => app.toast("danger", format!("Cross-seed dry-run failed: {e}")),
+                            }
                         });
                     }>"Run Search (Dry-Run)"</button>
                     <button class="btn sm primary" type="button" on:click=move |_| {

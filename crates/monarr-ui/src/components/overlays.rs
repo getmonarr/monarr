@@ -59,6 +59,16 @@ pub fn DangerConfirmModal() -> impl IntoView {
                 let subtitle = req.subtitle.clone();
                 let blast = req.blast_summary.clone();
                 let confirm_label = req.confirm_label.clone();
+                let payload_policy = req
+                    .payload
+                    .get("delete_policy")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let payload_target_count = req
+                    .payload
+                    .get("info_hashes")
+                    .and_then(Value::as_array)
+                    .map(Vec::len);
 
                 let on_exec = {
                     let req = req.clone();
@@ -117,6 +127,25 @@ pub fn DangerConfirmModal() -> impl IntoView {
                                 </button>
                             </div>
                             <div class="modal-body">
+                                {(payload_policy.is_some() || payload_target_count.is_some()).then(|| {
+                                    let pol_badge = payload_policy.clone().map(|p| {
+                                        let cls = match p.as_str() {
+                                            "force_delete" => "badge danger mono",
+                                            "torrent_only" => "badge info mono",
+                                            _ => "badge warn mono",
+                                        };
+                                        view! { <span class=cls>{format!("DeletePolicy: {p}")}</span> }
+                                    });
+                                    let cnt_badge = payload_target_count.map(|n| {
+                                        view! { <span class="badge accent mono">{format!("Targets: {n} selected")}</span> }
+                                    });
+                                    view! {
+                                        <div class="flex wrap" style="gap:6px;">
+                                            {cnt_badge}
+                                            {pol_badge}
+                                        </div>
+                                    }
+                                })}
                                 <div class="banner warn">
                                     <span>{blast}</span>
                                 </div>

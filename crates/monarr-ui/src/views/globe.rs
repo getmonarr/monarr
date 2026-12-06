@@ -9,15 +9,22 @@ pub fn GlobeView() -> impl IntoView {
     Effect::new(move |_| {
         let hash = app.globe_hash_filter.get();
         let backend = app.globe_backend_filter.get();
+        let incog = app.incognito.get_untracked();
         // Mount on next microtask so DOM nodes exist in document.
         let cb = wasm_bindgen::closure::Closure::once(move || {
             globe_mount(hash.as_deref(), backend.as_deref());
+            crate::state::sync_globe_privacy_mask(incog);
         });
         let _ = crate::api::window().set_timeout_with_callback_and_timeout_and_arguments_0(
             wasm_bindgen::JsCast::unchecked_ref(cb.as_ref()),
             0,
         );
         cb.forget();
+    });
+
+    Effect::new(move |_| {
+        let incog = app.incognito.get();
+        crate::state::sync_globe_privacy_mask(incog);
     });
 
     on_cleanup(move || {
@@ -154,16 +161,16 @@ pub fn GlobeView() -> impl IntoView {
                             </div>
                             <div class="globe-search-wrap">
                                 <div class="flex" style="gap:6px;">
-                                    <input id="globe-home-search" type="search" placeholder="Search city, state, ZIP, or country..." autocomplete="off" style="flex:1;" />
+                                    <input id="globe-home-search" class="sensitive-text" type="search" placeholder="Search city, state, ZIP, or country..." autocomplete="off" style="flex:1;" />
                                     <button id="globe-home-search-btn" class="btn xs" type="button" data-gaction="searchHomeLocation">"Search"</button>
                                 </div>
                                 <div id="globe-home-search-results" class="globe-search-results hidden" role="listbox"></div>
                             </div>
                             <div id="globe-home-presets" class="flex wrap" style="gap:4px;"></div>
                             <div class="flex wrap" style="gap:6px;">
-                                <input id="globe-home-label" type="text" placeholder="Label" style="flex:1;min-width:110px;" />
-                                <input id="globe-home-lat" type="number" step="0.01" placeholder="Lat" style="width:76px;" />
-                                <input id="globe-home-lon" type="number" step="0.01" placeholder="Lon" style="width:76px;" />
+                                <input id="globe-home-label" class="sensitive-text" type="text" placeholder="Label" style="flex:1;min-width:110px;" />
+                                <input id="globe-home-lat" class="sensitive-text" type="number" step="0.01" placeholder="Lat" style="width:76px;" />
+                                <input id="globe-home-lon" class="sensitive-text" type="number" step="0.01" placeholder="Lon" style="width:76px;" />
                                 <button class="btn xs primary" type="button" data-gaction="saveHome">"Save"</button>
                             </div>
                         </div>
