@@ -824,7 +824,12 @@ fn PlexWorkspace() -> impl IntoView {
                             }
                             spawn_local(async move {
                                 if !t.is_empty() {
-                                    if let Err(e) = api_post("/api/v1/secrets", json!({ "key": "plex.token", "value": t })).await {
+                                    if let Err(e) = api_post(
+                                        &format!("/api/v1/secrets/{}", url_encode("plex.token")),
+                                        json!({ "value": t }),
+                                    )
+                                    .await
+                                    {
                                         app.toast("danger", e.to_string());
                                         return;
                                     }

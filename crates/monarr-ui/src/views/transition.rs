@@ -325,8 +325,7 @@ fn copy_cmd_panel(
         "stack",
         vec![
             btn(btn_cls, btn_label, move || {
-                copy_to_clipboard(&joined);
-                app.toast("ok", toast_msg);
+                copy_to_clipboard(app, &joined, toast_msg);
             }),
             structured(res, empty_hint, true),
         ],
@@ -1004,8 +1003,7 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                     "2A. Media Roots, RemotePathMappings & Hardlink Proof",
                     "Verify atomic same-FS hardlinks and strict-whitelist tracker pinning",
                     vec![btn(vol_cls, "Copy Volume Flags", move || {
-                        copy_to_clipboard(&vol_flags);
-                        app.toast("ok", "Copied volume flags");
+                        copy_to_clipboard(app, &vol_flags, "Copied volume flags");
                     })],
                 ),
                 kv_grid(roots),
@@ -1164,8 +1162,7 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                         "stack",
                         vec![
                             btn(btn_cls, "Copy Stop Commands", move || {
-                                copy_to_clipboard(&joined);
-                                app.toast("ok", "Copied stop commands");
+                                copy_to_clipboard(app, &joined, "Copied stop commands");
                             }),
                             structured(
                                 art.get("stop_commands").cloned().unwrap_or(Value::Null),
@@ -1191,8 +1188,7 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                             "flex wrap",
                             vec![
                                 btn_dis("btn sm", "Copy".to_string(), is_empty, move || {
-                                    copy_to_clipboard(&c1);
-                                    app.toast("ok", format!("Copied {fname}"));
+                                    copy_to_clipboard(app, &c1, format!("Copied {fname}"));
                                 }),
                                 btn_dis(
                                     "btn sm",

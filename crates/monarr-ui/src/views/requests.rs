@@ -343,8 +343,7 @@ pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
                                             </div>
                                             <div class="flex">
                                                 <button class="btn xs" type="button" on:click=move |_| {
-                                                    copy_to_clipboard(&code_copy);
-                                                    app.toast("ok", "Invite code copied");
+                                                    copy_to_clipboard(app, &code_copy, "Invite code copied");
                                                 }>"Copy Code"</button>
                                                 <button class="btn xs danger" type="button" on:click=move |_| {
                                                     let i = id_d.clone();

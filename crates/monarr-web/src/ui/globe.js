@@ -1069,6 +1069,7 @@
       this.fiber = fiber || null;
       this.gl = canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'high-performance' });
       this.lost = false;
+      this.disposed = false;
       this.fiberVertCount = 0;
       if (!this.gl) throw new Error('WebGL2 unavailable');
       this._init();
@@ -1090,14 +1091,47 @@
 
     _prog(vs, fs) {
       const gl = this.gl;
+      const vsh = this._compile(gl.VERTEX_SHADER, vs);
+      const fsh = this._compile(gl.FRAGMENT_SHADER, fs);
       const p = gl.createProgram();
-      gl.attachShader(p, this._compile(gl.VERTEX_SHADER, vs));
-      gl.attachShader(p, this._compile(gl.FRAGMENT_SHADER, fs));
+      gl.attachShader(p, vsh);
+      gl.attachShader(p, fsh);
       gl.linkProgram(p);
+      gl.detachShader(p, vsh);
+      gl.detachShader(p, fsh);
+      gl.deleteShader(vsh);
+      gl.deleteShader(fsh);
       if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
-        throw new Error(gl.getProgramInfoLog(p));
+        const msg = gl.getProgramInfoLog(p);
+        gl.deleteProgram(p);
+        throw new Error(msg);
       }
       return p;
+    }
+
+    destroy() {
+      if (this.disposed) return;
+      this.disposed = true;
+      const gl = this.gl;
+      if (!gl) return;
+      try {
+        gl.bindVertexArray(null);
+        gl.bindBuffer(gl.ARRAY_BUFFER, null);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        for (const p of [this.sphereProg, this.haloProg, this.arcProg, this.nodeProg, this.fiberProg]) {
+          if (p) gl.deleteProgram(p);
+        }
+        for (const v of [this.sphereVao, this.arcVao, this.nodeVao, this.fiberVao]) {
+          if (v) gl.deleteVertexArray(v);
+        }
+        for (const b of [this.sVbo, this.sEbo, this.arcVbo, this.qVbo, this.nodeInstVbo, this.fiberVbo]) {
+          if (b) gl.deleteBuffer(b);
+        }
+        if (this.earthTex) gl.deleteTexture(this.earthTex);
+        const loseExt = gl.getExtension('WEBGL_lose_context');
+        if (loseExt) loseExt.loseContext();
+      } catch (_) {}
     }
 
     _init() {
@@ -1126,11 +1160,13 @@
       this.sphereVao = gl.createVertexArray();
       gl.bindVertexArray(this.sphereVao);
       const sVbo = gl.createBuffer();
+      this.sVbo = sVbo;
       gl.bindBuffer(gl.ARRAY_BUFFER, sVbo);
       gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(sPos), gl.STATIC_DRAW);
       gl.enableVertexAttribArray(0);
       gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
       const sEbo = gl.createBuffer();
+      this.sEbo = sEbo;
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, sEbo);
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(sIdx), gl.STATIC_DRAW);
 
@@ -1419,6 +1455,7 @@
       this.nodeVao = gl.createVertexArray();
       gl.bindVertexArray(this.nodeVao);
       const qVbo = gl.createBuffer();
+      this.qVbo = qVbo;
       gl.bindBuffer(gl.ARRAY_BUFFER, qVbo);
       gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
       gl.enableVertexAttribArray(0);
@@ -2088,6 +2125,11 @@
       this.glRenderer = null;
       this.c2dRenderer = null;
       this.use2DFallback = false;
+      this._everMounted = false;
+      this._lifecycleGen = 0;
+      this._boundSection = null;
+      this._boundStage = null;
+      this._globalListenersBound = false;
       this._mountPromise = null;
       this._stageRect = null;
       this._overlayRect = null;
@@ -2185,15 +2227,69 @@
       return aspect < 1.15 ? 3.65 : 3.22;
     }
 
+    _teardownDom() {
+      if (this._searchDebounce) {
+        clearTimeout(this._searchDebounce);
+        this._searchDebounce = 0;
+      }
+      if (this._stageObserver) {
+        try { this._stageObserver.disconnect(); } catch (_) {}
+        this._stageObserver = null;
+      }
+      if (this.glRenderer) {
+        this.glRenderer.destroy();
+        this.glRenderer = null;
+      }
+      this.c2dRenderer = null;
+      this._boundSection = null;
+      this._boundStage = null;
+      this._invalidateRects();
+      this.mounted = false;
+      this._mountPromise = null;
+      this.settingsOpen = false;
+      this.tableOpen = false;
+      this.dropPinMode = false;
+      this.hoverKey = null;
+      this.selectedKey = null;
+      this._homeFarSide = null;
+      this._lastThemeLight = null;
+      this._lastTermBucket = -1;
+      this._dirty = true;
+      const tip = document.getElementById('globe-tooltip');
+      if (tip) tip.classList.add('hidden');
+    }
+
     async mount(filterHash) {
       if (typeof filterHash === 'string') {
         this.hashFilter = filterHash.trim().toLowerCase();
       }
-      const firstMount = !this.mounted;
-      if (firstMount) {
+      const gen = this._lifecycleGen;
+      const section = document.getElementById('tab-globe');
+      const stage = document.getElementById('globe-stage');
+      const glCanvas = document.getElementById('globe-canvas');
+      const c2dCanvas = document.getElementById('globe-2d-canvas');
+      if (!section || !section.isConnected || !stage || !stage.isConnected) {
+        return;
+      }
+
+      const domChanged =
+        !this.mounted ||
+        this._boundSection !== section ||
+        this._boundStage !== stage ||
+        (glCanvas && (!this.glRenderer || this.glRenderer.canvas !== glCanvas || this.glRenderer.disposed)) ||
+        (c2dCanvas && (!this.c2dRenderer || this.c2dRenderer.canvas !== c2dCanvas));
+
+      if (domChanged) {
+        if (this.mounted || this.glRenderer || this.c2dRenderer || this._stageObserver) {
+          this._teardownDom();
+        }
         if (!this._mountPromise) {
           this._mountPromise = (async () => {
             await this._ensureLand();
+            if (gen !== this._lifecycleGen) return;
+            const curSection = document.getElementById('tab-globe');
+            const curStage = document.getElementById('globe-stage');
+            if (!curSection || !curSection.isConnected || !curStage || !curStage.isConnected) return;
             this._initRenderers();
             this._bindDom();
             this.mounted = true;
@@ -2203,8 +2299,16 @@
         }
         await this._mountPromise;
       }
+      if (gen !== this._lifecycleGen || !this.mounted) return;
+      const liveSection = document.getElementById('tab-globe');
+      if (!liveSection || !liveSection.isConnected) {
+        this._teardownDom();
+        return;
+      }
+
       this._resize();
-      if (firstMount) {
+      if (!this._everMounted) {
+        this._everMounted = true;
         this.dist = this._idealDefaultDist();
       }
       this.running = true;
@@ -2218,10 +2322,12 @@
       } else {
         await this.loadHistory('cumulative');
       }
+      if (gen !== this._lifecycleGen || !this.running) return;
       this._syncControls();
     }
 
     pause() {
+      this._lifecycleGen++;
       this.running = false;
       if (this.rafId) {
         cancelAnimationFrame(this.rafId);
@@ -2233,6 +2339,7 @@
       }
       this._pendingHover = null;
       this._disconnectWs();
+      this._teardownDom();
     }
 
     setFilterHash(hash) {
@@ -2299,16 +2406,26 @@
     _initRenderers() {
       const glCanvas = document.getElementById('globe-canvas');
       const c2dCanvas = document.getElementById('globe-2d-canvas');
+      if (this.glRenderer && (this.glRenderer.canvas !== glCanvas || this.glRenderer.disposed)) {
+        this.glRenderer.destroy();
+        this.glRenderer = null;
+      }
+      if (this.c2dRenderer && this.c2dRenderer.canvas !== c2dCanvas) {
+        this.c2dRenderer = null;
+      }
       if (c2dCanvas && !this.c2dRenderer) {
         this.c2dRenderer = new GlobeRenderer2D(c2dCanvas, this.landRings, this.borders, this.fiberData);
       }
+      this.use2DFallback = false;
       if (glCanvas) {
         try {
-          if (!this.glRenderer && !this.use2DFallback) {
-            this.glRenderer = new GlobeRendererWebGL2(glCanvas, this.landRings, this.borders, this.fiberData);
+          if (!this.glRenderer) {
+            const renderer = new GlobeRendererWebGL2(glCanvas, this.landRings, this.borders, this.fiberData);
+            this.glRenderer = renderer;
             glCanvas.addEventListener('webglcontextlost', (e) => {
               e.preventDefault();
-              if (this.glRenderer) this.glRenderer.lost = true;
+              if (renderer.disposed || this.glRenderer !== renderer) return;
+              renderer.lost = true;
               this.use2DFallback = true;
             });
           }
@@ -2342,6 +2459,7 @@
 
     _bindDom() {
       const section = document.getElementById('tab-globe');
+      this._boundSection = section || null;
       if (section) {
         section.querySelectorAll('[data-gbackend]').forEach((b) => {
           b.addEventListener('click', () => this.setBackendFilter(b.dataset.gbackend));
@@ -2444,8 +2562,13 @@
       });
 
       const stage = document.getElementById('globe-stage');
+      this._boundStage = stage || null;
       if (stage) {
-        if (typeof ResizeObserver === 'function' && !this._stageObserver) {
+        if (this._stageObserver) {
+          try { this._stageObserver.disconnect(); } catch (_) {}
+          this._stageObserver = null;
+        }
+        if (typeof ResizeObserver === 'function') {
           this._stageObserver = new ResizeObserver(() => {
             this._invalidateRects();
             if (this.running) this._resize();
@@ -2528,56 +2651,79 @@
         }, { passive: false });
       }
 
-      document.addEventListener('keydown', (e) => {
-        if (!this.running) return;
-        const tag = (document.activeElement && document.activeElement.tagName) || '';
-        if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
-        switch (e.key) {
-          case '1': this.setBackendFilter('all'); break;
-          case '2': this.setBackendFilter('qbittorrent'); break;
-          case '3': this.setBackendFilter('native_bt'); break;
-          case 'ArrowLeft': case 'a': case 'A':
-            this.autoOrbit = false; this._panLatLon(0, -6); this._syncOrbitBtn(); break;
-          case 'ArrowRight': case 'd': case 'D':
-            this.autoOrbit = false; this._panLatLon(0, 6); this._syncOrbitBtn(); break;
-          case 'ArrowUp': case 'w': case 'W':
-            this.autoOrbit = false; this._panLatLon(5, 0); this._syncOrbitBtn(); break;
-          case 'ArrowDown': case 's': case 'S':
-            this.autoOrbit = false; this._panLatLon(-5, 0); this._syncOrbitBtn(); break;
-          case '+': case '=':
-            this.zoomBy(0.86); break;
-          case '-': case '_':
-            this.zoomBy(1.16); break;
-          case ' ':
-            e.preventDefault();
-            if (this.mode === 'live') this.toggleLivePause();
-            else if (this.mode === 'timelapse') this.toggleTimelapsePlay();
-            break;
-          case 'h': case 'H':
-            this.flyHome(); break;
-          case 'm': case 'M':
-            this.toggleProjection(); break;
-          case 'f': case 'F':
-            this.setRouteMode(this.routeMode === 'fiber' ? 'arc' : 'fiber'); break;
-          case 'p': case 'P':
-            this.togglePrivacy(); break;
-          case 'Escape': {
-            const cmdPal = document.getElementById('cmd-palette');
-            if (e.defaultPrevented || (cmdPal && !cmdPal.classList.contains('hidden'))) break;
-            const hadOverlay = Boolean(this.dropPinMode || this.settingsOpen || this.tableOpen || this.selectedKey);
-            if (hadOverlay) {
-              this.dropPinMode = false;
-              this.settingsOpen = false;
-              this.tableOpen = false;
-              this.selectItem(null);
-              this._syncControls();
-            } else if (window.leaveGlobe) {
-              window.leaveGlobe();
+      if (!this._globalListenersBound) {
+        this._globalListenersBound = true;
+        window.addEventListener('resize', () => {
+          this._invalidateRects();
+          if (this.running) this._resize();
+        });
+        document.addEventListener('visibilitychange', () => {
+          if (!this.mounted || !document.getElementById('tab-globe')?.isConnected) return;
+          if (document.visibilityState === 'hidden') {
+            if (this.rafId) {
+              cancelAnimationFrame(this.rafId);
+              this.rafId = 0;
             }
-            break;
+            if (this._hoverRaf) {
+              cancelAnimationFrame(this._hoverRaf);
+              this._hoverRaf = 0;
+            }
+          } else if (this.running) {
+            this._markDirty();
+            this._startLoop();
           }
-        }
-      });
+        });
+        document.addEventListener('keydown', (e) => {
+          if (!this.running || !this.mounted || !document.getElementById('tab-globe')?.isConnected) return;
+          const tag = (document.activeElement && document.activeElement.tagName) || '';
+          if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+          switch (e.key) {
+            case '1': this.setBackendFilter('all'); break;
+            case '2': this.setBackendFilter('qbittorrent'); break;
+            case '3': this.setBackendFilter('native_bt'); break;
+            case 'ArrowLeft': case 'a': case 'A':
+              this.autoOrbit = false; this._panLatLon(0, -6); this._syncOrbitBtn(); break;
+            case 'ArrowRight': case 'd': case 'D':
+              this.autoOrbit = false; this._panLatLon(0, 6); this._syncOrbitBtn(); break;
+            case 'ArrowUp': case 'w': case 'W':
+              this.autoOrbit = false; this._panLatLon(5, 0); this._syncOrbitBtn(); break;
+            case 'ArrowDown': case 's': case 'S':
+              this.autoOrbit = false; this._panLatLon(-5, 0); this._syncOrbitBtn(); break;
+            case '+': case '=':
+              this.zoomBy(0.86); break;
+            case '-': case '_':
+              this.zoomBy(1.16); break;
+            case ' ':
+              e.preventDefault();
+              if (this.mode === 'live') this.toggleLivePause();
+              else if (this.mode === 'timelapse') this.toggleTimelapsePlay();
+              break;
+            case 'h': case 'H':
+              this.flyHome(); break;
+            case 'm': case 'M':
+              this.toggleProjection(); break;
+            case 'f': case 'F':
+              this.setRouteMode(this.routeMode === 'fiber' ? 'arc' : 'fiber'); break;
+            case 'p': case 'P':
+              this.togglePrivacy(); break;
+            case 'Escape': {
+              const cmdPal = document.getElementById('cmd-palette');
+              if (e.defaultPrevented || (cmdPal && !cmdPal.classList.contains('hidden'))) break;
+              const hadOverlay = Boolean(this.dropPinMode || this.settingsOpen || this.tableOpen || this.selectedKey);
+              if (hadOverlay) {
+                this.dropPinMode = false;
+                this.settingsOpen = false;
+                this.tableOpen = false;
+                this.selectItem(null);
+                this._syncControls();
+              } else if (window.leaveGlobe) {
+                window.leaveGlobe();
+              }
+              break;
+            }
+          }
+        });
+      }
     }
 
     _panLatLon(dLat, dLon) {
@@ -4460,6 +4606,18 @@
       this._syncBackendPills();
       this._syncOrbitBtn();
       this._renderCallouts();
+      const tblDrawer = document.getElementById('globe-table-drawer');
+      if (tblDrawer) tblDrawer.classList.toggle('hidden', !this.tableOpen);
+      const tblBtn = document.getElementById('globe-table-btn');
+      if (tblBtn) tblBtn.classList.toggle('active', this.tableOpen);
+      const setPop = document.getElementById('globe-settings-popover');
+      if (setPop) setPop.classList.toggle('hidden', !this.settingsOpen);
+      const rSlider = document.getElementById('globe-replay-slider');
+      if (rSlider) {
+        rSlider.max = String(Math.max(0, this.replayRing.length - 1));
+        rSlider.value = this.replayIdx >= 0 ? String(this.replayIdx) : rSlider.max;
+      }
+
       const stageEl = document.getElementById('globe-stage');
       if (stageEl) {
         stageEl.classList.toggle('table-open', Boolean(this.tableOpen));

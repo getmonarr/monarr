@@ -1,3 +1,4 @@
+use crate::state::AppState;
 use leptos::prelude::*;
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
@@ -393,8 +394,90 @@ pub fn register_leave_globe(cb: impl Fn() + 'static) {
     closure.forget();
 }
 
-pub fn copy_to_clipboard(text: &str) {
-    let _ = window().navigator().clipboard().write_text(text);
+/// Fallback clipboard copy via temporary off-screen `<textarea>` and
+/// `document.execCommand('copy')` for non-HTTPS LAN origins or rejected async writes.
+#[allow(deprecated)]
+fn exec_command_copy(text: &str) -> bool {
+    let doc = document();
+    let Ok(el) = doc.create_element("textarea") else {
+        return false;
+    };
+    let Ok(ta) = el.dyn_into::<web_sys::HtmlTextAreaElement>() else {
+        return false;
+    };
+    ta.set_value(text);
+    let _ = ta.set_attribute("readonly", "");
+    let _ = ta.set_attribute("aria-hidden", "true");
+    let html_el: &web_sys::HtmlElement = ta.as_ref();
+    let st = html_el.style();
+    let _ = st.set_property("position", "fixed");
+    let _ = st.set_property("left", "-9999px");
+    let _ = st.set_property("top", "0");
+    let _ = st.set_property("opacity", "0");
+    let _ = st.set_property("pointer-events", "none");
+
+    let prev_focus = doc.active_element();
+    let Some(body) = doc.body() else {
+        return false;
+    };
+    if body.append_child(&ta).is_err() {
+        return false;
+    }
+    let _ = ta.focus();
+    ta.select();
+    let _ = ta.set_selection_range(0, u32::MAX);
+    let ok = doc
+        .dyn_ref::<web_sys::HtmlDocument>()
+        .and_then(|hd| hd.exec_command("copy").ok())
+        .unwrap_or(false);
+    ta.remove();
+    if let Some(prev) = prev_focus.and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok()) {
+        let _ = prev.focus();
+    }
+    ok
+}
+
+/// Copies `text` to the clipboard without throwing on non-secure HTTP LAN origins
+/// or leaking unhandled Promise rejections, showing `ok_msg` only when copy succeeds.
+pub fn copy_to_clipboard(app: AppState, text: impl Into<String>, ok_msg: impl Into<String>) {
+    let text = text.into();
+    let ok_msg = ok_msg.into();
+    let nav = window().navigator();
+    if let Ok(clip_val) = js_sys::Reflect::get(&nav, &JsValue::from_str("clipboard")) {
+        if !clip_val.is_undefined() && !clip_val.is_null() {
+            if let Ok(wt) = js_sys::Reflect::get(&clip_val, &JsValue::from_str("writeText")) {
+                if wt.is_function() {
+                    if let Ok(clipboard) = clip_val.dyn_into::<web_sys::Clipboard>() {
+                        let promise = clipboard.write_text(&text);
+                        spawn_local(async move {
+                            match JsFuture::from(promise).await {
+                                Ok(_) => app.toast("ok", ok_msg),
+                                Err(_) => {
+                                    if exec_command_copy(&text) {
+                                        app.toast("ok", ok_msg);
+                                    } else {
+                                        app.toast(
+                                            "warn",
+                                            "Copy to clipboard failed (window unfocused or blocked) — copy manually",
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    if exec_command_copy(&text) {
+        app.toast("ok", ok_msg);
+    } else {
+        app.toast(
+            "warn",
+            "Clipboard unavailable on this origin — copy manually",
+        );
+    }
 }
 
 pub fn download_text_file(filename: &str, mime: &str, content: &str) {

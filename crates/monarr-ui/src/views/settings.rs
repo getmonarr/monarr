@@ -90,8 +90,11 @@ fn IndexersWorkspace() -> impl IntoView {
                     }>"Sync *arr"</button>
                     <button class="btn sm" type="button" on:click=move |_| {
                         let origin = crate::api::window().location().origin().unwrap_or_default();
-                        copy_to_clipboard(&format!("{origin}/torznab/all/api"));
-                        app.toast("ok", "Copied Torznab URL");
+                        copy_to_clipboard(
+                            app,
+                            format!("{origin}/torznab/all/api"),
+                            "Copied Torznab URL",
+                        );
                     }>"Copy Torznab URL"</button>
                 </div>
             </div>
@@ -875,11 +878,20 @@ fn VaultWorkspace() -> impl IntoView {
                                 <div class="modal-body">
                                     <input type="password" placeholder="Paste API key, token, or passkey..." prop:value=move || edit_val.get() on:input=move |ev| edit_val.set(event_target_value(&ev)) />
                                     <button class="btn primary" type="button" on:click=move |_| {
-                                        let val = edit_val.get_untracked();
+                                        let val = edit_val.get_untracked().trim().to_string();
+                                        if val.is_empty() {
+                                            app.toast("warn", "Enter a secret value");
+                                            return;
+                                        }
                                         let k = k_save.clone();
                                         edit_val.set(String::new());
                                         spawn_local(async move {
-                                            match api_post("/api/v1/secrets", json!({ "key": k, "value": val })).await {
+                                            match api_post(
+                                                &format!("/api/v1/secrets/{}", url_encode(&k)),
+                                                json!({ "value": val }),
+                                            )
+                                            .await
+                                            {
                                                 Ok(_) => { edit_key.set(None); app.toast("ok", "Secret sealed in AES-256-GCM Vault"); app.trigger_refresh(); }
                                                 Err(e) => app.toast("danger", e.to_string()),
                                             }
@@ -1099,8 +1111,7 @@ fn SystemWorkspace() -> impl IntoView {
                     </div>
                     <button class="btn sm primary" type="button" on:click=move |_| {
                         let origin = crate::api::window().location().origin().unwrap_or_default();
-                        copy_to_clipboard(&format!("{origin}/mcp"));
-                        app.toast("ok", "Copied /mcp URL");
+                        copy_to_clipboard(app, format!("{origin}/mcp"), "Copied /mcp URL");
                     }>"Copy /mcp URL"</button>
                 </div>
             </div>

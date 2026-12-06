@@ -99,6 +99,7 @@
 }
 
 @media (max-width: 900px), (pointer: coarse) {
+  .brand-btn,
   .rail-item,
   .btn,
   .btn.sm,
@@ -123,6 +124,10 @@
   .globe-search-item {
     min-height: 44px;
     height: auto;
+  }
+  .brand-btn,
+  .check-row {
+    min-width: 44px;
   }
   .btn,
   .btn.sm,

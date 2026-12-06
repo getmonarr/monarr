@@ -2637,8 +2637,11 @@ fn LiveTvEndpoints() -> impl IntoView {
                                                     class="btn sm"
                                                     type="button"
                                                     on:click=move |_| {
-                                                        copy_to_clipboard(&url_copy);
-                                                        app.toast("ok", format!("Copied {t_copy} URL"));
+                                                        copy_to_clipboard(
+                                                            app,
+                                                            &url_copy,
+                                                            format!("Copied {t_copy} URL"),
+                                                        );
                                                     }
                                                 >"Copy"</button>
                                             </div>
@@ -3394,8 +3397,7 @@ fn LiveTvEndpoints() -> impl IntoView {
                                             <div class="row">
                                                 <span class="field-label">"Scoped Stream Token (HDHR / M3U / XMLTV)"</span>
                                                 <button class="btn xs primary" type="button" on:click=move |_| {
-                                                    copy_to_clipboard(&tok_copy);
-                                                    app.toast("ok", "Stream token copied");
+                                                    copy_to_clipboard(app, &tok_copy, "Stream token copied");
                                                 }>"Copy Token"</button>
                                             </div>
                                             <div class="endpoint-url mono">{raw_tok}</div>
@@ -3406,8 +3408,7 @@ fn LiveTvEndpoints() -> impl IntoView {
                                             <div class="row">
                                                 <span class="field-label">{format!("Xtream Codes Password ({xc_u})")}</span>
                                                 <button class="btn xs primary" type="button" on:click=move |_| {
-                                                    copy_to_clipboard(&xcp_copy);
-                                                    app.toast("ok", "XC password copied");
+                                                    copy_to_clipboard(app, &xcp_copy, "XC password copied");
                                                 }>"Copy XC Password"</button>
                                             </div>
                                             <div class="endpoint-url mono">{xc_p}</div>

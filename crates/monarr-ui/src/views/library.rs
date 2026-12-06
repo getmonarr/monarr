@@ -3,7 +3,7 @@ use crate::api::{
     url_encode,
 };
 use crate::components::icons::{Icon, IconKind};
-use crate::state::{AppState, DeleteTarget, DetailTarget, LibraryTab, Route};
+use crate::state::{AppState, DeleteTarget, DetailTarget, LibraryTab, OpsTab, Route};
 use crate::views::schedule::kit::*;
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -1345,6 +1345,7 @@ fn collections_workspace(app: AppState) -> AnyView {
     let rules = RwSignal::new(Vec::<Value>::new());
     let overlays = RwSignal::new(Value::Null);
     let diff_out = RwSignal::new(Value::Null);
+    let plex_configured = RwSignal::new(Option::<bool>::None);
     let yaml_open = RwSignal::new(false);
     let yaml_txt = RwSignal::new(String::new());
     let preview_id = RwSignal::new(String::new());
@@ -1352,12 +1353,22 @@ fn collections_workspace(app: AppState) -> AnyView {
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
+        let mods = app.modules.get();
+        let plex_running = !mods.is_empty() && app.is_module_running("plex");
+        if !mods.is_empty() && !plex_running {
+            plex_configured.set(Some(false));
+        }
         spawn_local(async move {
             if let Ok(v) = api_get("/api/v1/collections/rules").await {
                 rules.set(arr_field(&v, &["rules", "collections", "items"]).to_vec());
             }
             if let Ok(v) = api_get("/api/v1/collections/overlays").await {
                 overlays.set(v);
+            }
+            if plex_running {
+                if let Ok(v) = api_get("/api/v1/plex/status").await {
+                    plex_configured.set(Some(b_field(&v, &["configured"])));
+                }
             }
         });
     });
@@ -1371,14 +1382,44 @@ fn collections_workspace(app: AppState) -> AnyView {
                     spawn_local(async move {
                         match api_post("/api/v1/collections/dry-run", json!({})).await {
                             Ok(v) => {
+                                let local_only =
+                                    v.get("plex_configured").and_then(Value::as_bool) == Some(false);
+                                if local_only {
+                                    plex_configured.set(Some(false));
+                                }
+                                preview_out.set(Value::Null);
                                 diff_out.set(v);
-                                app.toast("ok", "Dry-run diff ready");
+                                if local_only {
+                                    app.toast(
+                                        "info",
+                                        "Local collection rule preview ready (Plex not configured)",
+                                    );
+                                } else {
+                                    app.toast("ok", "Dry-run diff ready");
+                                }
                             }
-                            Err(e) => app.toast("danger", e.to_string()),
+                            Err(e) => {
+                                if e.status == 400 && plex_configured.get_untracked() != Some(true)
+                                {
+                                    app.toast(
+                                        "warn",
+                                        "Configure Plex server URL & token before syncing with Plex",
+                                    );
+                                } else {
+                                    app.toast("danger", e.to_string());
+                                }
+                            }
                         }
                     });
                 }),
                 btn("btn sm primary", "Sync to Plex", move || {
+                    if plex_configured.get_untracked() == Some(false) {
+                        app.toast(
+                            "warn",
+                            "Configure Plex URL & token in Operations → Plex Server before syncing to Plex",
+                        );
+                        return;
+                    }
                     fire_post(
                         app,
                         "/api/v1/collections/sync".to_string(),
@@ -1526,7 +1567,28 @@ fn collections_workspace(app: AppState) -> AnyView {
                     kids.push(structured(prev, "", true));
                     el("stack", kids)
                 } else if !diff.is_null() {
-                    structured(diff, "No dry-run differences.", true)
+                    let local_only =
+                        diff.get("plex_configured").and_then(Value::as_bool) == Some(false);
+                    let note = s_field(&diff, &["note"]).to_string();
+                    let mut kids = Vec::new();
+                    if local_only {
+                        let msg = if note.is_empty() {
+                            "Plex is not configured — showing local catalog rule preview."
+                                .to_string()
+                        } else {
+                            note
+                        };
+                        kids.push(
+                            view! {
+                                <div class="banner info" role="status">
+                                    <span>{msg}</span>
+                                </div>
+                            }
+                            .into_any(),
+                        );
+                    }
+                    kids.push(structured(diff, "No dry-run differences.", true));
+                    el("stack", kids)
                 } else {
                     structured(
                         ov,
@@ -1558,8 +1620,34 @@ fn collections_workspace(app: AppState) -> AnyView {
         .into_any()
     });
 
+    let plex_banner = dyn_v(move || {
+        if plex_configured.get() != Some(false) {
+            return empty();
+        }
+        view! {
+            <div class="banner info" role="status">
+                <span>
+                    "Plex server is not configured — Dry-Run Diff runs a local catalog rule preview; configure Plex to diff and sync live Plex collections."
+                </span>
+                <button
+                    class="btn xs primary"
+                    type="button"
+                    on:click=move |_| app.navigate(Route::Ops(OpsTab::Plex))
+                >
+                    "Configure Plex"
+                </button>
+            </div>
+        }
+        .into_any()
+    });
+
     el(
         "page-wrap",
-        vec![toolbar, el("two-col", vec![rules_card, overlay_card]), yaml_modal],
+        vec![
+            toolbar,
+            plex_banner,
+            el("two-col", vec![rules_card, overlay_card]),
+            yaml_modal,
+        ],
     )
 }
