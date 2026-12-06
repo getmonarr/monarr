@@ -56,6 +56,25 @@ const MIGRATION_0029: &str = include_str!("../migrations/0029_indexer_telemetry.
 const MIGRATION_0030: &str = include_str!("../migrations/0030_transition_service.sql");
 const MIGRATION_0031: &str = include_str!("../migrations/0031_livetv_dispatcharr.sql");
 
+#[derive(Debug, Clone, Default)]
+pub struct ProtectedInodeRaw {
+    pub media_files: Vec<(String, i64, i64)>,
+    pub crossseed_rows: Vec<(String, String, String, Option<String>)>,
+    pub inode_count: u64,
+    pub shared_inodes: Vec<(i64, i64)>,
+}
+
+pub(crate) fn parse_rfc3339_utc(raw: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
+}
+
+pub(crate) fn parse_rfc3339_opt_utc(raw: Option<&str>) -> Option<DateTime<Utc>> {
+    raw.and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuardianAuditLogEntry {
     pub id: String,
@@ -537,13 +556,15 @@ impl Database {
                 .map_err(|e| MonarrError::Database(format!("exclusive lock setup failed: {e}")))?;
         }
 
+        conn.set_prepared_statement_cache_capacity(128);
+
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
              PRAGMA temp_store = MEMORY;
-             PRAGMA cache_size = -4000;
+             PRAGMA cache_size = -8000;
              PRAGMA mmap_size = 0;
              PRAGMA journal_size_limit = 8388608;",
         )
@@ -579,6 +600,11 @@ impl Database {
             })),
         };
         db.run_migrations()?;
+        if is_file_backed {
+            if let Ok(guard) = db.conn.lock() {
+                let _ = guard.conn.execute_batch("PRAGMA optimize(0x10002);");
+            }
+        }
         Ok(db)
     }
 
@@ -1609,10 +1635,45 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_tfb_inode
                 ON transfer_file_bindings(dev, ino);
             CREATE INDEX IF NOT EXISTS idx_tfb_media_file
-                ON transfer_file_bindings(media_file_id);",
+                ON transfer_file_bindings(media_file_id);
+            CREATE INDEX IF NOT EXISTS idx_catalog_items_kind_title
+                ON catalog_items(kind, title);
+            CREATE INDEX IF NOT EXISTS idx_media_files_active_imported
+                ON media_files(imported_at DESC) WHERE superseded = 0;
+            CREATE INDEX IF NOT EXISTS idx_media_files_active_item_path
+                ON media_files(catalog_item_id, path) WHERE superseded = 0;
+            CREATE INDEX IF NOT EXISTS idx_media_files_active_covering
+                ON media_files(path, dev, ino) WHERE superseded = 0;
+            CREATE INDEX IF NOT EXISTS idx_inode_nlink_shared
+                ON inode_index(dev, ino) WHERE nlink > 1;
+            CREATE INDEX IF NOT EXISTS idx_catalog_nodes_wanted_tv
+                ON catalog_nodes(catalog_item_id, index_number, secondary_index)
+                WHERE node_kind = 'episode' AND monitored = 1;
+            CREATE INDEX IF NOT EXISTS idx_catalog_artwork_kind_item_pinned
+                ON catalog_artwork(kind, catalog_item_id, pinned);
+            CREATE INDEX IF NOT EXISTS idx_metadata_sync_retry_item
+                ON metadata_sync_state(next_retry_at, catalog_item_id)
+                WHERE next_retry_at IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_postprocess_jobs_prio_upd
+                ON postprocess_jobs(priority DESC, updated_at DESC);",
         )
         .map_err(|e| MonarrError::Database(format!("mcp_audit_log migration failed: {e}")))?;
         Ok(())
+    }
+
+    fn lock_conn_and_run<F, R>(conn: &Arc<Mutex<ManagedConn>>, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut Connection) -> Result<R>,
+    {
+        let wait_started = std::time::Instant::now();
+        let mut guard = conn
+            .lock()
+            .map_err(|_| MonarrError::Database("db mutex poisoned".into()))?;
+        let wait_ms = wait_started.elapsed().as_millis();
+        if wait_ms >= 25 {
+            tracing::warn!(wait_ms, "monarr-db mutex contention detected");
+        }
+        f(&mut guard.conn)
     }
 
     pub async fn with_conn<F, T>(&self, f: F) -> Result<T>
@@ -1621,19 +1682,101 @@ impl Database {
         T: Send + 'static,
     {
         let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || Self::lock_conn_and_run(&conn, f))
+            .await
+            .map_err(|e| MonarrError::Database(format!("blocking db task failed: {e}")))?
+    }
+
+    /// Run a SQLite read/extract closure under the exclusive connection mutex, release the
+    /// mutex immediately, and then perform CPU-heavy decoding/mapping (`post_op`) off-lock.
+    pub async fn with_conn_map<F, R, G, T>(&self, db_op: F, post_op: G) -> Result<T>
+    where
+        F: FnOnce(&mut Connection) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+        G: FnOnce(R) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
-            let wait_started = std::time::Instant::now();
-            let mut guard = conn
-                .lock()
-                .map_err(|_| MonarrError::Database("db mutex poisoned".into()))?;
-            let wait_ms = wait_started.elapsed().as_millis();
-            if wait_ms >= 25 {
-                tracing::warn!(wait_ms, "monarr-db mutex contention detected");
-            }
-            f(&mut guard.conn)
+            let raw = Self::lock_conn_and_run(&conn, db_op)?;
+            post_op(raw)
         })
         .await
         .map_err(|e| MonarrError::Database(format!("blocking db task failed: {e}")))?
+    }
+
+    /// Fetch raw protected-inode tuples using covering indexes so callers can build
+    /// `HashSet`s after the database mutex has been released.
+    pub async fn load_protected_inode_raw(&self) -> Result<ProtectedInodeRaw> {
+        self.with_conn(|conn| {
+            let mut raw = ProtectedInodeRaw::default();
+            {
+                let mut stmt = conn
+                    .prepare_cached("SELECT path, dev, ino FROM media_files WHERE superseded = 0")
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for row in rows {
+                    raw.media_files
+                        .push(row.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+            }
+            {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT source_info_hash, candidate_info_hash, link_path, source_path
+                         FROM crossseed_records",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                        ))
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for row in rows {
+                    raw.crossseed_rows
+                        .push(row.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+            }
+            {
+                let mut cnt_stmt = conn
+                    .prepare_cached("SELECT COUNT(*) FROM inode_index")
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let inode_count: i64 = cnt_stmt
+                    .query_row([], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                raw.inode_count = inode_count.max(0) as u64;
+
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT dev, ino FROM inode_index WHERE nlink > 1
+                         UNION
+                         SELECT dev, ino FROM inode_index GROUP BY dev, ino HAVING COUNT(*) > 1",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for row in rows {
+                    raw.shared_inodes
+                        .push(row.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+            }
+            Ok(raw)
+        })
+        .await
     }
 
     pub async fn journal_mode(&self) -> Result<String> {
@@ -1721,9 +1864,28 @@ impl Database {
 
     // ---- Catalog Items ----
 
+    fn prepare_catalog_item_write(item: &CatalogItem) -> Result<PreparedCatalogItem> {
+        let meta_str = serde_json::to_string(&item.metadata_json)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(PreparedCatalogItem {
+            id: item.id.clone(),
+            kind: item.kind.as_str().to_string(),
+            title: item.title.clone(),
+            year: item.year.map(i64::from),
+            external_id: item.external_id.clone(),
+            monitored: i64::from(item.monitored),
+            quality_profile: item.quality_profile.clone(),
+            root_path: item.root_path.to_string_lossy().into_owned(),
+            status: item.status.clone(),
+            meta_str,
+            created_at: item.created_at.to_rfc3339(),
+            updated_at: item.updated_at.to_rfc3339(),
+        })
+    }
+
     pub async fn upsert_catalog_item(&self, item: &CatalogItem) -> Result<()> {
-        let item = item.clone();
-        self.with_conn(move |conn| Self::exec_upsert_catalog_item(conn, &item))
+        let prepared = Self::prepare_catalog_item_write(item)?;
+        self.with_conn(move |conn| Self::exec_upsert_catalog_item(conn, &prepared))
             .await
     }
 
@@ -1731,7 +1893,10 @@ impl Database {
         if items.is_empty() {
             return Ok(());
         }
-        let batch = items.to_vec();
+        let mut batch = Vec::with_capacity(items.len());
+        for item in items {
+            batch.push(Self::prepare_catalog_item_write(item)?);
+        }
         self.with_conn(move |conn| {
             let tx = conn
                 .unchecked_transaction()
@@ -1745,109 +1910,83 @@ impl Database {
         .await
     }
 
-    fn exec_upsert_catalog_item(conn: &Connection, item: &CatalogItem) -> Result<()> {
-        let meta_str = serde_json::to_string(&item.metadata_json)
+    fn exec_upsert_catalog_item(conn: &Connection, item: &PreparedCatalogItem) -> Result<()> {
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT INTO catalog_items (id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(id) DO UPDATE SET
+                   title = excluded.title,
+                   year = excluded.year,
+                   external_id = excluded.external_id,
+                   monitored = excluded.monitored,
+                   quality_profile = excluded.quality_profile,
+                   root_path = excluded.root_path,
+                   status = excluded.status,
+                   metadata_json = excluded.metadata_json,
+                   updated_at = excluded.updated_at",
+            )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
-        conn.execute(
-            "INSERT INTO catalog_items (id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-             ON CONFLICT(id) DO UPDATE SET
-               title = excluded.title,
-               year = excluded.year,
-               external_id = excluded.external_id,
-               monitored = excluded.monitored,
-               quality_profile = excluded.quality_profile,
-               root_path = excluded.root_path,
-               status = excluded.status,
-               metadata_json = excluded.metadata_json,
-               updated_at = excluded.updated_at",
-            params![
-                item.id,
-                item.kind.as_str(),
-                item.title,
-                item.year.map(i64::from),
-                item.external_id,
-                i64::from(item.monitored),
-                item.quality_profile,
-                item.root_path.to_string_lossy().as_ref(),
-                item.status,
-                meta_str,
-                item.created_at.to_rfc3339(),
-                item.updated_at.to_rfc3339(),
-            ],
-        )
+        stmt.execute(params![
+            item.id,
+            item.kind,
+            item.title,
+            item.year,
+            item.external_id,
+            item.monitored,
+            item.quality_profile,
+            item.root_path,
+            item.status,
+            item.meta_str,
+            item.created_at,
+            item.updated_at,
+        ])
         .map_err(|e| MonarrError::Database(e.to_string()))?;
         Ok(())
     }
 
     pub async fn list_catalog_items(&self, kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
-        self.with_conn(move |conn| {
-            let mut items = Vec::new();
-            let sql = if kind.is_some() {
-                "SELECT id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at
-                 FROM catalog_items WHERE kind = ?1 ORDER BY title ASC"
-            } else {
-                "SELECT id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at
-                 FROM catalog_items ORDER BY title ASC"
-            };
-            let mut stmt = conn
-                .prepare(sql)
+        self.with_conn_map(
+            move |conn| {
+                let sql = if kind.is_some() {
+                    "SELECT id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at
+                     FROM catalog_items WHERE kind = ?1 ORDER BY title ASC"
+                } else {
+                    "SELECT id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at
+                     FROM catalog_items ORDER BY title ASC"
+                };
+                let mut stmt = conn
+                    .prepare_cached(sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = if let Some(k) = kind {
+                    stmt.query_map(params![k.as_str()], map_raw_catalog_item)
+                } else {
+                    stmt.query_map([], map_raw_catalog_item)
+                }
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-            let parse_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<CatalogItem> {
-                let kind_str: String = row.get(1)?;
-                let kind = MediaKind::parse(&kind_str).unwrap_or(MediaKind::Movie);
-                let year: Option<i64> = row.get(3)?;
-                let meta_str: String = row.get(9)?;
-                let created: String = row.get(10)?;
-                let updated: String = row.get(11)?;
-                Ok(CatalogItem {
-                    id: row.get(0)?,
-                    kind,
-                    title: row.get(2)?,
-                    year: year.and_then(|y| u16::try_from(y).ok()),
-                    external_id: row.get(4)?,
-                    monitored: row.get::<_, i64>(5)? != 0,
-                    quality_profile: row.get(6)?,
-                    root_path: PathBuf::from(row.get::<_, String>(7)?),
-                    status: row.get(8)?,
-                    metadata_json: serde_json::from_str(&meta_str)
-                        .unwrap_or_else(|_| serde_json::json!({})),
-                    created_at: DateTime::parse_from_rfc3339(&created)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                    updated_at: DateTime::parse_from_rfc3339(&updated)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                })
-            };
-
-            let rows = if let Some(k) = kind {
-                stmt.query_map(params![k.as_str()], parse_row)
-            } else {
-                stmt.query_map([], parse_row)
-            }
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-            for row in rows {
-                items.push(row.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(items)
-        })
+                let mut items = Vec::new();
+                for row in rows {
+                    items.push(row.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                Ok(items)
+            },
+            |raw| Ok(raw.into_iter().map(build_catalog_item).collect()),
+        )
         .await
     }
 
     /// Return fast SQL `(tv_series_count, movie_count)` counts from `catalog_items` without loading rows.
     pub async fn count_catalog_items(&self) -> Result<(i64, i64)> {
         self.with_conn(|conn| {
-            conn.query_row(
-                "SELECT
-                    (SELECT COUNT(*) FROM catalog_items WHERE kind = 'tv'),
-                    (SELECT COUNT(*) FROM catalog_items WHERE kind = 'movie')",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT
+                        (SELECT COUNT(*) FROM catalog_items WHERE kind = 'tv'),
+                        (SELECT COUNT(*) FROM catalog_items WHERE kind = 'movie')",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(|e| MonarrError::Database(e.to_string()))
         })
         .await
     }
@@ -1855,7 +1994,10 @@ impl Database {
     /// Return fast SQL total count across all kinds in `catalog_items`.
     pub async fn count_all_catalog_items(&self) -> Result<i64> {
         self.with_conn(|conn| {
-            conn.query_row("SELECT COUNT(*) FROM catalog_items", [], |row| row.get(0))
+            let mut stmt = conn
+                .prepare_cached("SELECT COUNT(*) FROM catalog_items")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            stmt.query_row([], |row| row.get(0))
                 .map_err(|e| MonarrError::Database(e.to_string()))
         })
         .await
@@ -1863,42 +2005,20 @@ impl Database {
 
     pub async fn get_catalog_item(&self, item_id: &str) -> Result<Option<CatalogItem>> {
         let id = item_id.to_string();
-        self.with_conn(move |conn| {
-            conn.query_row(
-                "SELECT id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at
-                 FROM catalog_items WHERE id = ?1",
-                params![id],
-                |row| {
-                    let kind_str: String = row.get(1)?;
-                    let kind = MediaKind::parse(&kind_str).unwrap_or(MediaKind::Movie);
-                    let year: Option<i64> = row.get(3)?;
-                    let meta_str: String = row.get(9)?;
-                    let created: String = row.get(10)?;
-                    let updated: String = row.get(11)?;
-                    Ok(CatalogItem {
-                        id: row.get(0)?,
-                        kind,
-                        title: row.get(2)?,
-                        year: year.and_then(|y| u16::try_from(y).ok()),
-                        external_id: row.get(4)?,
-                        monitored: row.get::<_, i64>(5)? != 0,
-                        quality_profile: row.get(6)?,
-                        root_path: PathBuf::from(row.get::<_, String>(7)?),
-                        status: row.get(8)?,
-                        metadata_json: serde_json::from_str(&meta_str)
-                            .unwrap_or_else(|_| serde_json::json!({})),
-                        created_at: DateTime::parse_from_rfc3339(&created)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                        updated_at: DateTime::parse_from_rfc3339(&updated)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                    })
-                },
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))
-        })
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at
+                         FROM catalog_items WHERE id = ?1",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                stmt.query_row(params![id], map_raw_catalog_item)
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            },
+            |raw| Ok(raw.map(build_catalog_item)),
+        )
         .await
     }
 
@@ -2040,99 +2160,62 @@ impl Database {
         catalog_item_id: Option<String>,
         include_superseded: bool,
     ) -> Result<Vec<MediaFileEntry>> {
-        self.with_conn(move |conn| {
-            let sup_clause = if include_superseded {
-                ""
-            } else {
-                "superseded = 0"
-            };
-            let sql = match (catalog_item_id.is_some(), include_superseded) {
-                (true, true) => {
-                    "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
-                     FROM media_files WHERE catalog_item_id = ?1 ORDER BY path ASC"
-                        .to_string()
-                }
-                (true, false) => {
-                    format!(
+        self.with_conn_map(
+            move |conn| {
+                let sql = match (catalog_item_id.is_some(), include_superseded) {
+                    (true, true) => {
                         "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
-                         FROM media_files WHERE catalog_item_id = ?1 AND {sup_clause} ORDER BY path ASC"
-                    )
-                }
-                (false, true) => {
-                    "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
-                     FROM media_files ORDER BY imported_at DESC"
-                        .to_string()
-                }
-                (false, false) => {
-                    format!(
+                         FROM media_files WHERE catalog_item_id = ?1 ORDER BY path ASC"
+                    }
+                    (true, false) => {
                         "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
-                         FROM media_files WHERE {sup_clause} ORDER BY imported_at DESC"
-                    )
+                         FROM media_files WHERE catalog_item_id = ?1 AND superseded = 0 ORDER BY path ASC"
+                    }
+                    (false, true) => {
+                        "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
+                         FROM media_files ORDER BY imported_at DESC"
+                    }
+                    (false, false) => {
+                        "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
+                         FROM media_files WHERE superseded = 0 ORDER BY imported_at DESC"
+                    }
+                };
+                let mut stmt = conn
+                    .prepare_cached(sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = if let Some(id) = catalog_item_id {
+                    stmt.query_map(params![id], map_raw_media_file)
+                } else {
+                    stmt.query_map([], map_raw_media_file)
                 }
-            };
-            let mut stmt = conn
-                .prepare(&sql)
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<MediaFileEntry> {
-                let imported: String = row.get(9)?;
-                Ok(MediaFileEntry {
-                    id: row.get(0)?,
-                    catalog_item_id: row.get(1)?,
-                    path: PathBuf::from(row.get::<_, String>(2)?),
-                    size_bytes: row.get::<_, i64>(3)?.max(0) as u64,
-                    dev: row.get::<_, i64>(4)?.max(0) as u64,
-                    ino: row.get::<_, i64>(5)?.max(0) as u64,
-                    quality_label: row.get(6)?,
-                    score: row.get(7)?,
-                    source_info_hash: row.get(8)?,
-                    imported_at: DateTime::parse_from_rfc3339(&imported)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                })
-            };
-            let rows = if let Some(id) = catalog_item_id {
-                stmt.query_map(params![id], mapper)
-            } else {
-                stmt.query_map([], mapper)
-            }
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(out)
-        })
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                Ok(out)
+            },
+            |raw| Ok(raw.into_iter().map(build_media_file).collect()),
+        )
         .await
     }
 
     pub async fn get_media_file(&self, id: &str) -> Result<Option<MediaFileEntry>> {
         let id = id.to_string();
-        self.with_conn(move |conn| {
-            conn.query_row(
-                "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
-                 FROM media_files WHERE id = ?1",
-                params![id],
-                |row| {
-                    let imported: String = row.get(9)?;
-                    Ok(MediaFileEntry {
-                        id: row.get(0)?,
-                        catalog_item_id: row.get(1)?,
-                        path: PathBuf::from(row.get::<_, String>(2)?),
-                        size_bytes: row.get::<_, i64>(3)?.max(0) as u64,
-                        dev: row.get::<_, i64>(4)?.max(0) as u64,
-                        ino: row.get::<_, i64>(5)?.max(0) as u64,
-                        quality_label: row.get(6)?,
-                        score: row.get(7)?,
-                        source_info_hash: row.get(8)?,
-                        imported_at: DateTime::parse_from_rfc3339(&imported)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                    })
-                },
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))
-        })
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
+                         FROM media_files WHERE id = ?1",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                stmt.query_row(params![id], map_raw_media_file)
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            },
+            |raw| Ok(raw.map(build_media_file)),
+        )
         .await
     }
 
@@ -2148,30 +2231,39 @@ impl Database {
     // ---- Inode Index ----
 
     pub async fn upsert_inode(&self, rec: &InodeRecord) -> Result<()> {
-        let rec = rec.clone();
+        let path_s = rec.path.to_string_lossy().into_owned();
+        let dev = rec.dev as i64;
+        let ino = rec.ino as i64;
+        let nlink = rec.nlink as i64;
+        let size_bytes = rec.size_bytes as i64;
+        let partial_hash = rec.partial_hash.clone();
+        let source_transfer_hash = rec.source_transfer_hash.clone();
+        let modified_s = rec.modified_at.to_rfc3339();
         self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO inode_index (path, dev, ino, nlink, size_bytes, partial_hash, source_transfer_hash, modified_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(path) DO UPDATE SET
-                   dev = excluded.dev,
-                   ino = excluded.ino,
-                   nlink = excluded.nlink,
-                   size_bytes = excluded.size_bytes,
-                   partial_hash = COALESCE(excluded.partial_hash, inode_index.partial_hash),
-                   source_transfer_hash = COALESCE(excluded.source_transfer_hash, inode_index.source_transfer_hash),
-                   modified_at = excluded.modified_at",
-                params![
-                    rec.path.to_string_lossy().as_ref(),
-                    rec.dev as i64,
-                    rec.ino as i64,
-                    rec.nlink as i64,
-                    rec.size_bytes as i64,
-                    rec.partial_hash,
-                    rec.source_transfer_hash,
-                    rec.modified_at.to_rfc3339(),
-                ],
-            )
+            let mut stmt = conn
+                .prepare_cached(
+                    "INSERT INTO inode_index (path, dev, ino, nlink, size_bytes, partial_hash, source_transfer_hash, modified_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(path) DO UPDATE SET
+                       dev = excluded.dev,
+                       ino = excluded.ino,
+                       nlink = excluded.nlink,
+                       size_bytes = excluded.size_bytes,
+                       partial_hash = COALESCE(excluded.partial_hash, inode_index.partial_hash),
+                       source_transfer_hash = COALESCE(excluded.source_transfer_hash, inode_index.source_transfer_hash),
+                       modified_at = excluded.modified_at",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            stmt.execute(params![
+                path_s,
+                dev,
+                ino,
+                nlink,
+                size_bytes,
+                partial_hash,
+                source_transfer_hash,
+                modified_s,
+            ])
             .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(())
         })
@@ -2183,7 +2275,21 @@ impl Database {
         if records.is_empty() {
             return Ok(0);
         }
-        let batch = records.to_vec();
+        let batch: Vec<RawInodeTuple> = records
+            .iter()
+            .map(|rec| {
+                (
+                    rec.path.to_string_lossy().into_owned(),
+                    rec.dev as i64,
+                    rec.ino as i64,
+                    rec.nlink as i64,
+                    rec.size_bytes as i64,
+                    rec.partial_hash.clone(),
+                    rec.source_transfer_hash.clone(),
+                    rec.modified_at.to_rfc3339(),
+                )
+            })
+            .collect();
         self.with_conn(move |conn| {
             let tx = conn
                 .unchecked_transaction()
@@ -2204,16 +2310,17 @@ impl Database {
                            modified_at = excluded.modified_at",
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for rec in &batch {
+                for (path_s, dev, ino, nlink, size_bytes, partial_hash, source_hash, mod_s) in &batch
+                {
                     stmt.execute(params![
-                        rec.path.to_string_lossy().as_ref(),
-                        rec.dev as i64,
-                        rec.ino as i64,
-                        rec.nlink as i64,
-                        rec.size_bytes as i64,
-                        rec.partial_hash,
-                        rec.source_transfer_hash,
-                        rec.modified_at.to_rfc3339(),
+                        path_s,
+                        dev,
+                        ino,
+                        nlink,
+                        size_bytes,
+                        partial_hash,
+                        source_hash,
+                        mod_s,
                     ])
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                     count += 1;
@@ -2227,70 +2334,48 @@ impl Database {
     }
 
     pub async fn find_inodes_by_size(&self, size_bytes: u64) -> Result<Vec<InodeRecord>> {
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT path, dev, ino, nlink, size_bytes, partial_hash, source_transfer_hash, modified_at
-                     FROM inode_index WHERE size_bytes = ?1",
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![size_bytes as i64], |row| {
-                    let mod_str: String = row.get(7)?;
-                    Ok(InodeRecord {
-                        path: PathBuf::from(row.get::<_, String>(0)?),
-                        dev: row.get::<_, i64>(1)?.max(0) as u64,
-                        ino: row.get::<_, i64>(2)?.max(0) as u64,
-                        nlink: row.get::<_, i64>(3)?.max(0) as u64,
-                        size_bytes: row.get::<_, i64>(4)?.max(0) as u64,
-                        partial_hash: row.get(5)?,
-                        source_transfer_hash: row.get(6)?,
-                        modified_at: DateTime::parse_from_rfc3339(&mod_str)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                    })
-                })
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(out)
-        })
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT path, dev, ino, nlink, size_bytes, partial_hash, source_transfer_hash, modified_at
+                         FROM inode_index WHERE size_bytes = ?1",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![size_bytes as i64], map_raw_inode)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                Ok(out)
+            },
+            |raw| Ok(raw.into_iter().map(build_inode).collect()),
+        )
         .await
     }
 
     pub async fn find_inodes_by_dev_ino(&self, dev: u64, ino: u64) -> Result<Vec<InodeRecord>> {
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT path, dev, ino, nlink, size_bytes, partial_hash, source_transfer_hash, modified_at
-                     FROM inode_index WHERE dev = ?1 AND ino = ?2",
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![dev as i64, ino as i64], |row| {
-                    let mod_str: String = row.get(7)?;
-                    Ok(InodeRecord {
-                        path: PathBuf::from(row.get::<_, String>(0)?),
-                        dev: row.get::<_, i64>(1)?.max(0) as u64,
-                        ino: row.get::<_, i64>(2)?.max(0) as u64,
-                        nlink: row.get::<_, i64>(3)?.max(0) as u64,
-                        size_bytes: row.get::<_, i64>(4)?.max(0) as u64,
-                        partial_hash: row.get(5)?,
-                        source_transfer_hash: row.get(6)?,
-                        modified_at: DateTime::parse_from_rfc3339(&mod_str)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                    })
-                })
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(out)
-        })
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT path, dev, ino, nlink, size_bytes, partial_hash, source_transfer_hash, modified_at
+                         FROM inode_index WHERE dev = ?1 AND ino = ?2",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![dev as i64, ino as i64], map_raw_inode)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                Ok(out)
+            },
+            |raw| Ok(raw.into_iter().map(build_inode).collect()),
+        )
         .await
     }
 
@@ -2405,83 +2490,44 @@ impl Database {
     }
 
     pub async fn list_persisted_transfers(&self) -> Result<Vec<TransferInfo>> {
-        self.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT info_hash, name, backend, state, is_private, tracker_domain, tracker_status, category, save_path, total_bytes, downloaded_bytes, uploaded_bytes, ratio, seed_time_secs, added_at, completed_at
-                     FROM transfers ORDER BY added_at DESC",
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    let info_hash: String = row.get(0)?;
-                    let backend_str: String = row.get(2)?;
-                    let state_str: String = row.get(3)?;
-                    let added_str: String = row.get(14)?;
-                    let completed_str: Option<String> = row.get(15)?;
-                    let total_bytes = row.get::<_, i64>(9)?.max(0) as u64;
-                    let downloaded_bytes = row.get::<_, i64>(10)?.max(0) as u64;
-                    let progress = if total_bytes == 0 {
-                        0.0
-                    } else {
-                        (downloaded_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
-                    };
-                    Ok(TransferInfo {
-                        id: info_hash.clone(),
-                        info_hash,
-                        name: row.get(1)?,
-                        backend: match backend_str.as_str() {
-                            "qbittorrent" => TransferBackendKind::Qbittorrent,
-                            "transmission" => TransferBackendKind::Transmission,
-                            "usenet" => TransferBackendKind::Usenet,
-                            _ => TransferBackendKind::NativeBt,
-                        },
-                        state: match state_str.as_str() {
-                            "Checking" => TransferState::Checking,
-                            "Downloading" => TransferState::Downloading,
-                            "Seeding" => TransferState::Seeding,
-                            "Paused" => TransferState::Paused,
-                            "Completed" => TransferState::Completed,
-                            "Error" => TransferState::Error,
-                            _ => TransferState::Queued,
-                        },
-                        is_private: row.get::<_, i64>(4)? != 0,
-                        tracker_domain: row.get(5)?,
-                        tracker_status: row.get(6)?,
-                        category: row.get(7)?,
-                        tags: Vec::new(),
-                        save_path: PathBuf::from(row.get::<_, String>(8)?),
-                        total_bytes,
-                        downloaded_bytes,
-                        uploaded_bytes: row.get::<_, i64>(11)?.max(0) as u64,
-                        download_rate_bps: 0,
-                        upload_rate_bps: 0,
-                        progress,
-                        ratio: row.get(12)?,
-                        seed_time_secs: row.get::<_, i64>(13)?.max(0) as u64,
-                        added_at: DateTime::parse_from_rfc3339(&added_str)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                        completed_at: completed_str.and_then(|s| {
-                            DateTime::parse_from_rfc3339(&s)
-                                .map(|d| d.with_timezone(&Utc))
-                                .ok()
-                        }),
-                        files: Vec::new(),
-                        last_activity_at: None,
-                        ratio_limit: None,
-                        seeding_time_limit_mins: None,
-                        inactive_seeding_time_limit_mins: None,
-                        client_state: None,
+        self.with_conn_map(
+            |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT info_hash, name, backend, state, is_private, tracker_domain, tracker_status, category, save_path, total_bytes, downloaded_bytes, uploaded_bytes, ratio, seed_time_secs, added_at, completed_at
+                         FROM transfers ORDER BY added_at DESC",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok(RawPersistedTransferRow {
+                            info_hash: row.get(0)?,
+                            name: row.get(1)?,
+                            backend_str: row.get(2)?,
+                            state_str: row.get(3)?,
+                            is_private: row.get(4)?,
+                            tracker_domain: row.get(5)?,
+                            tracker_status: row.get(6)?,
+                            category: row.get(7)?,
+                            save_path: row.get(8)?,
+                            total_bytes: row.get(9)?,
+                            downloaded_bytes: row.get(10)?,
+                            uploaded_bytes: row.get(11)?,
+                            ratio: row.get(12)?,
+                            seed_time_secs: row.get(13)?,
+                            added_str: row.get(14)?,
+                            completed_str: row.get(15)?,
+                        })
                     })
-                })
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(out)
-        })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                Ok(out)
+            },
+            |raw| Ok(raw.into_iter().map(build_persisted_transfer).collect()),
+        )
         .await
     }
 
@@ -2923,22 +2969,22 @@ impl Database {
 
     pub async fn get_kv(&self, key: &str) -> Result<Option<serde_json::Value>> {
         let k = key.to_string();
-        self.with_conn(move |conn| {
-            let val: Option<String> = conn
-                .query_row(
-                    "SELECT value_json FROM kv_settings WHERE key = ?1",
-                    params![k],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            match val {
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached("SELECT value_json FROM kv_settings WHERE key = ?1")
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                stmt.query_row(params![k], |r| r.get::<_, String>(0))
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            },
+            |val| match val {
                 Some(s) => serde_json::from_str(&s)
                     .map(Some)
                     .map_err(|e| MonarrError::Database(e.to_string())),
                 None => Ok(None),
-            }
-        })
+            },
+        )
         .await
     }
 
@@ -3030,36 +3076,58 @@ impl Database {
         domain_meta_json = excluded.domain_meta_json,
         updated_at = excluded.updated_at";
 
-    fn exec_upsert_catalog_node(stmt: &mut rusqlite::Statement<'_>, n: &CatalogNode) -> Result<()> {
+    fn prepare_catalog_node_write(n: &CatalogNode) -> Result<PreparedCatalogNode> {
         let meta_s = serde_json::to_string(&n.domain_meta)
             .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(PreparedCatalogNode {
+            id: n.id.clone(),
+            catalog_item_id: n.catalog_item_id.clone(),
+            parent_node_id: n.parent_node_id.clone(),
+            node_kind: n.node_kind.as_str().to_string(),
+            index_number: n.index_number.map(i64::from),
+            secondary_index: n.secondary_index.map(i64::from),
+            title: n.title.clone(),
+            monitored: i64::from(n.monitored),
+            air_or_release_at: n.air_or_release_at.map(|d| d.to_rfc3339()),
+            status: n.status.as_str().to_string(),
+            cutoff_met: i64::from(n.cutoff_met),
+            meta_s,
+            created_at: n.created_at.to_rfc3339(),
+            updated_at: n.updated_at.to_rfc3339(),
+        })
+    }
+
+    fn exec_upsert_catalog_node(
+        stmt: &mut rusqlite::Statement<'_>,
+        n: &PreparedCatalogNode,
+    ) -> Result<()> {
         stmt.execute(params![
             n.id,
             n.catalog_item_id,
             n.parent_node_id,
-            n.node_kind.as_str(),
-            n.index_number.map(i64::from),
-            n.secondary_index.map(i64::from),
+            n.node_kind,
+            n.index_number,
+            n.secondary_index,
             n.title,
-            i64::from(n.monitored),
-            n.air_or_release_at.map(|d| d.to_rfc3339()),
-            n.status.as_str(),
-            i64::from(n.cutoff_met),
-            meta_s,
-            n.created_at.to_rfc3339(),
-            n.updated_at.to_rfc3339(),
+            n.monitored,
+            n.air_or_release_at,
+            n.status,
+            n.cutoff_met,
+            n.meta_s,
+            n.created_at,
+            n.updated_at,
         ])
         .map_err(|e| MonarrError::Database(e.to_string()))?;
         Ok(())
     }
 
     pub async fn upsert_catalog_node(&self, node: &CatalogNode) -> Result<()> {
-        let n = node.clone();
+        let prepared = Self::prepare_catalog_node_write(node)?;
         self.with_conn(move |conn| {
             let mut stmt = conn
                 .prepare_cached(Self::UPSERT_CATALOG_NODE_SQL)
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-            Self::exec_upsert_catalog_node(&mut stmt, &n)
+            Self::exec_upsert_catalog_node(&mut stmt, &prepared)
         })
         .await
     }
@@ -3068,7 +3136,10 @@ impl Database {
         if nodes.is_empty() {
             return Ok(());
         }
-        let batch = nodes.to_vec();
+        let mut batch = Vec::with_capacity(nodes.len());
+        for n in nodes {
+            batch.push(Self::prepare_catalog_node_write(n)?);
+        }
         self.with_conn(move |conn| {
             let tx = conn
                 .unchecked_transaction()
@@ -3089,100 +3160,101 @@ impl Database {
 
     pub async fn list_catalog_nodes(&self, catalog_item_id: &str) -> Result<Vec<CatalogNode>> {
         let item_id = catalog_item_id.to_string();
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, catalog_item_id, parent_node_id, node_kind, index_number,
-                            secondary_index, title, monitored, air_or_release_at, status,
-                            cutoff_met, domain_meta_json, created_at, updated_at
-                     FROM catalog_nodes
-                     WHERE catalog_item_id = ?1
-                     ORDER BY COALESCE(index_number, 0) ASC, COALESCE(secondary_index, 0) ASC, title ASC",
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![item_id], map_catalog_node_row)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(out)
-        })
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT id, catalog_item_id, parent_node_id, node_kind, index_number,
+                                secondary_index, title, monitored, air_or_release_at, status,
+                                cutoff_met, domain_meta_json, created_at, updated_at
+                         FROM catalog_nodes
+                         WHERE catalog_item_id = ?1
+                         ORDER BY COALESCE(index_number, 0) ASC, COALESCE(secondary_index, 0) ASC, title ASC",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                collect_rows(&mut stmt, params![item_id], map_raw_catalog_node)
+            },
+            |raw| Ok(raw.into_iter().map(build_catalog_node).collect()),
+        )
         .await
     }
 
     pub async fn list_catalog_nodes_for_kind(&self, kind: MediaKind) -> Result<Vec<CatalogNode>> {
         let kind_s = kind.as_str().to_string();
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT n.id, n.catalog_item_id, n.parent_node_id, n.node_kind, n.index_number,
-                            n.secondary_index, n.title, n.monitored, n.air_or_release_at, n.status,
-                            n.cutoff_met, n.domain_meta_json, n.created_at, n.updated_at
-                     FROM catalog_nodes n
-                     INNER JOIN catalog_items c ON c.id = n.catalog_item_id
-                     WHERE c.kind = ?1
-                     ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC",
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![kind_s], map_catalog_node_row)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(out)
-        })
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT n.id, n.catalog_item_id, n.parent_node_id, n.node_kind, n.index_number,
+                                n.secondary_index, n.title, n.monitored, n.air_or_release_at, n.status,
+                                n.cutoff_met, n.domain_meta_json, n.created_at, n.updated_at
+                         FROM catalog_nodes n
+                         INNER JOIN catalog_items c ON c.id = n.catalog_item_id
+                         WHERE c.kind = ?1
+                         ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                collect_rows(&mut stmt, params![kind_s], map_raw_catalog_node)
+            },
+            |raw| Ok(raw.into_iter().map(build_catalog_node).collect()),
+        )
         .await
     }
 
     async fn query_wanted_tv_nodes(&self, require_air_date: bool) -> Result<Vec<WantedTvNodeRow>> {
-        self.with_conn(move |conn| {
-            let air_clause = if require_air_date {
-                " AND n.air_or_release_at IS NOT NULL"
-            } else {
-                ""
-            };
-            let sql = format!(
-                "SELECT n.id, n.catalog_item_id, c.title, c.quality_profile,
-                        n.index_number, n.secondary_index, n.title, n.air_or_release_at
-                 FROM catalog_nodes n
-                 INNER JOIN catalog_items c ON c.id = n.catalog_item_id
-                 WHERE c.kind = 'tv' AND c.monitored = 1
-                   AND n.node_kind = 'episode' AND n.monitored = 1
-                   AND n.status != 'available'{air_clause}
-                 ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC"
-            );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    let air_s: Option<String> = row.get(7)?;
-                    Ok(WantedTvNodeRow {
-                        node_id: row.get(0)?,
-                        catalog_item_id: row.get(1)?,
-                        series_title: row.get(2)?,
-                        quality_profile: row.get(3)?,
-                        season: row.get::<_, Option<i64>>(4)?.map(|v| v as i32),
-                        episode: row.get::<_, Option<i64>>(5)?.map(|v| v as i32),
-                        title: row.get(6)?,
-                        air_or_release_at: air_s.and_then(|s| {
-                            DateTime::parse_from_rfc3339(&s)
-                                .ok()
-                                .map(|d| d.with_timezone(&Utc))
-                        }),
-                    })
+        self.with_conn_map(
+            move |conn| {
+                let sql = if require_air_date {
+                    "SELECT n.id, n.catalog_item_id, c.title, c.quality_profile,
+                            n.index_number, n.secondary_index, n.title, n.air_or_release_at
+                     FROM catalog_nodes n
+                     INNER JOIN catalog_items c ON c.id = n.catalog_item_id
+                     WHERE c.kind = 'tv' AND c.monitored = 1
+                       AND n.node_kind = 'episode' AND n.monitored = 1
+                       AND n.status != 'available' AND n.air_or_release_at IS NOT NULL
+                     ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC"
+                } else {
+                    "SELECT n.id, n.catalog_item_id, c.title, c.quality_profile,
+                            n.index_number, n.secondary_index, n.title, n.air_or_release_at
+                     FROM catalog_nodes n
+                     INNER JOIN catalog_items c ON c.id = n.catalog_item_id
+                     WHERE c.kind = 'tv' AND c.monitored = 1
+                       AND n.node_kind = 'episode' AND n.monitored = 1
+                       AND n.status != 'available'
+                     ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC"
+                };
+                let mut stmt = conn
+                    .prepare_cached(sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                collect_rows(&mut stmt, [], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                    ))
                 })
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(out)
-        })
+            },
+            |raw| {
+                Ok(raw
+                    .into_iter()
+                    .map(|r| WantedTvNodeRow {
+                        node_id: r.0,
+                        catalog_item_id: r.1,
+                        series_title: r.2,
+                        quality_profile: r.3,
+                        season: r.4.map(|v| v as i32),
+                        episode: r.5.map(|v| v as i32),
+                        title: r.6,
+                        air_or_release_at: parse_rfc3339_opt_utc(r.7.as_deref()),
+                    })
+                    .collect())
+            },
+        )
         .await
     }
 
@@ -3195,163 +3267,153 @@ impl Database {
     }
 
     pub async fn list_wanted_cutoff_tv_nodes(&self) -> Result<Vec<WantedCutoffTvNodeRow>> {
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT n.id, n.catalog_item_id, c.title, c.quality_profile,
-                            n.index_number, n.secondary_index, n.title, n.air_or_release_at,
-                            mf.quality_label, mf.score
-                     FROM catalog_nodes n
-                     INNER JOIN catalog_items c ON c.id = n.catalog_item_id
-                     LEFT JOIN media_files mf ON mf.id = json_extract(n.domain_meta_json, '$.episode_file_id')
-                     WHERE c.kind = 'tv' AND c.monitored = 1
-                       AND n.node_kind = 'episode' AND n.monitored = 1
-                       AND n.status = 'available' AND n.cutoff_met = 0
-                     ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC",
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    let air_s: Option<String> = row.get(7)?;
-                    Ok(WantedCutoffTvNodeRow {
-                        node_id: row.get(0)?,
-                        catalog_item_id: row.get(1)?,
-                        series_title: row.get(2)?,
-                        quality_profile: row.get(3)?,
-                        season: row.get::<_, Option<i64>>(4)?.map(|v| v as i32),
-                        episode: row.get::<_, Option<i64>>(5)?.map(|v| v as i32),
-                        title: row.get(6)?,
-                        air_or_release_at: air_s.and_then(|s| {
-                            DateTime::parse_from_rfc3339(&s)
-                                .ok()
-                                .map(|d| d.with_timezone(&Utc))
-                        }),
-                        current_quality: row.get(8)?,
-                        current_score: row.get::<_, Option<i64>>(9)?.map(|v| v as i32),
-                    })
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT n.id, n.catalog_item_id, c.title, c.quality_profile,
+                                n.index_number, n.secondary_index, n.title, n.air_or_release_at,
+                                mf.quality_label, mf.score
+                         FROM catalog_nodes n
+                         INNER JOIN catalog_items c ON c.id = n.catalog_item_id
+                         LEFT JOIN media_files mf ON mf.id = json_extract(n.domain_meta_json, '$.episode_file_id')
+                         WHERE c.kind = 'tv' AND c.monitored = 1
+                           AND n.node_kind = 'episode' AND n.monitored = 1
+                           AND n.status = 'available' AND n.cutoff_met = 0
+                         ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                collect_rows(&mut stmt, [], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                        row.get::<_, Option<i64>>(9)?,
+                    ))
                 })
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(out)
-        })
+            },
+            |raw| {
+                Ok(raw
+                    .into_iter()
+                    .map(|r| WantedCutoffTvNodeRow {
+                        node_id: r.0,
+                        catalog_item_id: r.1,
+                        series_title: r.2,
+                        quality_profile: r.3,
+                        season: r.4.map(|v| v as i32),
+                        episode: r.5.map(|v| v as i32),
+                        title: r.6,
+                        air_or_release_at: parse_rfc3339_opt_utc(r.7.as_deref()),
+                        current_quality: r.8,
+                        current_score: r.9.map(|v| v as i32),
+                    })
+                    .collect())
+            },
+        )
         .await
     }
 
     pub async fn list_wanted_cutoff_movies(&self) -> Result<Vec<WantedCutoffMovieRow>> {
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT c.id, c.kind, c.title, c.year, c.external_id, c.monitored,
-                            c.quality_profile, c.root_path, c.status, c.metadata_json,
-                            c.created_at, c.updated_at,
-                            mf.id, mf.path, mf.size_bytes, mf.dev, mf.ino,
-                            mf.quality_label, mf.score, mf.source_info_hash, mf.imported_at,
-                            mfd.node_ids_json, mfd.quality_json, mfd.custom_formats_json,
-                            mfd.release_group, mfd.scene_name, mfd.edition,
-                            mfd.languages_json, mfd.original_file_path, mfd.updated_at,
-                            qp.profile_json
-                     FROM catalog_items c
-                     INNER JOIN media_files mf
-                       ON mf.catalog_item_id = c.id
-                      AND mf.superseded = 0
-                      AND mf.id = (
-                          SELECT mf2.id FROM media_files mf2
-                          WHERE mf2.catalog_item_id = c.id AND mf2.superseded = 0
-                          ORDER BY mf2.path ASC
-                          LIMIT 1
-                      )
-                     LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
-                     LEFT JOIN quality_profiles qp
-                       ON qp.kind = 'movie'
-                      AND (LOWER(qp.name) = LOWER(c.quality_profile) OR LOWER(qp.id) = LOWER(c.quality_profile))
-                     WHERE c.kind = 'movie' AND c.monitored = 1 AND c.status = 'available'
-                     ORDER BY c.title ASC",
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    let kind_s: String = row.get(1)?;
-                    let year: Option<i64> = row.get(3)?;
-                    let meta_s: String = row.get(9)?;
-                    let created_s: String = row.get(10)?;
-                    let updated_s: String = row.get(11)?;
-                    let item = CatalogItem {
-                        id: row.get(0)?,
-                        kind: MediaKind::parse(&kind_s).unwrap_or(MediaKind::Movie),
-                        title: row.get(2)?,
-                        year: year.and_then(|y| u16::try_from(y).ok()),
-                        external_id: row.get(4)?,
-                        monitored: row.get::<_, i64>(5)? != 0,
-                        quality_profile: row.get(6)?,
-                        root_path: PathBuf::from(row.get::<_, String>(7)?),
-                        status: row.get(8)?,
-                        metadata_json: serde_json::from_str(&meta_s)
-                            .unwrap_or_else(|_| serde_json::json!({})),
-                        created_at: DateTime::parse_from_rfc3339(&created_s)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                        updated_at: DateTime::parse_from_rfc3339(&updated_s)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                    };
-
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT c.id, c.kind, c.title, c.year, c.external_id, c.monitored,
+                                c.quality_profile, c.root_path, c.status, c.metadata_json,
+                                c.created_at, c.updated_at,
+                                mf.id, mf.path, mf.size_bytes, mf.dev, mf.ino,
+                                mf.quality_label, mf.score, mf.source_info_hash, mf.imported_at,
+                                mfd.node_ids_json, mfd.quality_json, mfd.custom_formats_json,
+                                mfd.release_group, mfd.scene_name, mfd.edition,
+                                mfd.languages_json, mfd.original_file_path, mfd.updated_at,
+                                qp.profile_json
+                         FROM catalog_items c
+                         INNER JOIN media_files mf
+                           ON mf.catalog_item_id = c.id
+                          AND mf.superseded = 0
+                          AND mf.id = (
+                              SELECT mf2.id FROM media_files mf2
+                              WHERE mf2.catalog_item_id = c.id AND mf2.superseded = 0
+                              ORDER BY mf2.path ASC
+                              LIMIT 1
+                          )
+                         LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
+                         LEFT JOIN quality_profiles qp
+                           ON qp.kind = 'movie'
+                          AND (LOWER(qp.name) = LOWER(c.quality_profile) OR LOWER(qp.id) = LOWER(c.quality_profile))
+                         WHERE c.kind = 'movie' AND c.monitored = 1 AND c.status = 'available'
+                         ORDER BY c.title ASC",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                collect_rows(&mut stmt, [], |row| {
+                    let item_raw: RawCatalogItemTuple = (
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
+                        row.get(10)?,
+                        row.get(11)?,
+                    );
                     let mf_id: String = row.get(12)?;
-                    let mf_imp: String = row.get(20)?;
-                    let media_file = MediaFileEntry {
-                        id: mf_id.clone(),
-                        catalog_item_id: item.id.clone(),
-                        path: PathBuf::from(row.get::<_, String>(13)?),
-                        size_bytes: row.get::<_, i64>(14)?.max(0) as u64,
-                        dev: row.get::<_, i64>(15)?.max(0) as u64,
-                        ino: row.get::<_, i64>(16)?.max(0) as u64,
-                        quality_label: row.get(17)?,
-                        score: row.get(18)?,
-                        source_info_hash: row.get(19)?,
-                        imported_at: DateTime::parse_from_rfc3339(&mf_imp)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                    };
-
-                    let details = row.get::<_, Option<String>>(21)?.map(|nj| {
-                        let qj: String = row.get(22).unwrap_or_else(|_| "{}".into());
-                        let cfj: String = row.get(23).unwrap_or_else(|_| "[]".into());
-                        let lj: String = row.get(27).unwrap_or_else(|_| "[]".into());
-                        let up_s: String = row.get(29).unwrap_or_default();
-                        MediaFileDetailsRow {
-                            media_file_id: mf_id,
-                            node_ids: serde_json::from_str(&nj).unwrap_or_default(),
-                            quality_json: serde_json::from_str(&qj).unwrap_or_default(),
-                            custom_formats_json: serde_json::from_str(&cfj).unwrap_or_default(),
-                            release_group: row.get(24).unwrap_or(None),
-                            scene_name: row.get(25).unwrap_or(None),
-                            edition: row.get(26).unwrap_or(None),
-                            languages_json: serde_json::from_str(&lj).unwrap_or_default(),
-                            original_file_path: row.get(28).unwrap_or(None),
-                            updated_at: DateTime::parse_from_rfc3339(&up_s)
-                                .map(|d| d.with_timezone(&Utc))
-                                .unwrap_or_else(|_| Utc::now()),
-                        }
-                    });
-                    let profile_json = row
-                        .get::<_, Option<String>>(30)?
-                        .and_then(|s| serde_json::from_str(&s).ok());
-                    Ok(WantedCutoffMovieRow {
-                        item,
-                        media_file,
-                        details,
-                        profile_json,
-                    })
+                    let mf_raw: RawMediaFileTuple = (
+                        mf_id.clone(),
+                        item_raw.0.clone(),
+                        row.get(13)?,
+                        row.get(14)?,
+                        row.get(15)?,
+                        row.get(16)?,
+                        row.get(17)?,
+                        row.get(18)?,
+                        row.get(19)?,
+                        row.get(20)?,
+                    );
+                    let detail_raw: Option<RawMediaFileDetailsTuple> = row
+                        .get::<_, Option<String>>(21)?
+                        .map(|nj| {
+                            (
+                                mf_id,
+                                nj,
+                                row.get(22).unwrap_or_else(|_| "{}".into()),
+                                row.get(23).unwrap_or_else(|_| "[]".into()),
+                                row.get(24).unwrap_or(None),
+                                row.get(25).unwrap_or(None),
+                                row.get(26).unwrap_or(None),
+                                row.get(27).unwrap_or_else(|_| "[]".into()),
+                                row.get(28).unwrap_or(None),
+                                row.get(29).unwrap_or_default(),
+                            )
+                        });
+                    let profile_json_raw: Option<String> = row.get(30)?;
+                    Ok((item_raw, mf_raw, detail_raw, profile_json_raw))
                 })
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(out)
-        })
+            },
+            |raw| {
+                Ok(raw
+                    .into_iter()
+                    .map(|(item_raw, mf_raw, detail_raw, profile_json_raw)| {
+                        WantedCutoffMovieRow {
+                            item: build_catalog_item(item_raw),
+                            media_file: build_media_file(mf_raw),
+                            details: detail_raw.map(build_media_file_details),
+                            profile_json: profile_json_raw
+                                .and_then(|s| serde_json::from_str(&s).ok()),
+                        }
+                    })
+                    .collect())
+            },
+        )
         .await
     }
 
@@ -3362,74 +3424,84 @@ impl Database {
     ) -> Result<Vec<CatalogNode>> {
         let s = start.to_rfc3339();
         let e = end.to_rfc3339();
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, catalog_item_id, parent_node_id, node_kind, index_number,
-                            secondary_index, title, monitored, air_or_release_at, status,
-                            cutoff_met, domain_meta_json, created_at, updated_at
-                     FROM catalog_nodes
-                     WHERE air_or_release_at IS NOT NULL
-                       AND air_or_release_at >= ?1
-                       AND air_or_release_at <= ?2
-                     ORDER BY air_or_release_at ASC",
-                )
-                .map_err(|err| MonarrError::Database(err.to_string()))?;
-            let rows = stmt
-                .query_map(params![s, e], map_catalog_node_row)
-                .map_err(|err| MonarrError::Database(err.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|err| MonarrError::Database(err.to_string()))?);
-            }
-            Ok(out)
-        })
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT id, catalog_item_id, parent_node_id, node_kind, index_number,
+                                secondary_index, title, monitored, air_or_release_at, status,
+                                cutoff_met, domain_meta_json, created_at, updated_at
+                         FROM catalog_nodes
+                         WHERE air_or_release_at IS NOT NULL
+                           AND air_or_release_at >= ?1
+                           AND air_or_release_at <= ?2
+                         ORDER BY air_or_release_at ASC",
+                    )
+                    .map_err(|err| MonarrError::Database(err.to_string()))?;
+                collect_rows(&mut stmt, params![s, e], map_raw_catalog_node)
+            },
+            |raw| Ok(raw.into_iter().map(build_catalog_node).collect()),
+        )
         .await
     }
 
     pub async fn upsert_transfer_binding(&self, binding: &TransferBinding) -> Result<()> {
-        let b = binding.clone();
+        let id = binding.id.clone();
+        let info_hash = binding.info_hash.to_ascii_lowercase();
+        let catalog_item_id = binding.catalog_item_id.clone();
+        let node_ids_json = serde_json::to_string(&binding.node_ids)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let indexer_id = binding.indexer_id.clone();
+        let release_title = binding.release_title.clone();
+        let grab_score = binding.grab_score;
+        let grab_cf_score = binding.grab_cf_score;
+        let grab_exp_json = serde_json::to_string(&binding.grab_explanation)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let state = binding.state.as_str().to_string();
+        let hnr_protected = i64::from(binding.hnr_protected);
+        let blocklisted = i64::from(binding.blocklisted);
+        let blocklist_reason = binding.blocklist_reason.clone();
+        let created_at = binding.created_at.to_rfc3339();
+        let updated_at = binding.updated_at.to_rfc3339();
         self.with_conn(move |conn| {
-            let node_ids_json = serde_json::to_string(&b.node_ids)
+            let mut stmt = conn
+                .prepare_cached(
+                    "INSERT INTO transfer_bindings (
+                        id, info_hash, catalog_item_id, node_ids_json, indexer_id,
+                        release_title, grab_score, grab_cf_score, grab_explanation_json, state,
+                        hnr_protected, blocklisted, blocklist_reason, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                     ON CONFLICT(info_hash, catalog_item_id) DO UPDATE SET
+                        node_ids_json = excluded.node_ids_json,
+                        indexer_id = excluded.indexer_id,
+                        release_title = excluded.release_title,
+                        grab_score = excluded.grab_score,
+                        grab_cf_score = excluded.grab_cf_score,
+                        grab_explanation_json = excluded.grab_explanation_json,
+                        state = excluded.state,
+                        hnr_protected = excluded.hnr_protected,
+                        blocklisted = excluded.blocklisted,
+                        blocklist_reason = excluded.blocklist_reason,
+                        updated_at = excluded.updated_at",
+                )
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let grab_exp_json = serde_json::to_string(&b.grab_explanation)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            conn.execute(
-                "INSERT INTO transfer_bindings (
-                    id, info_hash, catalog_item_id, node_ids_json, indexer_id,
-                    release_title, grab_score, grab_cf_score, grab_explanation_json, state,
-                    hnr_protected, blocklisted, blocklist_reason, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-                 ON CONFLICT(info_hash, catalog_item_id) DO UPDATE SET
-                    node_ids_json = excluded.node_ids_json,
-                    indexer_id = excluded.indexer_id,
-                    release_title = excluded.release_title,
-                    grab_score = excluded.grab_score,
-                    grab_cf_score = excluded.grab_cf_score,
-                    grab_explanation_json = excluded.grab_explanation_json,
-                    state = excluded.state,
-                    hnr_protected = excluded.hnr_protected,
-                    blocklisted = excluded.blocklisted,
-                    blocklist_reason = excluded.blocklist_reason,
-                    updated_at = excluded.updated_at",
-                params![
-                    b.id,
-                    b.info_hash.to_ascii_lowercase(),
-                    b.catalog_item_id,
-                    node_ids_json,
-                    b.indexer_id,
-                    b.release_title,
-                    b.grab_score,
-                    b.grab_cf_score,
-                    grab_exp_json,
-                    b.state.as_str(),
-                    i64::from(b.hnr_protected),
-                    i64::from(b.blocklisted),
-                    b.blocklist_reason,
-                    b.created_at.to_rfc3339(),
-                    b.updated_at.to_rfc3339(),
-                ],
-            )
+            stmt.execute(params![
+                id,
+                info_hash,
+                catalog_item_id,
+                node_ids_json,
+                indexer_id,
+                release_title,
+                grab_score,
+                grab_cf_score,
+                grab_exp_json,
+                state,
+                hnr_protected,
+                blocklisted,
+                blocklist_reason,
+                created_at,
+                updated_at,
+            ])
             .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(())
         })
@@ -3441,25 +3513,21 @@ impl Database {
         catalog_item_id: &str,
     ) -> Result<Vec<TransferBinding>> {
         let item_id = catalog_item_id.to_string();
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, info_hash, catalog_item_id, node_ids_json, indexer_id,
-                            release_title, grab_score, grab_explanation_json, state,
-                            hnr_protected, blocklisted, blocklist_reason, created_at, updated_at,
-                            grab_cf_score
-                     FROM transfer_bindings WHERE catalog_item_id = ?1 ORDER BY updated_at DESC",
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![item_id], map_transfer_binding_row)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(out)
-        })
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT id, info_hash, catalog_item_id, node_ids_json, indexer_id,
+                                release_title, grab_score, grab_explanation_json, state,
+                                hnr_protected, blocklisted, blocklist_reason, created_at, updated_at,
+                                grab_cf_score
+                         FROM transfer_bindings WHERE catalog_item_id = ?1 ORDER BY updated_at DESC",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                collect_rows(&mut stmt, params![item_id], map_raw_transfer_binding)
+            },
+            |raw| Ok(raw.into_iter().map(build_transfer_binding).collect()),
+        )
         .await
     }
 
@@ -3468,48 +3536,40 @@ impl Database {
         info_hash: &str,
     ) -> Result<Vec<TransferBinding>> {
         let ih = info_hash.trim().to_ascii_lowercase();
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, info_hash, catalog_item_id, node_ids_json, indexer_id,
-                            release_title, grab_score, grab_explanation_json, state,
-                            hnr_protected, blocklisted, blocklist_reason, created_at, updated_at,
-                            grab_cf_score
-                     FROM transfer_bindings WHERE info_hash = ?1 ORDER BY updated_at DESC",
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![ih], map_transfer_binding_row)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(out)
-        })
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT id, info_hash, catalog_item_id, node_ids_json, indexer_id,
+                                release_title, grab_score, grab_explanation_json, state,
+                                hnr_protected, blocklisted, blocklist_reason, created_at, updated_at,
+                                grab_cf_score
+                         FROM transfer_bindings WHERE info_hash = ?1 ORDER BY updated_at DESC",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                collect_rows(&mut stmt, params![ih], map_raw_transfer_binding)
+            },
+            |raw| Ok(raw.into_iter().map(build_transfer_binding).collect()),
+        )
         .await
     }
 
     pub async fn list_all_transfer_bindings(&self) -> Result<Vec<TransferBinding>> {
-        self.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, info_hash, catalog_item_id, node_ids_json, indexer_id,
-                            release_title, grab_score, grab_explanation_json, state,
-                            hnr_protected, blocklisted, blocklist_reason, created_at, updated_at,
-                            grab_cf_score
-                     FROM transfer_bindings ORDER BY updated_at DESC",
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map([], map_transfer_binding_row)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(out)
-        })
+        self.with_conn_map(
+            |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT id, info_hash, catalog_item_id, node_ids_json, indexer_id,
+                                release_title, grab_score, grab_explanation_json, state,
+                                hnr_protected, blocklisted, blocklist_reason, created_at, updated_at,
+                                grab_cf_score
+                         FROM transfer_bindings ORDER BY updated_at DESC",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                collect_rows(&mut stmt, [], map_raw_transfer_binding)
+            },
+            |raw| Ok(raw.into_iter().map(build_transfer_binding).collect()),
+        )
         .await
     }
 
@@ -3546,14 +3606,33 @@ impl Database {
         if bindings.is_empty() {
             return Ok(());
         }
-        let items: Vec<TransferFileBinding> = bindings.to_vec();
+        let items: Vec<_> = bindings
+            .iter()
+            .map(|b| {
+                (
+                    b.info_hash.trim().to_ascii_lowercase(),
+                    b.file_index as i64,
+                    b.relative_path.clone(),
+                    b.size_bytes as i64,
+                    b.catalog_item_id.clone(),
+                    b.catalog_node_id.clone(),
+                    b.media_file_id.clone(),
+                    b.dev.map(|v| v as i64),
+                    b.ino.map(|v| v as i64),
+                    b.match_source.as_str().to_string(),
+                    f64::from(b.confidence),
+                    b.imported_at.map(|dt| dt.to_rfc3339()),
+                    b.updated_at.to_rfc3339(),
+                )
+            })
+            .collect();
         self.with_conn(move |conn| {
             let tx = conn
-                .transaction()
+                .unchecked_transaction()
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             {
                 let mut stmt = tx
-                    .prepare(
+                    .prepare_cached(
                         "INSERT INTO transfer_file_bindings (
                             info_hash, file_index, relative_path, size_bytes, catalog_item_id,
                             catalog_node_id, media_file_id, dev, ino, match_source, confidence,
@@ -3577,19 +3656,7 @@ impl Database {
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 for b in &items {
                     stmt.execute(params![
-                        b.info_hash.trim().to_ascii_lowercase(),
-                        b.file_index as i64,
-                        b.relative_path,
-                        b.size_bytes as i64,
-                        b.catalog_item_id,
-                        b.catalog_node_id,
-                        b.media_file_id,
-                        b.dev.map(|v| v as i64),
-                        b.ino.map(|v| v as i64),
-                        b.match_source.as_str(),
-                        f64::from(b.confidence),
-                        b.imported_at.map(|dt| dt.to_rfc3339()),
-                        b.updated_at.to_rfc3339(),
+                        b.0, b.1, b.2, b.3, b.4, b.5, b.6, b.7, b.8, b.9, b.10, b.11, b.12,
                     ])
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 }
@@ -3618,12 +3685,22 @@ impl Database {
         let imp = imported_at.to_rfc3339();
         let now = Utc::now().to_rfc3339();
         self.with_conn(move |conn| {
-            conn.execute(
-                "UPDATE transfer_file_bindings
-                 SET media_file_id = ?3, dev = ?4, ino = ?5, imported_at = COALESCE(imported_at, ?6), updated_at = ?7
-                 WHERE info_hash = ?1 AND file_index = ?2",
-                params![ih, file_index as i64, mf_id, dev as i64, ino as i64, imp, now],
-            )
+            let mut stmt = conn
+                .prepare_cached(
+                    "UPDATE transfer_file_bindings
+                     SET media_file_id = ?3, dev = ?4, ino = ?5, imported_at = COALESCE(imported_at, ?6), updated_at = ?7
+                     WHERE info_hash = ?1 AND file_index = ?2",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            stmt.execute(params![
+                ih,
+                file_index as i64,
+                mf_id,
+                dev as i64,
+                ino as i64,
+                imp,
+                now
+            ])
             .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(())
         })
@@ -3635,16 +3712,19 @@ impl Database {
         info_hash: &str,
     ) -> Result<Vec<TransferFileBinding>> {
         let ih = info_hash.trim().to_ascii_lowercase();
-        self.with_conn(move |conn| {
-            query_transfer_file_bindings(
-                conn,
-                "SELECT info_hash, file_index, relative_path, size_bytes, catalog_item_id,
-                        catalog_node_id, media_file_id, dev, ino, match_source, confidence,
-                        imported_at, updated_at
-                 FROM transfer_file_bindings WHERE info_hash = ?1 ORDER BY file_index ASC",
-                params![ih],
-            )
-        })
+        self.with_conn_map(
+            move |conn| {
+                query_transfer_file_bindings(
+                    conn,
+                    "SELECT info_hash, file_index, relative_path, size_bytes, catalog_item_id,
+                            catalog_node_id, media_file_id, dev, ino, match_source, confidence,
+                            imported_at, updated_at
+                     FROM transfer_file_bindings WHERE info_hash = ?1 ORDER BY file_index ASC",
+                    params![ih],
+                )
+            },
+            |raw| Ok(raw.into_iter().map(build_transfer_file_binding).collect()),
+        )
         .await
     }
 
@@ -3653,16 +3733,19 @@ impl Database {
         catalog_item_id: &str,
     ) -> Result<Vec<TransferFileBinding>> {
         let id = catalog_item_id.to_string();
-        self.with_conn(move |conn| {
-            query_transfer_file_bindings(
-                conn,
-                "SELECT info_hash, file_index, relative_path, size_bytes, catalog_item_id,
-                        catalog_node_id, media_file_id, dev, ino, match_source, confidence,
-                        imported_at, updated_at
-                 FROM transfer_file_bindings WHERE catalog_item_id = ?1 ORDER BY info_hash ASC, file_index ASC",
-                params![id],
-            )
-        })
+        self.with_conn_map(
+            move |conn| {
+                query_transfer_file_bindings(
+                    conn,
+                    "SELECT info_hash, file_index, relative_path, size_bytes, catalog_item_id,
+                            catalog_node_id, media_file_id, dev, ino, match_source, confidence,
+                            imported_at, updated_at
+                     FROM transfer_file_bindings WHERE catalog_item_id = ?1 ORDER BY info_hash ASC, file_index ASC",
+                    params![id],
+                )
+            },
+            |raw| Ok(raw.into_iter().map(build_transfer_file_binding).collect()),
+        )
         .await
     }
 
@@ -3671,16 +3754,19 @@ impl Database {
         catalog_node_id: &str,
     ) -> Result<Vec<TransferFileBinding>> {
         let id = catalog_node_id.to_string();
-        self.with_conn(move |conn| {
-            query_transfer_file_bindings(
-                conn,
-                "SELECT info_hash, file_index, relative_path, size_bytes, catalog_item_id,
-                        catalog_node_id, media_file_id, dev, ino, match_source, confidence,
-                        imported_at, updated_at
-                 FROM transfer_file_bindings WHERE catalog_node_id = ?1 ORDER BY info_hash ASC, file_index ASC",
-                params![id],
-            )
-        })
+        self.with_conn_map(
+            move |conn| {
+                query_transfer_file_bindings(
+                    conn,
+                    "SELECT info_hash, file_index, relative_path, size_bytes, catalog_item_id,
+                            catalog_node_id, media_file_id, dev, ino, match_source, confidence,
+                            imported_at, updated_at
+                     FROM transfer_file_bindings WHERE catalog_node_id = ?1 ORDER BY info_hash ASC, file_index ASC",
+                    params![id],
+                )
+            },
+            |raw| Ok(raw.into_iter().map(build_transfer_file_binding).collect()),
+        )
         .await
     }
 
@@ -3757,54 +3843,28 @@ impl Database {
     ) -> Result<Vec<GrabHistoryRecord>> {
         let item_filter = item_id.map(ToOwned::to_owned);
         let lim = i64::try_from(limit.clamp(1, 500)).unwrap_or(100);
-        self.with_conn(move |conn| {
-            let sql = if item_filter.is_some() {
-                "SELECT id, indexer_id, catalog_item_id, node_id, info_hash,
-                        release_title, score, outcome, reason, created_at
-                 FROM grab_history WHERE catalog_item_id = ?1 ORDER BY created_at DESC LIMIT ?2"
-            } else {
-                "SELECT id, indexer_id, catalog_item_id, node_id, info_hash,
-                        release_title, score, outcome, reason, created_at
-                 FROM grab_history ORDER BY created_at DESC LIMIT ?1"
-            };
-            let mut stmt = conn
-                .prepare(sql)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<GrabHistoryRecord> {
-                let created_s: String = row.get(9)?;
-                Ok(GrabHistoryRecord {
-                    id: row.get(0)?,
-                    indexer_id: row.get(1)?,
-                    catalog_item_id: row.get(2)?,
-                    node_id: row.get(3)?,
-                    info_hash: row.get(4)?,
-                    release_title: row.get(5)?,
-                    score: row.get(6)?,
-                    outcome: row.get(7)?,
-                    reason: row.get(8)?,
-                    created_at: DateTime::parse_from_rfc3339(&created_s)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                })
-            };
-            let mut out = Vec::new();
-            if let Some(ref iid) = item_filter {
-                let rows = stmt
-                    .query_map(params![iid, lim], mapper)
+        self.with_conn_map(
+            move |conn| {
+                let sql = if item_filter.is_some() {
+                    "SELECT id, indexer_id, catalog_item_id, node_id, info_hash,
+                            release_title, score, outcome, reason, created_at
+                     FROM grab_history WHERE catalog_item_id = ?1 ORDER BY created_at DESC LIMIT ?2"
+                } else {
+                    "SELECT id, indexer_id, catalog_item_id, node_id, info_hash,
+                            release_title, score, outcome, reason, created_at
+                     FROM grab_history ORDER BY created_at DESC LIMIT ?1"
+                };
+                let mut stmt = conn
+                    .prepare_cached(sql)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for r in rows {
-                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                if let Some(ref iid) = item_filter {
+                    collect_rows(&mut stmt, params![iid, lim], map_raw_grab_history)
+                } else {
+                    collect_rows(&mut stmt, params![lim], map_raw_grab_history)
                 }
-            } else {
-                let rows = stmt
-                    .query_map(params![lim], mapper)
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for r in rows {
-                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-                }
-            }
-            Ok(out)
-        })
+            },
+            |raw| Ok(raw.into_iter().map(build_grab_history).collect()),
+        )
         .await
     }
 
@@ -3817,58 +3877,39 @@ impl Database {
         let kind_s = kind.as_str().to_string();
         let lim = i64::try_from(limit.clamp(1, 500)).unwrap_or(50);
         let off = i64::try_from(offset).unwrap_or(0);
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT g.id, g.indexer_id, g.catalog_item_id, g.node_id, g.info_hash,
-                            g.release_title, g.score, g.outcome, g.reason, g.created_at
-                     FROM grab_history g
-                     INNER JOIN catalog_items c ON c.id = g.catalog_item_id
-                     WHERE c.kind = ?1
-                     ORDER BY g.created_at DESC
-                     LIMIT ?2 OFFSET ?3",
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![kind_s, lim, off], |row| {
-                    let created_s: String = row.get(9)?;
-                    Ok(GrabHistoryRecord {
-                        id: row.get(0)?,
-                        indexer_id: row.get(1)?,
-                        catalog_item_id: row.get(2)?,
-                        node_id: row.get(3)?,
-                        info_hash: row.get(4)?,
-                        release_title: row.get(5)?,
-                        score: row.get(6)?,
-                        outcome: row.get(7)?,
-                        reason: row.get(8)?,
-                        created_at: DateTime::parse_from_rfc3339(&created_s)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                    })
-                })
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(out)
-        })
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT g.id, g.indexer_id, g.catalog_item_id, g.node_id, g.info_hash,
+                                g.release_title, g.score, g.outcome, g.reason, g.created_at
+                         FROM grab_history g
+                         INNER JOIN catalog_items c ON c.id = g.catalog_item_id
+                         WHERE c.kind = ?1
+                         ORDER BY g.created_at DESC
+                         LIMIT ?2 OFFSET ?3",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                collect_rows(&mut stmt, params![kind_s, lim, off], map_raw_grab_history)
+            },
+            |raw| Ok(raw.into_iter().map(build_grab_history).collect()),
+        )
         .await
     }
 
     pub async fn count_grab_history_for_kind(&self, kind: MediaKind) -> Result<usize> {
         let kind_s = kind.as_str().to_string();
         self.with_conn(move |conn| {
-            let count: i64 = conn
-                .query_row(
+            let mut stmt = conn
+                .prepare_cached(
                     "SELECT COUNT(*)
                      FROM grab_history g
                      INNER JOIN catalog_items c ON c.id = g.catalog_item_id
                      WHERE c.kind = ?1",
-                    params![kind_s],
-                    |row| row.get(0),
                 )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let count: i64 = stmt
+                .query_row(params![kind_s], |row| row.get(0))
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(count.max(0) as usize)
         })
@@ -3885,56 +3926,53 @@ impl Database {
             .filter(|s| !s.is_empty());
         let title = release_title.trim().to_string();
         self.with_conn(move |conn| {
-            if let Some(ref hash) = ih {
-                let binding_hit: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM transfer_bindings WHERE info_hash = ?1 AND blocklisted = 1",
-                        params![hash],
-                        |r| r.get(0),
-                    )
+            let checks: Vec<(&str, &str)> = if let Some(ref hash) = ih {
+                vec![
+                    (
+                        "SELECT EXISTS(SELECT 1 FROM transfer_bindings WHERE info_hash = ?1 AND blocklisted = 1)",
+                        hash.as_str(),
+                    ),
+                    (
+                        "SELECT EXISTS(SELECT 1 FROM grab_history WHERE info_hash = ?1 AND outcome = 'blocklisted')",
+                        hash.as_str(),
+                    ),
+                    (
+                        "SELECT EXISTS(SELECT 1 FROM blocklist_entries WHERE LOWER(info_hash) = ?1)",
+                        hash.as_str(),
+                    ),
+                    (
+                        "SELECT EXISTS(SELECT 1 FROM transfer_bindings WHERE release_title = ?1 AND blocklisted = 1)",
+                        title.as_str(),
+                    ),
+                    (
+                        "SELECT EXISTS(SELECT 1 FROM blocklist_entries WHERE source_title = ?1)",
+                        title.as_str(),
+                    ),
+                ]
+            } else {
+                vec![
+                    (
+                        "SELECT EXISTS(SELECT 1 FROM transfer_bindings WHERE release_title = ?1 AND blocklisted = 1)",
+                        title.as_str(),
+                    ),
+                    (
+                        "SELECT EXISTS(SELECT 1 FROM blocklist_entries WHERE source_title = ?1)",
+                        title.as_str(),
+                    ),
+                ]
+            };
+            for (sql, arg) in checks {
+                let mut stmt = conn
+                    .prepare_cached(sql)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                if binding_hit > 0 {
-                    return Ok(true);
-                }
-                let hist_hash_hit: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM grab_history WHERE info_hash = ?1 AND outcome = 'blocklisted'",
-                        params![hash],
-                        |r| r.get(0),
-                    )
+                let hit: i64 = stmt
+                    .query_row(params![arg], |r| r.get(0))
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                if hist_hash_hit > 0 {
-                    return Ok(true);
-                }
-                let bl_hash_hit: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM blocklist_entries WHERE LOWER(info_hash) = ?1",
-                        params![hash],
-                        |r| r.get(0),
-                    )
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                if bl_hash_hit > 0 {
+                if hit != 0 {
                     return Ok(true);
                 }
             }
-            let title_hit: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM transfer_bindings WHERE release_title = ?1 AND blocklisted = 1",
-                    params![title],
-                    |r| r.get(0),
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            if title_hit > 0 {
-                return Ok(true);
-            }
-            let bl_title_hit: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM blocklist_entries WHERE source_title = ?1",
-                    params![title],
-                    |r| r.get(0),
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            Ok(bl_title_hit > 0)
+            Ok(false)
         })
         .await
     }
@@ -4059,80 +4097,115 @@ impl Database {
         self.insert_postprocess_jobs_v2_batch(&v2_batch).await
     }
 
-    pub async fn insert_postprocess_job_v2(&self, job: &PostprocessJobV2Row) -> Result<()> {
-        let j = job.clone();
-        self.with_conn(move |conn| {
-            let detail_s = serde_json::to_string(&j.detail_json)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let result_s = serde_json::to_string(&j.result_json)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let cat_id = j
-                .catalog_item_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
-            conn.execute(
-                "INSERT INTO postprocess_jobs (
-                    id, module_id, catalog_item_id, media_file_id, job_kind, status,
-                    priority, attempts, max_attempts, next_run_at, started_at, finished_at,
-                    lease_owner, lease_expires_at, last_error,
-                    inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
-                 ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6,
-                    ?7, ?8, ?9, ?10, ?11, ?12,
-                    ?13, ?14, ?15,
-                    ?16, ?17, ?18, ?19, ?20, ?21
-                 )
-                 ON CONFLICT(id) DO UPDATE SET
-                    status = excluded.status,
-                    dry_run = excluded.dry_run,
-                    priority = excluded.priority,
-                    next_run_at = CASE
-                        WHEN excluded.status IN ('queued', 'planned') THEN excluded.next_run_at
-                        ELSE postprocess_jobs.next_run_at
-                    END,
-                    lease_owner = CASE
-                        WHEN excluded.status IN ('queued', 'planned') THEN NULL
-                        ELSE postprocess_jobs.lease_owner
-                    END,
-                    lease_expires_at = CASE
-                        WHEN excluded.status IN ('queued', 'planned') THEN NULL
-                        ELSE postprocess_jobs.lease_expires_at
-                    END,
-                    last_error = CASE
-                        WHEN excluded.status = 'queued' THEN NULL
-                        ELSE postprocess_jobs.last_error
-                    END,
-                    detail_json = excluded.detail_json,
-                    result_json = excluded.result_json,
-                    updated_at = excluded.updated_at",
-                params![
-                    j.id,
-                    j.module_id,
-                    cat_id,
-                    j.media_file_id,
-                    j.job_kind,
-                    j.status,
-                    j.priority,
-                    j.attempts,
-                    j.max_attempts.max(1),
-                    j.next_run_at.to_rfc3339(),
-                    j.started_at.map(|d| d.to_rfc3339()),
-                    j.finished_at.map(|d| d.to_rfc3339()),
-                    j.lease_owner,
-                    j.lease_expires_at.map(|d| d.to_rfc3339()),
-                    j.last_error,
-                    i64::from(j.inode_lock_checked),
-                    i64::from(j.dry_run),
-                    detail_s,
-                    result_s,
-                    j.created_at.to_rfc3339(),
-                    j.updated_at.to_rfc3339(),
-                ],
-            )
+    const UPSERT_POSTPROCESS_JOB_V2_SQL: &str = "INSERT INTO postprocess_jobs (
+        id, module_id, catalog_item_id, media_file_id, job_kind, status,
+        priority, attempts, max_attempts, next_run_at, started_at, finished_at,
+        lease_owner, lease_expires_at, last_error,
+        inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
+     ) VALUES (
+        ?1, ?2, ?3, ?4, ?5, ?6,
+        ?7, ?8, ?9, ?10, ?11, ?12,
+        ?13, ?14, ?15,
+        ?16, ?17, ?18, ?19, ?20, ?21
+     )
+     ON CONFLICT(id) DO UPDATE SET
+        status = excluded.status,
+        dry_run = excluded.dry_run,
+        priority = excluded.priority,
+        next_run_at = CASE
+            WHEN excluded.status IN ('queued', 'planned') THEN excluded.next_run_at
+            ELSE postprocess_jobs.next_run_at
+        END,
+        lease_owner = CASE
+            WHEN excluded.status IN ('queued', 'planned') THEN NULL
+            ELSE postprocess_jobs.lease_owner
+        END,
+        lease_expires_at = CASE
+            WHEN excluded.status IN ('queued', 'planned') THEN NULL
+            ELSE postprocess_jobs.lease_expires_at
+        END,
+        last_error = CASE
+            WHEN excluded.status = 'queued' THEN NULL
+            ELSE postprocess_jobs.last_error
+        END,
+        detail_json = excluded.detail_json,
+        result_json = excluded.result_json,
+        updated_at = excluded.updated_at";
+
+    fn prepare_postprocess_job_v2(j: &PostprocessJobV2Row) -> Result<PreparedPostprocessJobV2> {
+        let detail_s = serde_json::to_string(&j.detail_json)
             .map_err(|e| MonarrError::Database(e.to_string()))?;
-            Ok(())
+        let result_s = serde_json::to_string(&j.result_json)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let cat_id = j
+            .catalog_item_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        Ok(PreparedPostprocessJobV2 {
+            id: j.id.clone(),
+            module_id: j.module_id.clone(),
+            cat_id,
+            media_file_id: j.media_file_id.clone(),
+            job_kind: j.job_kind.clone(),
+            status: j.status.clone(),
+            priority: j.priority,
+            attempts: j.attempts,
+            max_attempts: j.max_attempts.max(1),
+            next_run_at: j.next_run_at.to_rfc3339(),
+            started_at: j.started_at.map(|d| d.to_rfc3339()),
+            finished_at: j.finished_at.map(|d| d.to_rfc3339()),
+            lease_owner: j.lease_owner.clone(),
+            lease_expires_at: j.lease_expires_at.map(|d| d.to_rfc3339()),
+            last_error: j.last_error.clone(),
+            inode_lock_checked: i64::from(j.inode_lock_checked),
+            dry_run: i64::from(j.dry_run),
+            detail_s,
+            result_s,
+            created_at: j.created_at.to_rfc3339(),
+            updated_at: j.updated_at.to_rfc3339(),
+        })
+    }
+
+    fn exec_upsert_postprocess_job_v2(
+        stmt: &mut rusqlite::Statement<'_>,
+        j: &PreparedPostprocessJobV2,
+    ) -> Result<()> {
+        stmt.execute(params![
+            j.id,
+            j.module_id,
+            j.cat_id,
+            j.media_file_id,
+            j.job_kind,
+            j.status,
+            j.priority,
+            j.attempts,
+            j.max_attempts,
+            j.next_run_at,
+            j.started_at,
+            j.finished_at,
+            j.lease_owner,
+            j.lease_expires_at,
+            j.last_error,
+            j.inode_lock_checked,
+            j.dry_run,
+            j.detail_s,
+            j.result_s,
+            j.created_at,
+            j.updated_at,
+        ])
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn insert_postprocess_job_v2(&self, job: &PostprocessJobV2Row) -> Result<()> {
+        let prepared = Self::prepare_postprocess_job_v2(job)?;
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare_cached(Self::UPSERT_POSTPROCESS_JOB_V2_SQL)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Self::exec_upsert_postprocess_job_v2(&mut stmt, &prepared)
         })
         .await
     }
@@ -4144,7 +4217,10 @@ impl Database {
         if jobs.is_empty() {
             return Ok(0);
         }
-        let batch = jobs.to_vec();
+        let mut batch = Vec::with_capacity(jobs.len());
+        for j in jobs {
+            batch.push(Self::prepare_postprocess_job_v2(j)?);
+        }
         self.with_conn(move |conn| {
             let tx = conn
                 .unchecked_transaction()
@@ -4152,78 +4228,10 @@ impl Database {
             let mut count = 0usize;
             {
                 let mut stmt = tx
-                    .prepare_cached(
-                        "INSERT INTO postprocess_jobs (
-                            id, module_id, catalog_item_id, media_file_id, job_kind, status,
-                            priority, attempts, max_attempts, next_run_at, started_at, finished_at,
-                            lease_owner, lease_expires_at, last_error,
-                            inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
-                         ) VALUES (
-                            ?1, ?2, ?3, ?4, ?5, ?6,
-                            ?7, ?8, ?9, ?10, ?11, ?12,
-                            ?13, ?14, ?15,
-                            ?16, ?17, ?18, ?19, ?20, ?21
-                         )
-                         ON CONFLICT(id) DO UPDATE SET
-                            status = excluded.status,
-                            dry_run = excluded.dry_run,
-                            priority = excluded.priority,
-                            next_run_at = CASE
-                                WHEN excluded.status IN ('queued', 'planned') THEN excluded.next_run_at
-                                ELSE postprocess_jobs.next_run_at
-                            END,
-                            lease_owner = CASE
-                                WHEN excluded.status IN ('queued', 'planned') THEN NULL
-                                ELSE postprocess_jobs.lease_owner
-                            END,
-                            lease_expires_at = CASE
-                                WHEN excluded.status IN ('queued', 'planned') THEN NULL
-                                ELSE postprocess_jobs.lease_expires_at
-                            END,
-                            last_error = CASE
-                                WHEN excluded.status = 'queued' THEN NULL
-                                ELSE postprocess_jobs.last_error
-                            END,
-                            detail_json = excluded.detail_json,
-                            result_json = excluded.result_json,
-                            updated_at = excluded.updated_at",
-                    )
+                    .prepare_cached(Self::UPSERT_POSTPROCESS_JOB_V2_SQL)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 for j in &batch {
-                    let detail_s = serde_json::to_string(&j.detail_json)
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    let result_s = serde_json::to_string(&j.result_json)
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    let cat_id = j
-                        .catalog_item_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    stmt.execute(params![
-                        j.id,
-                        j.module_id,
-                        cat_id,
-                        j.media_file_id,
-                        j.job_kind,
-                        j.status,
-                        j.priority,
-                        j.attempts,
-                        j.max_attempts.max(1),
-                        j.next_run_at.to_rfc3339(),
-                        j.started_at.map(|d| d.to_rfc3339()),
-                        j.finished_at.map(|d| d.to_rfc3339()),
-                        j.lease_owner,
-                        j.lease_expires_at.map(|d| d.to_rfc3339()),
-                        j.last_error,
-                        i64::from(j.inode_lock_checked),
-                        i64::from(j.dry_run),
-                        detail_s,
-                        result_s,
-                        j.created_at.to_rfc3339(),
-                        j.updated_at.to_rfc3339(),
-                    ])
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    Self::exec_upsert_postprocess_job_v2(&mut stmt, j)?;
                     count += 1;
                 }
             }
@@ -4261,88 +4269,34 @@ impl Database {
         &self,
         item_filter: Option<String>,
     ) -> Result<Vec<PostprocessJobV2Row>> {
-        self.with_conn(move |conn| {
-            let sql = if item_filter.is_some() {
-                "SELECT id, module_id, catalog_item_id, media_file_id, job_kind, status,
-                        priority, attempts, max_attempts, next_run_at, started_at, finished_at,
-                        lease_owner, lease_expires_at, last_error,
-                        inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
-                 FROM postprocess_jobs WHERE catalog_item_id = ?1
-                 ORDER BY priority DESC, updated_at DESC"
-            } else {
-                "SELECT id, module_id, catalog_item_id, media_file_id, job_kind, status,
-                        priority, attempts, max_attempts, next_run_at, started_at, finished_at,
-                        lease_owner, lease_expires_at, last_error,
-                        inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
-                 FROM postprocess_jobs
-                 ORDER BY priority DESC, updated_at DESC"
-            };
-            let mut stmt = conn
-                .prepare(sql)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let parse_dt_opt = |s: Option<String>| -> Option<DateTime<Utc>> {
-                s.and_then(|v| DateTime::parse_from_rfc3339(&v).ok())
-                    .map(|d| d.with_timezone(&Utc))
-            };
-            let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<PostprocessJobV2Row> {
-                let next_s: String = row.get(9)?;
-                let started_s: Option<String> = row.get(10)?;
-                let finished_s: Option<String> = row.get(11)?;
-                let lease_exp_s: Option<String> = row.get(13)?;
-                let detail_s: String = row.get(17)?;
-                let result_s: String = row.get(18)?;
-                let created_s: String = row.get(19)?;
-                let updated_s: String = row.get(20)?;
-                Ok(PostprocessJobV2Row {
-                    id: row.get(0)?,
-                    module_id: row.get(1)?,
-                    catalog_item_id: row.get(2)?,
-                    media_file_id: row.get(3)?,
-                    job_kind: row.get(4)?,
-                    status: row.get(5)?,
-                    priority: row.get(6)?,
-                    attempts: row.get(7)?,
-                    max_attempts: row.get(8)?,
-                    next_run_at: DateTime::parse_from_rfc3339(&next_s)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                    started_at: parse_dt_opt(started_s),
-                    finished_at: parse_dt_opt(finished_s),
-                    lease_owner: row.get(12)?,
-                    lease_expires_at: parse_dt_opt(lease_exp_s),
-                    last_error: row.get(14)?,
-                    inode_lock_checked: row.get::<_, i64>(15)? != 0,
-                    dry_run: row.get::<_, i64>(16)? != 0,
-                    detail_json: serde_json::from_str(&detail_s)
-                        .unwrap_or_else(|_| serde_json::json!({})),
-                    result_json: serde_json::from_str(&result_s)
-                        .unwrap_or_else(|_| serde_json::json!({})),
-                    created_at: DateTime::parse_from_rfc3339(&created_s)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                    updated_at: DateTime::parse_from_rfc3339(&updated_s)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                })
-            };
-            let mut out = Vec::new();
-            if let Some(ref item_id) = item_filter {
-                let rows = stmt
-                    .query_map(params![item_id], map_row)
+        self.with_conn_map(
+            move |conn| {
+                let sql = if item_filter.is_some() {
+                    "SELECT id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                            priority, attempts, max_attempts, next_run_at, started_at, finished_at,
+                            lease_owner, lease_expires_at, last_error,
+                            inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
+                     FROM postprocess_jobs WHERE catalog_item_id = ?1
+                     ORDER BY priority DESC, updated_at DESC"
+                } else {
+                    "SELECT id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                            priority, attempts, max_attempts, next_run_at, started_at, finished_at,
+                            lease_owner, lease_expires_at, last_error,
+                            inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
+                     FROM postprocess_jobs
+                     ORDER BY priority DESC, updated_at DESC"
+                };
+                let mut stmt = conn
+                    .prepare_cached(sql)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for r in rows {
-                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                if let Some(ref item_id) = item_filter {
+                    collect_rows(&mut stmt, params![item_id], map_raw_postprocess_job_v2)
+                } else {
+                    collect_rows(&mut stmt, [], map_raw_postprocess_job_v2)
                 }
-            } else {
-                let rows = stmt
-                    .query_map([], map_row)
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for r in rows {
-                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-                }
-            }
-            Ok(out)
-        })
+            },
+            |raw| Ok(raw.into_iter().map(build_postprocess_job_v2).collect()),
+        )
         .await
     }
 
@@ -4496,31 +4450,32 @@ impl Database {
     }
 
     pub async fn list_latest_watch_events_map(&self) -> Result<HashMap<String, DateTime<Utc>>> {
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare("SELECT catalog_item_id, watched_at FROM watch_events")
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |row| {
+        self.with_conn_map(
+            |conn| {
+                let mut stmt = conn
+                    .prepare_cached("SELECT catalog_item_id, watched_at FROM watch_events")
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                collect_rows(&mut stmt, [], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out: HashMap<String, DateTime<Utc>> = HashMap::new();
-            for r in rows {
-                let (item_id, watched_s) = r.map_err(|e| MonarrError::Database(e.to_string()))?;
-                if let Ok(dt) = DateTime::parse_from_rfc3339(&watched_s) {
-                    let utc = dt.with_timezone(&Utc);
-                    out.entry(item_id)
-                        .and_modify(|prev| {
-                            if utc > *prev {
-                                *prev = utc;
-                            }
-                        })
-                        .or_insert(utc);
+            },
+            |raw| {
+                let mut out: HashMap<String, DateTime<Utc>> = HashMap::new();
+                for (item_id, watched_s) in raw {
+                    if let Ok(dt) = DateTime::parse_from_rfc3339(&watched_s) {
+                        let utc = dt.with_timezone(&Utc);
+                        out.entry(item_id)
+                            .and_modify(|prev| {
+                                if utc > *prev {
+                                    *prev = utc;
+                                }
+                            })
+                            .or_insert(utc);
+                    }
                 }
-            }
-            Ok(out)
-        })
+                Ok(out)
+            },
+        )
         .await
     }
 
@@ -4529,42 +4484,34 @@ impl Database {
         recent_limit: usize,
     ) -> Result<WatchTelemetrySummaryRow> {
         let lim = i64::try_from(recent_limit.clamp(1, 200)).unwrap_or(50);
-        self.with_conn(move |conn| {
-            let (total_events, completed_plays, unique_items_watched): (i64, i64, i64) = conn
-                .query_row(
-                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN completed != 0 THEN 1 ELSE 0 END), 0), COUNT(DISTINCT catalog_item_id)
-                     FROM watch_events",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
+        self.with_conn_map(
+            move |conn| {
+                let mut cnt_stmt = conn
+                    .prepare_cached(
+                        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN completed != 0 THEN 1 ELSE 0 END), 0), COUNT(DISTINCT catalog_item_id)
+                         FROM watch_events",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let (total_events, completed_plays, unique_items_watched): (i64, i64, i64) = cnt_stmt
+                    .query_row([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
 
-            let mut top_users = Vec::new();
-            {
-                let mut stmt = conn
-                    .prepare(
+                let mut users_stmt = conn
+                    .prepare_cached(
                         "SELECT profile_name, COUNT(*) AS plays
                          FROM watch_events GROUP BY profile_name
                          ORDER BY plays DESC, profile_name ASC LIMIT 10",
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            usize::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
-                        ))
-                    })
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for r in rows {
-                    top_users.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-                }
-            }
+                let top_users = collect_rows(&mut users_stmt, [], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        usize::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                    ))
+                })?;
 
-            let mut top_items = Vec::new();
-            {
-                let mut stmt = conn
-                    .prepare(
+                let mut items_stmt = conn
+                    .prepare_cached(
                         "SELECT w.catalog_item_id, COALESCE(c.title, w.catalog_item_id), COUNT(*) AS plays
                          FROM watch_events w
                          LEFT JOIN catalog_items c ON c.id = w.catalog_item_id
@@ -4572,60 +4519,74 @@ impl Database {
                          ORDER BY plays DESC LIMIT 10",
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            usize::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
-                        ))
-                    })
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for r in rows {
-                    top_items.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-                }
-            }
+                let top_items = collect_rows(&mut items_stmt, [], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        usize::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+                    ))
+                })?;
 
-            let mut recent_events = Vec::new();
-            {
-                let mut stmt = conn
-                    .prepare(
+                let mut recent_stmt = conn
+                    .prepare_cached(
                         "SELECT id, catalog_item_id, media_file_id, profile_name,
                                 position_secs, duration_secs, completed, watched_at
                          FROM watch_events ORDER BY watched_at DESC LIMIT ?1",
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let rows = stmt
-                    .query_map(params![lim], |row| {
-                        let watched_s: String = row.get(7)?;
-                        Ok(WatchTelemetryEvent {
-                            id: row.get(0)?,
-                            catalog_item_id: row.get(1)?,
-                            media_file_id: row.get(2)?,
-                            profile_name: row.get(3)?,
-                            position_secs: row.get(4)?,
-                            duration_secs: row.get(5)?,
-                            completed: row.get::<_, i64>(6)? != 0,
-                            watched_at: DateTime::parse_from_rfc3339(&watched_s)
-                                .map(|d| d.with_timezone(&Utc))
-                                .unwrap_or_else(|_| Utc::now()),
-                        })
-                    })
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for r in rows {
-                    recent_events.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-                }
-            }
+                let recent_raw = collect_rows(&mut recent_stmt, params![lim], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, f64>(4)?,
+                        row.get::<_, f64>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, String>(7)?,
+                    ))
+                })?;
 
-            Ok(WatchTelemetrySummaryRow {
-                total_events: usize::try_from(total_events).unwrap_or(0),
-                completed_plays: usize::try_from(completed_plays).unwrap_or(0),
-                unique_items_watched: usize::try_from(unique_items_watched).unwrap_or(0),
+                Ok((
+                    total_events,
+                    completed_plays,
+                    unique_items_watched,
+                    top_users,
+                    top_items,
+                    recent_raw,
+                ))
+            },
+            |(
+                total_events,
+                completed_plays,
+                unique_items_watched,
                 top_users,
                 top_items,
-                recent_events,
-            })
-        })
+                recent_raw,
+            )| {
+                let recent_events = recent_raw
+                    .into_iter()
+                    .map(|r| WatchTelemetryEvent {
+                        id: r.0,
+                        catalog_item_id: r.1,
+                        media_file_id: r.2,
+                        profile_name: r.3,
+                        position_secs: r.4,
+                        duration_secs: r.5,
+                        completed: r.6 != 0,
+                        watched_at: parse_rfc3339_utc(&r.7),
+                    })
+                    .collect();
+                Ok(WatchTelemetrySummaryRow {
+                    total_events: usize::try_from(total_events).unwrap_or(0),
+                    completed_plays: usize::try_from(completed_plays).unwrap_or(0),
+                    unique_items_watched: usize::try_from(unique_items_watched).unwrap_or(0),
+                    top_users,
+                    top_items,
+                    recent_events,
+                })
+            },
+        )
         .await
     }
 
@@ -4717,9 +4678,25 @@ impl Database {
 
     // ---- Sonarr v4 & Radarr v5 Fidelity Tables (v3) ----
 
-    fn exec_upsert_quality_profile(conn: &Connection, r: &QualityProfileRow) -> Result<()> {
+    fn prepare_quality_profile_write(
+        r: &QualityProfileRow,
+    ) -> Result<(String, String, String, Option<String>, String, String)> {
         let pj = serde_json::to_string(&r.profile_json)
             .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok((
+            r.id.clone(),
+            r.name.clone(),
+            r.kind.as_str().to_string(),
+            r.source_app.clone(),
+            pj,
+            r.updated_at.to_rfc3339(),
+        ))
+    }
+
+    fn exec_upsert_quality_profile(
+        conn: &Connection,
+        r: &(String, String, String, Option<String>, String, String),
+    ) -> Result<()> {
         let mut stmt = conn
             .prepare_cached(
                 "INSERT INTO quality_profiles (id, name, kind, source_app, profile_json, updated_at)
@@ -4732,21 +4709,14 @@ impl Database {
                    updated_at = excluded.updated_at",
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
-        stmt.execute(params![
-            r.id,
-            r.name,
-            r.kind.as_str(),
-            r.source_app,
-            pj,
-            r.updated_at.to_rfc3339()
-        ])
-        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        stmt.execute(params![r.0, r.1, r.2, r.3, r.4, r.5])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
         Ok(())
     }
 
     pub async fn upsert_quality_profile(&self, row: &QualityProfileRow) -> Result<()> {
-        let r = row.clone();
-        self.with_conn(move |conn| Self::exec_upsert_quality_profile(conn, &r))
+        let prepared = Self::prepare_quality_profile_write(row)?;
+        self.with_conn(move |conn| Self::exec_upsert_quality_profile(conn, &prepared))
             .await
     }
 
@@ -4754,7 +4724,10 @@ impl Database {
         if rows.is_empty() {
             return Ok(());
         }
-        let batch = rows.to_vec();
+        let mut batch = Vec::with_capacity(rows.len());
+        for r in rows {
+            batch.push(Self::prepare_quality_profile_write(r)?);
+        }
         self.with_conn(move |conn| {
             let tx = conn
                 .unchecked_transaction()
@@ -4772,50 +4745,48 @@ impl Database {
         &self,
         kind: Option<MediaKind>,
     ) -> Result<Vec<QualityProfileRow>> {
-        self.with_conn(move |conn| {
-            let sql = if kind.is_some() {
-                "SELECT id, name, kind, source_app, profile_json, updated_at
-                 FROM quality_profiles WHERE kind = ?1 ORDER BY name ASC"
-            } else {
-                "SELECT id, name, kind, source_app, profile_json, updated_at
-                 FROM quality_profiles ORDER BY kind ASC, name ASC"
-            };
-            let mut stmt = conn
-                .prepare(sql)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<QualityProfileRow> {
-                let kind_s: String = row.get(2)?;
-                let pj: String = row.get(4)?;
-                let up: String = row.get(5)?;
-                Ok(QualityProfileRow {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    kind: MediaKind::parse(&kind_s).unwrap_or(MediaKind::Movie),
-                    source_app: row.get(3)?,
-                    profile_json: serde_json::from_str(&pj).unwrap_or_default(),
-                    updated_at: DateTime::parse_from_rfc3339(&up)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                })
-            };
-            let mut out = Vec::new();
-            if let Some(k) = kind {
-                let rows = stmt
-                    .query_map(params![k.as_str()], mapper)
+        self.with_conn_map(
+            move |conn| {
+                let sql = if kind.is_some() {
+                    "SELECT id, name, kind, source_app, profile_json, updated_at
+                     FROM quality_profiles WHERE kind = ?1 ORDER BY name ASC"
+                } else {
+                    "SELECT id, name, kind, source_app, profile_json, updated_at
+                     FROM quality_profiles ORDER BY kind ASC, name ASC"
+                };
+                let mut stmt = conn
+                    .prepare_cached(sql)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for r in rows {
-                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                let map_raw = |row: &rusqlite::Row<'_>| -> rusqlite::Result<_> {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                };
+                if let Some(k) = kind {
+                    collect_rows(&mut stmt, params![k.as_str()], map_raw)
+                } else {
+                    collect_rows(&mut stmt, [], map_raw)
                 }
-            } else {
-                let rows = stmt
-                    .query_map([], mapper)
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for r in rows {
-                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-                }
-            }
-            Ok(out)
-        })
+            },
+            |raw| {
+                Ok(raw
+                    .into_iter()
+                    .map(|r| QualityProfileRow {
+                        id: r.0,
+                        name: r.1,
+                        kind: MediaKind::parse(&r.2).unwrap_or(MediaKind::Movie),
+                        source_app: r.3,
+                        profile_json: serde_json::from_str(&r.4).unwrap_or_default(),
+                        updated_at: parse_rfc3339_utc(&r.5),
+                    })
+                    .collect())
+            },
+        )
         .await
     }
 
@@ -4922,9 +4893,25 @@ impl Database {
             .find(|p| p.name.to_ascii_lowercase() == target || p.id.to_ascii_lowercase() == target))
     }
 
-    fn exec_upsert_custom_format(conn: &Connection, r: &CustomFormatRow) -> Result<()> {
+    fn prepare_custom_format_write(
+        r: &CustomFormatRow,
+    ) -> Result<(String, String, String, i64, String, String)> {
         let sj = serde_json::to_string(&r.specs_json)
             .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok((
+            r.id.clone(),
+            r.name.clone(),
+            r.kind.as_str().to_string(),
+            i64::from(r.include_when_renaming),
+            sj,
+            r.updated_at.to_rfc3339(),
+        ))
+    }
+
+    fn exec_upsert_custom_format(
+        conn: &Connection,
+        r: &(String, String, String, i64, String, String),
+    ) -> Result<()> {
         let mut stmt = conn
             .prepare_cached(
                 "INSERT INTO custom_formats (id, name, kind, include_when_renaming, specs_json, updated_at)
@@ -4937,21 +4924,14 @@ impl Database {
                    updated_at = excluded.updated_at",
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
-        stmt.execute(params![
-            r.id,
-            r.name,
-            r.kind.as_str(),
-            i64::from(r.include_when_renaming),
-            sj,
-            r.updated_at.to_rfc3339()
-        ])
-        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        stmt.execute(params![r.0, r.1, r.2, r.3, r.4, r.5])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
         Ok(())
     }
 
     pub async fn upsert_custom_format(&self, row: &CustomFormatRow) -> Result<()> {
-        let r = row.clone();
-        self.with_conn(move |conn| Self::exec_upsert_custom_format(conn, &r))
+        let prepared = Self::prepare_custom_format_write(row)?;
+        self.with_conn(move |conn| Self::exec_upsert_custom_format(conn, &prepared))
             .await
     }
 
@@ -4959,7 +4939,10 @@ impl Database {
         if rows.is_empty() {
             return Ok(());
         }
-        let batch = rows.to_vec();
+        let mut batch = Vec::with_capacity(rows.len());
+        for r in rows {
+            batch.push(Self::prepare_custom_format_write(r)?);
+        }
         self.with_conn(move |conn| {
             let tx = conn
                 .unchecked_transaction()
@@ -4977,56 +4960,70 @@ impl Database {
         &self,
         kind: Option<MediaKind>,
     ) -> Result<Vec<CustomFormatRow>> {
-        self.with_conn(move |conn| {
-            let sql = if kind.is_some() {
-                "SELECT id, name, kind, include_when_renaming, specs_json, updated_at
-                 FROM custom_formats WHERE kind = ?1 ORDER BY name ASC"
-            } else {
-                "SELECT id, name, kind, include_when_renaming, specs_json, updated_at
-                 FROM custom_formats ORDER BY kind ASC, name ASC"
-            };
-            let mut stmt = conn
-                .prepare(sql)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<CustomFormatRow> {
-                let kind_s: String = row.get(2)?;
-                let sj: String = row.get(4)?;
-                let up: String = row.get(5)?;
-                Ok(CustomFormatRow {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    kind: MediaKind::parse(&kind_s).unwrap_or(MediaKind::Movie),
-                    include_when_renaming: row.get::<_, i64>(3)? != 0,
-                    specs_json: serde_json::from_str(&sj).unwrap_or_default(),
-                    updated_at: DateTime::parse_from_rfc3339(&up)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                })
-            };
-            let mut out = Vec::new();
-            if let Some(k) = kind {
-                let rows = stmt
-                    .query_map(params![k.as_str()], mapper)
+        self.with_conn_map(
+            move |conn| {
+                let sql = if kind.is_some() {
+                    "SELECT id, name, kind, include_when_renaming, specs_json, updated_at
+                     FROM custom_formats WHERE kind = ?1 ORDER BY name ASC"
+                } else {
+                    "SELECT id, name, kind, include_when_renaming, specs_json, updated_at
+                     FROM custom_formats ORDER BY kind ASC, name ASC"
+                };
+                let mut stmt = conn
+                    .prepare_cached(sql)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for r in rows {
-                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                let map_raw = |row: &rusqlite::Row<'_>| -> rusqlite::Result<_> {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                };
+                if let Some(k) = kind {
+                    collect_rows(&mut stmt, params![k.as_str()], map_raw)
+                } else {
+                    collect_rows(&mut stmt, [], map_raw)
                 }
-            } else {
-                let rows = stmt
-                    .query_map([], mapper)
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for r in rows {
-                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-                }
-            }
-            Ok(out)
-        })
+            },
+            |raw| {
+                Ok(raw
+                    .into_iter()
+                    .map(|r| CustomFormatRow {
+                        id: r.0,
+                        name: r.1,
+                        kind: MediaKind::parse(&r.2).unwrap_or(MediaKind::Movie),
+                        include_when_renaming: r.3 != 0,
+                        specs_json: serde_json::from_str(&r.4).unwrap_or_default(),
+                        updated_at: parse_rfc3339_utc(&r.5),
+                    })
+                    .collect())
+            },
+        )
         .await
     }
 
-    fn exec_upsert_delay_profile(conn: &Connection, r: &DelayProfileRow) -> Result<()> {
+    fn prepare_delay_profile_write(
+        r: &DelayProfileRow,
+    ) -> Result<(String, String, String, i64, String, String)> {
         let pj = serde_json::to_string(&r.profile_json)
             .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok((
+            r.id.clone(),
+            r.name.clone(),
+            r.kind.as_str().to_string(),
+            i64::from(r.order_index),
+            pj,
+            r.updated_at.to_rfc3339(),
+        ))
+    }
+
+    fn exec_upsert_delay_profile(
+        conn: &Connection,
+        r: &(String, String, String, i64, String, String),
+    ) -> Result<()> {
         let mut stmt = conn
             .prepare_cached(
                 "INSERT INTO delay_profiles (id, name, kind, order_index, profile_json, updated_at)
@@ -5039,21 +5036,14 @@ impl Database {
                    updated_at = excluded.updated_at",
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
-        stmt.execute(params![
-            r.id,
-            r.name,
-            r.kind.as_str(),
-            i64::from(r.order_index),
-            pj,
-            r.updated_at.to_rfc3339()
-        ])
-        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        stmt.execute(params![r.0, r.1, r.2, r.3, r.4, r.5])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
         Ok(())
     }
 
     pub async fn upsert_delay_profile(&self, row: &DelayProfileRow) -> Result<()> {
-        let r = row.clone();
-        self.with_conn(move |conn| Self::exec_upsert_delay_profile(conn, &r))
+        let prepared = Self::prepare_delay_profile_write(row)?;
+        self.with_conn(move |conn| Self::exec_upsert_delay_profile(conn, &prepared))
             .await
     }
 
@@ -5061,7 +5051,10 @@ impl Database {
         if rows.is_empty() {
             return Ok(());
         }
-        let batch = rows.to_vec();
+        let mut batch = Vec::with_capacity(rows.len());
+        for r in rows {
+            batch.push(Self::prepare_delay_profile_write(r)?);
+        }
         self.with_conn(move |conn| {
             let tx = conn
                 .unchecked_transaction()
@@ -5079,56 +5072,70 @@ impl Database {
         &self,
         kind: Option<MediaKind>,
     ) -> Result<Vec<DelayProfileRow>> {
-        self.with_conn(move |conn| {
-            let sql = if kind.is_some() {
-                "SELECT id, name, kind, order_index, profile_json, updated_at
-                 FROM delay_profiles WHERE kind = ?1 ORDER BY order_index ASC"
-            } else {
-                "SELECT id, name, kind, order_index, profile_json, updated_at
-                 FROM delay_profiles ORDER BY kind ASC, order_index ASC"
-            };
-            let mut stmt = conn
-                .prepare(sql)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<DelayProfileRow> {
-                let kind_s: String = row.get(2)?;
-                let pj: String = row.get(4)?;
-                let up: String = row.get(5)?;
-                Ok(DelayProfileRow {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    kind: MediaKind::parse(&kind_s).unwrap_or(MediaKind::Movie),
-                    order_index: row.get::<_, i64>(3)? as i32,
-                    profile_json: serde_json::from_str(&pj).unwrap_or_default(),
-                    updated_at: DateTime::parse_from_rfc3339(&up)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                })
-            };
-            let mut out = Vec::new();
-            if let Some(k) = kind {
-                let rows = stmt
-                    .query_map(params![k.as_str()], mapper)
+        self.with_conn_map(
+            move |conn| {
+                let sql = if kind.is_some() {
+                    "SELECT id, name, kind, order_index, profile_json, updated_at
+                     FROM delay_profiles WHERE kind = ?1 ORDER BY order_index ASC"
+                } else {
+                    "SELECT id, name, kind, order_index, profile_json, updated_at
+                     FROM delay_profiles ORDER BY kind ASC, order_index ASC"
+                };
+                let mut stmt = conn
+                    .prepare_cached(sql)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for r in rows {
-                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                let map_raw = |row: &rusqlite::Row<'_>| -> rusqlite::Result<_> {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                };
+                if let Some(k) = kind {
+                    collect_rows(&mut stmt, params![k.as_str()], map_raw)
+                } else {
+                    collect_rows(&mut stmt, [], map_raw)
                 }
-            } else {
-                let rows = stmt
-                    .query_map([], mapper)
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for r in rows {
-                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-                }
-            }
-            Ok(out)
-        })
+            },
+            |raw| {
+                Ok(raw
+                    .into_iter()
+                    .map(|r| DelayProfileRow {
+                        id: r.0,
+                        name: r.1,
+                        kind: MediaKind::parse(&r.2).unwrap_or(MediaKind::Movie),
+                        order_index: r.3 as i32,
+                        profile_json: serde_json::from_str(&r.4).unwrap_or_default(),
+                        updated_at: parse_rfc3339_utc(&r.5),
+                    })
+                    .collect())
+            },
+        )
         .await
     }
 
-    fn exec_upsert_release_profile(conn: &Connection, r: &ReleaseProfileRow) -> Result<()> {
+    fn prepare_release_profile_write(
+        r: &ReleaseProfileRow,
+    ) -> Result<(String, String, String, i64, String, String)> {
         let pj = serde_json::to_string(&r.profile_json)
             .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok((
+            r.id.clone(),
+            r.name.clone(),
+            r.kind.as_str().to_string(),
+            i64::from(r.enabled),
+            pj,
+            r.updated_at.to_rfc3339(),
+        ))
+    }
+
+    fn exec_upsert_release_profile(
+        conn: &Connection,
+        r: &(String, String, String, i64, String, String),
+    ) -> Result<()> {
         let mut stmt = conn
             .prepare_cached(
                 "INSERT INTO release_profiles (id, name, kind, enabled, profile_json, updated_at)
@@ -5141,21 +5148,14 @@ impl Database {
                    updated_at = excluded.updated_at",
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
-        stmt.execute(params![
-            r.id,
-            r.name,
-            r.kind.as_str(),
-            i64::from(r.enabled),
-            pj,
-            r.updated_at.to_rfc3339()
-        ])
-        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        stmt.execute(params![r.0, r.1, r.2, r.3, r.4, r.5])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
         Ok(())
     }
 
     pub async fn upsert_release_profile(&self, row: &ReleaseProfileRow) -> Result<()> {
-        let r = row.clone();
-        self.with_conn(move |conn| Self::exec_upsert_release_profile(conn, &r))
+        let prepared = Self::prepare_release_profile_write(row)?;
+        self.with_conn(move |conn| Self::exec_upsert_release_profile(conn, &prepared))
             .await
     }
 
@@ -5163,7 +5163,10 @@ impl Database {
         if rows.is_empty() {
             return Ok(());
         }
-        let batch = rows.to_vec();
+        let mut batch = Vec::with_capacity(rows.len());
+        for r in rows {
+            batch.push(Self::prepare_release_profile_write(r)?);
+        }
         self.with_conn(move |conn| {
             let tx = conn
                 .unchecked_transaction()
@@ -5181,50 +5184,48 @@ impl Database {
         &self,
         kind: Option<MediaKind>,
     ) -> Result<Vec<ReleaseProfileRow>> {
-        self.with_conn(move |conn| {
-            let sql = if kind.is_some() {
-                "SELECT id, name, kind, enabled, profile_json, updated_at
-                 FROM release_profiles WHERE kind = ?1 ORDER BY name ASC"
-            } else {
-                "SELECT id, name, kind, enabled, profile_json, updated_at
-                 FROM release_profiles ORDER BY kind ASC, name ASC"
-            };
-            let mut stmt = conn
-                .prepare(sql)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<ReleaseProfileRow> {
-                let kind_s: String = row.get(2)?;
-                let pj: String = row.get(4)?;
-                let up: String = row.get(5)?;
-                Ok(ReleaseProfileRow {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    kind: MediaKind::parse(&kind_s).unwrap_or(MediaKind::Tv),
-                    enabled: row.get::<_, i64>(3)? != 0,
-                    profile_json: serde_json::from_str(&pj).unwrap_or_default(),
-                    updated_at: DateTime::parse_from_rfc3339(&up)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                })
-            };
-            let mut out = Vec::new();
-            if let Some(k) = kind {
-                let rows = stmt
-                    .query_map(params![k.as_str()], mapper)
+        self.with_conn_map(
+            move |conn| {
+                let sql = if kind.is_some() {
+                    "SELECT id, name, kind, enabled, profile_json, updated_at
+                     FROM release_profiles WHERE kind = ?1 ORDER BY name ASC"
+                } else {
+                    "SELECT id, name, kind, enabled, profile_json, updated_at
+                     FROM release_profiles ORDER BY kind ASC, name ASC"
+                };
+                let mut stmt = conn
+                    .prepare_cached(sql)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for r in rows {
-                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                let map_raw = |row: &rusqlite::Row<'_>| -> rusqlite::Result<_> {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                };
+                if let Some(k) = kind {
+                    collect_rows(&mut stmt, params![k.as_str()], map_raw)
+                } else {
+                    collect_rows(&mut stmt, [], map_raw)
                 }
-            } else {
-                let rows = stmt
-                    .query_map([], mapper)
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for r in rows {
-                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-                }
-            }
-            Ok(out)
-        })
+            },
+            |raw| {
+                Ok(raw
+                    .into_iter()
+                    .map(|r| ReleaseProfileRow {
+                        id: r.0,
+                        name: r.1,
+                        kind: MediaKind::parse(&r.2).unwrap_or(MediaKind::Tv),
+                        enabled: r.3 != 0,
+                        profile_json: serde_json::from_str(&r.4).unwrap_or_default(),
+                        updated_at: parse_rfc3339_utc(&r.5),
+                    })
+                    .collect())
+            },
+        )
         .await
     }
 
@@ -5779,67 +5780,67 @@ impl Database {
         limit: Option<usize>,
     ) -> Result<Vec<BlocklistEntryRow>> {
         let filter = item_id.map(ToOwned::to_owned);
-        self.with_conn(move |conn| {
-            let sql = if filter.is_some() {
-                "SELECT id, catalog_item_id, node_ids_json, source_title, info_hash,
-                        protocol, indexer, quality_json, languages_json, message, created_at
-                 FROM blocklist_entries WHERE catalog_item_id = ?1 ORDER BY created_at DESC"
-                    .to_string()
-            } else if let Some(lim) = limit {
-                format!(
+        self.with_conn_map(
+            move |conn| {
+                let lim = limit.map(|l| i64::try_from(l.max(1)).unwrap_or(i64::MAX));
+                let sql = if filter.is_some() {
                     "SELECT id, catalog_item_id, node_ids_json, source_title, info_hash,
                             protocol, indexer, quality_json, languages_json, message, created_at
-                     FROM blocklist_entries ORDER BY created_at DESC LIMIT {}",
-                    lim.max(1)
-                )
-            } else {
-                "SELECT id, catalog_item_id, node_ids_json, source_title, info_hash,
-                        protocol, indexer, quality_json, languages_json, message, created_at
-                 FROM blocklist_entries ORDER BY created_at DESC"
-                    .to_string()
-            };
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mapper = |row: &rusqlite::Row<'_>| -> rusqlite::Result<BlocklistEntryRow> {
-                let nj: String = row.get(2)?;
-                let qj: String = row.get(7)?;
-                let lj: String = row.get(8)?;
-                let cr: String = row.get(10)?;
-                Ok(BlocklistEntryRow {
-                    id: row.get(0)?,
-                    catalog_item_id: row.get(1)?,
-                    node_ids: serde_json::from_str(&nj).unwrap_or_default(),
-                    source_title: row.get(3)?,
-                    info_hash: row.get(4)?,
-                    protocol: row.get(5)?,
-                    indexer: row.get(6)?,
-                    quality_json: serde_json::from_str(&qj).unwrap_or_default(),
-                    languages_json: serde_json::from_str(&lj).unwrap_or_default(),
-                    message: row.get(9)?,
-                    created_at: DateTime::parse_from_rfc3339(&cr)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                })
-            };
-            let mut out = Vec::new();
-            if let Some(ref iid) = filter {
-                let rows = stmt
-                    .query_map(params![iid], mapper)
+                     FROM blocklist_entries WHERE catalog_item_id = ?1 ORDER BY created_at DESC"
+                } else if lim.is_some() {
+                    "SELECT id, catalog_item_id, node_ids_json, source_title, info_hash,
+                            protocol, indexer, quality_json, languages_json, message, created_at
+                     FROM blocklist_entries ORDER BY created_at DESC LIMIT ?1"
+                } else {
+                    "SELECT id, catalog_item_id, node_ids_json, source_title, info_hash,
+                            protocol, indexer, quality_json, languages_json, message, created_at
+                     FROM blocklist_entries ORDER BY created_at DESC"
+                };
+                let mut stmt = conn
+                    .prepare_cached(sql)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for r in rows {
-                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                let map_raw = |row: &rusqlite::Row<'_>| -> rusqlite::Result<_> {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, Option<String>>(9)?,
+                        row.get::<_, String>(10)?,
+                    ))
+                };
+                if let Some(ref iid) = filter {
+                    collect_rows(&mut stmt, params![iid], map_raw)
+                } else if let Some(l) = lim {
+                    collect_rows(&mut stmt, params![l], map_raw)
+                } else {
+                    collect_rows(&mut stmt, [], map_raw)
                 }
-            } else {
-                let rows = stmt
-                    .query_map([], mapper)
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for r in rows {
-                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-                }
-            }
-            Ok(out)
-        })
+            },
+            |raw| {
+                Ok(raw
+                    .into_iter()
+                    .map(|r| BlocklistEntryRow {
+                        id: r.0,
+                        catalog_item_id: r.1,
+                        node_ids: serde_json::from_str(&r.2).unwrap_or_default(),
+                        source_title: r.3,
+                        info_hash: r.4,
+                        protocol: r.5,
+                        indexer: r.6,
+                        quality_json: serde_json::from_str(&r.7).unwrap_or_default(),
+                        languages_json: serde_json::from_str(&r.8).unwrap_or_default(),
+                        message: r.9,
+                        created_at: parse_rfc3339_utc(&r.10),
+                    })
+                    .collect())
+            },
+        )
         .await
     }
 
@@ -6154,28 +6155,33 @@ impl Database {
     }
 
     pub async fn list_all_item_tags(&self) -> Result<HashMap<String, Vec<String>>> {
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT ct.catalog_item_id, t.label FROM tags t
-                     INNER JOIN catalog_tags ct ON ct.tag_id = t.id
-                     ORDER BY ct.catalog_item_id ASC, t.label ASC",
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out: HashMap<String, Vec<String>> = HashMap::new();
-            for r in rows {
-                let (cid, lbl) = r.map_err(|e| MonarrError::Database(e.to_string()))?;
-                out.entry(cid).or_default().push(lbl);
-            }
-            Ok(out)
-        })
+        self.with_conn_map(
+            |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT ct.catalog_item_id, t.label FROM tags t
+                         INNER JOIN catalog_tags ct ON ct.tag_id = t.id
+                         ORDER BY ct.catalog_item_id ASC, t.label ASC",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                collect_rows(&mut stmt, [], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+            },
+            |raw| {
+                let mut out: HashMap<String, Vec<String>> = HashMap::new();
+                for (cid, lbl) in raw {
+                    out.entry(cid).or_default().push(lbl);
+                }
+                Ok(out)
+            },
+        )
         .await
     }
 
-    fn exec_upsert_media_file_details(conn: &Connection, r: &MediaFileDetailsRow) -> Result<()> {
+    fn prepare_media_file_details_write(
+        r: &MediaFileDetailsRow,
+    ) -> Result<PreparedMediaFileDetails> {
         let nj =
             serde_json::to_string(&r.node_ids).map_err(|e| MonarrError::Database(e.to_string()))?;
         let qj = serde_json::to_string(&r.quality_json)
@@ -6184,6 +6190,24 @@ impl Database {
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         let lj = serde_json::to_string(&r.languages_json)
             .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(PreparedMediaFileDetails {
+            media_file_id: r.media_file_id.clone(),
+            nj,
+            qj,
+            cfj,
+            release_group: r.release_group.clone(),
+            scene_name: r.scene_name.clone(),
+            edition: r.edition.clone(),
+            lj,
+            original_file_path: r.original_file_path.clone(),
+            updated_at: r.updated_at.to_rfc3339(),
+        })
+    }
+
+    fn exec_upsert_media_file_details(
+        conn: &Connection,
+        r: &PreparedMediaFileDetails,
+    ) -> Result<()> {
         let mut stmt = conn
             .prepare_cached(
                 "INSERT INTO media_file_details (
@@ -6204,23 +6228,23 @@ impl Database {
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         stmt.execute(params![
             r.media_file_id,
-            nj,
-            qj,
-            cfj,
+            r.nj,
+            r.qj,
+            r.cfj,
             r.release_group,
             r.scene_name,
             r.edition,
-            lj,
+            r.lj,
             r.original_file_path,
-            r.updated_at.to_rfc3339()
+            r.updated_at
         ])
         .map_err(|e| MonarrError::Database(e.to_string()))?;
         Ok(())
     }
 
     pub async fn upsert_media_file_details(&self, row: &MediaFileDetailsRow) -> Result<()> {
-        let r = row.clone();
-        self.with_conn(move |conn| Self::exec_upsert_media_file_details(conn, &r))
+        let prepared = Self::prepare_media_file_details_write(row)?;
+        self.with_conn(move |conn| Self::exec_upsert_media_file_details(conn, &prepared))
             .await
     }
 
@@ -6231,7 +6255,10 @@ impl Database {
         if rows.is_empty() {
             return Ok(());
         }
-        let batch = rows.to_vec();
+        let mut batch = Vec::with_capacity(rows.len());
+        for r in rows {
+            batch.push(Self::prepare_media_file_details_write(r)?);
+        }
         self.with_conn(move |conn| {
             let tx = conn
                 .unchecked_transaction()
@@ -6250,17 +6277,21 @@ impl Database {
         media_file_id: &str,
     ) -> Result<Option<MediaFileDetailsRow>> {
         let id = media_file_id.to_string();
-        self.with_conn(move |conn| {
-            conn.query_row(
-                "SELECT media_file_id, node_ids_json, quality_json, custom_formats_json,
-                        release_group, scene_name, edition, languages_json, original_file_path, updated_at
-                 FROM media_file_details WHERE media_file_id = ?1",
-                params![id],
-                map_media_file_details_row,
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))
-        })
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT media_file_id, node_ids_json, quality_json, custom_formats_json,
+                                release_group, scene_name, edition, languages_json, original_file_path, updated_at
+                         FROM media_file_details WHERE media_file_id = ?1",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                stmt.query_row(params![id], map_raw_media_file_details)
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            },
+            |raw| Ok(raw.map(build_media_file_details)),
+        )
         .await
     }
 
@@ -6269,73 +6300,65 @@ impl Database {
         item_id: &str,
     ) -> Result<Vec<MediaFileDetailsRow>> {
         let iid = item_id.to_string();
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT d.media_file_id, d.node_ids_json, d.quality_json, d.custom_formats_json,
-                            d.release_group, d.scene_name, d.edition, d.languages_json, d.original_file_path, d.updated_at
-                     FROM media_file_details d
-                     INNER JOIN media_files f ON f.id = d.media_file_id
-                     WHERE f.catalog_item_id = ?1",
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![iid], map_media_file_details_row)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(out)
-        })
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT d.media_file_id, d.node_ids_json, d.quality_json, d.custom_formats_json,
+                                d.release_group, d.scene_name, d.edition, d.languages_json, d.original_file_path, d.updated_at
+                         FROM media_file_details d
+                         INNER JOIN media_files f ON f.id = d.media_file_id
+                         WHERE f.catalog_item_id = ?1",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                collect_rows(&mut stmt, params![iid], map_raw_media_file_details)
+            },
+            |raw| Ok(raw.into_iter().map(build_media_file_details).collect()),
+        )
         .await
     }
 
     pub async fn list_all_media_file_details(
         &self,
     ) -> Result<HashMap<String, Vec<MediaFileDetailsRow>>> {
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT f.catalog_item_id, d.media_file_id, d.node_ids_json, d.quality_json,
-                            d.custom_formats_json, d.release_group, d.scene_name, d.edition,
-                            d.languages_json, d.original_file_path, d.updated_at
-                     FROM media_file_details d
-                     INNER JOIN media_files f ON f.id = d.media_file_id",
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |row| {
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT f.catalog_item_id, d.media_file_id, d.node_ids_json, d.quality_json,
+                                d.custom_formats_json, d.release_group, d.scene_name, d.edition,
+                                d.languages_json, d.original_file_path, d.updated_at
+                         FROM media_file_details d
+                         INNER JOIN media_files f ON f.id = d.media_file_id",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                collect_rows(&mut stmt, [], |row| {
                     let catalog_item_id: String = row.get(0)?;
-                    let nj: String = row.get(2)?;
-                    let qj: String = row.get(3)?;
-                    let cfj: String = row.get(4)?;
-                    let lj: String = row.get(8)?;
-                    let up: String = row.get(10)?;
-                    let detail = MediaFileDetailsRow {
-                        media_file_id: row.get(1)?,
-                        node_ids: serde_json::from_str(&nj).unwrap_or_default(),
-                        quality_json: serde_json::from_str(&qj).unwrap_or_default(),
-                        custom_formats_json: serde_json::from_str(&cfj).unwrap_or_default(),
-                        release_group: row.get(5)?,
-                        scene_name: row.get(6)?,
-                        edition: row.get(7)?,
-                        languages_json: serde_json::from_str(&lj).unwrap_or_default(),
-                        original_file_path: row.get(9)?,
-                        updated_at: DateTime::parse_from_rfc3339(&up)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                    };
+                    let detail: RawMediaFileDetailsTuple = (
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
+                        row.get(10)?,
+                    );
                     Ok((catalog_item_id, detail))
                 })
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out: HashMap<String, Vec<MediaFileDetailsRow>> = HashMap::new();
-            for r in rows {
-                let (cid, detail) = r.map_err(|e| MonarrError::Database(e.to_string()))?;
-                out.entry(cid).or_default().push(detail);
-            }
-            Ok(out)
-        })
+            },
+            |raw| {
+                let mut out: HashMap<String, Vec<MediaFileDetailsRow>> = HashMap::new();
+                for (cid, detail_raw) in raw {
+                    out.entry(cid)
+                        .or_default()
+                        .push(build_media_file_details(detail_raw));
+                }
+                Ok(out)
+            },
+        )
         .await
     }
 
@@ -7838,93 +7861,335 @@ fn map_arr_command_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArrCommandRo
     })
 }
 
-fn map_catalog_node_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogNode> {
-    let kind_s: String = row.get(3)?;
-    let status_s: String = row.get(9)?;
-    let air_s: Option<String> = row.get(8)?;
-    let meta_s: String = row.get(11)?;
-    let created_s: String = row.get(12)?;
-    let updated_s: String = row.get(13)?;
-    Ok(CatalogNode {
-        id: row.get(0)?,
-        catalog_item_id: row.get(1)?,
-        parent_node_id: row.get(2)?,
-        node_kind: CatalogNodeKind::parse(&kind_s),
-        index_number: row
-            .get::<_, Option<i64>>(4)?
-            .and_then(|v| i32::try_from(v).ok()),
-        secondary_index: row
-            .get::<_, Option<i64>>(5)?
-            .and_then(|v| i32::try_from(v).ok()),
-        title: row.get(6)?,
-        monitored: row.get::<_, i64>(7)? != 0,
-        air_or_release_at: air_s.and_then(|s| {
-            DateTime::parse_from_rfc3339(&s)
-                .ok()
-                .map(|d| d.with_timezone(&Utc))
-        }),
-        status: NodeStatus::parse(&status_s),
-        cutoff_met: row.get::<_, i64>(10)? != 0,
-        domain_meta: serde_json::from_str(&meta_s).unwrap_or_else(|_| serde_json::json!({})),
-        created_at: DateTime::parse_from_rfc3339(&created_s)
-            .map(|d| d.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now()),
-        updated_at: DateTime::parse_from_rfc3339(&updated_s)
-            .map(|d| d.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now()),
-    })
+struct PreparedCatalogNode {
+    id: String,
+    catalog_item_id: String,
+    parent_node_id: Option<String>,
+    node_kind: String,
+    index_number: Option<i64>,
+    secondary_index: Option<i64>,
+    title: String,
+    monitored: i64,
+    air_or_release_at: Option<String>,
+    status: String,
+    cutoff_met: i64,
+    meta_s: String,
+    created_at: String,
+    updated_at: String,
 }
 
-fn map_transfer_binding_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TransferBinding> {
-    let node_ids_s: String = row.get(3)?;
-    let exp_s: String = row.get(7)?;
-    let state_s: String = row.get(8)?;
-    let cr_s: String = row.get(12)?;
-    let up_s: String = row.get(13)?;
-    let grab_cf_score: i32 = row.get(14).unwrap_or(0);
-    Ok(TransferBinding {
+type RawCatalogNodeTuple = (
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<i64>,
+    Option<i64>,
+    String,
+    i64,
+    Option<String>,
+    String,
+    i64,
+    String,
+    String,
+    String,
+);
+
+fn map_raw_catalog_node(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawCatalogNodeTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+        row.get(12)?,
+        row.get(13)?,
+    ))
+}
+
+fn build_catalog_node(r: RawCatalogNodeTuple) -> CatalogNode {
+    CatalogNode {
+        id: r.0,
+        catalog_item_id: r.1,
+        parent_node_id: r.2,
+        node_kind: CatalogNodeKind::parse(&r.3),
+        index_number: r.4.and_then(|v| i32::try_from(v).ok()),
+        secondary_index: r.5.and_then(|v| i32::try_from(v).ok()),
+        title: r.6,
+        monitored: r.7 != 0,
+        air_or_release_at: parse_rfc3339_opt_utc(r.8.as_deref()),
+        status: NodeStatus::parse(&r.9),
+        cutoff_met: r.10 != 0,
+        domain_meta: serde_json::from_str(&r.11).unwrap_or_else(|_| serde_json::json!({})),
+        created_at: parse_rfc3339_utc(&r.12),
+        updated_at: parse_rfc3339_utc(&r.13),
+    }
+}
+
+type RawTransferBindingTuple = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<i32>,
+    String,
+    String,
+    i64,
+    i64,
+    Option<String>,
+    String,
+    String,
+    i32,
+);
+
+fn map_raw_transfer_binding(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawTransferBindingTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+        row.get(12)?,
+        row.get(13)?,
+        row.get(14).unwrap_or(0),
+    ))
+}
+
+fn build_transfer_binding(r: RawTransferBindingTuple) -> TransferBinding {
+    TransferBinding {
+        id: r.0,
+        info_hash: r.1,
+        catalog_item_id: r.2,
+        node_ids: serde_json::from_str(&r.3).unwrap_or_default(),
+        indexer_id: r.4,
+        release_title: r.5,
+        grab_score: r.6,
+        grab_cf_score: r.14,
+        grab_explanation: serde_json::from_str(&r.7).unwrap_or_default(),
+        state: TransferBindingState::parse(&r.8),
+        hnr_protected: r.9 != 0,
+        blocklisted: r.10 != 0,
+        blocklist_reason: r.11,
+        created_at: parse_rfc3339_utc(&r.12),
+        updated_at: parse_rfc3339_utc(&r.13),
+    }
+}
+
+struct PreparedMediaFileDetails {
+    media_file_id: String,
+    nj: String,
+    qj: String,
+    cfj: String,
+    release_group: Option<String>,
+    scene_name: Option<String>,
+    edition: Option<String>,
+    lj: String,
+    original_file_path: Option<String>,
+    updated_at: String,
+}
+
+type RawMediaFileDetailsTuple = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+    String,
+);
+
+fn map_raw_media_file_details(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<RawMediaFileDetailsTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+    ))
+}
+
+fn build_media_file_details(r: RawMediaFileDetailsTuple) -> MediaFileDetailsRow {
+    MediaFileDetailsRow {
+        media_file_id: r.0,
+        node_ids: serde_json::from_str(&r.1).unwrap_or_default(),
+        quality_json: serde_json::from_str(&r.2).unwrap_or_default(),
+        custom_formats_json: serde_json::from_str(&r.3).unwrap_or_default(),
+        release_group: r.4,
+        scene_name: r.5,
+        edition: r.6,
+        languages_json: serde_json::from_str(&r.7).unwrap_or_default(),
+        original_file_path: r.8,
+        updated_at: parse_rfc3339_utc(&r.9),
+    }
+}
+
+struct PreparedPostprocessJobV2 {
+    id: String,
+    module_id: String,
+    cat_id: Option<String>,
+    media_file_id: Option<String>,
+    job_kind: String,
+    status: String,
+    priority: i32,
+    attempts: i32,
+    max_attempts: i32,
+    next_run_at: String,
+    started_at: Option<String>,
+    finished_at: Option<String>,
+    lease_owner: Option<String>,
+    lease_expires_at: Option<String>,
+    last_error: Option<String>,
+    inode_lock_checked: i64,
+    dry_run: i64,
+    detail_s: String,
+    result_s: String,
+    created_at: String,
+    updated_at: String,
+}
+
+struct RawPostprocessJobV2 {
+    id: String,
+    module_id: String,
+    catalog_item_id: Option<String>,
+    media_file_id: Option<String>,
+    job_kind: String,
+    status: String,
+    priority: i32,
+    attempts: i32,
+    max_attempts: i32,
+    next_s: String,
+    started_s: Option<String>,
+    finished_s: Option<String>,
+    lease_owner: Option<String>,
+    lease_exp_s: Option<String>,
+    last_error: Option<String>,
+    inode_lock_checked: i64,
+    dry_run: i64,
+    detail_s: String,
+    result_s: String,
+    created_s: String,
+    updated_s: String,
+}
+
+fn map_raw_postprocess_job_v2(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawPostprocessJobV2> {
+    Ok(RawPostprocessJobV2 {
         id: row.get(0)?,
-        info_hash: row.get(1)?,
+        module_id: row.get(1)?,
         catalog_item_id: row.get(2)?,
-        node_ids: serde_json::from_str(&node_ids_s).unwrap_or_default(),
-        indexer_id: row.get(4)?,
-        release_title: row.get(5)?,
-        grab_score: row.get(6)?,
-        grab_cf_score,
-        grab_explanation: serde_json::from_str(&exp_s).unwrap_or_default(),
-        state: TransferBindingState::parse(&state_s),
-        hnr_protected: row.get::<_, i64>(9)? != 0,
-        blocklisted: row.get::<_, i64>(10)? != 0,
-        blocklist_reason: row.get(11)?,
-        created_at: DateTime::parse_from_rfc3339(&cr_s)
-            .map(|d| d.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now()),
-        updated_at: DateTime::parse_from_rfc3339(&up_s)
-            .map(|d| d.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now()),
+        media_file_id: row.get(3)?,
+        job_kind: row.get(4)?,
+        status: row.get(5)?,
+        priority: row.get(6)?,
+        attempts: row.get(7)?,
+        max_attempts: row.get(8)?,
+        next_s: row.get(9)?,
+        started_s: row.get(10)?,
+        finished_s: row.get(11)?,
+        lease_owner: row.get(12)?,
+        lease_exp_s: row.get(13)?,
+        last_error: row.get(14)?,
+        inode_lock_checked: row.get(15)?,
+        dry_run: row.get(16)?,
+        detail_s: row.get(17)?,
+        result_s: row.get(18)?,
+        created_s: row.get(19)?,
+        updated_s: row.get(20)?,
     })
 }
 
-fn map_media_file_details_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaFileDetailsRow> {
-    let nj: String = row.get(1)?;
-    let qj: String = row.get(2)?;
-    let cfj: String = row.get(3)?;
-    let lj: String = row.get(7)?;
-    let up: String = row.get(9)?;
-    Ok(MediaFileDetailsRow {
-        media_file_id: row.get(0)?,
-        node_ids: serde_json::from_str(&nj).unwrap_or_default(),
-        quality_json: serde_json::from_str(&qj).unwrap_or_default(),
-        custom_formats_json: serde_json::from_str(&cfj).unwrap_or_default(),
-        release_group: row.get(4)?,
-        scene_name: row.get(5)?,
-        edition: row.get(6)?,
-        languages_json: serde_json::from_str(&lj).unwrap_or_default(),
-        original_file_path: row.get(8)?,
-        updated_at: DateTime::parse_from_rfc3339(&up)
-            .map(|d| d.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now()),
-    })
+fn build_postprocess_job_v2(r: RawPostprocessJobV2) -> PostprocessJobV2Row {
+    PostprocessJobV2Row {
+        id: r.id,
+        module_id: r.module_id,
+        catalog_item_id: r.catalog_item_id,
+        media_file_id: r.media_file_id,
+        job_kind: r.job_kind,
+        status: r.status,
+        priority: r.priority,
+        attempts: r.attempts,
+        max_attempts: r.max_attempts,
+        next_run_at: parse_rfc3339_utc(&r.next_s),
+        started_at: parse_rfc3339_opt_utc(r.started_s.as_deref()),
+        finished_at: parse_rfc3339_opt_utc(r.finished_s.as_deref()),
+        lease_owner: r.lease_owner,
+        lease_expires_at: parse_rfc3339_opt_utc(r.lease_exp_s.as_deref()),
+        last_error: r.last_error,
+        inode_lock_checked: r.inode_lock_checked != 0,
+        dry_run: r.dry_run != 0,
+        detail_json: serde_json::from_str(&r.detail_s).unwrap_or_else(|_| serde_json::json!({})),
+        result_json: serde_json::from_str(&r.result_s).unwrap_or_else(|_| serde_json::json!({})),
+        created_at: parse_rfc3339_utc(&r.created_s),
+        updated_at: parse_rfc3339_utc(&r.updated_s),
+    }
+}
+
+type RawGrabHistoryTuple = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    i32,
+    String,
+    Option<String>,
+    String,
+);
+
+fn map_raw_grab_history(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawGrabHistoryTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+    ))
+}
+
+fn build_grab_history(r: RawGrabHistoryTuple) -> GrabHistoryRecord {
+    GrabHistoryRecord {
+        id: r.0,
+        indexer_id: r.1,
+        catalog_item_id: r.2,
+        node_id: r.3,
+        info_hash: r.4,
+        release_title: r.5,
+        score: r.6,
+        outcome: r.7,
+        reason: r.8,
+        created_at: parse_rfc3339_utc(&r.9),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -8066,46 +8331,298 @@ fn map_transition_snapshot_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Tran
     })
 }
 
+type RawTransferFileBindingTuple = (
+    String,
+    i64,
+    String,
+    i64,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    String,
+    f64,
+    Option<String>,
+    String,
+);
+
 fn query_transfer_file_bindings<P: rusqlite::Params>(
     conn: &Connection,
     sql: &str,
     params: P,
-) -> Result<Vec<TransferFileBinding>> {
+) -> Result<Vec<RawTransferFileBindingTuple>> {
     let mut stmt = conn
-        .prepare(sql)
+        .prepare_cached(sql)
         .map_err(|e| MonarrError::Database(e.to_string()))?;
+    collect_rows(&mut stmt, params, |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+            r.get(7)?,
+            r.get(8)?,
+            r.get(9)?,
+            r.get(10)?,
+            r.get(11)?,
+            r.get(12)?,
+        ))
+    })
+}
+
+fn build_transfer_file_binding(r: RawTransferFileBindingTuple) -> TransferFileBinding {
+    TransferFileBinding {
+        info_hash: r.0,
+        file_index: r.1.max(0) as usize,
+        relative_path: r.2,
+        size_bytes: r.3.max(0) as u64,
+        catalog_item_id: r.4,
+        catalog_node_id: r.5,
+        media_file_id: r.6,
+        dev: r.7.map(|v| v.max(0) as u64),
+        ino: r.8.map(|v| v.max(0) as u64),
+        match_source: BindingMatchSource::from_str_lossy(&r.9),
+        confidence: r.10 as f32,
+        imported_at: parse_rfc3339_opt_utc(r.11.as_deref()),
+        updated_at: parse_rfc3339_utc(&r.12),
+    }
+}
+
+pub(crate) fn collect_rows<T, F>(
+    stmt: &mut rusqlite::CachedStatement<'_>,
+    params: impl rusqlite::Params,
+    f: F,
+) -> Result<Vec<T>>
+where
+    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+{
     let rows = stmt
-        .query_map(params, |r| {
-            let src: String = r.get(9)?;
-            let imp_str: Option<String> = r.get(11)?;
-            let upd_str: String = r.get(12)?;
-            Ok(TransferFileBinding {
-                info_hash: r.get(0)?,
-                file_index: r.get::<_, i64>(1)?.max(0) as usize,
-                relative_path: r.get(2)?,
-                size_bytes: r.get::<_, i64>(3)?.max(0) as u64,
-                catalog_item_id: r.get(4)?,
-                catalog_node_id: r.get(5)?,
-                media_file_id: r.get(6)?,
-                dev: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
-                ino: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
-                match_source: BindingMatchSource::from_str_lossy(&src),
-                confidence: r.get::<_, f64>(10)? as f32,
-                imported_at: imp_str
-                    .as_deref()
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|d| d.with_timezone(&Utc)),
-                updated_at: DateTime::parse_from_rfc3339(&upd_str)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
-            })
-        })
+        .query_map(params, f)
         .map_err(|e| MonarrError::Database(e.to_string()))?;
     let mut out = Vec::new();
     for r in rows {
         out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
     }
     Ok(out)
+}
+
+struct PreparedCatalogItem {
+    id: String,
+    kind: String,
+    title: String,
+    year: Option<i64>,
+    external_id: Option<String>,
+    monitored: i64,
+    quality_profile: String,
+    root_path: String,
+    status: String,
+    meta_str: String,
+    created_at: String,
+    updated_at: String,
+}
+
+type RawCatalogItemTuple = (
+    String,
+    String,
+    String,
+    Option<i64>,
+    Option<String>,
+    i64,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+);
+
+fn map_raw_catalog_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawCatalogItemTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+    ))
+}
+
+fn build_catalog_item(r: RawCatalogItemTuple) -> CatalogItem {
+    CatalogItem {
+        id: r.0,
+        kind: MediaKind::parse(&r.1).unwrap_or(MediaKind::Movie),
+        title: r.2,
+        year: r.3.and_then(|y| u16::try_from(y).ok()),
+        external_id: r.4,
+        monitored: r.5 != 0,
+        quality_profile: r.6,
+        root_path: PathBuf::from(r.7),
+        status: r.8,
+        metadata_json: serde_json::from_str(&r.9).unwrap_or_else(|_| serde_json::json!({})),
+        created_at: parse_rfc3339_utc(&r.10),
+        updated_at: parse_rfc3339_utc(&r.11),
+    }
+}
+
+type RawMediaFileTuple = (
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    i64,
+    String,
+    i32,
+    Option<String>,
+    String,
+);
+
+fn map_raw_media_file(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawMediaFileTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+    ))
+}
+
+fn build_media_file(r: RawMediaFileTuple) -> MediaFileEntry {
+    MediaFileEntry {
+        id: r.0,
+        catalog_item_id: r.1,
+        path: PathBuf::from(r.2),
+        size_bytes: r.3.max(0) as u64,
+        dev: r.4.max(0) as u64,
+        ino: r.5.max(0) as u64,
+        quality_label: r.6,
+        score: r.7,
+        source_info_hash: r.8,
+        imported_at: parse_rfc3339_utc(&r.9),
+    }
+}
+
+type RawInodeTuple = (
+    String,
+    i64,
+    i64,
+    i64,
+    i64,
+    Option<String>,
+    Option<String>,
+    String,
+);
+
+fn map_raw_inode(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawInodeTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+    ))
+}
+
+fn build_inode(r: RawInodeTuple) -> InodeRecord {
+    InodeRecord {
+        path: PathBuf::from(r.0),
+        dev: r.1.max(0) as u64,
+        ino: r.2.max(0) as u64,
+        nlink: r.3.max(0) as u64,
+        size_bytes: r.4.max(0) as u64,
+        partial_hash: r.5,
+        source_transfer_hash: r.6,
+        modified_at: parse_rfc3339_utc(&r.7),
+    }
+}
+
+struct RawPersistedTransferRow {
+    info_hash: String,
+    name: String,
+    backend_str: String,
+    state_str: String,
+    is_private: i64,
+    tracker_domain: Option<String>,
+    tracker_status: Option<String>,
+    category: Option<String>,
+    save_path: String,
+    total_bytes: i64,
+    downloaded_bytes: i64,
+    uploaded_bytes: i64,
+    ratio: f64,
+    seed_time_secs: i64,
+    added_str: String,
+    completed_str: Option<String>,
+}
+
+fn build_persisted_transfer(r: RawPersistedTransferRow) -> TransferInfo {
+    let total_bytes = r.total_bytes.max(0) as u64;
+    let downloaded_bytes = r.downloaded_bytes.max(0) as u64;
+    let progress = if total_bytes == 0 {
+        0.0
+    } else {
+        (downloaded_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
+    };
+    TransferInfo {
+        id: r.info_hash.clone(),
+        info_hash: r.info_hash,
+        name: r.name,
+        backend: match r.backend_str.as_str() {
+            "qbittorrent" => TransferBackendKind::Qbittorrent,
+            "transmission" => TransferBackendKind::Transmission,
+            "usenet" => TransferBackendKind::Usenet,
+            _ => TransferBackendKind::NativeBt,
+        },
+        state: match r.state_str.as_str() {
+            "Checking" => TransferState::Checking,
+            "Downloading" => TransferState::Downloading,
+            "Seeding" => TransferState::Seeding,
+            "Paused" => TransferState::Paused,
+            "Completed" => TransferState::Completed,
+            "Error" => TransferState::Error,
+            _ => TransferState::Queued,
+        },
+        is_private: r.is_private != 0,
+        tracker_domain: r.tracker_domain,
+        tracker_status: r.tracker_status,
+        category: r.category,
+        tags: Vec::new(),
+        save_path: PathBuf::from(r.save_path),
+        total_bytes,
+        downloaded_bytes,
+        uploaded_bytes: r.uploaded_bytes.max(0) as u64,
+        download_rate_bps: 0,
+        upload_rate_bps: 0,
+        progress,
+        ratio: r.ratio,
+        seed_time_secs: r.seed_time_secs.max(0) as u64,
+        added_at: parse_rfc3339_utc(&r.added_str),
+        completed_at: parse_rfc3339_opt_utc(r.completed_str.as_deref()),
+        files: Vec::new(),
+        last_activity_at: None,
+        ratio_limit: None,
+        seeding_time_limit_mins: None,
+        inactive_seeding_time_limit_mins: None,
+        client_state: None,
+    }
 }
 
 #[cfg(test)]
@@ -10254,5 +10771,236 @@ mod tests {
 
         assert_eq!(db.count_catalog_items().await.unwrap(), (2, 1));
         assert_eq!(db.count_all_catalog_items().await.unwrap(), 4);
+    }
+
+    #[tokio::test]
+    async fn exclusive_locking_mode_synchronous_full_and_indexes_present() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("monarr.db");
+        let shm_path = dir.path().join("monarr.db-shm");
+        let db = Database::open(&db_path).unwrap();
+
+        let (locking_mode, synchronous, journal_mode): (String, i64, String) = db
+            .with_conn(|conn| {
+                let lm: String = conn
+                    .query_row("PRAGMA locking_mode;", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let sync: i64 = conn
+                    .query_row("PRAGMA synchronous;", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let jm: String = conn
+                    .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok((lm, sync, jm))
+            })
+            .await
+            .unwrap();
+        assert_eq!(locking_mode.to_ascii_lowercase(), "exclusive");
+        assert_eq!(synchronous, 2); // FULL = 2
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+
+        let index_names: std::collections::HashSet<String> = db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = std::collections::HashSet::new();
+                for row in rows {
+                    out.insert(row.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                Ok(out)
+            })
+            .await
+            .unwrap();
+        for expected in [
+            "idx_catalog_items_kind_title",
+            "idx_media_files_active_imported",
+            "idx_media_files_active_item_path",
+            "idx_media_files_active_covering",
+            "idx_inode_nlink_shared",
+            "idx_catalog_nodes_wanted_tv",
+            "idx_catalog_artwork_kind_item_pinned",
+            "idx_metadata_sync_retry_item",
+            "idx_postprocess_jobs_prio_upd",
+        ] {
+            assert!(index_names.contains(expected), "missing index {expected}");
+        }
+
+        // Perform concurrent DB reads/writes and ensure -shm never materializes.
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "excl-item-1".into(),
+            kind: MediaKind::Movie,
+            title: "Exclusive Check".into(),
+            year: Some(2025),
+            external_id: Some("tmdb:100".into()),
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: PathBuf::from("/media"),
+            status: "wanted".into(),
+            metadata_json: serde_json::json!({"overview": "ok", "tmdb_id": 100}),
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_catalog_items_batch(&[item]).await.unwrap();
+        let _ = db.list_catalog_items(None).await.unwrap();
+        let _ = db.load_protected_inode_raw().await.unwrap();
+        let _ = db.metadata_coverage_stats().await.unwrap();
+
+        assert!(
+            !shm_path.exists(),
+            "monarr.db-shm must never be created under PRAGMA locking_mode = EXCLUSIVE"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_conn_map_releases_mutex_before_post_op_and_scales_concurrently() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("monarr.db");
+        let shm_path = dir.path().join("monarr.db-shm");
+        let db = Database::open(&db_path).unwrap();
+
+        // 1. Prove mutex is released BEFORE post_op executes.
+        let (tx_locked, rx_locked) = tokio::sync::oneshot::channel();
+        let db_slow = db.clone();
+        let slow_handle = tokio::spawn(async move {
+            db_slow
+                .with_conn_map(
+                    |_conn| {
+                        let _ = tx_locked.send(());
+                        Ok(())
+                    },
+                    |()| {
+                        std::thread::sleep(std::time::Duration::from_millis(80));
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+        });
+        rx_locked.await.unwrap();
+        let wait_start = std::time::Instant::now();
+        db.with_conn(|_conn| Ok(())).await.unwrap();
+        let acquire_ms = wait_start.elapsed().as_millis();
+        assert!(
+            acquire_ms < 25,
+            "second caller waited {acquire_ms}ms for mutex while post_op slept 80ms"
+        );
+        slow_handle.await.unwrap();
+
+        // 2. Seed realistic batch data and verify concurrent readers stay fast and consistent.
+        let now = Utc::now();
+        let count = 300usize;
+        let items: Vec<CatalogItem> = (0..count)
+            .map(|i| CatalogItem {
+                id: format!("item-{i:04}"),
+                kind: if i % 2 == 0 {
+                    MediaKind::Movie
+                } else {
+                    MediaKind::Tv
+                },
+                title: format!("Title {i:04}"),
+                year: Some(2024),
+                external_id: Some(format!("tmdb:{}", 1000 + i)),
+                monitored: true,
+                quality_profile: "default".into(),
+                root_path: PathBuf::from(format!("/media/item-{i:04}")),
+                status: "available".into(),
+                metadata_json: serde_json::json!({
+                    "tmdb_id": 1000 + i,
+                    "poster_url": format!("https://img.example/{i}.jpg"),
+                    "fanart_url": format!("https://fan.example/{i}.jpg"),
+                    "overview": "A lengthy overview payload to exercise off-lock JSON decode."
+                }),
+                created_at: now,
+                updated_at: now,
+            })
+            .collect();
+        db.upsert_catalog_items_batch(&items).await.unwrap();
+
+        let media_files: Vec<MediaFileEntry> = (0..count)
+            .map(|i| MediaFileEntry {
+                id: format!("mf-{i:04}"),
+                catalog_item_id: format!("item-{i:04}"),
+                path: PathBuf::from(format!("/media/item-{i:04}/file.mkv")),
+                size_bytes: 1_000_000 + i as u64,
+                dev: 1,
+                ino: 10_000 + i as u64,
+                quality_label: "WEBDL-1080p".into(),
+                score: 500,
+                source_info_hash: Some(format!("hash{i:04}")),
+                imported_at: now,
+            })
+            .collect();
+        db.insert_media_files_batch(&media_files).await.unwrap();
+        db.mark_media_file_superseded("mf-0000").await.unwrap();
+
+        let inodes: Vec<InodeRecord> = (0..count)
+            .map(|i| InodeRecord {
+                path: PathBuf::from(format!("/dl/item-{i:04}/file.mkv")),
+                dev: 1,
+                ino: 20_000 + i as u64,
+                nlink: if i % 5 == 0 { 2 } else { 1 },
+                size_bytes: 1_000_000,
+                partial_hash: None,
+                source_transfer_hash: None,
+                modified_at: now,
+            })
+            .collect();
+        db.upsert_inodes_batch(&inodes).await.unwrap();
+
+        let mut tasks = Vec::new();
+        let concurrent_start = std::time::Instant::now();
+        for worker in 0..12usize {
+            let db_w = db.clone();
+            tasks.push(tokio::spawn(async move {
+                match worker % 6 {
+                    0 => {
+                        let list = db_w.list_catalog_items(None).await.unwrap();
+                        assert_eq!(list.len(), count);
+                    }
+                    1 => {
+                        let cov = db_w.metadata_coverage_stats().await.unwrap();
+                        assert_eq!(cov.total_items, count);
+                        assert_eq!(cov.missing_poster, 0);
+                    }
+                    2 => {
+                        let files = db_w.list_media_files(None).await.unwrap();
+                        assert_eq!(files.len(), count - 1);
+                    }
+                    3 => {
+                        let raw = db_w.load_protected_inode_raw().await.unwrap();
+                        assert_eq!(raw.media_files.len(), count - 1);
+                        assert_eq!(raw.inode_count, count as u64);
+                        assert_eq!(raw.shared_inodes.len(), count / 5);
+                    }
+                    4 => {
+                        assert!(!db_w
+                            .is_release_blocklisted(Some("nonexistenthash"), "Nonexistent Release")
+                            .await
+                            .unwrap());
+                    }
+                    _ => {
+                        let nodes = db_w
+                            .list_catalog_nodes_for_kind(MediaKind::Tv)
+                            .await
+                            .unwrap();
+                        assert!(nodes.is_empty());
+                    }
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let elapsed_ms = concurrent_start.elapsed().as_millis();
+        assert!(
+            elapsed_ms < 2000,
+            "12 concurrent DB reads unexpectedly slow: {elapsed_ms}ms"
+        );
+        assert!(!shm_path.exists());
     }
 }

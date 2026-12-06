@@ -33,14 +33,64 @@ fn bucket_day_str(dt: DateTime<Utc>) -> String {
     dt.format("%Y-%m-%d").to_string()
 }
 
+fn globe_where_clause(
+    col: &str,
+    cutoff: Option<String>,
+    hash_filter: &Option<String>,
+    backend_filter: &Option<String>,
+) -> (String, Vec<Value>) {
+    let mut where_parts = Vec::new();
+    let mut bind_vals: Vec<Value> = Vec::new();
+    if let Some(c) = cutoff {
+        where_parts.push(format!("{col} >= ?{}", bind_vals.len() + 1));
+        bind_vals.push(Value::Text(c));
+    }
+    if let Some(ref h) = hash_filter {
+        where_parts.push(format!("info_hash = ?{}", bind_vals.len() + 1));
+        bind_vals.push(Value::Text(h.clone()));
+    }
+    if let Some(ref b) = backend_filter {
+        where_parts.push(format!("backend = ?{}", bind_vals.len() + 1));
+        bind_vals.push(Value::Text(b.clone()));
+    }
+    let where_sql = if where_parts.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", where_parts.join(" AND "))
+    };
+    (where_sql, bind_vals)
+}
+
 impl Database {
     pub async fn record_globe_flow_deltas(&self, deltas: Vec<GlobeFlowDeltaRow>) -> Result<()> {
         if deltas.is_empty() {
             return Ok(());
         }
+        let prepared: Vec<_> = deltas
+            .into_iter()
+            .map(|row| {
+                (
+                    bucket_hour_str(row.observed_at),
+                    bucket_day_str(row.observed_at),
+                    row.info_hash.trim().to_ascii_lowercase(),
+                    row.backend.trim().to_ascii_lowercase(),
+                    row.geo_key,
+                    row.area_label,
+                    row.country_code,
+                    row.lat as f64,
+                    row.lon as f64,
+                    i64::try_from(row.bytes_in).unwrap_or(i64::MAX),
+                    i64::try_from(row.bytes_out).unwrap_or(i64::MAX),
+                    i64::try_from(row.peak_dl_bps).unwrap_or(i64::MAX),
+                    i64::try_from(row.peak_ul_bps).unwrap_or(i64::MAX),
+                    i64::try_from(row.peer_samples).unwrap_or(i64::MAX),
+                    i64::try_from(row.have_pulses).unwrap_or(i64::MAX),
+                )
+            })
+            .collect();
         self.with_conn(move |conn| {
             let tx = conn
-                .transaction()
+                .unchecked_transaction()
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             {
                 let mut stmt_h = tx
@@ -83,53 +133,18 @@ impl Database {
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
 
-                for row in &deltas {
-                    let hour = bucket_hour_str(row.observed_at);
-                    let day = bucket_day_str(row.observed_at);
-                    let hash = row.info_hash.trim().to_ascii_lowercase();
-                    let backend = row.backend.trim().to_ascii_lowercase();
-                    let bin = i64::try_from(row.bytes_in).unwrap_or(i64::MAX);
-                    let bout = i64::try_from(row.bytes_out).unwrap_or(i64::MAX);
-                    let pdl = i64::try_from(row.peak_dl_bps).unwrap_or(i64::MAX);
-                    let pul = i64::try_from(row.peak_ul_bps).unwrap_or(i64::MAX);
-                    let samples = i64::try_from(row.peer_samples).unwrap_or(i64::MAX);
-                    let haves = i64::try_from(row.have_pulses).unwrap_or(i64::MAX);
-
+                for r in &prepared {
                     stmt_h
                         .execute(params![
-                            hour,
-                            hash,
-                            backend,
-                            row.geo_key,
-                            row.area_label,
-                            row.country_code,
-                            row.lat as f64,
-                            row.lon as f64,
-                            bin,
-                            bout,
-                            pdl,
-                            pul,
-                            samples,
-                            haves,
+                            r.0, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10, r.11, r.12, r.13,
+                            r.14,
                         ])
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
 
                     stmt_d
                         .execute(params![
-                            day,
-                            hash,
-                            backend,
-                            row.geo_key,
-                            row.area_label,
-                            row.country_code,
-                            row.lat as f64,
-                            row.lon as f64,
-                            bin,
-                            bout,
-                            pdl,
-                            pul,
-                            samples,
-                            haves,
+                            r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9, r.10, r.11, r.12, r.13,
+                            r.14,
                         ])
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
                 }
@@ -172,113 +187,99 @@ impl Database {
 
         let range_owned = range_norm.to_string();
         let hash_ret = hash_filter.clone();
+        let (table, col) = if use_hourly {
+            ("globe_flow_hourly", "bucket_hour")
+        } else {
+            ("globe_flow_daily", "bucket_day")
+        };
+        let (where_sql, bind_vals) = globe_where_clause(col, cutoff, &hash_filter, &backend_filter);
+        let sql = format!(
+            "SELECT {col}, geo_key, MAX(area_label), MAX(country_code),
+                    AVG(lat), AVG(lon),
+                    SUM(bytes_in), SUM(bytes_out),
+                    MAX(peak_dl_bps), MAX(peak_ul_bps), SUM(have_pulses)
+             FROM {table}
+             {where_sql}
+             GROUP BY {col}, geo_key
+             ORDER BY {col} ASC, (SUM(bytes_in) + SUM(bytes_out)) DESC"
+        );
 
-        self.with_conn(move |conn| {
-            let (table, col) = if use_hourly {
-                ("globe_flow_hourly", "bucket_hour")
-            } else {
-                ("globe_flow_daily", "bucket_day")
-            };
-
-            let mut where_parts = Vec::new();
-            let mut bind_vals: Vec<Value> = Vec::new();
-            if let Some(c) = cutoff {
-                where_parts.push(format!("{col} >= ?{}", bind_vals.len() + 1));
-                bind_vals.push(Value::Text(c));
-            }
-            if let Some(ref h) = hash_filter {
-                where_parts.push(format!("info_hash = ?{}", bind_vals.len() + 1));
-                bind_vals.push(Value::Text(h.clone()));
-            }
-            if let Some(ref b) = backend_filter {
-                where_parts.push(format!("backend = ?{}", bind_vals.len() + 1));
-                bind_vals.push(Value::Text(b.clone()));
-            }
-            let where_sql = if where_parts.is_empty() {
-                String::new()
-            } else {
-                format!("WHERE {}", where_parts.join(" AND "))
-            };
-
-            let sql = format!(
-                "SELECT {col}, geo_key, MAX(area_label), MAX(country_code),
-                        AVG(lat), AVG(lon),
-                        SUM(bytes_in), SUM(bytes_out),
-                        MAX(peak_dl_bps), MAX(peak_ul_bps), SUM(have_pulses)
-                 FROM {table}
-                 {where_sql}
-                 GROUP BY {col}, geo_key
-                 ORDER BY {col} ASC, (SUM(bytes_in) + SUM(bytes_out)) DESC"
-            );
-
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let params_iter = rusqlite::params_from_iter(bind_vals.iter());
-            let mut rows = stmt
-                .query(params_iter)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-            let mut buckets_map: BTreeMap<String, GlobeHistoryBucket> = BTreeMap::new();
-            while let Some(r) = rows
-                .next()
-                .map_err(|e| MonarrError::Database(e.to_string()))?
-            {
-                let bucket_ts: String =
-                    r.get(0).map_err(|e| MonarrError::Database(e.to_string()))?;
-                let geo_key: String = r.get(1).map_err(|e| MonarrError::Database(e.to_string()))?;
-                let area_label: String =
-                    r.get(2).map_err(|e| MonarrError::Database(e.to_string()))?;
-                let country_code: Option<String> =
-                    r.get(3).map_err(|e| MonarrError::Database(e.to_string()))?;
-                let lat: f64 = r.get(4).map_err(|e| MonarrError::Database(e.to_string()))?;
-                let lon: f64 = r.get(5).map_err(|e| MonarrError::Database(e.to_string()))?;
-                let bytes_in: i64 = r.get(6).map_err(|e| MonarrError::Database(e.to_string()))?;
-                let bytes_out: i64 = r.get(7).map_err(|e| MonarrError::Database(e.to_string()))?;
-                let peak_dl: i64 = r.get(8).map_err(|e| MonarrError::Database(e.to_string()))?;
-                let peak_ul: i64 = r.get(9).map_err(|e| MonarrError::Database(e.to_string()))?;
-                let haves: i64 = r
-                    .get(10)
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(&sql)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let params_iter = rusqlite::params_from_iter(bind_vals.iter());
+                crate::collect_rows(&mut stmt, params_iter, |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, f64>(4)?,
+                        r.get::<_, f64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, i64>(9)?,
+                        r.get::<_, i64>(10)?,
+                    ))
+                })
+            },
+            move |raw| {
+                let mut buckets_map: BTreeMap<String, GlobeHistoryBucket> = BTreeMap::new();
+                for (
+                    bucket_ts,
+                    geo_key,
+                    area_label,
+                    country_code,
+                    lat,
+                    lon,
+                    bytes_in,
+                    bytes_out,
+                    peak_dl,
+                    peak_ul,
+                    haves,
+                ) in raw
+                {
+                    let bin_u = bytes_in.max(0) as u64;
+                    let bout_u = bytes_out.max(0) as u64;
 
-                let bin_u = bytes_in.max(0) as u64;
-                let bout_u = bytes_out.max(0) as u64;
-
-                let entry =
-                    buckets_map
-                        .entry(bucket_ts.clone())
-                        .or_insert_with(|| GlobeHistoryBucket {
+                    let entry = buckets_map.entry(bucket_ts.clone()).or_insert_with(|| {
+                        GlobeHistoryBucket {
                             bucket_ts,
                             total_in: 0,
                             total_out: 0,
                             flows: Vec::new(),
-                        });
-                entry.total_in = entry.total_in.saturating_add(bin_u);
-                entry.total_out = entry.total_out.saturating_add(bout_u);
-                if entry.flows.len() < 300 {
-                    entry.flows.push(GlobeHistoryFlow {
-                        geo_key,
-                        area_label,
-                        country_code,
-                        lat: lat as f32,
-                        lon: lon as f32,
-                        bytes_in: bin_u,
-                        bytes_out: bout_u,
-                        peak_dl_bps: peak_dl.max(0) as u64,
-                        peak_ul_bps: peak_ul.max(0) as u64,
-                        have_pulses: haves.max(0) as u64,
+                        }
                     });
+                    entry.total_in = entry.total_in.saturating_add(bin_u);
+                    entry.total_out = entry.total_out.saturating_add(bout_u);
+                    if entry.flows.len() < 300 {
+                        entry.flows.push(GlobeHistoryFlow {
+                            geo_key,
+                            area_label,
+                            country_code,
+                            lat: lat as f32,
+                            lon: lon as f32,
+                            bytes_in: bin_u,
+                            bytes_out: bout_u,
+                            peak_dl_bps: peak_dl.max(0) as u64,
+                            peak_ul_bps: peak_ul.max(0) as u64,
+                            have_pulses: haves.max(0) as u64,
+                        });
+                    }
                 }
-            }
 
-            Ok(GlobeTimelapseResponse {
-                range: range_owned,
-                granularity,
-                info_hash: hash_ret,
-                home,
-                buckets: buckets_map.into_values().collect(),
-            })
-        })
+                Ok(GlobeTimelapseResponse {
+                    range: range_owned,
+                    granularity,
+                    info_hash: hash_ret,
+                    home,
+                    buckets: buckets_map.into_values().collect(),
+                })
+            },
+        )
         .await
     }
 
@@ -299,127 +300,103 @@ impl Database {
 
         let range_owned = range_norm.to_string();
         let hash_ret = hash_filter.clone();
+        let (table, col) = if use_hourly {
+            ("globe_flow_hourly", "bucket_hour")
+        } else {
+            ("globe_flow_daily", "bucket_day")
+        };
+        let (where_sql, bind_vals) = globe_where_clause(col, cutoff, &hash_filter, &backend_filter);
+        let sql = format!(
+            "SELECT geo_key, MAX(area_label), MAX(country_code),
+                    AVG(lat), AVG(lon),
+                    SUM(bytes_in), SUM(bytes_out),
+                    MAX(peak_dl_bps), MAX(peak_ul_bps), SUM(have_pulses)
+             FROM {table}
+             {where_sql}
+             GROUP BY geo_key
+             ORDER BY (SUM(bytes_in) + SUM(bytes_out)) DESC
+             LIMIT 500"
+        );
 
-        self.with_conn(move |conn| {
-            let (table, col) = if use_hourly {
-                ("globe_flow_hourly", "bucket_hour")
-            } else {
-                ("globe_flow_daily", "bucket_day")
-            };
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(&sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let params_iter = rusqlite::params_from_iter(bind_vals.iter());
+                crate::collect_rows(&mut stmt, params_iter, |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, f64>(3)?,
+                        r.get::<_, f64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, i64>(9)?,
+                    ))
+                })
+            },
+            move |raw| {
+                let mut flows = Vec::with_capacity(raw.len());
+                let mut total_bytes_in = 0u64;
+                let mut total_bytes_out = 0u64;
 
-            let mut where_parts = Vec::new();
-            let mut bind_vals: Vec<Value> = Vec::new();
-            if let Some(c) = cutoff {
-                where_parts.push(format!("{col} >= ?{}", bind_vals.len() + 1));
-                bind_vals.push(Value::Text(c));
-            }
-            if let Some(ref h) = hash_filter {
-                where_parts.push(format!("info_hash = ?{}", bind_vals.len() + 1));
-                bind_vals.push(Value::Text(h.clone()));
-            }
-            if let Some(ref b) = backend_filter {
-                where_parts.push(format!("backend = ?{}", bind_vals.len() + 1));
-                bind_vals.push(Value::Text(b.clone()));
-            }
-            let where_sql = if where_parts.is_empty() {
-                String::new()
-            } else {
-                format!("WHERE {}", where_parts.join(" AND "))
-            };
-
-            let sql = format!(
-                "SELECT geo_key, MAX(area_label), MAX(country_code),
-                        AVG(lat), AVG(lon),
-                        SUM(bytes_in), SUM(bytes_out),
-                        MAX(peak_dl_bps), MAX(peak_ul_bps), SUM(have_pulses)
-                 FROM {table}
-                 {where_sql}
-                 GROUP BY geo_key
-                 ORDER BY (SUM(bytes_in) + SUM(bytes_out)) DESC
-                 LIMIT 500"
-            );
-
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let params_iter = rusqlite::params_from_iter(bind_vals.iter());
-            let mut rows = stmt
-                .query(params_iter)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-            let mut flows = Vec::new();
-            let mut total_bytes_in = 0u64;
-            let mut total_bytes_out = 0u64;
-
-            while let Some(r) = rows
-                .next()
-                .map_err(|e| MonarrError::Database(e.to_string()))?
-            {
-                let geo_key: String = r.get(0).map_err(|e| MonarrError::Database(e.to_string()))?;
-                let area_label: String =
-                    r.get(1).map_err(|e| MonarrError::Database(e.to_string()))?;
-                let country_code: Option<String> =
-                    r.get(2).map_err(|e| MonarrError::Database(e.to_string()))?;
-                let lat: f64 = r.get(3).map_err(|e| MonarrError::Database(e.to_string()))?;
-                let lon: f64 = r.get(4).map_err(|e| MonarrError::Database(e.to_string()))?;
-                let bin_u = r
-                    .get::<_, i64>(5)
-                    .map_err(|e| MonarrError::Database(e.to_string()))?
-                    .max(0) as u64;
-                let bout_u = r
-                    .get::<_, i64>(6)
-                    .map_err(|e| MonarrError::Database(e.to_string()))?
-                    .max(0) as u64;
-                let peak_dl = r
-                    .get::<_, i64>(7)
-                    .map_err(|e| MonarrError::Database(e.to_string()))?
-                    .max(0) as u64;
-                let peak_ul = r
-                    .get::<_, i64>(8)
-                    .map_err(|e| MonarrError::Database(e.to_string()))?
-                    .max(0) as u64;
-                let haves = r
-                    .get::<_, i64>(9)
-                    .map_err(|e| MonarrError::Database(e.to_string()))?
-                    .max(0) as u64;
-
-                total_bytes_in = total_bytes_in.saturating_add(bin_u);
-                total_bytes_out = total_bytes_out.saturating_add(bout_u);
-                flows.push(GlobeCityRank {
+                for (
                     geo_key,
                     area_label,
                     country_code,
-                    lat: lat as f32,
-                    lon: lon as f32,
-                    bytes_in: bin_u,
-                    bytes_out: bout_u,
-                    peak_dl_bps: peak_dl,
-                    peak_ul_bps: peak_ul,
-                    have_pulses: haves,
-                });
-            }
+                    lat,
+                    lon,
+                    bin_i,
+                    bout_i,
+                    pdl_i,
+                    pul_i,
+                    haves_i,
+                ) in raw
+                {
+                    let bin_u = bin_i.max(0) as u64;
+                    let bout_u = bout_i.max(0) as u64;
+                    total_bytes_in = total_bytes_in.saturating_add(bin_u);
+                    total_bytes_out = total_bytes_out.saturating_add(bout_u);
+                    flows.push(GlobeCityRank {
+                        geo_key,
+                        area_label,
+                        country_code,
+                        lat: lat as f32,
+                        lon: lon as f32,
+                        bytes_in: bin_u,
+                        bytes_out: bout_u,
+                        peak_dl_bps: pdl_i.max(0) as u64,
+                        peak_ul_bps: pul_i.max(0) as u64,
+                        have_pulses: haves_i.max(0) as u64,
+                    });
+                }
 
-            let mut top_sources: Vec<GlobeCityRank> =
-                flows.iter().filter(|f| f.bytes_in > 0).cloned().collect();
-            top_sources.sort_by(|a, b| b.bytes_in.cmp(&a.bytes_in));
-            top_sources.truncate(10);
+                let mut top_sources: Vec<GlobeCityRank> =
+                    flows.iter().filter(|f| f.bytes_in > 0).cloned().collect();
+                top_sources.sort_by(|a, b| b.bytes_in.cmp(&a.bytes_in));
+                top_sources.truncate(10);
 
-            let mut top_destinations: Vec<GlobeCityRank> =
-                flows.iter().filter(|f| f.bytes_out > 0).cloned().collect();
-            top_destinations.sort_by(|a, b| b.bytes_out.cmp(&a.bytes_out));
-            top_destinations.truncate(10);
+                let mut top_destinations: Vec<GlobeCityRank> =
+                    flows.iter().filter(|f| f.bytes_out > 0).cloned().collect();
+                top_destinations.sort_by(|a, b| b.bytes_out.cmp(&a.bytes_out));
+                top_destinations.truncate(10);
 
-            Ok(GlobeCumulativeResponse {
-                range: range_owned,
-                info_hash: hash_ret,
-                home,
-                total_bytes_in,
-                total_bytes_out,
-                flows,
-                top_sources,
-                top_destinations,
-            })
-        })
+                Ok(GlobeCumulativeResponse {
+                    range: range_owned,
+                    info_hash: hash_ret,
+                    home,
+                    total_bytes_in,
+                    total_bytes_out,
+                    flows,
+                    top_sources,
+                    top_destinations,
+                })
+            },
+        )
         .await
     }
 }

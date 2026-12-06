@@ -1422,32 +1422,36 @@ impl Database {
             let chunk = chunk.to_vec();
             self.with_conn(move |conn| {
                 let tx = conn
-                    .transaction()
+                    .unchecked_transaction()
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for row in &chunk {
-                    tx.execute(
-                        "INSERT INTO livetv_streams (
-                            id, source_id, external_id, stream_kind, name, tvg_id, tvg_name,
-                            tvg_logo_hint, group_title, tvg_chno, container_ext, url_ciphertext,
-                            url_nonce, url_display_hint, codec_hint_json, catchup_meta_json,
-                            last_seen_at, stale, consecutive_failures, cooldown_until, last_error
-                         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
-                         ON CONFLICT(source_id, stream_kind, external_id) DO UPDATE SET
-                            name = excluded.name,
-                            tvg_id = excluded.tvg_id,
-                            tvg_name = excluded.tvg_name,
-                            tvg_logo_hint = excluded.tvg_logo_hint,
-                            group_title = excluded.group_title,
-                            tvg_chno = excluded.tvg_chno,
-                            container_ext = excluded.container_ext,
-                            url_ciphertext = excluded.url_ciphertext,
-                            url_nonce = excluded.url_nonce,
-                            url_display_hint = excluded.url_display_hint,
-                            codec_hint_json = excluded.codec_hint_json,
-                            catchup_meta_json = excluded.catchup_meta_json,
-                            last_seen_at = excluded.last_seen_at,
-                            stale = excluded.stale",
-                        params![
+                {
+                    let mut stmt = tx
+                        .prepare_cached(
+                            "INSERT INTO livetv_streams (
+                                id, source_id, external_id, stream_kind, name, tvg_id, tvg_name,
+                                tvg_logo_hint, group_title, tvg_chno, container_ext, url_ciphertext,
+                                url_nonce, url_display_hint, codec_hint_json, catchup_meta_json,
+                                last_seen_at, stale, consecutive_failures, cooldown_until, last_error
+                             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+                             ON CONFLICT(source_id, stream_kind, external_id) DO UPDATE SET
+                                name = excluded.name,
+                                tvg_id = excluded.tvg_id,
+                                tvg_name = excluded.tvg_name,
+                                tvg_logo_hint = excluded.tvg_logo_hint,
+                                group_title = excluded.group_title,
+                                tvg_chno = excluded.tvg_chno,
+                                container_ext = excluded.container_ext,
+                                url_ciphertext = excluded.url_ciphertext,
+                                url_nonce = excluded.url_nonce,
+                                url_display_hint = excluded.url_display_hint,
+                                codec_hint_json = excluded.codec_hint_json,
+                                catchup_meta_json = excluded.catchup_meta_json,
+                                last_seen_at = excluded.last_seen_at,
+                                stale = excluded.stale",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for row in &chunk {
+                        stmt.execute(params![
                             row.id,
                             row.source_id,
                             row.external_id,
@@ -1469,9 +1473,9 @@ impl Database {
                             row.consecutive_failures,
                             row.cooldown_until,
                             row.last_error,
-                        ],
-                    )
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        ])
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    }
                 }
                 tx.commit()
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -2040,27 +2044,31 @@ impl Database {
             let count = self
                 .with_conn(move |conn| {
                     let tx = conn
-                        .transaction()
+                        .unchecked_transaction()
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    for ch in &chunk {
-                        tx.execute(
-                            "INSERT INTO livetv_epg_channels (
-                                id, epg_source_id, xmltv_id, display_name, normalized_name, icon_url_hint
-                             ) VALUES (?1,?2,?3,?4,?5,?6)
-                             ON CONFLICT(epg_source_id, xmltv_id) DO UPDATE SET
-                                display_name = excluded.display_name,
-                                normalized_name = excluded.normalized_name,
-                                icon_url_hint = COALESCE(excluded.icon_url_hint, livetv_epg_channels.icon_url_hint)",
-                            params![
+                    {
+                        let mut stmt = tx
+                            .prepare_cached(
+                                "INSERT INTO livetv_epg_channels (
+                                    id, epg_source_id, xmltv_id, display_name, normalized_name, icon_url_hint
+                                 ) VALUES (?1,?2,?3,?4,?5,?6)
+                                 ON CONFLICT(epg_source_id, xmltv_id) DO UPDATE SET
+                                    display_name = excluded.display_name,
+                                    normalized_name = excluded.normalized_name,
+                                    icon_url_hint = COALESCE(excluded.icon_url_hint, livetv_epg_channels.icon_url_hint)",
+                            )
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        for ch in &chunk {
+                            stmt.execute(params![
                                 ch.id,
                                 ch.epg_source_id,
                                 ch.xmltv_id,
                                 ch.display_name,
                                 ch.normalized_name,
                                 ch.icon_url_hint,
-                            ],
-                        )
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                            ])
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        }
                     }
                     tx.commit()
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -2228,47 +2236,40 @@ impl Database {
         window_end_utc: i64,
         limit: usize,
     ) -> Result<Vec<LiveTvEpgProgrammeRow>> {
-        let ids = epg_channel_ids.to_vec();
         let cap = if limit == 0 { 5000 } else { limit.min(20_000) };
-        self.with_conn(move |conn| {
-            let mut dyn_params: Vec<rusqlite::types::Value> = vec![
-                rusqlite::types::Value::Integer(window_start_utc),
-                rusqlite::types::Value::Integer(window_end_utc),
-            ];
-            let mut sql = format!(
-                "SELECT {EPG_PROGRAMME_COLS} FROM livetv_epg_programmes
-                 WHERE stop_utc > ?1 AND start_utc < ?2"
-            );
-            if !ids.is_empty() {
-                let mut placeholders = Vec::with_capacity(ids.len());
-                for id in &ids {
-                    dyn_params.push(rusqlite::types::Value::Text(id.clone()));
-                    placeholders.push(format!("?{}", dyn_params.len()));
-                }
-                sql.push_str(&format!(
-                    " AND epg_channel_id IN ({})",
-                    placeholders.join(",")
-                ));
+        let mut dyn_params: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Integer(window_start_utc),
+            rusqlite::types::Value::Integer(window_end_utc),
+        ];
+        let mut sql = format!(
+            "SELECT {EPG_PROGRAMME_COLS} FROM livetv_epg_programmes
+             WHERE stop_utc > ?1 AND start_utc < ?2"
+        );
+        if !epg_channel_ids.is_empty() {
+            let mut placeholders = Vec::with_capacity(epg_channel_ids.len());
+            for id in epg_channel_ids {
+                dyn_params.push(rusqlite::types::Value::Text(id.clone()));
+                placeholders.push(format!("?{}", dyn_params.len()));
             }
-            dyn_params.push(rusqlite::types::Value::Integer(cap as i64));
             sql.push_str(&format!(
-                " ORDER BY epg_channel_id ASC, start_utc ASC LIMIT ?{}",
-                dyn_params.len()
+                " AND epg_channel_id IN ({})",
+                placeholders.join(",")
             ));
+        }
+        dyn_params.push(rusqlite::types::Value::Integer(cap as i64));
+        sql.push_str(&format!(
+            " ORDER BY epg_channel_id ASC, start_utc ASC LIMIT ?{}",
+            dyn_params.len()
+        ));
+        self.with_conn(move |conn| {
             let mut stmt = conn
-                .prepare(&sql)
+                .prepare_cached(&sql)
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(
-                    rusqlite::params_from_iter(dyn_params.iter()),
-                    map_epg_programme,
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(out)
+            crate::collect_rows(
+                &mut stmt,
+                rusqlite::params_from_iter(dyn_params.iter()),
+                map_epg_programme,
+            )
         })
         .await
     }

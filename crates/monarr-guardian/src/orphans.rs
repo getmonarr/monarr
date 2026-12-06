@@ -3,10 +3,13 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use monarr_clients::TransferRouter;
 use monarr_core::config::{GuardianConfig, MutationPolicy};
 use monarr_core::{MediaKind, MonarrError, Result, TransferBackend, TransferInfo};
+use monarr_db::ProtectedInodeRaw;
 use monarr_storage::StorageEngine;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use tracing::warn;
 use walkdir::{DirEntry, WalkDir};
@@ -89,11 +92,72 @@ pub(crate) fn should_skip_orphan_entry(entry: &DirEntry, extra_skip_prefixes: &[
         || low.ends_with(".aria2")
 }
 
-fn is_protected_inode(
+fn build_protected_inode_context(raw: ProtectedInodeRaw) -> ProtectedInodeContext {
+    let mut ctx = ProtectedInodeContext {
+        library_paths: HashSet::with_capacity(raw.media_files.len()),
+        library_inodes: HashSet::with_capacity(raw.media_files.len()),
+        shared_inodes: HashSet::with_capacity(raw.shared_inodes.len()),
+        crossseed_paths: HashSet::with_capacity(raw.crossseed_rows.len() * 2),
+        crossseed_hashes: HashSet::with_capacity(raw.crossseed_rows.len() * 2),
+        inode_count: raw.inode_count,
+    };
+    for (path_s, dev, ino) in raw.media_files {
+        ctx.library_paths.insert(PathBuf::from(path_s));
+        if ino > 0 {
+            ctx.library_inodes.insert((dev.max(0) as u64, ino as u64));
+        }
+    }
+    for (src_h, cand_h, link_p, src_p) in raw.crossseed_rows {
+        if !src_h.trim().is_empty() {
+            ctx.crossseed_hashes
+                .insert(src_h.trim().to_ascii_lowercase());
+        }
+        if !cand_h.trim().is_empty() {
+            ctx.crossseed_hashes
+                .insert(cand_h.trim().to_ascii_lowercase());
+        }
+        if !link_p.trim().is_empty() {
+            ctx.crossseed_paths.insert(PathBuf::from(link_p));
+        }
+        if let Some(sp) = src_p.filter(|s| !s.trim().is_empty()) {
+            ctx.crossseed_paths.insert(PathBuf::from(sp));
+        }
+    }
+    for (dev, ino) in raw.shared_inodes {
+        if ino > 0 {
+            ctx.shared_inodes.insert((dev.max(0) as u64, ino as u64));
+        }
+    }
+    ctx
+}
+
+fn metadata_identity(meta: &fs::Metadata) -> (u64, u64, u64, u64, DateTime<Utc>) {
+    let modified_at = meta
+        .modified()
+        .ok()
+        .map(DateTime::<Utc>::from)
+        .unwrap_or_else(Utc::now);
+    #[cfg(unix)]
+    let (dev, ino, nlink) = (meta.dev(), meta.ino(), meta.nlink());
+    #[cfg(not(unix))]
+    let (dev, ino, nlink) = (0u64, 0u64, 1u64);
+    (dev, ino, nlink, meta.len(), modified_at)
+}
+
+fn collect_active_inodes(active_transfers: &[TransferInfo]) -> HashSet<(u64, u64)> {
+    active_transfers
+        .iter()
+        .flat_map(|t| t.files.iter())
+        .filter_map(|f| StorageEngine::inspect_file(&f.path).ok())
+        .filter(|id| id.ino != 0)
+        .map(|id| (id.dev, id.ino))
+        .collect()
+}
+
+fn is_protected_by_context(
     dev: u64,
     ino: u64,
     nlink: u64,
-    active_inodes: &HashSet<(u64, u64)>,
     inode_ctx: &ProtectedInodeContext,
 ) -> bool {
     if nlink > 1 {
@@ -101,14 +165,22 @@ fn is_protected_inode(
     }
     if ino != 0 {
         let key = (dev, ino);
-        if active_inodes.contains(&key)
-            || inode_ctx.library_inodes.contains(&key)
-            || inode_ctx.shared_inodes.contains(&key)
-        {
+        if inode_ctx.library_inodes.contains(&key) || inode_ctx.shared_inodes.contains(&key) {
             return true;
         }
     }
     false
+}
+
+fn is_protected_inode(
+    dev: u64,
+    ino: u64,
+    nlink: u64,
+    active_inodes: &HashSet<(u64, u64)>,
+    inode_ctx: &ProtectedInodeContext,
+) -> bool {
+    is_protected_by_context(dev, ino, nlink, inode_ctx)
+        || (ino != 0 && active_inodes.contains(&(dev, ino)))
 }
 
 /// Pure synchronous orphan + empty-directory scanner over `download_roots`, using
@@ -150,7 +222,6 @@ pub fn scan_orphans_with_context(
     }
 
     let mut active_paths: HashSet<PathBuf> = HashSet::new();
-    let mut active_inodes: HashSet<(u64, u64)> = HashSet::new();
     for t in active_transfers {
         if t.files.is_empty() && t.total_bytes > 0 {
             return OrphanScanReport {
@@ -169,13 +240,11 @@ pub fn scan_orphans_with_context(
         }
         for f in &t.files {
             active_paths.insert(f.path.clone());
-            if let Ok(id) = StorageEngine::inspect_file(&f.path) {
-                if id.ino != 0 {
-                    active_inodes.insert((id.dev, id.ino));
-                }
-            }
         }
     }
+    // Defer stat()ing every active transfer file unless at least one unlinked, aged file passes
+    // path/context/nlink checks.
+    let mut active_inodes: Option<HashSet<(u64, u64)>> = None;
 
     if active_paths.is_empty() && active_transfers.is_empty() {
         return OrphanScanReport {
@@ -246,16 +315,22 @@ pub fn scan_orphans_with_context(
                 continue;
             }
 
-            let Ok(id) = StorageEngine::inspect_file(&p) else {
-                continue;
-            };
+            let (dev, ino, nlink, size_bytes, modified_at) = metadata_identity(&sym_meta);
 
-            if is_protected_inode(id.dev, id.ino, id.nlink, &active_inodes, inode_ctx) {
+            if min_age > ChronoDuration::zero() && (now - modified_at) < min_age {
                 continue;
             }
 
-            if min_age > ChronoDuration::zero() && (now - id.modified_at) < min_age {
+            if is_protected_by_context(dev, ino, nlink, inode_ctx) {
                 continue;
+            }
+
+            if ino != 0 {
+                let inodes =
+                    active_inodes.get_or_insert_with(|| collect_active_inodes(active_transfers));
+                if inodes.contains(&(dev, ino)) {
+                    continue;
+                }
             }
 
             total_candidates += 1;
@@ -263,11 +338,11 @@ pub fn scan_orphans_with_context(
                 candidates.push(OrphanCandidate {
                     id: orphan_id_for_path(&p),
                     path: p,
-                    dev: id.dev,
-                    ino: id.ino,
-                    size_bytes: id.size_bytes,
-                    nlink: id.nlink,
-                    modified_at: id.modified_at,
+                    dev,
+                    ino,
+                    size_bytes,
+                    nlink,
+                    modified_at,
                 });
             } else {
                 truncated = true;
@@ -373,14 +448,33 @@ impl OrphanManager {
         hydration_complete: bool,
         extra_skip_dirs: &[PathBuf],
     ) -> Result<OrphanScanReport> {
-        let inode_ctx = self.store.load_protected_inode_context().await?;
+        let now = Utc::now();
+        if self.download_roots.is_empty()
+            || !hydration_complete
+            || transfers.is_empty()
+            || transfers
+                .iter()
+                .any(|t| t.files.is_empty() && t.total_bytes > 0)
+        {
+            return Ok(scan_orphans_with_context(
+                &self.download_roots,
+                transfers,
+                &ProtectedInodeContext::default(),
+                cfg,
+                extra_skip_dirs,
+                hydration_complete,
+                now,
+            ));
+        }
+
+        let raw_ctx = self.store.database().load_protected_inode_raw().await?;
         let roots = self.download_roots.clone();
         let transfers_owned = transfers.to_vec();
         let cfg_owned = cfg.clone();
         let extra = extra_skip_dirs.to_vec();
-        let now = Utc::now();
 
         let report = tokio::task::spawn_blocking(move || {
+            let inode_ctx = build_protected_inode_context(raw_ctx);
             scan_orphans_with_context(
                 &roots,
                 &transfers_owned,
@@ -460,15 +554,6 @@ impl OrphanManager {
             });
         }
 
-        let inode_ctx = self.store.load_protected_inode_context().await?;
-        let active_inodes: HashSet<(u64, u64)> = transfers
-            .iter()
-            .flat_map(|t| t.files.iter())
-            .filter_map(|f| StorageEngine::inspect_file(&f.path).ok())
-            .filter(|id| id.ino != 0)
-            .map(|id| (id.dev, id.ino))
-            .collect();
-
         let detected = self
             .store
             .list_orphan_recycle(Some("detected"), MAX_ORPHAN_REPORT_ROWS, 0)
@@ -486,96 +571,96 @@ impl OrphanManager {
         let mut staged = Vec::new();
         let mut skipped = Vec::new();
 
-        for rec in detected {
-            if staged.len() >= cap {
-                break;
-            }
-            if let Some(ref filter) = id_filter {
-                if !filter.contains(&rec.id) {
+        if !detected.is_empty() {
+            let raw_ctx = self.store.database().load_protected_inode_raw().await?;
+            let inode_ctx = build_protected_inode_context(raw_ctx);
+            let mut active_inodes: Option<HashSet<(u64, u64)>> = None;
+
+            for rec in detected {
+                if staged.len() >= cap {
+                    break;
+                }
+                if let Some(ref filter) = id_filter {
+                    if !filter.contains(&rec.id) {
+                        continue;
+                    }
+                }
+                if !rec.original_path.exists() {
+                    skipped.push(format!("{}: file missing", rec.original_path.display()));
                     continue;
                 }
-            }
-            if !rec.original_path.exists() {
-                skipped.push(format!("{}: file missing", rec.original_path.display()));
-                continue;
-            }
 
-            // Re-verify nlink <= 1 and active/library inodes immediately before rename (TOCTOU guard).
-            let path_check = rec.original_path.clone();
-            let id_res = tokio::task::spawn_blocking(move || {
-                let sym = fs::symlink_metadata(&path_check)?;
-                if sym.file_type().is_symlink() {
-                    return Err(std::io::Error::other("symlink skipped"));
-                }
-                StorageEngine::inspect_file(&path_check)
-                    .map_err(|e| std::io::Error::other(e.to_string()))
-            })
-            .await
-            .map_err(|e| MonarrError::Internal(format!("orphan recheck failed: {e}")))?;
+                // Re-verify nlink <= 1 and active/library inodes immediately before rename (TOCTOU guard).
+                let path_check = rec.original_path.clone();
+                let id_res = tokio::task::spawn_blocking(move || {
+                    let sym = fs::symlink_metadata(&path_check)?;
+                    if sym.file_type().is_symlink() {
+                        return Err(std::io::Error::other("symlink skipped"));
+                    }
+                    Ok(metadata_identity(&sym))
+                })
+                .await
+                .map_err(|e| MonarrError::Internal(format!("orphan recheck failed: {e}")))?;
 
-            let Ok(id_now) = id_res else {
-                skipped.push(format!(
-                    "{}: stat/symlink skipped",
-                    rec.original_path.display()
-                ));
-                continue;
-            };
-            if is_protected_inode(
-                id_now.dev,
-                id_now.ino,
-                id_now.nlink,
-                &active_inodes,
-                &inode_ctx,
-            ) {
-                skipped.push(format!(
-                    "{}: protected inode (nlink={})",
-                    rec.original_path.display(),
-                    id_now.nlink
-                ));
-                continue;
-            }
-
-            if dry_run {
-                staged.push(rec.original_path.clone());
-                continue;
-            }
-
-            let file_name = rec
-                .original_path
-                .file_name()
-                .map(|s| s.to_os_string())
-                .unwrap_or_else(|| std::ffi::OsString::from("orphan.bin"));
-            let dest_dir = recycle_root.join(&rec.id);
-            let dest_path = dest_dir.join(file_name);
-            let src_path = rec.original_path.clone();
-            let dest_clone = dest_path.clone();
-
-            let move_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-                fs::create_dir_all(&dest_dir)?;
-                fs::rename(&src_path, &dest_clone)
-            })
-            .await
-            .map_err(|e| MonarrError::Storage(format!("orphan rename task failed: {e}")))?;
-
-            match move_res {
-                Ok(()) => {
-                    let purge_after = now + ChronoDuration::days(ttl_days);
-                    self.store
-                        .mark_orphan_staged(&rec.id, &dest_path, now, purge_after)
-                        .await?;
-                    staged.push(dest_path);
-                }
-                Err(e) => {
-                    warn!(
-                        src = %rec.original_path.display(),
-                        dst = %dest_path.display(),
-                        error = %e,
-                        "atomic orphan rename to RecycleBin failed"
-                    );
+                let Ok((dev_now, ino_now, nlink_now, _, _)) = id_res else {
                     skipped.push(format!(
-                        "{}: rename failed ({e})",
+                        "{}: stat/symlink skipped",
                         rec.original_path.display()
                     ));
+                    continue;
+                };
+                let active = active_inodes.get_or_insert_with(|| collect_active_inodes(&transfers));
+                if is_protected_inode(dev_now, ino_now, nlink_now, active, &inode_ctx) {
+                    skipped.push(format!(
+                        "{}: protected inode (nlink={})",
+                        rec.original_path.display(),
+                        nlink_now
+                    ));
+                    continue;
+                }
+
+                if dry_run {
+                    staged.push(rec.original_path.clone());
+                    continue;
+                }
+
+                let file_name = rec
+                    .original_path
+                    .file_name()
+                    .map(|s| s.to_os_string())
+                    .unwrap_or_else(|| std::ffi::OsString::from("orphan.bin"));
+                let dest_dir = recycle_root.join(&rec.id);
+                let dest_path = dest_dir.join(file_name);
+                let src_path = rec.original_path.clone();
+                let dest_clone = dest_path.clone();
+
+                let move_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                    fs::create_dir_all(&dest_dir)?;
+                    fs::rename(&src_path, &dest_clone)
+                })
+                .await
+                .map_err(|e| MonarrError::Storage(format!("orphan rename task failed: {e}")))?;
+
+                match move_res {
+                    Ok(()) => {
+                        let purge_after = now + ChronoDuration::days(ttl_days);
+                        self.store
+                            .mark_orphan_staged(&rec.id, &dest_path, now, purge_after)
+                            .await?;
+                        staged.push(dest_path);
+                    }
+                    Err(e) => {
+                        warn!(
+                            src = %rec.original_path.display(),
+                            dst = %dest_path.display(),
+                            error = %e,
+                            "atomic orphan rename to RecycleBin failed"
+                        );
+                        skipped.push(format!(
+                            "{}: rename failed ({e})",
+                            rec.original_path.display()
+                        ));
+                    }
                 }
             }
         }
@@ -725,5 +810,233 @@ impl OrphanManager {
             .get_orphan_recycle(&rec.id)
             .await?
             .ok_or_else(|| MonarrError::NotFound(format!("orphan record '{id}' vanished")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monarr_core::config::ExternalClientsConfig;
+    use monarr_core::{CatalogItem, TransferBackendKind, TransferFile, TransferState};
+    use monarr_db::{Database, MediaFileEntry};
+    use tempfile::tempdir;
+
+    fn sample_transfer(files: Vec<TransferFile>, total_bytes: u64) -> TransferInfo {
+        TransferInfo {
+            id: "hash1".into(),
+            info_hash: "hash1".into(),
+            name: "Sample.Release".into(),
+            backend: TransferBackendKind::Qbittorrent,
+            state: TransferState::Seeding,
+            is_private: true,
+            tracker_domain: None,
+            tracker_status: None,
+            category: None,
+            tags: Vec::new(),
+            save_path: PathBuf::from("/dl"),
+            total_bytes,
+            downloaded_bytes: total_bytes,
+            uploaded_bytes: 0,
+            download_rate_bps: 0,
+            upload_rate_bps: 0,
+            progress: 1.0,
+            ratio: 1.0,
+            seed_time_secs: 0,
+            added_at: Utc::now(),
+            completed_at: None,
+            files,
+            last_activity_at: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+            inactive_seeding_time_limit_mins: None,
+            client_state: None,
+        }
+    }
+
+    #[test]
+    fn lazy_active_inodes_and_single_stat_protect_links_and_find_aged_orphans() {
+        let dir = tempdir().unwrap();
+        let dl_root = dir.path().join("downloads");
+        let lib_root = dir.path().join("library");
+        fs::create_dir_all(&dl_root).unwrap();
+        fs::create_dir_all(&lib_root).unwrap();
+
+        let active_path = dl_root.join("active.mkv");
+        fs::write(&active_path, b"active-payload").unwrap();
+
+        let linked_dl = dl_root.join("linked_dl.mkv");
+        let linked_lib = lib_root.join("linked_lib.mkv");
+        fs::write(&linked_lib, b"hardlink-payload").unwrap();
+        fs::hard_link(&linked_lib, &linked_dl).unwrap();
+
+        let lib_inode_file = dl_root.join("same_inode_no_nlink_entry.mkv");
+        fs::write(&lib_inode_file, b"single-link-library-inode").unwrap();
+        let lib_id = StorageEngine::inspect_file(&lib_inode_file).unwrap();
+
+        let orphan_file = dl_root.join("aged_orphan.mkv");
+        fs::write(&orphan_file, b"orphan-payload").unwrap();
+
+        // Also include an active transfer entry pointing to a nonexistent path to confirm
+        // skipped files don't require inspecting nonexistent entries unless needed, AND a real
+        // symlink which must be ignored.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&orphan_file, dl_root.join("sym_orphan.mkv")).unwrap();
+
+        let mut ctx = ProtectedInodeContext::default();
+        ctx.library_paths.insert(linked_lib);
+        ctx.library_inodes.insert((lib_id.dev, lib_id.ino));
+
+        let active = vec![sample_transfer(
+            vec![TransferFile {
+                index: 0,
+                path: active_path,
+                size_bytes: 14,
+                verified_bytes: 14,
+                progress: 1.0,
+                priority: Default::default(),
+            }],
+            14,
+        )];
+
+        // With grace hours = 1 and scan timestamp +2h in future, only `aged_orphan.mkv` is reported.
+        let cfg = GuardianConfig {
+            orphan_grace_hours: 1,
+            ..Default::default()
+        };
+        let report = scan_orphans_with_context(
+            std::slice::from_ref(&dl_root),
+            &active,
+            &ctx,
+            &cfg,
+            &[],
+            true,
+            Utc::now() + ChronoDuration::hours(2),
+        );
+        assert!(!report.aborted);
+        assert_eq!(report.total_candidates, 1);
+        assert_eq!(report.candidates.len(), 1);
+        assert_eq!(report.candidates[0].path, orphan_file);
+        assert_eq!(report.candidates[0].nlink, 1);
+
+        // Inside grace window, zero candidates are reported even with active transfers.
+        let recent_report = scan_orphans_with_context(
+            std::slice::from_ref(&dl_root),
+            &active,
+            &ctx,
+            &cfg,
+            &[],
+            true,
+            Utc::now(),
+        );
+        assert!(!recent_report.aborted);
+        assert_eq!(recent_report.total_candidates, 0);
+    }
+
+    #[tokio::test]
+    async fn scan_and_record_with_transfers_uses_raw_context_and_keeps_shm_absent() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("monarr.db");
+        let shm_path = dir.path().join("monarr.db-shm");
+        let dl_root = dir.path().join("downloads");
+        fs::create_dir_all(&dl_root).unwrap();
+
+        let db = Database::open(&db_path).unwrap();
+        let now = Utc::now();
+
+        db.upsert_catalog_item(&CatalogItem {
+            id: "mov-1".into(),
+            kind: MediaKind::Movie,
+            title: "Test Movie".into(),
+            year: Some(2024),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: dir.path().join("library"),
+            status: "available".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let active_media = dl_root.join("protected_media.mkv");
+        fs::write(&active_media, b"keep").unwrap();
+        let active_id = StorageEngine::inspect_file(&active_media).unwrap();
+        db.insert_media_file(&MediaFileEntry {
+            id: "mf-active".into(),
+            catalog_item_id: "mov-1".into(),
+            path: active_media.clone(),
+            size_bytes: active_id.size_bytes,
+            dev: active_id.dev,
+            ino: active_id.ino,
+            quality_label: "Bluray-1080p".into(),
+            score: 100,
+            source_info_hash: Some("hash1".into()),
+            imported_at: now,
+        })
+        .await
+        .unwrap();
+
+        // Superseded file must NOT protect a remaining orphan copy.
+        let stale_orphan = dl_root.join("superseded_orphan.mkv");
+        fs::write(&stale_orphan, b"orphan").unwrap();
+        let stale_id = StorageEngine::inspect_file(&stale_orphan).unwrap();
+        db.insert_media_file(&MediaFileEntry {
+            id: "mf-superseded".into(),
+            catalog_item_id: "mov-1".into(),
+            path: stale_orphan.clone(),
+            size_bytes: stale_id.size_bytes,
+            dev: stale_id.dev,
+            ino: stale_id.ino,
+            quality_label: "HDTV-720p".into(),
+            score: 50,
+            source_info_hash: None,
+            imported_at: now,
+        })
+        .await
+        .unwrap();
+        db.mark_media_file_superseded("mf-superseded")
+            .await
+            .unwrap();
+
+        let store = GuardianStore::new(db.clone());
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let mgr = OrphanManager::new(store, router, vec![dl_root.clone()]);
+
+        let cfg = GuardianConfig {
+            orphan_grace_hours: 0,
+            ..Default::default()
+        };
+
+        // Fail-closed incomplete hydration short-circuits safely.
+        let aborted = mgr
+            .scan_and_record_with_transfers(&cfg, &[], false, &[])
+            .await
+            .unwrap();
+        assert!(aborted.aborted);
+
+        let active_transfer = sample_transfer(
+            vec![TransferFile {
+                index: 0,
+                path: dl_root.join("seed.mkv"),
+                size_bytes: 10,
+                verified_bytes: 10,
+                progress: 1.0,
+                priority: Default::default(),
+            }],
+            10,
+        );
+        let rep = mgr
+            .scan_and_record_with_transfers(&cfg, &[active_transfer], true, &[])
+            .await
+            .unwrap();
+        assert!(!rep.aborted);
+        assert_eq!(rep.total_candidates, 1);
+        assert_eq!(rep.candidates[0].path, stale_orphan);
+        assert!(
+            !shm_path.exists(),
+            "monarr.db-shm must stay absent after guardian orphan scan"
+        );
     }
 }

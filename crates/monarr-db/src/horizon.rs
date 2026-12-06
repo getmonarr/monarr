@@ -346,72 +346,212 @@ const TITLE_SELECT_COLS: &str = "id, kind, title, normalized_title, year, imdb_i
     heat_score, heat_signals_json, show_type, language, rating, series_status, is_streaming, \
     air_schedule, is_new_series, first_seen_at, source_added_at, status, curation_state, catalog_item_id, updated_at";
 
-fn map_title_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HorizonTitleRow> {
-    Ok(HorizonTitleRow {
+struct RawHorizonTitle {
+    id: String,
+    kind: String,
+    title: String,
+    normalized_title: String,
+    year: Option<i64>,
+    imdb_id: Option<String>,
+    tmdb_id: Option<i64>,
+    tvdb_id: Option<i64>,
+    tvmaze_id: Option<i64>,
+    network: Option<String>,
+    genre: Option<String>,
+    overview: Option<String>,
+    poster_url: Option<String>,
+    backdrop_url: Option<String>,
+    popularity_users: i64,
+    heat_score: i64,
+    heat_signals_json: Option<String>,
+    show_type: Option<String>,
+    language: Option<String>,
+    rating: Option<f64>,
+    series_status: Option<String>,
+    is_streaming: i64,
+    air_schedule: Option<String>,
+    is_new_series: i64,
+    first_seen_at: String,
+    source_added_at: Option<String>,
+    status: String,
+    curation_state: String,
+    catalog_item_id: Option<String>,
+    updated_at: String,
+}
+
+fn map_raw_title_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawHorizonTitle> {
+    Ok(RawHorizonTitle {
         id: row.get(0)?,
         kind: row.get(1)?,
         title: row.get(2)?,
         normalized_title: row.get(3)?,
-        year: row.get::<_, Option<i64>>(4)?.map(|y| y as u16),
+        year: row.get(4)?,
         imdb_id: row.get(5)?,
-        tmdb_id: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
-        tvdb_id: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
-        tvmaze_id: row.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+        tmdb_id: row.get(6)?,
+        tvdb_id: row.get(7)?,
+        tvmaze_id: row.get(8)?,
         network: row.get(9)?,
         genre: row.get(10)?,
         overview: row.get(11)?,
         poster_url: row.get(12)?,
         backdrop_url: row.get(13)?,
-        popularity_users: row.get::<_, i64>(14).unwrap_or(0).max(0) as u32,
-        heat_score: row.get::<_, i64>(15).unwrap_or(0).clamp(0, 100) as u32,
-        heat_signals: parse_json_obj(row.get::<_, Option<String>>(16).ok().flatten()),
+        popularity_users: row.get::<_, i64>(14).unwrap_or(0),
+        heat_score: row.get::<_, i64>(15).unwrap_or(0),
+        heat_signals_json: row.get::<_, Option<String>>(16).ok().flatten(),
         show_type: row.get(17)?,
         language: row.get(18)?,
         rating: row.get(19)?,
         series_status: row.get(20)?,
-        is_streaming: row.get::<_, i64>(21).unwrap_or(0) != 0,
+        is_streaming: row.get::<_, i64>(21).unwrap_or(0),
         air_schedule: row.get(22)?,
-        is_new_series: row.get::<_, i64>(23).unwrap_or(0) != 0,
-        first_seen_at: parse_dt(row.get(24)?),
-        source_added_at: parse_opt_dt(row.get(25)?),
+        is_new_series: row.get::<_, i64>(23).unwrap_or(0),
+        first_seen_at: row.get(24)?,
+        source_added_at: row.get(25)?,
         status: row.get(26)?,
         curation_state: row.get(27)?,
         catalog_item_id: row.get(28)?,
-        updated_at: parse_dt(row.get(29)?),
+        updated_at: row.get(29)?,
     })
 }
 
-fn map_observation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HorizonObservationRow> {
-    Ok(HorizonObservationRow {
+fn build_title_row(r: RawHorizonTitle) -> HorizonTitleRow {
+    HorizonTitleRow {
+        id: r.id,
+        kind: r.kind,
+        title: r.title,
+        normalized_title: r.normalized_title,
+        year: r.year.map(|y| y as u16),
+        imdb_id: r.imdb_id,
+        tmdb_id: r.tmdb_id.map(|v| v as u64),
+        tvdb_id: r.tvdb_id.map(|v| v as u64),
+        tvmaze_id: r.tvmaze_id.map(|v| v as u64),
+        network: r.network,
+        genre: r.genre,
+        overview: r.overview,
+        poster_url: r.poster_url,
+        backdrop_url: r.backdrop_url,
+        popularity_users: r.popularity_users.max(0) as u32,
+        heat_score: r.heat_score.clamp(0, 100) as u32,
+        heat_signals: parse_json_obj(r.heat_signals_json),
+        show_type: r.show_type,
+        language: r.language,
+        rating: r.rating,
+        series_status: r.series_status,
+        is_streaming: r.is_streaming != 0,
+        air_schedule: r.air_schedule,
+        is_new_series: r.is_new_series != 0,
+        first_seen_at: parse_dt(r.first_seen_at),
+        source_added_at: parse_opt_dt(r.source_added_at),
+        status: r.status,
+        curation_state: r.curation_state,
+        catalog_item_id: r.catalog_item_id,
+        updated_at: parse_dt(r.updated_at),
+    }
+}
+
+fn map_title_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HorizonTitleRow> {
+    map_raw_title_row(row).map(build_title_row)
+}
+
+struct RawHorizonObservation {
+    id: String,
+    source: String,
+    kind: String,
+    raw_title: String,
+    normalized_title: String,
+    year: Option<i64>,
+    imdb_id: Option<String>,
+    tmdb_id: Option<i64>,
+    tvdb_id: Option<i64>,
+    tvmaze_id: Option<i64>,
+    milestone: String,
+    premiere_kind: Option<String>,
+    season: Option<i32>,
+    episode: Option<i32>,
+    episode_title: Option<String>,
+    observed_time_utc: Option<String>,
+    has_exact_time: i64,
+    network: Option<String>,
+    genre: Option<String>,
+    backdrop_url: Option<String>,
+    popularity_users: i64,
+    air_schedule: Option<String>,
+    source_url: String,
+    excerpt: Option<String>,
+    content_hash: String,
+    matched_title_id: Option<String>,
+    matched_event_id: Option<String>,
+    observed_at: String,
+}
+
+fn map_raw_observation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawHorizonObservation> {
+    Ok(RawHorizonObservation {
         id: row.get(0)?,
         source: row.get(1)?,
         kind: row.get(2)?,
         raw_title: row.get(3)?,
         normalized_title: row.get(4)?,
-        year: row.get::<_, Option<i64>>(5)?.map(|y| y as u16),
+        year: row.get(5)?,
         imdb_id: row.get(6)?,
-        tmdb_id: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
-        tvdb_id: row.get::<_, Option<i64>>(8)?.map(|v| v as u64),
-        tvmaze_id: row.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+        tmdb_id: row.get(7)?,
+        tvdb_id: row.get(8)?,
+        tvmaze_id: row.get(9)?,
         milestone: row.get(10)?,
         premiere_kind: row.get(11)?,
         season: row.get(12)?,
         episode: row.get(13)?,
         episode_title: row.get(14)?,
-        observed_time_utc: parse_opt_dt(row.get(15)?),
-        has_exact_time: row.get::<_, i64>(16)? != 0,
+        observed_time_utc: row.get(15)?,
+        has_exact_time: row.get(16)?,
         network: row.get(17)?,
         genre: row.get(18)?,
         backdrop_url: row.get(19)?,
-        popularity_users: row.get::<_, i64>(20).unwrap_or(0).max(0) as u32,
+        popularity_users: row.get::<_, i64>(20).unwrap_or(0),
         air_schedule: row.get(21)?,
         source_url: row.get(22)?,
         excerpt: row.get(23)?,
         content_hash: row.get(24)?,
         matched_title_id: row.get(25)?,
         matched_event_id: row.get(26)?,
-        observed_at: parse_dt(row.get(27)?),
+        observed_at: row.get(27)?,
     })
+}
+
+fn build_observation_row(r: RawHorizonObservation) -> HorizonObservationRow {
+    HorizonObservationRow {
+        id: r.id,
+        source: r.source,
+        kind: r.kind,
+        raw_title: r.raw_title,
+        normalized_title: r.normalized_title,
+        year: r.year.map(|y| y as u16),
+        imdb_id: r.imdb_id,
+        tmdb_id: r.tmdb_id.map(|v| v as u64),
+        tvdb_id: r.tvdb_id.map(|v| v as u64),
+        tvmaze_id: r.tvmaze_id.map(|v| v as u64),
+        milestone: r.milestone,
+        premiere_kind: r.premiere_kind,
+        season: r.season,
+        episode: r.episode,
+        episode_title: r.episode_title,
+        observed_time_utc: parse_opt_dt(r.observed_time_utc),
+        has_exact_time: r.has_exact_time != 0,
+        network: r.network,
+        genre: r.genre,
+        backdrop_url: r.backdrop_url,
+        popularity_users: r.popularity_users.max(0) as u32,
+        air_schedule: r.air_schedule,
+        source_url: r.source_url,
+        excerpt: r.excerpt,
+        content_hash: r.content_hash,
+        matched_title_id: r.matched_title_id,
+        matched_event_id: r.matched_event_id,
+        observed_at: parse_dt(r.observed_at),
+    }
+}
+
+fn map_observation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HorizonObservationRow> {
+    map_raw_observation_row(row).map(build_observation_row)
 }
 
 const OBS_SELECT_COLS: &str = "id, source, kind, raw_title, normalized_title, year, imdb_id, tmdb_id, tvdb_id, tvmaze_id, \
@@ -419,37 +559,79 @@ const OBS_SELECT_COLS: &str = "id, source, kind, raw_title, normalized_title, ye
     network, genre, backdrop_url, popularity_users, air_schedule, source_url, excerpt, content_hash, \
     matched_title_id, matched_event_id, observed_at";
 
-fn map_conflict_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HorizonConflictRow> {
-    let obs_json: String = row.get(6)?;
-    let cand_json: String = row.get(7)?;
-    let res_json: Option<String> = row.get(8)?;
-    Ok(HorizonConflictRow {
+struct RawHorizonConflict {
+    id: String,
+    conflict_kind: String,
+    status: String,
+    title_id: Option<String>,
+    event_id: Option<String>,
+    summary: String,
+    obs_json: String,
+    cand_json: String,
+    res_json: Option<String>,
+    created_at: String,
+    updated_at: String,
+}
+
+fn map_raw_conflict_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawHorizonConflict> {
+    Ok(RawHorizonConflict {
         id: row.get(0)?,
         conflict_kind: row.get(1)?,
         status: row.get(2)?,
         title_id: row.get(3)?,
         event_id: row.get(4)?,
         summary: row.get(5)?,
-        observation_ids: serde_json::from_str(&obs_json).unwrap_or_default(),
-        candidate_title_ids: serde_json::from_str(&cand_json).unwrap_or_default(),
-        resolution_json: res_json.and_then(|s| serde_json::from_str(&s).ok()),
-        created_at: parse_dt(row.get(9)?),
-        updated_at: parse_dt(row.get(10)?),
+        obs_json: row.get(6)?,
+        cand_json: row.get(7)?,
+        res_json: row.get(8)?,
+        created_at: row.get(9)?,
+        updated_at: row.get(10)?,
     })
 }
 
-fn load_milestones_for_titles(
+fn build_conflict_row(r: RawHorizonConflict) -> HorizonConflictRow {
+    HorizonConflictRow {
+        id: r.id,
+        conflict_kind: r.conflict_kind,
+        status: r.status,
+        title_id: r.title_id,
+        event_id: r.event_id,
+        summary: r.summary,
+        observation_ids: serde_json::from_str(&r.obs_json).unwrap_or_default(),
+        candidate_title_ids: serde_json::from_str(&r.cand_json).unwrap_or_default(),
+        resolution_json: r.res_json.and_then(|s| serde_json::from_str(&s).ok()),
+        created_at: parse_dt(r.created_at),
+        updated_at: parse_dt(r.updated_at),
+    }
+}
+
+fn map_conflict_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HorizonConflictRow> {
+    map_raw_conflict_row(row).map(build_conflict_row)
+}
+
+type RawMilestoneChipTuple = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<i32>,
+    Option<i32>,
+    Option<String>,
+    String,
+    i64,
+    String,
+    i64,
+    f64,
+);
+
+fn load_raw_milestones_for_titles(
     conn: &rusqlite::Connection,
     title_ids: &[String],
-) -> Result<HashMap<String, Vec<HorizonMilestoneChip>>> {
-    let mut map: HashMap<String, Vec<HorizonMilestoneChip>> = HashMap::new();
+) -> Result<Vec<RawMilestoneChipTuple>> {
+    let mut raw = Vec::new();
     if title_ids.is_empty() {
-        return Ok(map);
+        return Ok(raw);
     }
-    for tid in title_ids {
-        map.entry(tid.clone()).or_default();
-    }
-
     for chunk in title_ids.chunks(200) {
         let placeholders = (1..=chunk.len())
             .map(|i| format!("?{i}"))
@@ -469,35 +651,57 @@ fn load_milestones_for_titles(
              ORDER BY title_id ASC, release_time_utc ASC"
         );
         let mut stmt = conn
-            .prepare(&sql)
+            .prepare_cached(&sql)
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         let params_vec: Vec<&dyn rusqlite::ToSql> =
             chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-        let rows = stmt
-            .query_map(params_vec.as_slice(), |r| {
-                let tid: String = r.get(0)?;
-                let chip = HorizonMilestoneChip {
-                    event_id: r.get(1)?,
-                    milestone: r.get(2)?,
-                    premiere_kind: r.get(3)?,
-                    season: r.get(4)?,
-                    episode: r.get(5)?,
-                    episode_title: r.get(6)?,
-                    release_time_utc: parse_dt(r.get(7)?),
-                    has_exact_time: r.get::<_, i64>(8)? != 0,
-                    primary_source: r.get(9)?,
-                    source_count: r.get::<_, i64>(10)? as u32,
-                    confidence: r.get(11)?,
-                };
-                Ok((tid, chip))
-            })
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-        for r in rows {
-            let (tid, chip) = r.map_err(|e| MonarrError::Database(e.to_string()))?;
-            map.entry(tid).or_default().push(chip);
-        }
+        let rows = crate::collect_rows(&mut stmt, params_vec.as_slice(), |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+                r.get(11)?,
+            ))
+        })?;
+        raw.extend(rows);
     }
-    Ok(map)
+    Ok(raw)
+}
+
+fn build_milestones_map(
+    title_ids: &[String],
+    raw: Vec<RawMilestoneChipTuple>,
+) -> HashMap<String, Vec<HorizonMilestoneChip>> {
+    let mut map: HashMap<String, Vec<HorizonMilestoneChip>> =
+        HashMap::with_capacity(title_ids.len());
+    for tid in title_ids {
+        map.entry(tid.clone()).or_default();
+    }
+    for r in raw {
+        let chip = HorizonMilestoneChip {
+            event_id: r.1,
+            milestone: r.2,
+            premiere_kind: r.3,
+            season: r.4,
+            episode: r.5,
+            episode_title: r.6,
+            release_time_utc: parse_dt(r.7),
+            has_exact_time: r.8 != 0,
+            primary_source: r.9,
+            source_count: r.10 as u32,
+            confidence: r.11,
+        };
+        map.entry(r.0).or_default().push(chip);
+    }
+    map
 }
 
 fn exec_horizon_upsert_title(conn: &rusqlite::Connection, row: &HorizonTitleRow) -> Result<()> {
@@ -1345,30 +1549,34 @@ impl Database {
     pub async fn horizon_list_active_title_keys(
         &self,
     ) -> Result<Vec<(String, String, String, Value, Option<f64>, u32)>> {
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT t.id, t.kind, t.normalized_title, t.heat_signals_json, t.rating,
-                            COALESCE((SELECT MAX(e.source_count) FROM horizon_events e WHERE e.title_id = t.id), 1)
-                     FROM horizon_titles t
-                     WHERE t.curation_state != 'ignored'",
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |r| {
+        self.with_conn_map(
+            |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT t.id, t.kind, t.normalized_title, t.heat_signals_json, t.rating,
+                                COALESCE((SELECT MAX(e.source_count) FROM horizon_events e WHERE e.title_id = t.id), 1)
+                         FROM horizon_titles t
+                         WHERE t.curation_state != 'ignored'",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                crate::collect_rows(&mut stmt, [], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
-                        parse_json_obj(r.get::<_, Option<String>>(3).ok().flatten()),
+                        r.get::<_, Option<String>>(3).ok().flatten(),
                         r.get::<_, Option<f64>>(4)?,
-                        r.get::<_, i64>(5).unwrap_or(1).max(1) as u32,
+                        r.get::<_, i64>(5).unwrap_or(1),
                     ))
                 })
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| MonarrError::Database(e.to_string()))
-        })
+            },
+            |raw| {
+                Ok(raw
+                    .into_iter()
+                    .map(|r| (r.0, r.1, r.2, parse_json_obj(r.3), r.4, r.5.max(1) as u32))
+                    .collect())
+            },
+        )
         .await
     }
 
@@ -1494,19 +1702,18 @@ impl Database {
         event_id: &str,
     ) -> Result<Vec<HorizonObservationRow>> {
         let event_id = event_id.to_string();
-        self.with_conn(move |conn| {
-            let sql = format!(
-                "SELECT {OBS_SELECT_COLS} FROM horizon_observations WHERE matched_event_id = ?1 ORDER BY observed_at DESC"
-            );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![event_id], map_observation_row)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| MonarrError::Database(e.to_string()))
-        })
+        self.with_conn_map(
+            move |conn| {
+                let sql = format!(
+                    "SELECT {OBS_SELECT_COLS} FROM horizon_observations WHERE matched_event_id = ?1 ORDER BY observed_at DESC"
+                );
+                let mut stmt = conn
+                    .prepare_cached(&sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                crate::collect_rows(&mut stmt, params![event_id], map_raw_observation_row)
+            },
+            |raw| Ok(raw.into_iter().map(build_observation_row).collect()),
+        )
         .await
     }
 
@@ -1518,23 +1725,27 @@ impl Database {
             return Ok(Vec::new());
         }
         let ids = ids.to_vec();
-        self.with_conn(move |conn| {
-            let mut out = Vec::with_capacity(ids.len());
-            let sql = format!("SELECT {OBS_SELECT_COLS} FROM horizon_observations WHERE id = ?1");
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            for id in &ids {
-                if let Some(row) = stmt
-                    .query_row(params![id], map_observation_row)
-                    .optional()
-                    .map_err(|e| MonarrError::Database(e.to_string()))?
-                {
-                    out.push(row);
+        self.with_conn_map(
+            move |conn| {
+                let mut out = Vec::with_capacity(ids.len());
+                let sql =
+                    format!("SELECT {OBS_SELECT_COLS} FROM horizon_observations WHERE id = ?1");
+                let mut stmt = conn
+                    .prepare_cached(&sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for id in &ids {
+                    if let Some(row) = stmt
+                        .query_row(params![id], map_raw_observation_row)
+                        .optional()
+                        .map_err(|e| MonarrError::Database(e.to_string()))?
+                    {
+                        out.push(row);
+                    }
                 }
-            }
-            Ok(out)
-        })
+                Ok(out)
+            },
+            |raw| Ok(raw.into_iter().map(build_observation_row).collect()),
+        )
         .await
     }
 
@@ -1542,136 +1753,222 @@ impl Database {
         &self,
         q: HorizonNextQuery,
     ) -> Result<(Vec<HorizonNextEventView>, usize)> {
-        self.with_conn(move |conn| {
-            let mut clauses = vec!["t.curation_state != 'ignored'".to_string()];
-            let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
+        let mut clauses = vec!["t.curation_state != 'ignored'".to_string()];
+        let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
 
-            if let Some(ref kind) = q.kind {
-                if !kind.is_empty() {
-                    sql_params.push(rusqlite::types::Value::Text(kind.clone()));
-                    clauses.push(format!("e.kind = ?{}", sql_params.len()));
-                }
+        if let Some(ref kind) = q.kind {
+            if !kind.is_empty() {
+                sql_params.push(rusqlite::types::Value::Text(kind.clone()));
+                clauses.push(format!("e.kind = ?{}", sql_params.len()));
             }
-            if let Some(ref milestone) = q.milestone {
-                if !milestone.is_empty() {
-                    sql_params.push(rusqlite::types::Value::Text(milestone.clone()));
-                    clauses.push(format!("e.milestone = ?{}", sql_params.len()));
-                }
+        }
+        if let Some(ref milestone) = q.milestone {
+            if !milestone.is_empty() {
+                sql_params.push(rusqlite::types::Value::Text(milestone.clone()));
+                clauses.push(format!("e.milestone = ?{}", sql_params.len()));
             }
-            if q.in_library_only {
-                clauses.push("t.catalog_item_id IS NOT NULL".to_string());
-            }
-            if q.premieres_only {
-                clauses.push(
-                    "(e.kind = 'movie' OR e.premiere_kind IN ('new_series', 'returning_season') OR e.episode = 1)"
-                        .to_string(),
-                );
-            }
-            if let Some(from) = q.from_utc {
-                sql_params.push(rusqlite::types::Value::Text(from.to_rfc3339()));
-                clauses.push(format!("e.release_time_utc >= ?{}", sql_params.len()));
-            }
-            if let Some(to) = q.to_utc {
-                sql_params.push(rusqlite::types::Value::Text(to.to_rfc3339()));
-                clauses.push(format!("e.release_time_utc <= ?{}", sql_params.len()));
-            }
-            if let Some(ref search) = q.q {
-                let s = search.trim().to_ascii_lowercase();
-                if !s.is_empty() {
-                    sql_params.push(rusqlite::types::Value::Text(format!("%{s}%")));
-                    let idx = sql_params.len();
-                    clauses.push(format!(
-                        "(LOWER(t.title) LIKE ?{idx} OR LOWER(COALESCE(e.episode_title, '')) LIKE ?{idx} OR LOWER(COALESCE(t.network, '')) LIKE ?{idx})"
-                    ));
-                }
-            }
-
-            let where_sql = clauses.join(" AND ");
-            let count_sql = format!(
-                "SELECT COUNT(*) FROM horizon_events e JOIN horizon_titles t ON t.id = e.title_id WHERE {where_sql}"
+        }
+        if q.in_library_only {
+            clauses.push("t.catalog_item_id IS NOT NULL".to_string());
+        }
+        if q.premieres_only {
+            clauses.push(
+                "(e.kind = 'movie' OR e.premiere_kind IN ('new_series', 'returning_season') OR e.episode = 1)"
+                    .to_string(),
             );
-            let total: usize = conn
-                .query_row(
-                    &count_sql,
-                    rusqlite::params_from_iter(sql_params.iter()),
-                    |r| r.get::<_, i64>(0),
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))? as usize;
+        }
+        if let Some(from) = q.from_utc {
+            sql_params.push(rusqlite::types::Value::Text(from.to_rfc3339()));
+            clauses.push(format!("e.release_time_utc >= ?{}", sql_params.len()));
+        }
+        if let Some(to) = q.to_utc {
+            sql_params.push(rusqlite::types::Value::Text(to.to_rfc3339()));
+            clauses.push(format!("e.release_time_utc <= ?{}", sql_params.len()));
+        }
+        if let Some(ref search) = q.q {
+            let s = search.trim().to_ascii_lowercase();
+            if !s.is_empty() {
+                sql_params.push(rusqlite::types::Value::Text(format!("%{s}%")));
+                let idx = sql_params.len();
+                clauses.push(format!(
+                    "(LOWER(t.title) LIKE ?{idx} OR LOWER(COALESCE(e.episode_title, '')) LIKE ?{idx} OR LOWER(COALESCE(t.network, '')) LIKE ?{idx})"
+                ));
+            }
+        }
 
-            let limit = q.limit.clamp(1, 500);
-            sql_params.push(rusqlite::types::Value::Integer(limit as i64));
-            let lim_idx = sql_params.len();
-            sql_params.push(rusqlite::types::Value::Integer(q.offset as i64));
-            let off_idx = sql_params.len();
+        let where_sql = clauses.join(" AND ");
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM horizon_events e JOIN horizon_titles t ON t.id = e.title_id WHERE {where_sql}"
+        );
+        let limit = q.limit.clamp(1, 500);
 
-            let data_sql = format!(
-                "SELECT e.id, e.title_id, e.kind, t.title, t.year, e.milestone, e.premiere_kind, e.season, e.episode,
-                        e.episode_title, e.release_time_utc, e.has_exact_time, t.network, t.genre,
-                        COALESCE(e.overview, t.overview), t.poster_url, t.backdrop_url, t.popularity_users,
-                        t.heat_score, t.heat_signals_json, t.show_type, t.language, t.rating, t.series_status, t.is_streaming,
-                        t.is_new_series, e.episode_flags_json,
-                        t.imdb_id, t.tmdb_id, t.tvdb_id, t.tvmaze_id,
-                        e.primary_source, e.source_count, e.confidence, e.pinned_observation_id,
-                        t.catalog_item_id
-                 FROM horizon_events e
-                 JOIN horizon_titles t ON t.id = e.title_id
-                 WHERE {where_sql}
-                 ORDER BY e.release_time_utc ASC, t.heat_score DESC, t.title ASC
-                 LIMIT ?{lim_idx} OFFSET ?{off_idx}"
-            );
+        struct RawNextEvent {
+            event_id: String,
+            title_id: String,
+            kind: String,
+            title: String,
+            year: Option<i64>,
+            milestone: String,
+            premiere_kind: Option<String>,
+            season: Option<i32>,
+            episode: Option<i32>,
+            episode_title: Option<String>,
+            release_time_utc: String,
+            has_exact_time: i64,
+            network: Option<String>,
+            genre: Option<String>,
+            overview: Option<String>,
+            poster_url: Option<String>,
+            backdrop_url: Option<String>,
+            popularity_users: i64,
+            heat_score: i64,
+            heat_signals_json: Option<String>,
+            show_type: Option<String>,
+            language: Option<String>,
+            rating: Option<f64>,
+            series_status: Option<String>,
+            is_streaming: i64,
+            is_new_series: i64,
+            episode_flags_json: Option<String>,
+            imdb_id: Option<String>,
+            tmdb_id: Option<i64>,
+            tvdb_id: Option<i64>,
+            tvmaze_id: Option<i64>,
+            primary_source: String,
+            source_count: i64,
+            confidence: f64,
+            pinned_observation_id: Option<String>,
+            catalog_item_id: Option<String>,
+        }
 
-            let mut stmt = conn
-                .prepare(&data_sql)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(sql_params.iter()), |row| {
-                    let cat_id: Option<String> = row.get(35)?;
-                    Ok(HorizonNextEventView {
-                        event_id: row.get(0)?,
-                        title_id: row.get(1)?,
-                        kind: row.get(2)?,
-                        title: row.get(3)?,
-                        year: row.get::<_, Option<i64>>(4)?.map(|y| y as u16),
-                        milestone: row.get(5)?,
-                        premiere_kind: row.get(6)?,
-                        season: row.get(7)?,
-                        episode: row.get(8)?,
-                        episode_title: row.get(9)?,
-                        release_time_utc: parse_dt(row.get(10)?),
-                        has_exact_time: row.get::<_, i64>(11)? != 0,
-                        network: row.get(12)?,
-                        genre: row.get(13)?,
-                        overview: row.get(14)?,
-                        poster_url: row.get(15)?,
-                        backdrop_url: row.get(16)?,
-                        popularity_users: row.get::<_, i64>(17).unwrap_or(0).max(0) as u32,
-                        heat_score: row.get::<_, i64>(18).unwrap_or(0).clamp(0, 100) as u32,
-                        heat_signals: parse_json_obj(row.get::<_, Option<String>>(19).ok().flatten()),
-                        show_type: row.get(20)?,
-                        language: row.get(21)?,
-                        rating: row.get(22)?,
-                        series_status: row.get(23)?,
-                        is_streaming: row.get::<_, i64>(24).unwrap_or(0) != 0,
-                        is_new_series: row.get::<_, i64>(25).unwrap_or(0) != 0,
-                        episode_flags: parse_json_str_vec(row.get::<_, Option<String>>(26).ok().flatten()),
-                        imdb_id: row.get(27)?,
-                        tmdb_id: row.get::<_, Option<i64>>(28)?.map(|v| v as u64),
-                        tvdb_id: row.get::<_, Option<i64>>(29)?.map(|v| v as u64),
-                        tvmaze_id: row.get::<_, Option<i64>>(30)?.map(|v| v as u64),
-                        primary_source: row.get(31)?,
-                        source_count: row.get::<_, i64>(32)? as u32,
-                        confidence: row.get(33)?,
-                        pinned_observation_id: row.get(34)?,
-                        in_library: cat_id.is_some(),
-                        catalog_item_id: cat_id,
+        self.with_conn_map(
+            move |conn| {
+                let mut count_stmt = conn
+                    .prepare_cached(&count_sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let total: usize = count_stmt
+                    .query_row(rusqlite::params_from_iter(sql_params.iter()), |r| {
+                        r.get::<_, i64>(0)
                     })
-                })
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let items = rows
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            Ok((items, total))
-        })
+                    .map_err(|e| MonarrError::Database(e.to_string()))? as usize;
+
+                let mut data_params = sql_params;
+                data_params.push(rusqlite::types::Value::Integer(limit as i64));
+                let lim_idx = data_params.len();
+                data_params.push(rusqlite::types::Value::Integer(q.offset as i64));
+                let off_idx = data_params.len();
+
+                let data_sql = format!(
+                    "SELECT e.id, e.title_id, e.kind, t.title, t.year, e.milestone, e.premiere_kind, e.season, e.episode,
+                            e.episode_title, e.release_time_utc, e.has_exact_time, t.network, t.genre,
+                            COALESCE(e.overview, t.overview), t.poster_url, t.backdrop_url, t.popularity_users,
+                            t.heat_score, t.heat_signals_json, t.show_type, t.language, t.rating, t.series_status, t.is_streaming,
+                            t.is_new_series, e.episode_flags_json,
+                            t.imdb_id, t.tmdb_id, t.tvdb_id, t.tvmaze_id,
+                            e.primary_source, e.source_count, e.confidence, e.pinned_observation_id,
+                            t.catalog_item_id
+                     FROM horizon_events e
+                     JOIN horizon_titles t ON t.id = e.title_id
+                     WHERE {where_sql}
+                     ORDER BY e.release_time_utc ASC, t.heat_score DESC, t.title ASC
+                     LIMIT ?{lim_idx} OFFSET ?{off_idx}"
+                );
+
+                let mut stmt = conn
+                    .prepare_cached(&data_sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let raw_items = crate::collect_rows(
+                    &mut stmt,
+                    rusqlite::params_from_iter(data_params.iter()),
+                    |row| {
+                        Ok(RawNextEvent {
+                            event_id: row.get(0)?,
+                            title_id: row.get(1)?,
+                            kind: row.get(2)?,
+                            title: row.get(3)?,
+                            year: row.get(4)?,
+                            milestone: row.get(5)?,
+                            premiere_kind: row.get(6)?,
+                            season: row.get(7)?,
+                            episode: row.get(8)?,
+                            episode_title: row.get(9)?,
+                            release_time_utc: row.get(10)?,
+                            has_exact_time: row.get(11)?,
+                            network: row.get(12)?,
+                            genre: row.get(13)?,
+                            overview: row.get(14)?,
+                            poster_url: row.get(15)?,
+                            backdrop_url: row.get(16)?,
+                            popularity_users: row.get::<_, i64>(17).unwrap_or(0),
+                            heat_score: row.get::<_, i64>(18).unwrap_or(0),
+                            heat_signals_json: row.get::<_, Option<String>>(19).ok().flatten(),
+                            show_type: row.get(20)?,
+                            language: row.get(21)?,
+                            rating: row.get(22)?,
+                            series_status: row.get(23)?,
+                            is_streaming: row.get::<_, i64>(24).unwrap_or(0),
+                            is_new_series: row.get::<_, i64>(25).unwrap_or(0),
+                            episode_flags_json: row.get::<_, Option<String>>(26).ok().flatten(),
+                            imdb_id: row.get(27)?,
+                            tmdb_id: row.get(28)?,
+                            tvdb_id: row.get(29)?,
+                            tvmaze_id: row.get(30)?,
+                            primary_source: row.get(31)?,
+                            source_count: row.get(32)?,
+                            confidence: row.get(33)?,
+                            pinned_observation_id: row.get(34)?,
+                            catalog_item_id: row.get(35)?,
+                        })
+                    },
+                )?;
+                Ok((raw_items, total))
+            },
+            |(raw_items, total)| {
+                let items = raw_items
+                    .into_iter()
+                    .map(|r| HorizonNextEventView {
+                        event_id: r.event_id,
+                        title_id: r.title_id,
+                        kind: r.kind,
+                        title: r.title,
+                        year: r.year.map(|y| y as u16),
+                        milestone: r.milestone,
+                        premiere_kind: r.premiere_kind,
+                        season: r.season,
+                        episode: r.episode,
+                        episode_title: r.episode_title,
+                        release_time_utc: parse_dt(r.release_time_utc),
+                        has_exact_time: r.has_exact_time != 0,
+                        network: r.network,
+                        genre: r.genre,
+                        overview: r.overview,
+                        poster_url: r.poster_url,
+                        backdrop_url: r.backdrop_url,
+                        popularity_users: r.popularity_users.max(0) as u32,
+                        heat_score: r.heat_score.clamp(0, 100) as u32,
+                        heat_signals: parse_json_obj(r.heat_signals_json),
+                        show_type: r.show_type,
+                        language: r.language,
+                        rating: r.rating,
+                        series_status: r.series_status,
+                        is_streaming: r.is_streaming != 0,
+                        is_new_series: r.is_new_series != 0,
+                        episode_flags: parse_json_str_vec(r.episode_flags_json),
+                        imdb_id: r.imdb_id,
+                        tmdb_id: r.tmdb_id.map(|v| v as u64),
+                        tvdb_id: r.tvdb_id.map(|v| v as u64),
+                        tvmaze_id: r.tvmaze_id.map(|v| v as u64),
+                        primary_source: r.primary_source,
+                        source_count: r.source_count as u32,
+                        confidence: r.confidence,
+                        pinned_observation_id: r.pinned_observation_id,
+                        in_library: r.catalog_item_id.is_some(),
+                        catalog_item_id: r.catalog_item_id,
+                    })
+                    .collect();
+                Ok((items, total))
+            },
+        )
         .await
     }
 
@@ -1679,175 +1976,191 @@ impl Database {
         &self,
         q: HorizonRecentQuery,
     ) -> Result<(Vec<HorizonCardView>, usize, Vec<String>, Vec<String>)> {
-        self.with_conn(move |conn| {
-            let mut clauses = Vec::new();
-            if !q.include_ignored {
-                clauses.push("t.curation_state != 'ignored'".to_string());
-            } else {
-                clauses.push("1=1".to_string());
-            }
-            let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
+        let mut clauses = Vec::new();
+        if !q.include_ignored {
+            clauses.push("t.curation_state != 'ignored'".to_string());
+        } else {
+            clauses.push("1=1".to_string());
+        }
+        let mut sql_params: Vec<rusqlite::types::Value> = Vec::new();
 
-            if let Some(ref kind) = q.kind {
-                if !kind.is_empty() {
-                    sql_params.push(rusqlite::types::Value::Text(kind.clone()));
-                    clauses.push(format!("t.kind = ?{}", sql_params.len()));
-                }
+        if let Some(ref kind) = q.kind {
+            if !kind.is_empty() {
+                sql_params.push(rusqlite::types::Value::Text(kind.clone()));
+                clauses.push(format!("t.kind = ?{}", sql_params.len()));
             }
-            if let Some(ref genre) = q.genre {
-                let g = genre.trim().to_ascii_lowercase();
-                if !g.is_empty() {
-                    sql_params.push(rusqlite::types::Value::Text(format!("%{g}%")));
-                    clauses.push(format!("LOWER(COALESCE(t.genre, '')) LIKE ?{}", sql_params.len()));
-                }
+        }
+        if let Some(ref genre) = q.genre {
+            let g = genre.trim().to_ascii_lowercase();
+            if !g.is_empty() {
+                sql_params.push(rusqlite::types::Value::Text(format!("%{g}%")));
+                clauses.push(format!(
+                    "LOWER(COALESCE(t.genre, '')) LIKE ?{}",
+                    sql_params.len()
+                ));
             }
-            if let Some(ref network) = q.network {
-                let n = network.trim().to_ascii_lowercase();
-                if !n.is_empty() {
-                    sql_params.push(rusqlite::types::Value::Text(format!("%{n}%")));
-                    clauses.push(format!("LOWER(COALESCE(t.network, '')) LIKE ?{}", sql_params.len()));
-                }
+        }
+        if let Some(ref network) = q.network {
+            let n = network.trim().to_ascii_lowercase();
+            if !n.is_empty() {
+                sql_params.push(rusqlite::types::Value::Text(format!("%{n}%")));
+                clauses.push(format!(
+                    "LOWER(COALESCE(t.network, '')) LIKE ?{}",
+                    sql_params.len()
+                ));
             }
-            if q.in_library_only {
-                clauses.push("t.catalog_item_id IS NOT NULL".to_string());
+        }
+        if q.in_library_only {
+            clauses.push("t.catalog_item_id IS NOT NULL".to_string());
+        }
+        if q.hide_in_library {
+            clauses.push("t.catalog_item_id IS NULL".to_string());
+        }
+        if let Some(ref search) = q.q {
+            let s = search.trim().to_ascii_lowercase();
+            if !s.is_empty() {
+                sql_params.push(rusqlite::types::Value::Text(format!("%{s}%")));
+                let idx = sql_params.len();
+                clauses.push(format!(
+                    "(LOWER(t.title) LIKE ?{idx} OR LOWER(COALESCE(t.overview, '')) LIKE ?{idx} OR LOWER(COALESCE(t.network, '')) LIKE ?{idx} OR LOWER(COALESCE(t.genre, '')) LIKE ?{idx})"
+                ));
             }
-            if q.hide_in_library {
-                clauses.push("t.catalog_item_id IS NULL".to_string());
+        }
+
+        let where_sql = clauses.join(" AND ");
+        let count_sql = format!("SELECT COUNT(*) FROM horizon_titles t WHERE {where_sql}");
+        let order_sql = match q.sort.as_deref() {
+            Some("popularity") => {
+                "t.popularity_users DESC, COALESCE(t.source_added_at, t.first_seen_at) DESC, t.title ASC"
             }
-            if let Some(ref search) = q.q {
-                let s = search.trim().to_ascii_lowercase();
-                if !s.is_empty() {
-                    sql_params.push(rusqlite::types::Value::Text(format!("%{s}%")));
-                    let idx = sql_params.len();
-                    clauses.push(format!(
-                        "(LOWER(t.title) LIKE ?{idx} OR LOWER(COALESCE(t.overview, '')) LIKE ?{idx} OR LOWER(COALESCE(t.network, '')) LIKE ?{idx} OR LOWER(COALESCE(t.genre, '')) LIKE ?{idx})"
-                    ));
-                }
-            }
+            _ => "COALESCE(t.source_added_at, t.first_seen_at) DESC, t.popularity_users DESC, t.title ASC",
+        };
+        let limit = q.limit.clamp(1, 200);
 
-            let where_sql = clauses.join(" AND ");
-            let count_sql = format!("SELECT COUNT(*) FROM horizon_titles t WHERE {where_sql}");
-            let total: usize = conn
-                .query_row(
-                    &count_sql,
-                    rusqlite::params_from_iter(sql_params.iter()),
-                    |r| r.get::<_, i64>(0),
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))? as usize;
+        self.with_conn_map(
+            move |conn| {
+                let mut count_stmt = conn
+                    .prepare_cached(&count_sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let total: usize = count_stmt
+                    .query_row(rusqlite::params_from_iter(sql_params.iter()), |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))? as usize;
 
-            let order_sql = match q.sort.as_deref() {
-                Some("popularity") => {
-                    "t.popularity_users DESC, COALESCE(t.source_added_at, t.first_seen_at) DESC, t.title ASC"
-                }
-                _ => "COALESCE(t.source_added_at, t.first_seen_at) DESC, t.popularity_users DESC, t.title ASC",
-            };
+                let mut data_params = sql_params;
+                data_params.push(rusqlite::types::Value::Integer(limit as i64));
+                let lim_idx = data_params.len();
+                data_params.push(rusqlite::types::Value::Integer(q.offset as i64));
+                let off_idx = data_params.len();
 
-            let limit = q.limit.clamp(1, 200);
-            sql_params.push(rusqlite::types::Value::Integer(limit as i64));
-            let lim_idx = sql_params.len();
-            sql_params.push(rusqlite::types::Value::Integer(q.offset as i64));
-            let off_idx = sql_params.len();
+                let data_sql = format!(
+                    "SELECT {TITLE_SELECT_COLS} FROM horizon_titles t WHERE {where_sql} ORDER BY {order_sql} LIMIT ?{lim_idx} OFFSET ?{off_idx}"
+                );
+                let mut stmt = conn
+                    .prepare_cached(&data_sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let raw_titles = crate::collect_rows(
+                    &mut stmt,
+                    rusqlite::params_from_iter(data_params.iter()),
+                    map_raw_title_row,
+                )?;
+                let title_ids: Vec<String> = raw_titles.iter().map(|t| t.id.clone()).collect();
+                let raw_milestones = load_raw_milestones_for_titles(conn, &title_ids)?;
 
-            let data_sql = format!(
-                "SELECT {TITLE_SELECT_COLS} FROM horizon_titles t WHERE {where_sql} ORDER BY {order_sql} LIMIT ?{lim_idx} OFFSET ?{off_idx}"
-            );
-            let mut stmt = conn
-                .prepare(&data_sql)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let titles: Vec<HorizonTitleRow> = stmt
-                .query_map(rusqlite::params_from_iter(sql_params.iter()), map_title_row)
-                .map_err(|e| MonarrError::Database(e.to_string()))?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-            let title_ids: Vec<String> = titles.iter().map(|t| t.id.clone()).collect();
-            let mut milestone_map = load_milestones_for_titles(conn, &title_ids)?;
-
-            // Collect filter facets across non-ignored titles
-            let mut networks = BTreeSet::new();
-            let mut genres = BTreeSet::new();
-            if let Ok(mut n_stmt) = conn.prepare(
-                "SELECT DISTINCT network FROM horizon_titles WHERE network IS NOT NULL AND network != '' ORDER BY network ASC LIMIT 120",
-            ) {
-                if let Ok(rows) = n_stmt.query_map([], |r| r.get::<_, String>(0)) {
-                    for n in rows.flatten() {
-                        networks.insert(n);
+                let mut raw_networks = Vec::new();
+                if let Ok(mut n_stmt) = conn.prepare_cached(
+                    "SELECT DISTINCT network FROM horizon_titles WHERE network IS NOT NULL AND network != '' ORDER BY network ASC LIMIT 120",
+                ) {
+                    if let Ok(rows) = crate::collect_rows(&mut n_stmt, [], |r| r.get::<_, String>(0))
+                    {
+                        raw_networks = rows;
                     }
                 }
-            }
-            if let Ok(mut g_stmt) = conn.prepare(
-                "SELECT DISTINCT genre FROM horizon_titles WHERE genre IS NOT NULL AND genre != '' LIMIT 200",
-            ) {
-                if let Ok(rows) = g_stmt.query_map([], |r| r.get::<_, String>(0)) {
-                    for g in rows.flatten() {
-                        for part in g.split([',', '/']) {
-                            let p = part.trim();
-                            if !p.is_empty() {
-                                genres.insert(p.to_string());
-                            }
+                let mut raw_genres = Vec::new();
+                if let Ok(mut g_stmt) = conn.prepare_cached(
+                    "SELECT DISTINCT genre FROM horizon_titles WHERE genre IS NOT NULL AND genre != '' LIMIT 200",
+                ) {
+                    if let Ok(rows) = crate::collect_rows(&mut g_stmt, [], |r| r.get::<_, String>(0))
+                    {
+                        raw_genres = rows;
+                    }
+                }
+
+                Ok((raw_titles, total, title_ids, raw_milestones, raw_networks, raw_genres))
+            },
+            |(raw_titles, total, title_ids, raw_milestones, raw_networks, raw_genres)| {
+                let mut milestone_map = build_milestones_map(&title_ids, raw_milestones);
+                let networks: BTreeSet<String> = raw_networks.into_iter().collect();
+                let mut genres = BTreeSet::new();
+                for g in raw_genres {
+                    for part in g.split([',', '/']) {
+                        let p = part.trim();
+                        if !p.is_empty() {
+                            genres.insert(p.to_string());
                         }
                     }
                 }
-            }
+                let cards = raw_titles
+                    .into_iter()
+                    .map(build_title_row)
+                    .map(|t| {
+                        let chips = milestone_map.remove(&t.id).unwrap_or_default();
+                        let first = chips.first();
+                        HorizonCardView {
+                            title_id: t.id,
+                            kind: t.kind,
+                            title: t.title,
+                            year: t.year,
+                            genre: t.genre,
+                            network: t.network,
+                            overview: t.overview,
+                            poster_url: t.poster_url,
+                            backdrop_url: t.backdrop_url,
+                            popularity_users: t.popularity_users,
+                            heat_score: t.heat_score,
+                            heat_signals: t.heat_signals,
+                            show_type: t.show_type,
+                            language: t.language,
+                            rating: t.rating,
+                            series_status: t.series_status,
+                            is_streaming: t.is_streaming,
+                            air_schedule: t.air_schedule,
+                            is_new_series: t.is_new_series,
+                            curation_state: t.curation_state,
+                            first_seen_at: t.first_seen_at,
+                            source_added_at: t.source_added_at,
+                            imdb_id: t.imdb_id,
+                            tmdb_id: t.tmdb_id,
+                            tvdb_id: t.tvdb_id,
+                            tvmaze_id: t.tvmaze_id,
+                            in_library: t.catalog_item_id.is_some(),
+                            catalog_item_id: t.catalog_item_id,
+                            premiere_kind: first
+                                .and_then(|c| c.premiere_kind.clone())
+                                .or_else(|| if t.is_new_series { Some("new_series".into()) } else { None }),
+                            season: first.and_then(|c| c.season),
+                            episode: first.and_then(|c| c.episode),
+                            episode_title: first.and_then(|c| c.episode_title.clone()),
+                            release_time_utc: first.map(|c| c.release_time_utc),
+                            has_exact_time: first.is_some_and(|c| c.has_exact_time),
+                            milestone: first.map(|c| c.milestone.clone()),
+                            primary_source: first.map(|c| c.primary_source.clone()),
+                            source_count: first.map(|c| c.source_count).unwrap_or(0),
+                            confidence: first.map(|c| c.confidence).unwrap_or(0.0),
+                            milestones: chips,
+                        }
+                    })
+                    .collect();
 
-            let cards = titles
-                .into_iter()
-                .map(|t| {
-                    let chips = milestone_map.remove(&t.id).unwrap_or_default();
-                    let first = chips.first();
-                    HorizonCardView {
-                        title_id: t.id,
-                        kind: t.kind,
-                        title: t.title,
-                        year: t.year,
-                        genre: t.genre,
-                        network: t.network,
-                        overview: t.overview,
-                        poster_url: t.poster_url,
-                        backdrop_url: t.backdrop_url,
-                        popularity_users: t.popularity_users,
-                        heat_score: t.heat_score,
-                        heat_signals: t.heat_signals,
-                        show_type: t.show_type,
-                        language: t.language,
-                        rating: t.rating,
-                        series_status: t.series_status,
-                        is_streaming: t.is_streaming,
-                        air_schedule: t.air_schedule,
-                        is_new_series: t.is_new_series,
-                        curation_state: t.curation_state,
-                        first_seen_at: t.first_seen_at,
-                        source_added_at: t.source_added_at,
-                        imdb_id: t.imdb_id,
-                        tmdb_id: t.tmdb_id,
-                        tvdb_id: t.tvdb_id,
-                        tvmaze_id: t.tvmaze_id,
-                        in_library: t.catalog_item_id.is_some(),
-                        catalog_item_id: t.catalog_item_id,
-                        premiere_kind: first
-                            .and_then(|c| c.premiere_kind.clone())
-                            .or_else(|| if t.is_new_series { Some("new_series".into()) } else { None }),
-                        season: first.and_then(|c| c.season),
-                        episode: first.and_then(|c| c.episode),
-                        episode_title: first.and_then(|c| c.episode_title.clone()),
-                        release_time_utc: first.map(|c| c.release_time_utc),
-                        has_exact_time: first.is_some_and(|c| c.has_exact_time),
-                        milestone: first.map(|c| c.milestone.clone()),
-                        primary_source: first.map(|c| c.primary_source.clone()),
-                        source_count: first.map(|c| c.source_count).unwrap_or(0),
-                        confidence: first.map(|c| c.confidence).unwrap_or(0.0),
-                        milestones: chips,
-                    }
-                })
-                .collect();
-
-            Ok((
-                cards,
-                total,
-                networks.into_iter().collect(),
-                genres.into_iter().collect(),
-            ))
-        })
+                Ok((
+                    cards,
+                    total,
+                    networks.into_iter().collect(),
+                    genres.into_iter().collect(),
+                ))
+            },
+        )
         .await
     }
 
@@ -1878,362 +2191,461 @@ impl Database {
         let prev_month = format!("{prev_y:04}-{prev_m:02}");
         let next_month = format!("{next_y:04}-{next_m:02}");
 
-        self.with_conn(move |conn| {
-            let mut clauses = vec![
-                "t.curation_state != 'ignored'".to_string(),
-                "e.release_time_utc >= ?1".to_string(),
-                "e.release_time_utc < ?2".to_string(),
-                "(e.kind = 'movie' OR e.premiere_kind IN ('new_series', 'returning_season') OR e.episode = 1)".to_string(),
-            ];
-            let mut sql_params: Vec<rusqlite::types::Value> = vec![
-                rusqlite::types::Value::Text(start_utc.to_rfc3339()),
-                rusqlite::types::Value::Text(end_utc.to_rfc3339()),
-            ];
+        let mut clauses = vec![
+            "t.curation_state != 'ignored'".to_string(),
+            "e.release_time_utc >= ?1".to_string(),
+            "e.release_time_utc < ?2".to_string(),
+            "(e.kind = 'movie' OR e.premiere_kind IN ('new_series', 'returning_season') OR e.episode = 1)".to_string(),
+        ];
+        let mut sql_params: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Text(start_utc.to_rfc3339()),
+            rusqlite::types::Value::Text(end_utc.to_rfc3339()),
+        ];
 
-            if let Some(ref kind) = q.kind {
-                if !kind.is_empty() {
-                    sql_params.push(rusqlite::types::Value::Text(kind.clone()));
-                    clauses.push(format!("e.kind = ?{}", sql_params.len()));
-                }
+        if let Some(ref kind) = q.kind {
+            if !kind.is_empty() {
+                sql_params.push(rusqlite::types::Value::Text(kind.clone()));
+                clauses.push(format!("e.kind = ?{}", sql_params.len()));
             }
-            if let Some(ref milestone) = q.milestone {
-                if !milestone.is_empty() {
-                    sql_params.push(rusqlite::types::Value::Text(milestone.clone()));
-                    clauses.push(format!("e.milestone = ?{}", sql_params.len()));
-                }
+        }
+        if let Some(ref milestone) = q.milestone {
+            if !milestone.is_empty() {
+                sql_params.push(rusqlite::types::Value::Text(milestone.clone()));
+                clauses.push(format!("e.milestone = ?{}", sql_params.len()));
             }
-            if let Some(ref network) = q.network {
-                let n = network.trim().to_ascii_lowercase();
-                if !n.is_empty() {
-                    sql_params.push(rusqlite::types::Value::Text(format!("%{n}%")));
-                    clauses.push(format!("LOWER(COALESCE(t.network, '')) LIKE ?{}", sql_params.len()));
-                }
+        }
+        if let Some(ref network) = q.network {
+            let n = network.trim().to_ascii_lowercase();
+            if !n.is_empty() {
+                sql_params.push(rusqlite::types::Value::Text(format!("%{n}%")));
+                clauses.push(format!(
+                    "LOWER(COALESCE(t.network, '')) LIKE ?{}",
+                    sql_params.len()
+                ));
             }
-            if let Some(ref genre) = q.genre {
-                let g = genre.trim().to_ascii_lowercase();
-                if !g.is_empty() {
-                    sql_params.push(rusqlite::types::Value::Text(format!("%{g}%")));
-                    clauses.push(format!("LOWER(COALESCE(t.genre, '')) LIKE ?{}", sql_params.len()));
-                }
+        }
+        if let Some(ref genre) = q.genre {
+            let g = genre.trim().to_ascii_lowercase();
+            if !g.is_empty() {
+                sql_params.push(rusqlite::types::Value::Text(format!("%{g}%")));
+                clauses.push(format!(
+                    "LOWER(COALESCE(t.genre, '')) LIKE ?{}",
+                    sql_params.len()
+                ));
             }
-            if q.hide_in_library {
-                clauses.push("t.catalog_item_id IS NULL".to_string());
+        }
+        if q.hide_in_library {
+            clauses.push("t.catalog_item_id IS NULL".to_string());
+        }
+        if let Some(ref search) = q.q {
+            let s = search.trim().to_ascii_lowercase();
+            if !s.is_empty() {
+                sql_params.push(rusqlite::types::Value::Text(format!("%{s}%")));
+                let idx = sql_params.len();
+                clauses.push(format!(
+                    "(LOWER(t.title) LIKE ?{idx} OR LOWER(COALESCE(e.overview, t.overview, '')) LIKE ?{idx} OR LOWER(COALESCE(t.network, '')) LIKE ?{idx})"
+                ));
             }
-            if let Some(ref search) = q.q {
-                let s = search.trim().to_ascii_lowercase();
-                if !s.is_empty() {
-                    sql_params.push(rusqlite::types::Value::Text(format!("%{s}%")));
-                    let idx = sql_params.len();
-                    clauses.push(format!(
-                        "(LOWER(t.title) LIKE ?{idx} OR LOWER(COALESCE(e.overview, t.overview, '')) LIKE ?{idx} OR LOWER(COALESCE(t.network, '')) LIKE ?{idx})"
-                    ));
-                }
-            }
+        }
 
-            let where_sql = clauses.join(" AND ");
-            let sql = format!(
-                "SELECT e.id, e.title_id, e.kind, t.title, t.year, e.milestone, e.premiere_kind,
-                        e.season, e.episode, e.episode_title, e.release_time_utc, e.has_exact_time,
-                        t.network, t.genre, COALESCE(e.overview, t.overview), t.poster_url, t.backdrop_url,
-                        t.popularity_users, t.heat_score, t.heat_signals_json, t.show_type, t.language, t.rating, t.series_status, t.is_streaming,
-                        t.air_schedule, t.is_new_series, t.first_seen_at, t.source_added_at,
-                        t.imdb_id, t.tmdb_id, t.tvdb_id, t.tvmaze_id, t.curation_state, t.catalog_item_id,
-                        e.primary_source, e.source_count, e.confidence
-                 FROM horizon_events e
-                 JOIN horizon_titles t ON t.id = e.title_id
-                 WHERE {where_sql}
-                 ORDER BY e.release_time_utc ASC, t.heat_score DESC, t.popularity_users DESC, t.title ASC
-                 LIMIT 600"
-            );
+        let where_sql = clauses.join(" AND ");
+        let sql = format!(
+            "SELECT e.id, e.title_id, e.kind, t.title, t.year, e.milestone, e.premiere_kind,
+                    e.season, e.episode, e.episode_title, e.release_time_utc, e.has_exact_time,
+                    t.network, t.genre, COALESCE(e.overview, t.overview), t.poster_url, t.backdrop_url,
+                    t.popularity_users, t.heat_score, t.heat_signals_json, t.show_type, t.language, t.rating, t.series_status, t.is_streaming,
+                    t.air_schedule, t.is_new_series, t.first_seen_at, t.source_added_at,
+                    t.imdb_id, t.tmdb_id, t.tvdb_id, t.tvmaze_id, t.curation_state, t.catalog_item_id,
+                    e.primary_source, e.source_count, e.confidence
+             FROM horizon_events e
+             JOIN horizon_titles t ON t.id = e.title_id
+             WHERE {where_sql}
+             ORDER BY e.release_time_utc ASC, t.heat_score DESC, t.popularity_users DESC, t.title ASC
+             LIMIT 600"
+        );
 
-            struct JoinedRow {
-                event_id: String,
-                title_id: String,
-                kind: String,
-                title: String,
-                year: Option<u16>,
-                milestone: String,
-                premiere_kind: Option<String>,
-                season: Option<i32>,
-                episode: Option<i32>,
-                episode_title: Option<String>,
-                release_time_utc: DateTime<Utc>,
-                has_exact_time: bool,
-                network: Option<String>,
-                genre: Option<String>,
-                overview: Option<String>,
-                poster_url: Option<String>,
-                backdrop_url: Option<String>,
-                popularity_users: u32,
-                heat_score: u32,
-                heat_signals: Value,
-                show_type: Option<String>,
-                language: Option<String>,
-                rating: Option<f64>,
-                series_status: Option<String>,
-                is_streaming: bool,
-                air_schedule: Option<String>,
-                is_new_series: bool,
-                first_seen_at: DateTime<Utc>,
-                source_added_at: Option<DateTime<Utc>>,
-                imdb_id: Option<String>,
-                tmdb_id: Option<u64>,
-                tvdb_id: Option<u64>,
-                tvmaze_id: Option<u64>,
-                curation_state: String,
-                catalog_item_id: Option<String>,
-                primary_source: String,
-                source_count: u32,
-                confidence: f64,
-            }
+        struct RawJoinedRow {
+            event_id: String,
+            title_id: String,
+            kind: String,
+            title: String,
+            year: Option<i64>,
+            milestone: String,
+            premiere_kind: Option<String>,
+            season: Option<i32>,
+            episode: Option<i32>,
+            episode_title: Option<String>,
+            release_time_utc: String,
+            has_exact_time: i64,
+            network: Option<String>,
+            genre: Option<String>,
+            overview: Option<String>,
+            poster_url: Option<String>,
+            backdrop_url: Option<String>,
+            popularity_users: i64,
+            heat_score: i64,
+            heat_signals_json: Option<String>,
+            show_type: Option<String>,
+            language: Option<String>,
+            rating: Option<f64>,
+            series_status: Option<String>,
+            is_streaming: i64,
+            air_schedule: Option<String>,
+            is_new_series: i64,
+            first_seen_at: String,
+            source_added_at: Option<String>,
+            imdb_id: Option<String>,
+            tmdb_id: Option<i64>,
+            tvdb_id: Option<i64>,
+            tvmaze_id: Option<i64>,
+            curation_state: String,
+            catalog_item_id: Option<String>,
+            primary_source: String,
+            source_count: i64,
+            confidence: f64,
+        }
 
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let joined: Vec<JoinedRow> = stmt
-                .query_map(rusqlite::params_from_iter(sql_params.iter()), |row| {
-                    Ok(JoinedRow {
-                        event_id: row.get(0)?,
-                        title_id: row.get(1)?,
-                        kind: row.get(2)?,
-                        title: row.get(3)?,
-                        year: row.get::<_, Option<i64>>(4)?.map(|y| y as u16),
-                        milestone: row.get(5)?,
-                        premiere_kind: row.get(6)?,
-                        season: row.get(7)?,
-                        episode: row.get(8)?,
-                        episode_title: row.get(9)?,
-                        release_time_utc: parse_dt(row.get(10)?),
-                        has_exact_time: row.get::<_, i64>(11)? != 0,
-                        network: row.get(12)?,
-                        genre: row.get(13)?,
-                        overview: row.get(14)?,
-                        poster_url: row.get(15)?,
-                        backdrop_url: row.get(16)?,
-                        popularity_users: row.get::<_, i64>(17).unwrap_or(0).max(0) as u32,
-                        heat_score: row.get::<_, i64>(18).unwrap_or(0).clamp(0, 100) as u32,
-                        heat_signals: parse_json_obj(row.get::<_, Option<String>>(19).ok().flatten()),
-                        show_type: row.get(20)?,
-                        language: row.get(21)?,
-                        rating: row.get(22)?,
-                        series_status: row.get(23)?,
-                        is_streaming: row.get::<_, i64>(24).unwrap_or(0) != 0,
-                        air_schedule: row.get(25)?,
-                        is_new_series: row.get::<_, i64>(26).unwrap_or(0) != 0,
-                        first_seen_at: parse_dt(row.get(27)?),
-                        source_added_at: parse_opt_dt(row.get(28)?),
-                        imdb_id: row.get(29)?,
-                        tmdb_id: row.get::<_, Option<i64>>(30)?.map(|v| v as u64),
-                        tvdb_id: row.get::<_, Option<i64>>(31)?.map(|v| v as u64),
-                        tvmaze_id: row.get::<_, Option<i64>>(32)?.map(|v| v as u64),
-                        curation_state: row.get(33)?,
-                        catalog_item_id: row.get(34)?,
-                        primary_source: row.get(35)?,
-                        source_count: row.get::<_, i64>(36)? as u32,
-                        confidence: row.get(37)?,
+        struct JoinedRow {
+            event_id: String,
+            title_id: String,
+            kind: String,
+            title: String,
+            year: Option<u16>,
+            milestone: String,
+            premiere_kind: Option<String>,
+            season: Option<i32>,
+            episode: Option<i32>,
+            episode_title: Option<String>,
+            release_time_utc: DateTime<Utc>,
+            has_exact_time: bool,
+            network: Option<String>,
+            genre: Option<String>,
+            overview: Option<String>,
+            poster_url: Option<String>,
+            backdrop_url: Option<String>,
+            popularity_users: u32,
+            heat_score: u32,
+            heat_signals: Value,
+            show_type: Option<String>,
+            language: Option<String>,
+            rating: Option<f64>,
+            series_status: Option<String>,
+            is_streaming: bool,
+            air_schedule: Option<String>,
+            is_new_series: bool,
+            first_seen_at: DateTime<Utc>,
+            source_added_at: Option<DateTime<Utc>>,
+            imdb_id: Option<String>,
+            tmdb_id: Option<u64>,
+            tvdb_id: Option<u64>,
+            tvmaze_id: Option<u64>,
+            curation_state: String,
+            catalog_item_id: Option<String>,
+            primary_source: String,
+            source_count: u32,
+            confidence: f64,
+        }
+
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(&sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                crate::collect_rows(
+                    &mut stmt,
+                    rusqlite::params_from_iter(sql_params.iter()),
+                    |row| {
+                        Ok(RawJoinedRow {
+                            event_id: row.get(0)?,
+                            title_id: row.get(1)?,
+                            kind: row.get(2)?,
+                            title: row.get(3)?,
+                            year: row.get(4)?,
+                            milestone: row.get(5)?,
+                            premiere_kind: row.get(6)?,
+                            season: row.get(7)?,
+                            episode: row.get(8)?,
+                            episode_title: row.get(9)?,
+                            release_time_utc: row.get(10)?,
+                            has_exact_time: row.get(11)?,
+                            network: row.get(12)?,
+                            genre: row.get(13)?,
+                            overview: row.get(14)?,
+                            poster_url: row.get(15)?,
+                            backdrop_url: row.get(16)?,
+                            popularity_users: row.get::<_, i64>(17).unwrap_or(0),
+                            heat_score: row.get::<_, i64>(18).unwrap_or(0),
+                            heat_signals_json: row.get::<_, Option<String>>(19).ok().flatten(),
+                            show_type: row.get(20)?,
+                            language: row.get(21)?,
+                            rating: row.get(22)?,
+                            series_status: row.get(23)?,
+                            is_streaming: row.get::<_, i64>(24).unwrap_or(0),
+                            air_schedule: row.get(25)?,
+                            is_new_series: row.get::<_, i64>(26).unwrap_or(0),
+                            first_seen_at: row.get(27)?,
+                            source_added_at: row.get(28)?,
+                            imdb_id: row.get(29)?,
+                            tmdb_id: row.get(30)?,
+                            tvdb_id: row.get(31)?,
+                            tvmaze_id: row.get(32)?,
+                            curation_state: row.get(33)?,
+                            catalog_item_id: row.get(34)?,
+                            primary_source: row.get(35)?,
+                            source_count: row.get(36)?,
+                            confidence: row.get(37)?,
+                        })
+                    },
+                )
+            },
+            move |joined_raw| {
+                let joined: Vec<JoinedRow> = joined_raw
+                    .into_iter()
+                    .map(|r| JoinedRow {
+                        event_id: r.event_id,
+                        title_id: r.title_id,
+                        kind: r.kind,
+                        title: r.title,
+                        year: r.year.map(|y| y as u16),
+                        milestone: r.milestone,
+                        premiere_kind: r.premiere_kind,
+                        season: r.season,
+                        episode: r.episode,
+                        episode_title: r.episode_title,
+                        release_time_utc: parse_dt(r.release_time_utc),
+                        has_exact_time: r.has_exact_time != 0,
+                        network: r.network,
+                        genre: r.genre,
+                        overview: r.overview,
+                        poster_url: r.poster_url,
+                        backdrop_url: r.backdrop_url,
+                        popularity_users: r.popularity_users.max(0) as u32,
+                        heat_score: r.heat_score.clamp(0, 100) as u32,
+                        heat_signals: parse_json_obj(r.heat_signals_json),
+                        show_type: r.show_type,
+                        language: r.language,
+                        rating: r.rating,
+                        series_status: r.series_status,
+                        is_streaming: r.is_streaming != 0,
+                        air_schedule: r.air_schedule,
+                        is_new_series: r.is_new_series != 0,
+                        first_seen_at: parse_dt(r.first_seen_at),
+                        source_added_at: parse_opt_dt(r.source_added_at),
+                        imdb_id: r.imdb_id,
+                        tmdb_id: r.tmdb_id.map(|v| v as u64),
+                        tvdb_id: r.tvdb_id.map(|v| v as u64),
+                        tvmaze_id: r.tvmaze_id.map(|v| v as u64),
+                        curation_state: r.curation_state,
+                        catalog_item_id: r.catalog_item_id,
+                        primary_source: r.primary_source,
+                        source_count: r.source_count as u32,
+                        confidence: r.confidence,
                     })
-                })
-                .map_err(|e| MonarrError::Database(e.to_string()))?
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    .collect();
 
-            let mut networks = BTreeSet::new();
-            let mut genres = BTreeSet::new();
-            let mut new_tv_map: HashMap<String, HorizonCardView> = HashMap::new();
-            let mut ret_tv_map: HashMap<String, HorizonCardView> = HashMap::new();
-            let mut movie_map: HashMap<String, HorizonCardView> = HashMap::new();
-            let mut movie_order: Vec<String> = Vec::new();
-            let mut new_tv_order: Vec<String> = Vec::new();
-            let mut ret_tv_order: Vec<String> = Vec::new();
+                let mut networks = BTreeSet::new();
+                let mut genres = BTreeSet::new();
+                let mut new_tv_map: HashMap<String, HorizonCardView> = HashMap::new();
+                let mut ret_tv_map: HashMap<String, HorizonCardView> = HashMap::new();
+                let mut movie_map: HashMap<String, HorizonCardView> = HashMap::new();
+                let mut movie_order: Vec<String> = Vec::new();
+                let mut new_tv_order: Vec<String> = Vec::new();
+                let mut ret_tv_order: Vec<String> = Vec::new();
 
-            for r in joined {
-                if let Some(ref net) = r.network {
-                    if !net.trim().is_empty() {
-                        networks.insert(net.trim().to_string());
+                for r in joined {
+                    if let Some(ref net) = r.network {
+                        if !net.trim().is_empty() {
+                            networks.insert(net.trim().to_string());
+                        }
                     }
-                }
-                if let Some(ref gen) = r.genre {
-                    for part in gen.split([',', '/']) {
-                        let p = part.trim();
-                        if !p.is_empty() {
-                            genres.insert(p.to_string());
+                    if let Some(ref gen) = r.genre {
+                        for part in gen.split([',', '/']) {
+                            let p = part.trim();
+                            if !p.is_empty() {
+                                genres.insert(p.to_string());
+                            }
+                        }
+                    }
+
+                    let chip = HorizonMilestoneChip {
+                        event_id: r.event_id.clone(),
+                        milestone: r.milestone.clone(),
+                        premiere_kind: r.premiere_kind.clone(),
+                        season: r.season,
+                        episode: r.episode,
+                        episode_title: r.episode_title.clone(),
+                        release_time_utc: r.release_time_utc,
+                        has_exact_time: r.has_exact_time,
+                        primary_source: r.primary_source.clone(),
+                        source_count: r.source_count,
+                        confidence: r.confidence,
+                    };
+
+                    if r.kind == "tv" {
+                        let is_new = r.premiere_kind.as_deref() == Some("new_series")
+                            || (r.season == Some(1) && r.episode == Some(1))
+                            || (r.is_new_series && r.episode == Some(1));
+                        let is_returning = !is_new
+                            && (r.premiere_kind.as_deref() == Some("returning_season")
+                                || (r.season.unwrap_or(0) > 1 && r.episode == Some(1)));
+
+                        if !is_new && !is_returning {
+                            continue;
+                        }
+
+                        let (target_map, target_order) = if is_new {
+                            (&mut new_tv_map, &mut new_tv_order)
+                        } else {
+                            (&mut ret_tv_map, &mut ret_tv_order)
+                        };
+
+                        if let Some(card) = target_map.get_mut(&r.title_id) {
+                            card.milestones.push(chip);
+                        } else {
+                            target_order.push(r.title_id.clone());
+                            target_map.insert(
+                                r.title_id.clone(),
+                                HorizonCardView {
+                                    title_id: r.title_id,
+                                    kind: r.kind,
+                                    title: r.title,
+                                    year: r.year,
+                                    genre: r.genre,
+                                    network: r.network,
+                                    overview: r.overview,
+                                    poster_url: r.poster_url,
+                                    backdrop_url: r.backdrop_url,
+                                    popularity_users: r.popularity_users,
+                                    heat_score: r.heat_score,
+                                    heat_signals: r.heat_signals,
+                                    show_type: r.show_type,
+                                    language: r.language,
+                                    rating: r.rating,
+                                    series_status: r.series_status,
+                                    is_streaming: r.is_streaming,
+                                    air_schedule: r.air_schedule,
+                                    is_new_series: is_new,
+                                    curation_state: r.curation_state,
+                                    first_seen_at: r.first_seen_at,
+                                    source_added_at: r.source_added_at,
+                                    imdb_id: r.imdb_id,
+                                    tmdb_id: r.tmdb_id,
+                                    tvdb_id: r.tvdb_id,
+                                    tvmaze_id: r.tvmaze_id,
+                                    in_library: r.catalog_item_id.is_some(),
+                                    catalog_item_id: r.catalog_item_id,
+                                    premiere_kind: Some(
+                                        if is_new {
+                                            "new_series"
+                                        } else {
+                                            "returning_season"
+                                        }
+                                        .to_string(),
+                                    ),
+                                    season: r.season,
+                                    episode: r.episode,
+                                    episode_title: r.episode_title,
+                                    release_time_utc: Some(r.release_time_utc),
+                                    has_exact_time: r.has_exact_time,
+                                    milestone: Some(r.milestone),
+                                    primary_source: Some(r.primary_source),
+                                    source_count: r.source_count,
+                                    confidence: r.confidence,
+                                    milestones: vec![chip],
+                                },
+                            );
+                        }
+                    } else if r.kind == "movie" {
+                        if let Some(card) = movie_map.get_mut(&r.title_id) {
+                            card.milestones.push(chip);
+                        } else {
+                            movie_order.push(r.title_id.clone());
+                            movie_map.insert(
+                                r.title_id.clone(),
+                                HorizonCardView {
+                                    title_id: r.title_id,
+                                    kind: r.kind,
+                                    title: r.title,
+                                    year: r.year,
+                                    genre: r.genre,
+                                    network: r.network,
+                                    overview: r.overview,
+                                    poster_url: r.poster_url,
+                                    backdrop_url: r.backdrop_url,
+                                    popularity_users: r.popularity_users,
+                                    heat_score: r.heat_score,
+                                    heat_signals: r.heat_signals,
+                                    show_type: r.show_type,
+                                    language: r.language,
+                                    rating: r.rating,
+                                    series_status: r.series_status,
+                                    is_streaming: r.is_streaming,
+                                    air_schedule: r.air_schedule,
+                                    is_new_series: false,
+                                    curation_state: r.curation_state,
+                                    first_seen_at: r.first_seen_at,
+                                    source_added_at: r.source_added_at,
+                                    imdb_id: r.imdb_id,
+                                    tmdb_id: r.tmdb_id,
+                                    tvdb_id: r.tvdb_id,
+                                    tvmaze_id: r.tvmaze_id,
+                                    in_library: r.catalog_item_id.is_some(),
+                                    catalog_item_id: r.catalog_item_id,
+                                    premiere_kind: Some(r.milestone.clone()),
+                                    season: None,
+                                    episode: None,
+                                    episode_title: None,
+                                    release_time_utc: Some(r.release_time_utc),
+                                    has_exact_time: r.has_exact_time,
+                                    milestone: Some(r.milestone),
+                                    primary_source: Some(r.primary_source),
+                                    source_count: r.source_count,
+                                    confidence: r.confidence,
+                                    milestones: vec![chip],
+                                },
+                            );
                         }
                     }
                 }
 
-                let chip = HorizonMilestoneChip {
-                    event_id: r.event_id.clone(),
-                    milestone: r.milestone.clone(),
-                    premiere_kind: r.premiere_kind.clone(),
-                    season: r.season,
-                    episode: r.episode,
-                    episode_title: r.episode_title.clone(),
-                    release_time_utc: r.release_time_utc,
-                    has_exact_time: r.has_exact_time,
-                    primary_source: r.primary_source.clone(),
-                    source_count: r.source_count,
-                    confidence: r.confidence,
-                };
+                let mut new_tv: Vec<HorizonCardView> = new_tv_order
+                    .into_iter()
+                    .filter_map(|id| new_tv_map.remove(&id))
+                    .collect();
+                let mut returning_tv: Vec<HorizonCardView> = ret_tv_order
+                    .into_iter()
+                    .filter_map(|id| ret_tv_map.remove(&id))
+                    .collect();
+                let mut movies: Vec<HorizonCardView> = movie_order
+                    .into_iter()
+                    .filter_map(|id| movie_map.remove(&id))
+                    .collect();
 
-                if r.kind == "tv" {
-                    let is_new = r.premiere_kind.as_deref() == Some("new_series")
-                        || (r.season == Some(1) && r.episode == Some(1))
-                        || (r.is_new_series && r.episode == Some(1));
-                    let is_returning = !is_new
-                        && (r.premiere_kind.as_deref() == Some("returning_season")
-                            || (r.season.unwrap_or(0) > 1 && r.episode == Some(1)));
-
-                    if !is_new && !is_returning {
-                        continue;
-                    }
-
-                    let (target_map, target_order) = if is_new {
-                        (&mut new_tv_map, &mut new_tv_order)
-                    } else {
-                        (&mut ret_tv_map, &mut ret_tv_order)
+                if q.sort.as_deref() == Some("popularity") {
+                    let cmp_pop = |a: &HorizonCardView, b: &HorizonCardView| {
+                        b.popularity_users
+                            .cmp(&a.popularity_users)
+                            .then_with(|| a.release_time_utc.cmp(&b.release_time_utc))
+                            .then_with(|| a.title.cmp(&b.title))
                     };
-
-                    if let Some(card) = target_map.get_mut(&r.title_id) {
-                        card.milestones.push(chip);
-                    } else {
-                        target_order.push(r.title_id.clone());
-                        target_map.insert(
-                            r.title_id.clone(),
-                            HorizonCardView {
-                                title_id: r.title_id,
-                                kind: r.kind,
-                                title: r.title,
-                                year: r.year,
-                                genre: r.genre,
-                                network: r.network,
-                                overview: r.overview,
-                                poster_url: r.poster_url,
-                                backdrop_url: r.backdrop_url,
-                                popularity_users: r.popularity_users,
-                                heat_score: r.heat_score,
-                                heat_signals: r.heat_signals,
-                                show_type: r.show_type,
-                                language: r.language,
-                                rating: r.rating,
-                                series_status: r.series_status,
-                                is_streaming: r.is_streaming,
-                                air_schedule: r.air_schedule,
-                                is_new_series: is_new,
-                                curation_state: r.curation_state,
-                                first_seen_at: r.first_seen_at,
-                                source_added_at: r.source_added_at,
-                                imdb_id: r.imdb_id,
-                                tmdb_id: r.tmdb_id,
-                                tvdb_id: r.tvdb_id,
-                                tvmaze_id: r.tvmaze_id,
-                                in_library: r.catalog_item_id.is_some(),
-                                catalog_item_id: r.catalog_item_id,
-                                premiere_kind: Some(
-                                    if is_new { "new_series" } else { "returning_season" }.to_string(),
-                                ),
-                                season: r.season,
-                                episode: r.episode,
-                                episode_title: r.episode_title,
-                                release_time_utc: Some(r.release_time_utc),
-                                has_exact_time: r.has_exact_time,
-                                milestone: Some(r.milestone),
-                                primary_source: Some(r.primary_source),
-                                source_count: r.source_count,
-                                confidence: r.confidence,
-                                milestones: vec![chip],
-                            },
-                        );
-                    }
-                } else if r.kind == "movie" {
-                    if let Some(card) = movie_map.get_mut(&r.title_id) {
-                        card.milestones.push(chip);
-                    } else {
-                        movie_order.push(r.title_id.clone());
-                        movie_map.insert(
-                            r.title_id.clone(),
-                            HorizonCardView {
-                                title_id: r.title_id,
-                                kind: r.kind,
-                                title: r.title,
-                                year: r.year,
-                                genre: r.genre,
-                                network: r.network,
-                                overview: r.overview,
-                                poster_url: r.poster_url,
-                                backdrop_url: r.backdrop_url,
-                                popularity_users: r.popularity_users,
-                                heat_score: r.heat_score,
-                                heat_signals: r.heat_signals,
-                                show_type: r.show_type,
-                                language: r.language,
-                                rating: r.rating,
-                                series_status: r.series_status,
-                                is_streaming: r.is_streaming,
-                                air_schedule: r.air_schedule,
-                                is_new_series: false,
-                                curation_state: r.curation_state,
-                                first_seen_at: r.first_seen_at,
-                                source_added_at: r.source_added_at,
-                                imdb_id: r.imdb_id,
-                                tmdb_id: r.tmdb_id,
-                                tvdb_id: r.tvdb_id,
-                                tvmaze_id: r.tvmaze_id,
-                                in_library: r.catalog_item_id.is_some(),
-                                catalog_item_id: r.catalog_item_id,
-                                premiere_kind: Some(r.milestone.clone()),
-                                season: None,
-                                episode: None,
-                                episode_title: None,
-                                release_time_utc: Some(r.release_time_utc),
-                                has_exact_time: r.has_exact_time,
-                                milestone: Some(r.milestone),
-                                primary_source: Some(r.primary_source),
-                                source_count: r.source_count,
-                                confidence: r.confidence,
-                                milestones: vec![chip],
-                            },
-                        );
-                    }
+                    new_tv.sort_by(cmp_pop);
+                    returning_tv.sort_by(cmp_pop);
+                    movies.sort_by(cmp_pop);
                 }
-            }
 
-            let mut new_tv: Vec<HorizonCardView> = new_tv_order
-                .into_iter()
-                .filter_map(|id| new_tv_map.remove(&id))
-                .collect();
-            let mut returning_tv: Vec<HorizonCardView> = ret_tv_order
-                .into_iter()
-                .filter_map(|id| ret_tv_map.remove(&id))
-                .collect();
-            let mut movies: Vec<HorizonCardView> = movie_order
-                .into_iter()
-                .filter_map(|id| movie_map.remove(&id))
-                .collect();
-
-            if q.sort.as_deref() == Some("popularity") {
-                let cmp_pop = |a: &HorizonCardView, b: &HorizonCardView| {
-                    b.popularity_users
-                        .cmp(&a.popularity_users)
-                        .then_with(|| a.release_time_utc.cmp(&b.release_time_utc))
-                        .then_with(|| a.title.cmp(&b.title))
-                };
-                new_tv.sort_by(cmp_pop);
-                returning_tv.sort_by(cmp_pop);
-                movies.sort_by(cmp_pop);
-            }
-
-            Ok(HorizonMonthlyPremieresView {
-                month: month_str,
-                month_label,
-                prev_month,
-                next_month,
-                new_tv,
-                returning_tv,
-                movies,
-                available_networks: networks.into_iter().collect(),
-                available_genres: genres.into_iter().collect(),
-            })
-        })
+                Ok(HorizonMonthlyPremieresView {
+                    month: month_str,
+                    month_label,
+                    prev_month,
+                    next_month,
+                    new_tv,
+                    returning_tv,
+                    movies,
+                    available_networks: networks.into_iter().collect(),
+                    available_genres: genres.into_iter().collect(),
+                })
+            },
+        )
         .await
     }
 
@@ -2250,39 +2662,34 @@ impl Database {
     ) -> Result<Vec<HorizonConflictRow>> {
         let status = status.map(str::to_string);
         let limit = limit.clamp(1, 500) as i64;
-        self.with_conn(move |conn| {
-            if let Some(st) = status.filter(|s| !s.is_empty() && s != "all") {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT id, conflict_kind, status, title_id, event_id, summary,
-                                observation_ids_json, candidate_title_ids_json, resolution_json,
-                                created_at, updated_at
-                         FROM horizon_conflicts WHERE status = ?1
-                         ORDER BY created_at DESC LIMIT ?2",
-                    )
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let rows = stmt
-                    .query_map(params![st, limit], map_conflict_row)
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                rows.collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(|e| MonarrError::Database(e.to_string()))
-            } else {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT id, conflict_kind, status, title_id, event_id, summary,
-                                observation_ids_json, candidate_title_ids_json, resolution_json,
-                                created_at, updated_at
-                         FROM horizon_conflicts
-                         ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, created_at DESC LIMIT ?1",
-                    )
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let rows = stmt
-                    .query_map(params![limit], map_conflict_row)
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                rows.collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(|e| MonarrError::Database(e.to_string()))
-            }
-        })
+        self.with_conn_map(
+            move |conn| {
+                if let Some(st) = status.filter(|s| !s.is_empty() && s != "all") {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT id, conflict_kind, status, title_id, event_id, summary,
+                                    observation_ids_json, candidate_title_ids_json, resolution_json,
+                                    created_at, updated_at
+                             FROM horizon_conflicts WHERE status = ?1
+                             ORDER BY created_at DESC LIMIT ?2",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    crate::collect_rows(&mut stmt, params![st, limit], map_raw_conflict_row)
+                } else {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT id, conflict_kind, status, title_id, event_id, summary,
+                                    observation_ids_json, candidate_title_ids_json, resolution_json,
+                                    created_at, updated_at
+                             FROM horizon_conflicts
+                             ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, created_at DESC LIMIT ?1",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    crate::collect_rows(&mut stmt, params![limit], map_raw_conflict_row)
+                }
+            },
+            |raw| Ok(raw.into_iter().map(build_conflict_row).collect()),
+        )
         .await
     }
 

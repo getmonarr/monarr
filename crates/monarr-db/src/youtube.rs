@@ -494,9 +494,55 @@ fn map_oauth_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<YouTubeOAuthAccoun
     })
 }
 
-fn map_channel_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<YouTubeChannelRow> {
-    let source_kind_opt: Option<String> = row.get(31)?;
-    Ok(YouTubeChannelRow {
+struct RawYouTubeChannel {
+    channel_id: String,
+    account_id: Option<String>,
+    source: String,
+    title: String,
+    handle: Option<String>,
+    channel_url: String,
+    thumbnail_url: Option<String>,
+    description: Option<String>,
+    subscribed_at: Option<String>,
+    download_enabled: i64,
+    still_subscribed: i64,
+    catalog_item_id: Option<String>,
+    quality_override: Option<String>,
+    container_override: Option<String>,
+    root_path_override: Option<String>,
+    skip_shorts: Option<i64>,
+    min_duration_secs: Option<i64>,
+    max_duration_secs: Option<i64>,
+    title_include_regex: Option<String>,
+    title_exclude_regex: Option<String>,
+    retention_days: Option<i64>,
+    max_videos_keep: Option<i64>,
+    download_after: Option<String>,
+    last_polled_at: Option<String>,
+    last_video_published_at: Option<String>,
+    last_error: Option<String>,
+    created_at: String,
+    updated_at: String,
+    downloaded_count: i64,
+    queued_count: i64,
+    preset_id: Option<String>,
+    source_kind: Option<String>,
+    playlist_id: Option<String>,
+    playlist_url: Option<String>,
+    video_codec_override: Option<String>,
+    audio_format_override: Option<String>,
+    folder_template_override: Option<String>,
+    season_folder_template_override: Option<String>,
+    filename_template_override: Option<String>,
+    episode_numbering_mode: Option<String>,
+    download_artwork: Option<i64>,
+    fanart_url: Option<String>,
+    plex_section_key: Option<String>,
+    custom_format_selector: Option<String>,
+}
+
+fn map_raw_channel_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawYouTubeChannel> {
+    Ok(RawYouTubeChannel {
         channel_id: row.get(0)?,
         account_id: row.get(1)?,
         source: row.get(2)?,
@@ -505,30 +551,30 @@ fn map_channel_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<YouTubeChannelRo
         channel_url: row.get(5)?,
         thumbnail_url: row.get(6)?,
         description: row.get(7)?,
-        subscribed_at: parse_opt_dt(row.get(8)?),
-        download_enabled: row.get::<_, i64>(9)? != 0,
-        still_subscribed: row.get::<_, i64>(10)? != 0,
+        subscribed_at: row.get(8)?,
+        download_enabled: row.get(9)?,
+        still_subscribed: row.get(10)?,
         catalog_item_id: row.get(11)?,
         quality_override: row.get(12)?,
         container_override: row.get(13)?,
         root_path_override: row.get(14)?,
-        skip_shorts: row.get::<_, Option<i64>>(15)?.map(|v| v != 0),
-        min_duration_secs: row.get::<_, Option<i64>>(16)?.map(|v| v.max(0) as u32),
-        max_duration_secs: row.get::<_, Option<i64>>(17)?.map(|v| v.max(0) as u32),
+        skip_shorts: row.get(15)?,
+        min_duration_secs: row.get(16)?,
+        max_duration_secs: row.get(17)?,
         title_include_regex: row.get(18)?,
         title_exclude_regex: row.get(19)?,
-        retention_days: row.get::<_, Option<i64>>(20)?.map(|v| v.max(0) as u32),
-        max_videos_keep: row.get::<_, Option<i64>>(21)?.map(|v| v.max(0) as u32),
-        download_after: parse_opt_dt(row.get(22)?),
-        last_polled_at: parse_opt_dt(row.get(23)?),
-        last_video_published_at: parse_opt_dt(row.get(24)?),
+        retention_days: row.get(20)?,
+        max_videos_keep: row.get(21)?,
+        download_after: row.get(22)?,
+        last_polled_at: row.get(23)?,
+        last_video_published_at: row.get(24)?,
         last_error: row.get(25)?,
-        created_at: parse_dt(row.get(26)?),
-        updated_at: parse_dt(row.get(27)?),
-        downloaded_count: row.get::<_, i64>(28)?.max(0) as u64,
-        queued_count: row.get::<_, i64>(29)?.max(0) as u64,
+        created_at: row.get(26)?,
+        updated_at: row.get(27)?,
+        downloaded_count: row.get(28)?,
+        queued_count: row.get(29)?,
         preset_id: row.get(30)?,
-        source_kind: source_kind_opt.unwrap_or_else(default_channel_source_kind),
+        source_kind: row.get(31)?,
         playlist_id: row.get(32)?,
         playlist_url: row.get(33)?,
         video_codec_override: row.get(34)?,
@@ -537,15 +583,99 @@ fn map_channel_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<YouTubeChannelRo
         season_folder_template_override: row.get(37)?,
         filename_template_override: row.get(38)?,
         episode_numbering_mode: row.get(39)?,
-        download_artwork: row.get::<_, Option<i64>>(40)?.map(|v| v != 0),
+        download_artwork: row.get(40)?,
         fanart_url: row.get(41)?,
         plex_section_key: row.get(42)?,
         custom_format_selector: row.get(43)?,
     })
 }
 
-fn map_video_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<YouTubeVideoRow> {
-    Ok(YouTubeVideoRow {
+fn build_channel_row(r: RawYouTubeChannel) -> YouTubeChannelRow {
+    YouTubeChannelRow {
+        channel_id: r.channel_id,
+        account_id: r.account_id,
+        source: r.source,
+        title: r.title,
+        handle: r.handle,
+        channel_url: r.channel_url,
+        thumbnail_url: r.thumbnail_url,
+        description: r.description,
+        subscribed_at: parse_opt_dt(r.subscribed_at),
+        download_enabled: r.download_enabled != 0,
+        still_subscribed: r.still_subscribed != 0,
+        catalog_item_id: r.catalog_item_id,
+        quality_override: r.quality_override,
+        container_override: r.container_override,
+        root_path_override: r.root_path_override,
+        skip_shorts: r.skip_shorts.map(|v| v != 0),
+        min_duration_secs: r.min_duration_secs.map(|v| v.max(0) as u32),
+        max_duration_secs: r.max_duration_secs.map(|v| v.max(0) as u32),
+        title_include_regex: r.title_include_regex,
+        title_exclude_regex: r.title_exclude_regex,
+        retention_days: r.retention_days.map(|v| v.max(0) as u32),
+        max_videos_keep: r.max_videos_keep.map(|v| v.max(0) as u32),
+        download_after: parse_opt_dt(r.download_after),
+        last_polled_at: parse_opt_dt(r.last_polled_at),
+        last_video_published_at: parse_opt_dt(r.last_video_published_at),
+        last_error: r.last_error,
+        created_at: parse_dt(r.created_at),
+        updated_at: parse_dt(r.updated_at),
+        downloaded_count: r.downloaded_count.max(0) as u64,
+        queued_count: r.queued_count.max(0) as u64,
+        preset_id: r.preset_id,
+        source_kind: r.source_kind.unwrap_or_else(default_channel_source_kind),
+        playlist_id: r.playlist_id,
+        playlist_url: r.playlist_url,
+        video_codec_override: r.video_codec_override,
+        audio_format_override: r.audio_format_override,
+        folder_template_override: r.folder_template_override,
+        season_folder_template_override: r.season_folder_template_override,
+        filename_template_override: r.filename_template_override,
+        episode_numbering_mode: r.episode_numbering_mode,
+        download_artwork: r.download_artwork.map(|v| v != 0),
+        fanart_url: r.fanart_url,
+        plex_section_key: r.plex_section_key,
+        custom_format_selector: r.custom_format_selector,
+    }
+}
+
+fn map_channel_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<YouTubeChannelRow> {
+    map_raw_channel_row(row).map(build_channel_row)
+}
+
+struct RawYouTubeVideo {
+    video_id: String,
+    channel_id: Option<String>,
+    channel_title: Option<String>,
+    extractor: String,
+    title: String,
+    webpage_url: String,
+    description: Option<String>,
+    thumbnail_url: Option<String>,
+    published_at: Option<String>,
+    duration_secs: Option<i64>,
+    is_short: i64,
+    is_live: i64,
+    status: String,
+    skip_reason: Option<String>,
+    error_message: Option<String>,
+    retry_count: i64,
+    media_file_id: Option<String>,
+    file_path: Option<String>,
+    file_size_bytes: Option<i64>,
+    quality_label: Option<String>,
+    downloaded_at: Option<String>,
+    created_at: String,
+    updated_at: String,
+    playlist_index: Option<i64>,
+    season_number: Option<i64>,
+    episode_number: Option<i64>,
+    video_codec: Option<String>,
+    audio_codec: Option<String>,
+}
+
+fn map_raw_video_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawYouTubeVideo> {
+    Ok(RawYouTubeVideo {
         video_id: row.get(0)?,
         channel_id: row.get(1)?,
         channel_title: row.get(2)?,
@@ -554,80 +684,227 @@ fn map_video_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<YouTubeVideoRow> {
         webpage_url: row.get(5)?,
         description: row.get(6)?,
         thumbnail_url: row.get(7)?,
-        published_at: parse_opt_dt(row.get(8)?),
-        duration_secs: row.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u32),
-        is_short: row.get::<_, i64>(10)? != 0,
-        is_live: row.get::<_, i64>(11)? != 0,
+        published_at: row.get(8)?,
+        duration_secs: row.get(9)?,
+        is_short: row.get(10)?,
+        is_live: row.get(11)?,
         status: row.get(12)?,
         skip_reason: row.get(13)?,
         error_message: row.get(14)?,
-        retry_count: row.get::<_, i64>(15)?.max(0) as u32,
+        retry_count: row.get(15)?,
         media_file_id: row.get(16)?,
         file_path: row.get(17)?,
-        file_size_bytes: row.get::<_, Option<i64>>(18)?.map(|v| v.max(0) as u64),
+        file_size_bytes: row.get(18)?,
         quality_label: row.get(19)?,
-        downloaded_at: parse_opt_dt(row.get(20)?),
-        created_at: parse_dt(row.get(21)?),
-        updated_at: parse_dt(row.get(22)?),
-        playlist_index: row.get::<_, Option<i64>>(23)?.map(|v| v as i32),
-        season_number: row.get::<_, Option<i64>>(24)?.map(|v| v as i32),
-        episode_number: row.get::<_, Option<i64>>(25)?.map(|v| v as i32),
+        downloaded_at: row.get(20)?,
+        created_at: row.get(21)?,
+        updated_at: row.get(22)?,
+        playlist_index: row.get(23)?,
+        season_number: row.get(24)?,
+        episode_number: row.get(25)?,
         video_codec: row.get(26)?,
         audio_codec: row.get(27)?,
     })
 }
 
+fn build_video_row(r: RawYouTubeVideo) -> YouTubeVideoRow {
+    YouTubeVideoRow {
+        video_id: r.video_id,
+        channel_id: r.channel_id,
+        channel_title: r.channel_title,
+        extractor: r.extractor,
+        title: r.title,
+        webpage_url: r.webpage_url,
+        description: r.description,
+        thumbnail_url: r.thumbnail_url,
+        published_at: parse_opt_dt(r.published_at),
+        duration_secs: r.duration_secs.map(|v| v.max(0) as u32),
+        is_short: r.is_short != 0,
+        is_live: r.is_live != 0,
+        status: r.status,
+        skip_reason: r.skip_reason,
+        error_message: r.error_message,
+        retry_count: r.retry_count.max(0) as u32,
+        media_file_id: r.media_file_id,
+        file_path: r.file_path,
+        file_size_bytes: r.file_size_bytes.map(|v| v.max(0) as u64),
+        quality_label: r.quality_label,
+        downloaded_at: parse_opt_dt(r.downloaded_at),
+        created_at: parse_dt(r.created_at),
+        updated_at: parse_dt(r.updated_at),
+        playlist_index: r.playlist_index.map(|v| v as i32),
+        season_number: r.season_number.map(|v| v as i32),
+        episode_number: r.episode_number.map(|v| v as i32),
+        video_codec: r.video_codec,
+        audio_codec: r.audio_codec,
+    }
+}
+
+fn map_video_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<YouTubeVideoRow> {
+    map_raw_video_row(row).map(build_video_row)
+}
+
+type RawRssFeedTuple = (
+    String,
+    String,
+    String,
+    String,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    i64,
+    i64,
+);
+
+fn map_raw_rss_feed_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRssFeedTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+        row.get(12)?,
+        row.get(13)?,
+        row.get(14)?,
+        row.get(15)?,
+        row.get(16)?,
+        row.get(17)?,
+        row.get(18)?,
+        row.get(19)?,
+        row.get(20)?,
+        row.get(21)?,
+        row.get(22)?,
+        row.get(23)?,
+    ))
+}
+
+fn build_rss_feed_row(r: RawRssFeedTuple) -> RssFeedRow {
+    RssFeedRow {
+        id: r.0,
+        title: r.1,
+        feed_url: r.2,
+        feed_kind: r.3,
+        enabled: r.4 != 0,
+        preset_id: r.5,
+        output_root: r.6,
+        folder_template: r.7,
+        filename_template: r.8,
+        artwork_url: r.9,
+        description: r.10,
+        catalog_item_id: r.11,
+        retention_days: r.12.map(|v| v.max(0) as u32),
+        max_items_keep: r.13.map(|v| v.max(0) as u32),
+        download_after: parse_opt_dt(r.14),
+        poll_interval_secs: r.15.max(60) as u64,
+        etag: r.16,
+        last_modified: r.17,
+        last_polled_at: parse_opt_dt(r.18),
+        last_error: r.19,
+        created_at: parse_dt(r.20),
+        updated_at: parse_dt(r.21),
+        downloaded_count: r.22.max(0) as u64,
+        queued_count: r.23.max(0) as u64,
+    }
+}
+
 fn map_rss_feed_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RssFeedRow> {
-    Ok(RssFeedRow {
-        id: row.get(0)?,
-        title: row.get(1)?,
-        feed_url: row.get(2)?,
-        feed_kind: row.get(3)?,
-        enabled: row.get::<_, i64>(4)? != 0,
-        preset_id: row.get(5)?,
-        output_root: row.get(6)?,
-        folder_template: row.get(7)?,
-        filename_template: row.get(8)?,
-        artwork_url: row.get(9)?,
-        description: row.get(10)?,
-        catalog_item_id: row.get(11)?,
-        retention_days: row.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u32),
-        max_items_keep: row.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u32),
-        download_after: parse_opt_dt(row.get(14)?),
-        poll_interval_secs: row.get::<_, i64>(15)?.max(60) as u64,
-        etag: row.get(16)?,
-        last_modified: row.get(17)?,
-        last_polled_at: parse_opt_dt(row.get(18)?),
-        last_error: row.get(19)?,
-        created_at: parse_dt(row.get(20)?),
-        updated_at: parse_dt(row.get(21)?),
-        downloaded_count: row.get::<_, i64>(22)?.max(0) as u64,
-        queued_count: row.get::<_, i64>(23)?.max(0) as u64,
-    })
+    map_raw_rss_feed_row(row).map(build_rss_feed_row)
+}
+
+type RawRssItemTuple = (
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    String,
+    String,
+);
+
+fn map_raw_rss_item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRssItemTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+        row.get(11)?,
+        row.get(12)?,
+        row.get(13)?,
+        row.get(14)?,
+        row.get(15)?,
+        row.get(16)?,
+        row.get(17)?,
+        row.get(18)?,
+    ))
+}
+
+fn build_rss_item_row(r: RawRssItemTuple) -> RssFeedItemRow {
+    RssFeedItemRow {
+        id: r.0,
+        feed_id: r.1,
+        feed_title: r.2,
+        item_guid: r.3,
+        title: r.4,
+        media_url: r.5,
+        mime_type: r.6,
+        expected_bytes: r.7.map(|v| v.max(0) as u64),
+        published_at: parse_opt_dt(r.8),
+        status: r.9,
+        skip_reason: r.10,
+        error_message: r.11,
+        retry_count: r.12.max(0) as u32,
+        media_file_id: r.13,
+        file_path: r.14,
+        file_size_bytes: r.15.map(|v| v.max(0) as u64),
+        downloaded_at: parse_opt_dt(r.16),
+        created_at: parse_dt(r.17),
+        updated_at: parse_dt(r.18),
+    }
 }
 
 fn map_rss_item_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RssFeedItemRow> {
-    Ok(RssFeedItemRow {
-        id: row.get(0)?,
-        feed_id: row.get(1)?,
-        feed_title: row.get(2)?,
-        item_guid: row.get(3)?,
-        title: row.get(4)?,
-        media_url: row.get(5)?,
-        mime_type: row.get(6)?,
-        expected_bytes: row.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
-        published_at: parse_opt_dt(row.get(8)?),
-        status: row.get(9)?,
-        skip_reason: row.get(10)?,
-        error_message: row.get(11)?,
-        retry_count: row.get::<_, i64>(12)?.max(0) as u32,
-        media_file_id: row.get(13)?,
-        file_path: row.get(14)?,
-        file_size_bytes: row.get::<_, Option<i64>>(15)?.map(|v| v.max(0) as u64),
-        downloaded_at: parse_opt_dt(row.get(16)?),
-        created_at: parse_dt(row.get(17)?),
-        updated_at: parse_dt(row.get(18)?),
-    })
+    map_raw_rss_item_row(row).map(build_rss_item_row)
 }
 
 const PRESET_SELECT_COLS: &str = "
@@ -1215,58 +1492,62 @@ impl Database {
             .filter(|s| !s.is_empty());
         let limit = limit.clamp(1, 1000) as i64;
         let offset = offset as i64;
-        self.with_conn(move |conn| {
-            let mut clauses = Vec::new();
-            let mut args: Vec<rusqlite::types::Value> = Vec::new();
-            if let Some(ref query) = q {
-                let pat = format!("%{query}%");
-                clauses.push("(LOWER(c.title) LIKE ? OR LOWER(COALESCE(c.handle, '')) LIKE ? OR LOWER(c.channel_id) LIKE ?)".to_string());
-                args.push(pat.clone().into());
-                args.push(pat.clone().into());
-                args.push(pat.into());
-            }
-            if let Some(enabled) = download_enabled {
-                clauses.push("c.download_enabled = ?".to_string());
-                args.push(i64::from(enabled).into());
-            }
-            if let Some(ref src) = source {
-                clauses.push("c.source = ?".to_string());
-                args.push(src.clone().into());
-            }
-            let where_sql = if clauses.is_empty() {
-                String::new()
-            } else {
-                format!("WHERE {}", clauses.join(" AND "))
-            };
-            let count_sql = format!("SELECT COUNT(*) FROM youtube_channels c {where_sql}");
-            let total: i64 = conn
-                .query_row(
-                    &count_sql,
-                    rusqlite::params_from_iter(args.iter()),
-                    |r| r.get(0),
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-            let mut list_args = args;
-            list_args.push(limit.into());
-            list_args.push(offset.into());
-            let list_sql = format!(
-                "SELECT {CHANNEL_SELECT_COLS} FROM youtube_channels c {where_sql}
-                 ORDER BY c.download_enabled DESC, c.still_subscribed DESC, LOWER(c.title) ASC
-                 LIMIT ? OFFSET ?"
-            );
-            let mut stmt = conn
-                .prepare(&list_sql)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(list_args.iter()), map_channel_row)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok((out, total.max(0) as usize))
-        })
+        let mut clauses = Vec::new();
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(ref query) = q {
+            let pat = format!("%{query}%");
+            clauses.push("(LOWER(c.title) LIKE ? OR LOWER(COALESCE(c.handle, '')) LIKE ? OR LOWER(c.channel_id) LIKE ?)".to_string());
+            args.push(pat.clone().into());
+            args.push(pat.clone().into());
+            args.push(pat.into());
+        }
+        if let Some(enabled) = download_enabled {
+            clauses.push("c.download_enabled = ?".to_string());
+            args.push(i64::from(enabled).into());
+        }
+        if let Some(ref src) = source {
+            clauses.push("c.source = ?".to_string());
+            args.push(src.clone().into());
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let count_sql = format!("SELECT COUNT(*) FROM youtube_channels c {where_sql}");
+        let mut list_args = args.clone();
+        list_args.push(limit.into());
+        list_args.push(offset.into());
+        let list_sql = format!(
+            "SELECT {CHANNEL_SELECT_COLS} FROM youtube_channels c {where_sql}
+             ORDER BY c.download_enabled DESC, c.still_subscribed DESC, LOWER(c.title) ASC
+             LIMIT ? OFFSET ?"
+        );
+        self.with_conn_map(
+            move |conn| {
+                let mut count_stmt = conn
+                    .prepare_cached(&count_sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let total: i64 = count_stmt
+                    .query_row(rusqlite::params_from_iter(args.iter()), |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut stmt = conn
+                    .prepare_cached(&list_sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let raw = crate::collect_rows(
+                    &mut stmt,
+                    rusqlite::params_from_iter(list_args.iter()),
+                    map_raw_channel_row,
+                )?;
+                Ok((raw, total))
+            },
+            |(raw, total)| {
+                Ok((
+                    raw.into_iter().map(build_channel_row).collect(),
+                    total.max(0) as usize,
+                ))
+            },
+        )
         .await
     }
 
@@ -1763,63 +2044,67 @@ impl Database {
             .filter(|s| !s.is_empty());
         let limit = limit.clamp(1, 500) as i64;
         let offset = offset as i64;
-        self.with_conn(move |conn| {
-            let mut clauses = Vec::new();
-            let mut args: Vec<rusqlite::types::Value> = Vec::new();
-            if let Some(ref cid) = channel_id {
-                clauses.push("v.channel_id = ?".to_string());
-                args.push(cid.clone().into());
-            }
-            if let Some(ref st) = status {
-                clauses.push("v.status = ?".to_string());
-                args.push(st.clone().into());
-            }
-            if let Some(ref query) = q {
-                let pat = format!("%{query}%");
-                clauses.push("(LOWER(v.title) LIKE ? OR LOWER(v.video_id) LIKE ? OR LOWER(COALESCE(c.title, '')) LIKE ?)".to_string());
-                args.push(pat.clone().into());
-                args.push(pat.clone().into());
-                args.push(pat.into());
-            }
-            let where_sql = if clauses.is_empty() {
-                String::new()
-            } else {
-                format!("WHERE {}", clauses.join(" AND "))
-            };
-            let count_sql = format!(
-                "SELECT COUNT(*) FROM youtube_videos v LEFT JOIN youtube_channels c ON c.channel_id = v.channel_id {where_sql}"
-            );
-            let total: i64 = conn
-                .query_row(
-                    &count_sql,
-                    rusqlite::params_from_iter(args.iter()),
-                    |r| r.get(0),
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-            let mut list_args = args;
-            list_args.push(limit.into());
-            list_args.push(offset.into());
-            let list_sql = format!(
-                "SELECT {VIDEO_SELECT_COLS}
-                 FROM youtube_videos v
-                 LEFT JOIN youtube_channels c ON c.channel_id = v.channel_id
-                 {where_sql}
-                 ORDER BY COALESCE(v.published_at, v.created_at) DESC, v.updated_at DESC
-                 LIMIT ? OFFSET ?"
-            );
-            let mut stmt = conn
-                .prepare(&list_sql)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(list_args.iter()), map_video_row)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok((out, total.max(0) as usize))
-        })
+        let mut clauses = Vec::new();
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(ref cid) = channel_id {
+            clauses.push("v.channel_id = ?".to_string());
+            args.push(cid.clone().into());
+        }
+        if let Some(ref st) = status {
+            clauses.push("v.status = ?".to_string());
+            args.push(st.clone().into());
+        }
+        if let Some(ref query) = q {
+            let pat = format!("%{query}%");
+            clauses.push("(LOWER(v.title) LIKE ? OR LOWER(v.video_id) LIKE ? OR LOWER(COALESCE(c.title, '')) LIKE ?)".to_string());
+            args.push(pat.clone().into());
+            args.push(pat.clone().into());
+            args.push(pat.into());
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM youtube_videos v LEFT JOIN youtube_channels c ON c.channel_id = v.channel_id {where_sql}"
+        );
+        let mut list_args = args.clone();
+        list_args.push(limit.into());
+        list_args.push(offset.into());
+        let list_sql = format!(
+            "SELECT {VIDEO_SELECT_COLS}
+             FROM youtube_videos v
+             LEFT JOIN youtube_channels c ON c.channel_id = v.channel_id
+             {where_sql}
+             ORDER BY COALESCE(v.published_at, v.created_at) DESC, v.updated_at DESC
+             LIMIT ? OFFSET ?"
+        );
+        self.with_conn_map(
+            move |conn| {
+                let mut count_stmt = conn
+                    .prepare_cached(&count_sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let total: i64 = count_stmt
+                    .query_row(rusqlite::params_from_iter(args.iter()), |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut stmt = conn
+                    .prepare_cached(&list_sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let raw = crate::collect_rows(
+                    &mut stmt,
+                    rusqlite::params_from_iter(list_args.iter()),
+                    map_raw_video_row,
+                )?;
+                Ok((raw, total))
+            },
+            |(raw, total)| {
+                Ok((
+                    raw.into_iter().map(build_video_row).collect(),
+                    total.max(0) as usize,
+                ))
+            },
+        )
         .await
     }
 
@@ -2701,47 +2986,51 @@ impl Database {
     ) -> Result<(Vec<RssFeedRow>, usize)> {
         let limit = limit.clamp(1, 500) as i64;
         let offset = offset as i64;
-        self.with_conn(move |conn| {
-            let mut clauses = Vec::new();
-            let mut args: Vec<rusqlite::types::Value> = Vec::new();
-            if let Some(en) = enabled {
-                clauses.push("f.enabled = ?".to_string());
-                args.push(i64::from(en).into());
-            }
-            let where_sql = if clauses.is_empty() {
-                String::new()
-            } else {
-                format!("WHERE {}", clauses.join(" AND "))
-            };
-            let count_sql = format!("SELECT COUNT(*) FROM rss_feeds f {where_sql}");
-            let total: i64 = conn
-                .query_row(&count_sql, rusqlite::params_from_iter(args.iter()), |r| {
-                    r.get(0)
-                })
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut list_args = args;
-            list_args.push(limit.into());
-            list_args.push(offset.into());
-            let list_sql = format!(
-                "SELECT {RSS_FEED_SELECT_COLS} FROM rss_feeds f {where_sql}
-                 ORDER BY f.enabled DESC, LOWER(f.title) ASC
-                 LIMIT ? OFFSET ?"
-            );
-            let mut stmt = conn
-                .prepare(&list_sql)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(
+        let mut clauses = Vec::new();
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(en) = enabled {
+            clauses.push("f.enabled = ?".to_string());
+            args.push(i64::from(en).into());
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let count_sql = format!("SELECT COUNT(*) FROM rss_feeds f {where_sql}");
+        let mut list_args = args.clone();
+        list_args.push(limit.into());
+        list_args.push(offset.into());
+        let list_sql = format!(
+            "SELECT {RSS_FEED_SELECT_COLS} FROM rss_feeds f {where_sql}
+             ORDER BY f.enabled DESC, LOWER(f.title) ASC
+             LIMIT ? OFFSET ?"
+        );
+        self.with_conn_map(
+            move |conn| {
+                let mut count_stmt = conn
+                    .prepare_cached(&count_sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let total: i64 = count_stmt
+                    .query_row(rusqlite::params_from_iter(args.iter()), |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut stmt = conn
+                    .prepare_cached(&list_sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let raw = crate::collect_rows(
+                    &mut stmt,
                     rusqlite::params_from_iter(list_args.iter()),
-                    map_rss_feed_row,
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok((out, total.max(0) as usize))
-        })
+                    map_raw_rss_feed_row,
+                )?;
+                Ok((raw, total))
+            },
+            |(raw, total)| {
+                Ok((
+                    raw.into_iter().map(build_rss_feed_row).collect(),
+                    total.max(0) as usize,
+                ))
+            },
+        )
         .await
     }
 
@@ -3106,54 +3395,58 @@ impl Database {
             .filter(|s| !s.is_empty());
         let limit = limit.clamp(1, 500) as i64;
         let offset = offset as i64;
-        self.with_conn(move |conn| {
-            let mut clauses = Vec::new();
-            let mut args: Vec<rusqlite::types::Value> = Vec::new();
-            if let Some(ref fid) = feed_id {
-                clauses.push("i.feed_id = ?".to_string());
-                args.push(fid.clone().into());
-            }
-            if let Some(ref st) = status {
-                clauses.push("i.status = ?".to_string());
-                args.push(st.clone().into());
-            }
-            let where_sql = if clauses.is_empty() {
-                String::new()
-            } else {
-                format!("WHERE {}", clauses.join(" AND "))
-            };
-            let count_sql = format!("SELECT COUNT(*) FROM rss_feed_items i {where_sql}");
-            let total: i64 = conn
-                .query_row(&count_sql, rusqlite::params_from_iter(args.iter()), |r| {
-                    r.get(0)
-                })
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut list_args = args;
-            list_args.push(limit.into());
-            list_args.push(offset.into());
-            let list_sql = format!(
-                "SELECT {RSS_ITEM_SELECT_COLS}
-                 FROM rss_feed_items i
-                 LEFT JOIN rss_feeds f ON f.id = i.feed_id
-                 {where_sql}
-                 ORDER BY COALESCE(i.published_at, i.created_at) DESC, i.updated_at DESC
-                 LIMIT ? OFFSET ?"
-            );
-            let mut stmt = conn
-                .prepare(&list_sql)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(
+        let mut clauses = Vec::new();
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(ref fid) = feed_id {
+            clauses.push("i.feed_id = ?".to_string());
+            args.push(fid.clone().into());
+        }
+        if let Some(ref st) = status {
+            clauses.push("i.status = ?".to_string());
+            args.push(st.clone().into());
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let count_sql = format!("SELECT COUNT(*) FROM rss_feed_items i {where_sql}");
+        let mut list_args = args.clone();
+        list_args.push(limit.into());
+        list_args.push(offset.into());
+        let list_sql = format!(
+            "SELECT {RSS_ITEM_SELECT_COLS}
+             FROM rss_feed_items i
+             LEFT JOIN rss_feeds f ON f.id = i.feed_id
+             {where_sql}
+             ORDER BY COALESCE(i.published_at, i.created_at) DESC, i.updated_at DESC
+             LIMIT ? OFFSET ?"
+        );
+        self.with_conn_map(
+            move |conn| {
+                let mut count_stmt = conn
+                    .prepare_cached(&count_sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let total: i64 = count_stmt
+                    .query_row(rusqlite::params_from_iter(args.iter()), |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut stmt = conn
+                    .prepare_cached(&list_sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let raw = crate::collect_rows(
+                    &mut stmt,
                     rusqlite::params_from_iter(list_args.iter()),
-                    map_rss_item_row,
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok((out, total.max(0) as usize))
-        })
+                    map_raw_rss_item_row,
+                )?;
+                Ok((raw, total))
+            },
+            |(raw, total)| {
+                Ok((
+                    raw.into_iter().map(build_rss_item_row).collect(),
+                    total.max(0) as usize,
+                ))
+            },
+        )
         .await
     }
 
@@ -3162,26 +3455,22 @@ impl Database {
         feed_id: &str,
     ) -> Result<Vec<RssFeedItemRow>> {
         let feed_id = feed_id.to_string();
-        self.with_conn(move |conn| {
-            let sql = format!(
-                "SELECT {RSS_ITEM_SELECT_COLS}
-                 FROM rss_feed_items i
-                 LEFT JOIN rss_feeds f ON f.id = i.feed_id
-                 WHERE i.feed_id = ?1 AND i.status = 'downloaded'
-                 ORDER BY COALESCE(i.published_at, i.downloaded_at, i.created_at) DESC"
-            );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![feed_id], map_rss_item_row)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(out)
-        })
+        self.with_conn_map(
+            move |conn| {
+                let sql = format!(
+                    "SELECT {RSS_ITEM_SELECT_COLS}
+                     FROM rss_feed_items i
+                     LEFT JOIN rss_feeds f ON f.id = i.feed_id
+                     WHERE i.feed_id = ?1 AND i.status = 'downloaded'
+                     ORDER BY COALESCE(i.published_at, i.downloaded_at, i.created_at) DESC"
+                );
+                let mut stmt = conn
+                    .prepare_cached(&sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                crate::collect_rows(&mut stmt, params![feed_id], map_raw_rss_item_row)
+            },
+            |raw| Ok(raw.into_iter().map(build_rss_item_row).collect()),
+        )
         .await
     }
 }

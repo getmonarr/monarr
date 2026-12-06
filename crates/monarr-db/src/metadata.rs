@@ -1,9 +1,11 @@
-use crate::Database;
+use crate::{parse_rfc3339_opt_utc, parse_rfc3339_utc, Database};
 use chrono::{DateTime, Utc};
 use monarr_core::{MonarrError, Result};
 use rusqlite::{params, OptionalExtension};
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::fmt;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogArtworkRow {
@@ -44,42 +46,201 @@ pub struct MetadataCoverageStats {
 }
 
 fn parse_dt_opt(raw: Option<String>) -> Option<DateTime<Utc>> {
-    raw.and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
-        .map(|d| d.with_timezone(&Utc))
+    parse_rfc3339_opt_utc(raw.as_deref())
 }
 
-fn map_artwork_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogArtworkRow> {
-    let pinned_i: i64 = row.get(6)?;
-    let updated_raw: String = row.get(10)?;
-    let updated_at = DateTime::parse_from_rfc3339(&updated_raw)
-        .map(|d| d.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now());
-    Ok(CatalogArtworkRow {
-        catalog_item_id: row.get(0)?,
-        kind: row.get(1)?,
-        season_number: row.get(2)?,
-        source: row.get(3)?,
-        source_ref: row.get(4)?,
-        cache_key: row.get(5)?,
-        pinned: pinned_i != 0,
-        width: row.get(7)?,
-        height: row.get(8)?,
-        etag: row.get(9)?,
-        updated_at,
-    })
+fn de_has_nonempty_str<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct NonEmptyStrVisitor;
+    impl<'de> Visitor<'de> for NonEmptyStrVisitor {
+        type Value = bool;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_str<E>(self, v: &str) -> std::result::Result<bool, E> {
+            Ok(!v.trim().is_empty())
+        }
+        fn visit_string<E>(self, v: String) -> std::result::Result<bool, E> {
+            Ok(!v.trim().is_empty())
+        }
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_i64<E>(self, _: i64) -> std::result::Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_u64<E>(self, _: u64) -> std::result::Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_unit<E>(self) -> std::result::Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_none<E>(self) -> std::result::Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<bool, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(false)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<bool, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(false)
+        }
+    }
+    deserializer.deserialize_any(NonEmptyStrVisitor)
 }
 
-fn map_sync_state_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MetadataSyncStateRow> {
-    Ok(MetadataSyncStateRow {
-        catalog_item_id: row.get(0)?,
-        provider_used: row.get(1)?,
-        last_attempted_at: parse_dt_opt(row.get(2)?),
-        last_succeeded_at: parse_dt_opt(row.get(3)?),
-        next_retry_at: parse_dt_opt(row.get(4)?),
-        failure_count: row.get(5)?,
-        last_error: row.get(6)?,
-        etag: row.get(7)?,
-    })
+fn de_has_u64<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct U64Visitor;
+    impl<'de> Visitor<'de> for U64Visitor {
+        type Value = bool;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_u64<E>(self, _: u64) -> std::result::Result<bool, E> {
+            Ok(true)
+        }
+        fn visit_i64<E>(self, v: i64) -> std::result::Result<bool, E> {
+            Ok(v >= 0)
+        }
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_str<E>(self, _: &str) -> std::result::Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_string<E>(self, _: String) -> std::result::Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_unit<E>(self) -> std::result::Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_none<E>(self) -> std::result::Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<bool, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(false)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<bool, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(false)
+        }
+    }
+    deserializer.deserialize_any(U64Visitor)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct CoverageMetaFields {
+    #[serde(deserialize_with = "de_has_nonempty_str")]
+    poster_url: bool,
+    #[serde(deserialize_with = "de_has_nonempty_str")]
+    fanart_url: bool,
+    #[serde(deserialize_with = "de_has_nonempty_str")]
+    overview: bool,
+    #[serde(deserialize_with = "de_has_u64")]
+    tmdb_id: bool,
+    #[serde(deserialize_with = "de_has_u64")]
+    tvdb_id: bool,
+    #[serde(deserialize_with = "de_has_u64")]
+    tvmaze_id: bool,
+    #[serde(deserialize_with = "de_has_nonempty_str")]
+    imdb_id: bool,
+}
+
+type RawArtworkTuple = (
+    String,
+    String,
+    i32,
+    String,
+    String,
+    Option<String>,
+    i64,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+    String,
+);
+
+fn map_raw_artwork(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawArtworkTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+    ))
+}
+
+fn build_artwork_row(r: RawArtworkTuple) -> CatalogArtworkRow {
+    CatalogArtworkRow {
+        catalog_item_id: r.0,
+        kind: r.1,
+        season_number: r.2,
+        source: r.3,
+        source_ref: r.4,
+        cache_key: r.5,
+        pinned: r.6 != 0,
+        width: r.7,
+        height: r.8,
+        etag: r.9,
+        updated_at: parse_rfc3339_utc(&r.10),
+    }
+}
+
+type RawSyncStateTuple = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+    Option<String>,
+    Option<String>,
+);
+
+fn map_raw_sync_state(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSyncStateTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+    ))
+}
+
+fn build_sync_state_row(r: RawSyncStateTuple) -> MetadataSyncStateRow {
+    MetadataSyncStateRow {
+        catalog_item_id: r.0,
+        provider_used: r.1,
+        last_attempted_at: parse_dt_opt(r.2),
+        last_succeeded_at: parse_dt_opt(r.3),
+        next_retry_at: parse_dt_opt(r.4),
+        failure_count: r.5,
+        last_error: r.6,
+        etag: r.7,
+    }
 }
 
 impl Database {
@@ -168,17 +329,21 @@ impl Database {
     ) -> Result<Option<CatalogArtworkRow>> {
         let item_id = item_id.to_string();
         let kind = kind.to_string();
-        self.with_conn(move |conn| {
-            conn.query_row(
-                "SELECT catalog_item_id, kind, season_number, source, source_ref, cache_key, pinned, width, height, etag, updated_at
-                 FROM catalog_artwork
-                 WHERE catalog_item_id = ?1 AND kind = ?2 AND season_number = ?3",
-                params![item_id, kind, season_number],
-                map_artwork_row,
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))
-        })
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT catalog_item_id, kind, season_number, source, source_ref, cache_key, pinned, width, height, etag, updated_at
+                         FROM catalog_artwork
+                         WHERE catalog_item_id = ?1 AND kind = ?2 AND season_number = ?3",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                stmt.query_row(params![item_id, kind, season_number], map_raw_artwork)
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            },
+            |raw| Ok(raw.map(build_artwork_row)),
+        )
         .await
     }
 
@@ -187,44 +352,50 @@ impl Database {
         item_id: &str,
     ) -> Result<Vec<CatalogArtworkRow>> {
         let item_id = item_id.to_string();
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT catalog_item_id, kind, season_number, source, source_ref, cache_key, pinned, width, height, etag, updated_at
-                     FROM catalog_artwork
-                     WHERE catalog_item_id = ?1
-                     ORDER BY kind ASC, season_number ASC",
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![item_id], map_artwork_row)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(out)
-        })
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT catalog_item_id, kind, season_number, source, source_ref, cache_key, pinned, width, height, etag, updated_at
+                         FROM catalog_artwork
+                         WHERE catalog_item_id = ?1
+                         ORDER BY kind ASC, season_number ASC",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![item_id], map_raw_artwork)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                Ok(out)
+            },
+            |raw| Ok(raw.into_iter().map(build_artwork_row).collect()),
+        )
         .await
     }
 
     pub async fn list_all_catalog_artwork(&self) -> Result<Vec<CatalogArtworkRow>> {
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT catalog_item_id, kind, season_number, source, source_ref, cache_key, pinned, width, height, etag, updated_at
-                     FROM catalog_artwork",
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map([], map_artwork_row)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(out)
-        })
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT catalog_item_id, kind, season_number, source, source_ref, cache_key, pinned, width, height, etag, updated_at
+                         FROM catalog_artwork",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], map_raw_artwork)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                Ok(out)
+            },
+            |raw| Ok(raw.into_iter().map(build_artwork_row).collect()),
+        )
         .await
     }
 
@@ -265,168 +436,204 @@ impl Database {
         item_id: &str,
     ) -> Result<Option<MetadataSyncStateRow>> {
         let item_id = item_id.to_string();
-        self.with_conn(move |conn| {
-            conn.query_row(
-                "SELECT catalog_item_id, provider_used, last_attempted_at, last_succeeded_at, next_retry_at, failure_count, last_error, etag
-                 FROM metadata_sync_state WHERE catalog_item_id = ?1",
-                params![item_id],
-                map_sync_state_row,
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))
-        })
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT catalog_item_id, provider_used, last_attempted_at, last_succeeded_at, next_retry_at, failure_count, last_error, etag
+                         FROM metadata_sync_state WHERE catalog_item_id = ?1",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                stmt.query_row(params![item_id], map_raw_sync_state)
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            },
+            |raw| Ok(raw.map(build_sync_state_row)),
+        )
         .await
     }
 
     pub async fn list_metadata_sync_states(&self) -> Result<Vec<MetadataSyncStateRow>> {
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT catalog_item_id, provider_used, last_attempted_at, last_succeeded_at, next_retry_at, failure_count, last_error, etag
-                     FROM metadata_sync_state",
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map([], map_sync_state_row)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(out)
-        })
+        self.with_conn_map(
+            move |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT catalog_item_id, provider_used, last_attempted_at, last_succeeded_at, next_retry_at, failure_count, last_error, etag
+                         FROM metadata_sync_state",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], map_raw_sync_state)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                Ok(out)
+            },
+            |raw| Ok(raw.into_iter().map(build_sync_state_row).collect()),
+        )
         .await
     }
 
     pub async fn metadata_coverage_stats(&self) -> Result<MetadataCoverageStats> {
-        self.with_conn(move |conn| {
-            let mut art_posters = HashSet::<String>::new();
-            let mut art_fanarts = HashSet::<String>::new();
-            let mut pinned_count = 0usize;
-            {
-                let mut stmt = conn
-                    .prepare("SELECT catalog_item_id, kind, pinned FROM catalog_artwork")
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, i64>(2)?,
-                        ))
-                    })
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for r in rows.flatten() {
-                    if r.1 == "poster" {
-                        art_posters.insert(r.0.clone());
-                    } else if r.1 == "fanart" {
-                        art_fanarts.insert(r.0.clone());
-                    }
-                    if r.2 != 0 {
-                        pinned_count += 1;
+        struct RawCoverageData {
+            pinned_count: usize,
+            artwork_rows: Vec<(String, String)>,
+            ext_ids: Vec<String>,
+            sync_retries: Vec<(String, String)>,
+            catalog_rows: Vec<(String, String)>,
+        }
+
+        self.with_conn_map(
+            move |conn| {
+                let pinned_count: i64 = {
+                    let mut stmt = conn
+                        .prepare_cached("SELECT COUNT(*) FROM catalog_artwork WHERE pinned != 0")
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    stmt.query_row([], |r| r.get(0))
+                        .map_err(|e| MonarrError::Database(e.to_string()))?
+                };
+
+                let mut artwork_rows = Vec::new();
+                {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT DISTINCT catalog_item_id, kind
+                             FROM catalog_artwork
+                             WHERE kind IN ('poster', 'fanart')",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for r in rows.flatten() {
+                        artwork_rows.push(r);
                     }
                 }
-            }
 
-            let mut ext_ids = HashSet::<String>::new();
-            {
-                let mut stmt = conn
-                    .prepare("SELECT DISTINCT catalog_item_id FROM external_ids")
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let rows = stmt
-                    .query_map([], |row| row.get::<_, String>(0))
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for r in rows.flatten() {
-                    ext_ids.insert(r);
+                let mut ext_ids = Vec::new();
+                {
+                    let mut stmt = conn
+                        .prepare_cached("SELECT DISTINCT catalog_item_id FROM external_ids")
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([], |row| row.get::<_, String>(0))
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for r in rows.flatten() {
+                        ext_ids.push(r);
+                    }
                 }
-            }
 
-            let now = Utc::now();
-            let mut sync_blocked = HashSet::<String>::new();
-            {
-                let mut stmt = conn
-                    .prepare("SELECT catalog_item_id, next_retry_at FROM metadata_sync_state")
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-                    })
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for r in rows.flatten() {
-                    if let Some(next_dt) = parse_dt_opt(r.1) {
+                let mut sync_retries = Vec::new();
+                {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT catalog_item_id, next_retry_at
+                             FROM metadata_sync_state
+                             WHERE next_retry_at IS NOT NULL",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for r in rows.flatten() {
+                        sync_retries.push(r);
+                    }
+                }
+
+                let mut catalog_rows = Vec::new();
+                {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT id, metadata_json
+                             FROM catalog_items
+                             WHERE kind IN ('tv', 'movie')",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for r in rows.flatten() {
+                        catalog_rows.push(r);
+                    }
+                }
+
+                Ok(RawCoverageData {
+                    pinned_count: usize::try_from(pinned_count.max(0)).unwrap_or(0),
+                    artwork_rows,
+                    ext_ids,
+                    sync_retries,
+                    catalog_rows,
+                })
+            },
+            move |raw| {
+                let mut art_posters = HashSet::<String>::with_capacity(raw.artwork_rows.len());
+                let mut art_fanarts = HashSet::<String>::with_capacity(raw.artwork_rows.len());
+                for (id, kind) in raw.artwork_rows {
+                    if kind == "poster" {
+                        art_posters.insert(id);
+                    } else if kind == "fanart" {
+                        art_fanarts.insert(id);
+                    }
+                }
+
+                let ext_ids: HashSet<String> = raw.ext_ids.into_iter().collect();
+
+                let now = Utc::now();
+                let mut sync_blocked = HashSet::<String>::with_capacity(raw.sync_retries.len());
+                for (id, retry_raw) in raw.sync_retries {
+                    if let Some(next_dt) = parse_rfc3339_opt_utc(Some(&retry_raw)) {
                         if next_dt > now {
-                            sync_blocked.insert(r.0);
+                            sync_blocked.insert(id);
                         }
                     }
                 }
-            }
 
-            let mut stats = MetadataCoverageStats {
-                pinned_artwork_count: pinned_count,
-                ..Default::default()
-            };
-            let mut stmt = conn
-                .prepare("SELECT id, kind, metadata_json FROM catalog_items")
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            for r in rows.flatten() {
-                if !matches!(r.1.as_str(), "tv" | "movie") {
-                    continue;
-                }
-                stats.total_items += 1;
-                let meta: serde_json::Value =
-                    serde_json::from_str(&r.2).unwrap_or_else(|_| serde_json::json!({}));
-                let has_poster = art_posters.contains(&r.0)
-                    || meta
-                        .get("poster_url")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|s| !s.trim().is_empty());
-                let has_fanart = art_fanarts.contains(&r.0)
-                    || meta
-                        .get("fanart_url")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|s| !s.trim().is_empty());
-                let has_overview = meta
-                    .get("overview")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| !s.trim().is_empty());
-                let has_ext = ext_ids.contains(&r.0)
-                    || meta.get("tmdb_id").and_then(|v| v.as_u64()).is_some()
-                    || meta.get("tvdb_id").and_then(|v| v.as_u64()).is_some()
-                    || meta.get("tvmaze_id").and_then(|v| v.as_u64()).is_some()
-                    || meta
-                        .get("imdb_id")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|s| !s.trim().is_empty());
+                let mut stats = MetadataCoverageStats {
+                    pinned_artwork_count: raw.pinned_count,
+                    total_items: raw.catalog_rows.len(),
+                    ..Default::default()
+                };
+                for (id, meta_raw) in raw.catalog_rows {
+                    let meta: CoverageMetaFields =
+                        serde_json::from_str(&meta_raw).unwrap_or_default();
+                    let has_poster = meta.poster_url || art_posters.contains(&id);
+                    let has_fanart = meta.fanart_url || art_fanarts.contains(&id);
+                    let has_overview = meta.overview;
+                    let has_ext = meta.tmdb_id
+                        || meta.tvdb_id
+                        || meta.tvmaze_id
+                        || meta.imdb_id
+                        || ext_ids.contains(&id);
 
-                if !has_poster {
-                    stats.missing_poster += 1;
+                    if !has_poster {
+                        stats.missing_poster += 1;
+                    }
+                    if !has_fanart {
+                        stats.missing_fanart += 1;
+                    }
+                    if !has_overview {
+                        stats.missing_overview += 1;
+                    }
+                    if !has_ext {
+                        stats.missing_external_ids += 1;
+                    }
+                    if (!has_poster || !has_fanart || !has_overview || !has_ext)
+                        && !sync_blocked.contains(&id)
+                    {
+                        stats.due_backfill_count += 1;
+                    }
                 }
-                if !has_fanart {
-                    stats.missing_fanart += 1;
-                }
-                if !has_overview {
-                    stats.missing_overview += 1;
-                }
-                if !has_ext {
-                    stats.missing_external_ids += 1;
-                }
-                if (!has_poster || !has_fanart || !has_overview || !has_ext)
-                    && !sync_blocked.contains(&r.0)
-                {
-                    stats.due_backfill_count += 1;
-                }
-            }
-            Ok(stats)
-        })
+                Ok(stats)
+            },
+        )
         .await
     }
 }
@@ -533,5 +740,88 @@ mod tests {
         assert_eq!(cov.missing_poster, 0);
         assert_eq!(cov.missing_fanart, 1);
         assert_eq!(cov.missing_overview, 1);
+    }
+
+    #[tokio::test]
+    async fn coverage_stats_zero_dom_handles_edge_case_metadata_json() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        let mk_item = |id: &str, kind: MediaKind, meta: serde_json::Value| CatalogItem {
+            id: id.to_string(),
+            kind,
+            title: id.to_string(),
+            year: Some(2024),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".to_string(),
+            root_path: PathBuf::from("/media"),
+            status: "wanted".to_string(),
+            metadata_json: meta,
+            created_at: now,
+            updated_at: now,
+        };
+
+        // 1. Blank poster_url, numeric tmdb_id=0 (valid u64 -> has_ext=true), overview present
+        db.upsert_catalog_item(&mk_item(
+            "tv-edge-1",
+            MediaKind::Tv,
+            json!({
+                "poster_url": "   ",
+                "fanart_url": null,
+                "overview": "Plot",
+                "tmdb_id": 0,
+                "extra": { "nested": [1, 2, 3] }
+            }),
+        ))
+        .await
+        .unwrap();
+
+        // 2. Negative tvdb_id (-1) & wrong types must not fail or count as present
+        db.upsert_catalog_item(&mk_item(
+            "mov-edge-2",
+            MediaKind::Movie,
+            json!({
+                "poster_url": 123,
+                "fanart_url": "https://img/f.jpg",
+                "overview": "",
+                "tvdb_id": -1,
+                "imdb_id": "  "
+            }),
+        ))
+        .await
+        .unwrap();
+
+        // 3. Non-video item ("music") should be ignored by SQL filter
+        db.upsert_catalog_item(&mk_item(
+            "music-ignored",
+            MediaKind::Music,
+            json!({ "overview": "Album" }),
+        ))
+        .await
+        .unwrap();
+
+        // 4. Malformed raw metadata_json must fall back safely via unwrap_or_default()
+        db.upsert_catalog_item(&mk_item("mov-bad-json", MediaKind::Movie, json!({})))
+            .await
+            .unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE catalog_items SET metadata_json = '{not-valid-json' WHERE id = 'mov-bad-json'",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let cov = db.metadata_coverage_stats().await.unwrap();
+        assert_eq!(cov.total_items, 3);
+        assert_eq!(cov.missing_poster, 3);
+        assert_eq!(cov.missing_fanart, 2);
+        assert_eq!(cov.missing_overview, 2);
+        assert_eq!(cov.missing_external_ids, 2);
+        assert_eq!(cov.due_backfill_count, 3);
     }
 }
