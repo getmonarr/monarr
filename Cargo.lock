@@ -1884,6 +1884,7 @@ dependencies = [
  "monarr-mcp",
  "monarr-scoring",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
