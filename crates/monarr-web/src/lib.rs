@@ -12331,7 +12331,8 @@ mod tests {
         let total_gz = assets::MONARR_UI_WASM_GZ.len()
             + assets::MONARR_UI_JS_GZ.len()
             + assets::MONARR_UI_CSS_GZ.len()
-            + assets::MONARR_BOOT_JS_GZ.len();
+            + assets::MONARR_BOOT_JS_GZ.len()
+            + assets::GLOBE_JS_GZ.len();
         assert!(
             total_gz <= 1_048_576,
             "combined gzipped WASM UI bundle ({total_gz} B) exceeds 1 MiB limit"

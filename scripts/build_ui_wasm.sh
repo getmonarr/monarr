@@ -4,9 +4,19 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UI_CRATE="$ROOT_DIR/crates/monarr-ui"
 DIST_DIR="$ROOT_DIR/crates/monarr-web/src/ui/dist"
+GLOBE_JS="$ROOT_DIR/crates/monarr-web/src/ui/globe.js"
 WASM_TARGET_DIR="${CARGO_TARGET_DIR:-/path/to/monarr/target-wasm}"
 
+HAS_WASM_OPT=0
+if command -v wasm-opt >/dev/null 2>&1; then
+  HAS_WASM_OPT=1
+elif [[ "${MONARR_ALLOW_UNOPT_WASM:-0}" != "1" ]]; then
+  echo "ERROR: wasm-opt not found; install Binaryen with 'brew install binaryen' (or set MONARR_ALLOW_UNOPT_WASM=1 to bypass)" >&2
+  exit 1
+fi
+
 export CARGO_TARGET_DIR="$WASM_TARGET_DIR"
+export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }--cfg=erase_components --remap-path-prefix=$HOME= --remap-path-prefix=$ROOT_DIR="
 if [[ -n "${SSL_CERT_FILE:-}" && -z "${CARGO_HTTP_CAINFO:-}" ]]; then
   export CARGO_HTTP_CAINFO="$SSL_CERT_FILE"
 fi
@@ -21,17 +31,30 @@ echo "==> Running wasm-bindgen"
 wasm-bindgen \
   --target web \
   --no-typescript \
+  --omit-default-module-path \
   --out-dir "$DIST_DIR" \
   --out-name monarr_ui \
   "$WASM_TARGET_DIR/wasm32-unknown-unknown/release/monarr-ui.wasm"
 
-if command -v wasm-opt >/dev/null 2>&1; then
+if [[ "$HAS_WASM_OPT" -eq 1 ]]; then
   echo "==> Running wasm-opt -Oz"
-  wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int \
+  wasm-opt -Oz \
+    --converge \
+    --low-memory-unused \
+    --zero-filled-memory \
+    --strip-debug \
+    --strip-producers \
+    --strip-dwarf \
+    --enable-bulk-memory \
+    --enable-nontrapping-float-to-int \
+    --enable-sign-ext \
+    --enable-mutable-globals \
+    --enable-reference-types \
+    --enable-multivalue \
     "$DIST_DIR/monarr_ui_bg.wasm" -o "$DIST_DIR/monarr_ui_bg.wasm.opt"
   mv "$DIST_DIR/monarr_ui_bg.wasm.opt" "$DIST_DIR/monarr_ui_bg.wasm"
 else
-  echo "==> wasm-opt not found; skipping post-link binaryen pass"
+  echo "==> WARNING: wasm-opt not found; skipping post-link binaryen pass (MONARR_ALLOW_UNOPT_WASM=1)" >&2
 fi
 
 echo "==> Concatenating CSS token stylesheets"
@@ -116,17 +139,22 @@ GZ_WASM=$(gzip -9 -c "$DIST_DIR/monarr_ui_bg.wasm" | wc -c | tr -d ' ')
 GZ_JS=$(gzip -9 -c "$DIST_DIR/monarr_ui.js" | wc -c | tr -d ' ')
 GZ_CSS=$(gzip -9 -c "$DIST_DIR/monarr_ui.css" | wc -c | tr -d ' ')
 GZ_BOOT=$(gzip -9 -c "$DIST_DIR/monarr_boot.js" | wc -c | tr -d ' ')
-GZ_TOTAL=$((GZ_WASM + GZ_JS + GZ_CSS + GZ_BOOT))
+GZ_GLOBE=$(gzip -9 -c "$GLOBE_JS" | wc -c | tr -d ' ')
+GZ_TOTAL=$((GZ_WASM + GZ_JS + GZ_CSS + GZ_BOOT + GZ_GLOBE))
 
 echo "==> Gzipped bundle breakdown:"
 echo "    monarr_ui_bg.wasm.gz : ${GZ_WASM} B"
 echo "    monarr_ui.js.gz      : ${GZ_JS} B"
 echo "    monarr_ui.css.gz     : ${GZ_CSS} B"
 echo "    monarr_boot.js.gz    : ${GZ_BOOT} B"
+echo "    globe.js.gz          : ${GZ_GLOBE} B"
 echo "    TOTAL                : ${GZ_TOTAL} B / 1048576 B"
 
 if [[ "$GZ_TOTAL" -gt 1048576 ]]; then
   echo "ERROR: Combined gzipped WASM UI bundle (${GZ_TOTAL} B) exceeds 1 MiB limit!" >&2
   exit 1
+fi
+if [[ "$GZ_TOTAL" -gt 921600 ]]; then
+  echo "WARNING: Combined gzipped WASM UI bundle (${GZ_TOTAL} B) exceeds 900 KiB (921600 B) headroom threshold!" >&2
 fi
 echo "==> UI WASM bundle OK"
