@@ -2627,6 +2627,11 @@ pub struct GlobeConfig {
     pub enabled: bool,
     pub geoip_city_mmdb: Option<PathBuf>,
     pub geoip_asn_mmdb: Option<PathBuf>,
+    /// Explicit opt-in for automatic WAN home geolocation via external HTTPS APIs
+    /// (`ipwho.is` / `get.geojs.io` / `1.1.1.1/cdn-cgi/trace`) when `home_lat`/`home_lon` are unset.
+    /// Defaults to `false` so zero external IP/geo requests fire on startup unless opted in.
+    #[serde(default)]
+    pub auto_detect_wan_home: bool,
     pub home_lat: Option<f64>,
     pub home_lon: Option<f64>,
     pub home_label: String,
@@ -2643,6 +2648,7 @@ impl Default for GlobeConfig {
             enabled: true,
             geoip_city_mmdb: None,
             geoip_asn_mmdb: None,
+            auto_detect_wan_home: false,
             home_lat: None,
             home_lon: None,
             home_label: "Local Node".to_string(),
@@ -3382,5 +3388,90 @@ prefer_cbz = true
             toml::from_str(example_raw).expect("monarr.example.toml must parse cleanly");
         assert!(example_cfg.modules.web);
         assert!(example_cfg.modules.mcp);
+    }
+
+    #[test]
+    fn example_toml_documents_all_bt_native_keys_and_globe_privacy_opt_in() {
+        let example_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("monarr.example.toml");
+        let raw = std::fs::read_to_string(&example_path)
+            .expect("must read repository monarr.example.toml");
+
+        let parsed: MonarrConfig =
+            toml::from_str(&raw).expect("monarr.example.toml must parse into MonarrConfig");
+
+        // Deprecated no-op allow_private_override must not appear in monarr.example.toml,
+        // while still remaining serde-compatible for existing user configs.
+        assert!(
+            !raw.contains("allow_private_override"),
+            "monarr.example.toml must not contain deprecated allow_private_override"
+        );
+        let legacy_bt: MonarrConfig =
+            toml::from_str("[bt_native]\nallow_private_override = true\n")
+                .expect("legacy allow_private_override must still deserialize");
+        assert!(legacy_bt.bt_native.allow_private_override);
+
+        // Extract the [bt_native] section from monarr.example.toml (up to the next [section] header).
+        let bt_start = raw
+            .find("[bt_native]")
+            .expect("monarr.example.toml must contain [bt_native] section");
+        let bt_tail = &raw[bt_start + "[bt_native]".len()..];
+        let bt_end = bt_tail
+            .lines()
+            .enumerate()
+            .find_map(|(idx, line)| {
+                let trimmed = line.trim();
+                if idx > 0 && trimmed.starts_with('[') && !trimmed.starts_with("[[bt_native") {
+                    Some(line.as_ptr() as usize - bt_tail.as_ptr() as usize)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(bt_tail.len());
+        let bt_section = &bt_tail[..bt_end];
+
+        // Dynamically enumerate all serialized fields of BtNativeConfig so every non-deprecated
+        // field (all 33 of them) is guaranteed to be documented in [bt_native].
+        let bt_json =
+            serde_json::to_value(BtNativeConfig::default()).expect("BtNativeConfig serializes");
+        let bt_obj = bt_json
+            .as_object()
+            .expect("BtNativeConfig serializes as object");
+        let non_deprecated_keys: Vec<&str> = bt_obj
+            .keys()
+            .map(String::as_str)
+            .filter(|k| *k != "allow_private_override")
+            .collect();
+        assert_eq!(
+            non_deprecated_keys.len(),
+            33,
+            "expected 33 non-deprecated BtNativeConfig fields"
+        );
+
+        let mut missing = Vec::new();
+        for key in &non_deprecated_keys {
+            let needle = format!("{key} =");
+            let found = bt_section.lines().any(|line| {
+                let stripped = line.trim().trim_start_matches('#').trim();
+                stripped.starts_with(&needle)
+            });
+            if !found {
+                missing.push(*key);
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "monarr.example.toml [bt_native] is missing documented keys: {missing:?}"
+        );
+
+        // Globe WAN auto-detection must default to false (zero external HTTP requests on startup).
+        assert!(!GlobeConfig::default().auto_detect_wan_home);
+        assert!(!parsed.globe.auto_detect_wan_home);
+        assert!(
+            raw.contains("auto_detect_wan_home = false"),
+            "monarr.example.toml must document auto_detect_wan_home = false"
+        );
     }
 }

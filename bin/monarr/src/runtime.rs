@@ -671,13 +671,15 @@ impl MonarrRuntime {
         ))]
         let defer_events = events.clone();
         let globe = crate::globe::GlobeService::init(&cfg);
-        if cfg.globe.home_lat.is_none() || cfg.globe.home_lon.is_none() {
+        if cfg.globe.auto_detect_wan_home
+            && (cfg.globe.home_lat.is_none() || cfg.globe.home_lon.is_none())
+        {
             let globe_wan = globe.clone();
             let wan_cancel = core_cancel.child_token();
             let wan_handle = tokio::spawn(async move {
                 tokio::select! {
                     _ = wan_cancel.cancelled() => {}
-                    _ = globe_wan.detect_wan_home(false) => {}
+                    _ = globe_wan.detect_wan_home(true, false) => {}
                 }
             });
             core_tasks.push(("globe_wan_detect", wan_handle));
@@ -9721,13 +9723,17 @@ impl ControlPlane for MonarrRuntime {
         self.db
             .set_kv("globe:home", &serde_json::Value::Null)
             .await?;
-        {
+        let auto_detect = {
             let mut cfg = self.config.write().await;
             cfg.globe.home_lat = None;
             cfg.globe.home_lon = None;
             cfg.globe.home_label = "Local Node".to_string();
+            cfg.globe.auto_detect_wan_home
+        };
+        self.globe.clear_auto_home();
+        if auto_detect {
+            let _ = self.globe.detect_wan_home(true, true).await;
         }
-        let _ = self.globe.detect_wan_home(true).await;
         let cfg = self.config.read().await.clone();
         serde_json::to_value(self.globe.home_anchor(&cfg))
             .map_err(|e| MonarrError::Internal(e.to_string()))
@@ -18373,10 +18379,13 @@ fn canonical_slots_for_indexer(
 }
 
 fn trigger_wan_home_if_needed(globe: &Arc<crate::globe::GlobeService>, cfg: &MonarrConfig) {
-    if (cfg.globe.home_lat.is_none() || cfg.globe.home_lon.is_none()) && !globe.has_auto_home() {
+    if cfg.globe.auto_detect_wan_home
+        && (cfg.globe.home_lat.is_none() || cfg.globe.home_lon.is_none())
+        && !globe.has_auto_home()
+    {
         let globe_wan = Arc::clone(globe);
         tokio::spawn(async move {
-            let _ = globe_wan.detect_wan_home(false).await;
+            let _ = globe_wan.detect_wan_home(true, false).await;
         });
     }
 }

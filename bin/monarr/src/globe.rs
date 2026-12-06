@@ -207,11 +207,13 @@ impl GlobeService {
                 }
             }
             _ => {
-                if let Some(auto) = self.auto_home.lock().ok().and_then(|g| g.clone()) {
-                    return auto;
+                if cfg.globe.auto_detect_wan_home {
+                    if let Some(auto) = self.auto_home.lock().ok().and_then(|g| g.clone()) {
+                        return auto;
+                    }
                 }
                 GlobeHomeAnchor {
-                    // Fallback until WAN edge resolves or user sets a custom pin
+                    // Static fallback unless `auto_detect_wan_home = true` or user sets a custom pin
                     lat: 40.71,
                     lon: -74.01,
                     label: cfg.globe.home_label.clone(),
@@ -229,7 +231,16 @@ impl GlobeService {
             .unwrap_or(false)
     }
 
-    pub async fn detect_wan_home(&self, force: bool) -> Option<GlobeHomeAnchor> {
+    pub fn clear_auto_home(&self) {
+        if let Ok(mut guard) = self.auto_home.lock() {
+            *guard = None;
+        }
+    }
+
+    pub async fn detect_wan_home(&self, enabled: bool, force: bool) -> Option<GlobeHomeAnchor> {
+        if !enabled {
+            return None;
+        }
         if !force {
             if let Some(existing) = self.auto_home.lock().ok().and_then(|g| g.clone()) {
                 return Some(existing);
@@ -742,10 +753,11 @@ impl GlobeService {
             let is_auto_home = {
                 let mut cfg = cfg_lock.write().await;
                 cfg.globe.geoip_city_mmdb = Some(target_path);
-                cfg.globe.home_lat.is_none() || cfg.globe.home_lon.is_none()
+                cfg.globe.auto_detect_wan_home
+                    && (cfg.globe.home_lat.is_none() || cfg.globe.home_lon.is_none())
             };
             if is_auto_home {
-                let _ = self.detect_wan_home(true).await;
+                let _ = self.detect_wan_home(true, true).await;
             }
             info!(path = %path_str, "installed and activated DB-IP Lite City MMDB atlas");
         }
@@ -1253,5 +1265,26 @@ mod tests {
 
         let failed = json!({ "success": false, "latitude": 6.24, "longitude": -75.58 });
         assert!(parse_wan_geo_json(&failed).is_none());
+    }
+
+    #[tokio::test]
+    async fn detect_wan_home_is_no_op_when_opt_in_disabled() {
+        let cfg = MonarrConfig::default();
+        assert!(!cfg.globe.auto_detect_wan_home);
+        let svc = GlobeService::init(&cfg);
+        assert!(
+            svc.detect_wan_home(cfg.globe.auto_detect_wan_home, true)
+                .await
+                .is_none(),
+            "detect_wan_home must return None immediately when auto_detect_wan_home is false"
+        );
+        assert!(
+            svc.last_wan_probe.lock().unwrap().is_none(),
+            "last_wan_probe must remain None (zero external HTTP requests fired)"
+        );
+        assert!(!svc.has_auto_home());
+        let anchor = svc.home_anchor(&cfg);
+        assert!(!anchor.configured);
+        assert_eq!(anchor.label, "Local Node");
     }
 }

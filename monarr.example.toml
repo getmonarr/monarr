@@ -78,19 +78,72 @@ delete_policy = "safe_hardlink"
 preserve_hardlinks_default = true
 
 [bt_native]
+# --- Core & Identity ---
 listen_addr = "0.0.0.0:6881"
 download_dir = "./monarr-data/downloads/bt"
 resume_dir = "./monarr-data/bt-resume"
-max_peers_per_torrent = 50
 peer_id_prefix = "-MN0100-"
 user_agent = "Monarr/0.1.0"
-# BEP-27: private=1 torrents disable DHT/PEX/LSD by default
-allow_private_override = false
+# Enable global default share ratio/seeding-time limits for newly admitted torrents:
+default_share_limits_enabled = false
+
+# --- Private Tracker & Whitelist Gate ---
+# BEP-27 `private=1` is ALWAYS enforced (DHT/PEX/LSD/WebSeeds are hard-disabled on private torrents).
+# "auto" (engage strict private mode when private torrents or approved trackers exist) | "always_strict" | "public_allowed"
+private_tracker_mode = "auto"
+# Explicit private tracker domains approved by staff for native_bt (empty = strict-whitelist trackers blocked fail-closed).
+# WARNING: Do NOT add BTN (`broadcasthe.net`) or PTP unless explicitly whitelisted by tracker staff — route them via `[clients.tracker_routes]` to qBittorrent.
+approved_private_trackers = []
+# Public-only peer discovery toggles (ignored on private=1 torrents and under `private_tracker_mode = "always_strict"`):
 enable_dht_public = true
 enable_pex_public = true
 enable_lsd_public = false
+# BEP-42 IP-bound DHT node ID validation and /24 Sybil bucket cap:
+enable_bep42_dht = true
+# Opt-in BEP-19 HTTP WebSeeds for public non-strict torrents (always disabled on private/strict torrents):
+enable_webseeds_public = false
 announce_timeout_secs = 15
 shutdown_announce_timeout_secs = 5
+
+# --- Network Guard, VPN & Transport ---
+# Block private/loopback/link-local/CGNAT IPs and ports <1024 on public announces, redirects, DHT, PEX, and outbound dials:
+ssrf_mitigation = true
+# VPN kill-switch: bind ALL BitTorrent TCP/UDP/tracker sockets to a specific interface (`SO_BINDTODEVICE`/`IP_BOUND_IF`).
+# Fail-closed if the interface is missing or down; auto-disables UPnP/NAT-PMP port mapping.
+# bind_interface = "wg0"
+# Fail-closed SOCKS5/SOCKS5h proxy tunneling all TCP peer/tracker traffic and blocking UDP trackers, DHT, and uTP.
+# Auto-disables port mapping and dual-stack IP announce hints.
+# proxy_url = "socks5h://127.0.0.1:1080"
+# Opt-in UPnP IGD / NAT-PMP port mapping for incoming reachability (auto-disabled when `bind_interface` or `proxy_url` is set):
+enable_port_mapping = false
+# Enable uTP (BEP-29) peer transport alongside TCP (auto-disabled under `proxy_url`):
+enable_utp = true
+# Maximum concurrent active uTP peers across all torrents:
+max_utp_peers = 150
+# MSE/PE protocol encryption policy: "prefer" | "require" | "allow" | "disabled"
+encryption_mode = "prefer"
+# Report complementary global IPv6/IPv4 address on dual-stack HTTP announces (BEP-7; auto-disabled under `proxy_url`):
+announce_dual_stack_ip = true
+# Optional explicit global IPv4/IPv6 overrides for BEP-7 dual-stack tracker hints:
+# announce_ipv4 = "203.0.113.10"
+# announce_ipv6 = "2001:db8::1"
+
+# --- Disk & Performance Safeguards ---
+# Issue `file.sync_data()` before marking downloads complete and announcing completion:
+fsync_on_complete = true
+# Minimum free disk reserve (GiB) required beyond remaining torrent bytes before admitting a new transfer (`<= 0.0` disables):
+min_free_disk_gib = 1.0
+max_peers_per_torrent = 50
+# Outbound peer dial rate cap in connections/second (0 = unlimited):
+connection_speed_per_sec = 0
+# Maximum concurrent half-open outbound TCP+handshake dials (0 = unlimited):
+max_half_open_connections = 0
+# Outbound DHT UDP packet budget in bytes/second (0 = unlimited):
+dht_upload_rate_limit_bps = 0
+# Minimum interval in seconds between slow-peer turnover evictions:
+peer_turnover_interval_secs = 5
+# Interval in seconds between JSONL telemetry snapshots in `resume_dir/telemetry.jsonl`:
+telemetry_interval_secs = 60
 
 [clients]
 # native_bt | qbittorrent | transmission
@@ -415,7 +468,8 @@ enabled = true
 # Optional paths to local MaxMind/DB-IP .mmdb files (or click "Download Free City Atlas" in the UI):
 # geoip_city_mmdb = "./monarr-data/geoip/dbip-city-lite.mmdb"
 # geoip_asn_mmdb = "./monarr-data/geoip/GeoLite2-ASN.mmdb"
-# Optional fuzzy home anchor (never auto-detected via external API):
+# Optional fuzzy home anchor (never auto-detected via external API unless `auto_detect_wan_home = true`):
+auto_detect_wan_home = false
 # home_lat = 40.71
 # home_lon = -74.01
 home_label = "Local Node"
