@@ -3,6 +3,7 @@ use crate::api::{
     i_field, item_fanart_url, item_poster_url, s_field, spawn_mutation, url_encode,
 };
 use crate::components::icons::{Icon, IconKind};
+use crate::components::overlays::safe_http_url;
 use crate::components::primitives::{SensitiveText, StatusBadge, StructuredData};
 use crate::state::{AppState, ISearchTarget};
 use leptos::prelude::*;
@@ -1467,90 +1468,267 @@ fn HelpAssistantModal() -> impl IntoView {
     }
 }
 
+pub(crate) fn incident_str<'a>(inc: &'a Value, key: &str) -> &'a str {
+    let top = s_field(inc, &[key]);
+    if !top.is_empty() {
+        return top;
+    }
+    inc.get("repair").map(|r| s_field(r, &[key])).unwrap_or("")
+}
+
+pub(crate) fn incident_pr_number(inc: &Value, pr_url: &str) -> i64 {
+    let top = i_field(inc, &["pr_number"]);
+    if top > 0 {
+        return top;
+    }
+    let rep = inc
+        .get("repair")
+        .map(|r| i_field(r, &["pr_number"]))
+        .unwrap_or(0);
+    if rep > 0 {
+        return rep;
+    }
+    if let Some((_, tail)) = pr_url.rsplit_once("/pull/") {
+        let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<i64>() {
+            if n > 0 {
+                return n;
+            }
+        }
+    }
+    0
+}
+
+pub(crate) fn incident_has_pr(inc: &Value) -> (String, i64, bool) {
+    let pr_url = incident_str(inc, "pr_url").to_string();
+    let pr_number = incident_pr_number(inc, &pr_url);
+    let has_pr = !pr_url.is_empty() || pr_number > 0;
+    (pr_url, pr_number, has_pr)
+}
+
+pub(crate) fn is_reviewable_pr(status: &str, has_pr: bool) -> bool {
+    has_pr
+        && matches!(
+            status,
+            "pr_open" | "verifying" | "verified_pass" | "verified_fail" | "remediated"
+        )
+}
+
 #[component]
 fn PrMergeModal() -> impl IntoView {
     let app = expect_context::<AppState>();
     let busy = RwSignal::new(false);
     let ack = RwSignal::new(false);
+    let phrase = RwSignal::new(String::new());
+
+    Effect::new(move |_| {
+        if app.pr_merge_target.get().is_some() {
+            ack.set(false);
+            phrase.set(String::new());
+            busy.set(false);
+        }
+    });
 
     view! {
-        <Show when=move || app.pr_merge_target.get().is_some()>
-            {move || {
-                let inc = app.pr_merge_target.get().unwrap();
-                ack.set(false);
-                let id = s_field(&inc, &["id"]).to_string();
-                let title = s_field(&inc, &["title", "summary"]).to_string();
-                let branch = s_field(&inc, &["pr_branch", "branch"]).to_string();
-                let id_v = id.clone();
-                let id_m = id.clone();
+        {move || app.pr_merge_target.get().map(|inc| {
+            let id = s_field(&inc, &["id"]).to_string();
+            let title = s_field(&inc, &["title", "summary", "error"]).to_string();
+            let status = s_field(&inc, &["status"]).to_string();
+            let branch = {
+                let b = incident_str(&inc, "pr_branch");
+                if b.is_empty() { incident_str(&inc, "branch").to_string() } else { b.to_string() }
+            };
+            let (pr_url, pr_number, has_pr) = incident_has_pr(&inc);
+            let safe_pr_url = safe_http_url(&pr_url);
+            let head_sha = incident_str(&inc, "head_sha").to_string();
+            let blast_radius = incident_str(&inc, "blast_radius").to_string();
+            let ver = inc.get("verification");
+            let ver_status = ver.map(|v| s_field(v, &["status"])).unwrap_or("").to_string();
+            let ver_summary = ver.map(|v| s_field(v, &["summary"])).unwrap_or("").to_string();
+            let root_cause = inc
+                .get("verdict")
+                .map(|v| s_field(v, &["root_cause"]))
+                .unwrap_or("")
+                .to_string();
 
-                view! {
-                    <div class="backdrop confirm-layer" on:click=move |_| app.pr_merge_target.set(None)>
-                        <div class="modal-card narrow" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
-                            <div class="modal-head">
-                                <div>
-                                    <h3>"Review & Merge Remediation PR"</h3>
-                                    <div class="card-sub">{branch}</div>
-                                </div>
-                                <button class="btn sm" type="button" on:click=move |_| app.pr_merge_target.set(None)>"Close"</button>
+            let reviewable = is_reviewable_pr(&status, has_pr);
+            let modal_title = if reviewable {
+                "Review & Merge Remediation PR"
+            } else {
+                "Incident Diagnosis & Details"
+            };
+            let status_badge_cls = match status.as_str() {
+                "verified_pass" | "pr_merged" | "deployed" | "resolved" => "badge ok",
+                "pr_open" | "verifying" | "queued" | "researching" | "remediating" => "badge info",
+                "failed" | "verified_fail" => "badge danger",
+                _ => "badge warn",
+            };
+            let status_lbl = if status == "pr_merged" {
+                "Merged · awaiting deploy".to_string()
+            } else {
+                format!("Status: {status}")
+            };
+            let blast_cls = match blast_radius.as_str() {
+                "high" => "badge danger",
+                "medium" => "badge warn",
+                _ => "badge info",
+            };
+
+            let can_retry = matches!(
+                status.as_str(),
+                "diagnosed" | "failed" | "verified_fail" | "needs_repo_auth"
+            );
+            let can_merge = has_pr && status == "verified_pass" && !head_sha.is_empty();
+            let high_blast = can_merge && blast_radius == "high" && pr_number > 0;
+            let expected_phrase = format!("merge #{pr_number}");
+            let expected_for_btn = expected_phrase.clone();
+            let wait_hint = if status == "pr_merged" {
+                Some("PR merged; awaiting NAS build & deploy.")
+            } else if has_pr && !can_merge {
+                Some("Awaiting Mac PR verifier pass attestation before merge.")
+            } else {
+                None
+            };
+
+            let id_retry = id.clone();
+            let id_merge = id;
+            let sha_merge = head_sha;
+
+            view! {
+                <div
+                    class="backdrop confirm-layer"
+                    on:click=move |_| {
+                        if !busy.get_untracked() {
+                            app.pr_merge_target.set(None);
+                        }
+                    }
+                >
+                    <div class="modal-card narrow" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
+                        <div class="modal-head">
+                            <div>
+                                <h3>{modal_title}</h3>
+                                {(!branch.is_empty()).then(|| view! { <div class="card-sub">{branch}</div> })}
                             </div>
-                            <div class="modal-body">
-                                <div class="subbox">{title}</div>
-                                <StructuredData value=inc />
-                                <label class="check-row">
-                                    <input
-                                        type="checkbox"
-                                        prop:checked=move || ack.get()
-                                        on:change=move |ev| ack.set(event_target_checked(&ev))
-                                    />
-                                    <span>"Confirm verification & blast-radius review before merging"</span>
-                                </label>
-                            </div>
-                            <div class="modal-foot">
-                                <button
-                                    class="btn"
-                                    type="button"
-                                    disabled=move || busy.get()
-                                    on:click=move |_| {
-                                        busy.set(true);
-                                        let id_p = id_v.clone();
-                                        spawn_local(async move {
-                                            let res = api_post(&format!("/api/v1/assistant/incidents/{}/verification", url_encode(&id_p)), json!({})).await;
-                                            busy.set(false);
-                                            match res {
-                                                Ok(_) => app.toast("ok", "Verification checked"),
-                                                Err(e) => app.toast("danger", e.to_string()),
-                                            }
-                                        });
-                                    }
-                                >"Run Verification"</button>
-                                <button
-                                    class="btn primary"
-                                    type="button"
-                                    disabled=move || !ack.get() || busy.get()
-                                    on:click=move |_| {
-                                        busy.set(true);
-                                        let id_p = id_m.clone();
-                                        spawn_local(async move {
-                                            let res = api_post(&format!("/api/v1/assistant/incidents/{}/merge", url_encode(&id_p)), json!({ "confirm": true })).await;
-                                            busy.set(false);
-                                            match res {
-                                                Ok(_) => {
-                                                    app.pr_merge_target.set(None);
-                                                    app.toast("ok", "PR merged");
-                                                    app.trigger_refresh();
-                                                }
-                                                Err(e) => app.toast("danger", e.to_string()),
-                                            }
-                                        });
-                                    }
-                                >"Approve & Merge"</button>
-                            </div>
+                            <button class="btn sm" type="button" on:click=move |_| app.pr_merge_target.set(None)>"Close"</button>
                         </div>
+                        <div class="modal-body">
+                            <div class="subbox stack">
+                                {(!title.is_empty()).then(|| view! { <strong>{title}</strong> })}
+                                <div class="flex wrap">
+                                    <span class=status_badge_cls>{status_lbl}</span>
+                                    {(!blast_radius.is_empty()).then(|| view! {
+                                        <span class=blast_cls>{format!("Blast: {blast_radius}")}</span>
+                                    })}
+                                    {(!ver_status.is_empty()).then(|| view! {
+                                        <span class="badge mono">{format!("Verifier: {ver_status}")}</span>
+                                    })}
+                                    {safe_pr_url.map(|url| view! {
+                                        <a class="btn xs" href=url target="_blank" rel="noopener noreferrer">"Open PR"</a>
+                                    })}
+                                </div>
+                                {(!root_cause.is_empty()).then(|| view! {
+                                    <div class="field-hint">{format!("Root cause: {root_cause}")}</div>
+                                })}
+                                {(!ver_summary.is_empty()).then(|| view! {
+                                    <div class="field-hint">{format!("Verification: {ver_summary}")}</div>
+                                })}
+                            </div>
+                            <StructuredData value=inc />
+                            {wait_hint.map(|hint| view! {
+                                <div class="banner info"><span>{hint}</span></div>
+                            })}
+                            {can_merge.then(|| view! {
+                                <div class="stack">
+                                    <label class="check-row">
+                                        <input
+                                            type="checkbox"
+                                            prop:checked=move || ack.get()
+                                            on:change=move |ev| ack.set(event_target_checked(&ev))
+                                        />
+                                        <span>"Confirm verification & blast-radius review before merging"</span>
+                                    </label>
+                                    {high_blast.then(|| view! {
+                                        <div class="field">
+                                            <label class="field-label">{format!("High blast-radius guard — type \"{expected_phrase}\" to confirm")}</label>
+                                            <input
+                                                type="text"
+                                                placeholder=expected_phrase
+                                                prop:value=move || phrase.get()
+                                                on:input=move |ev| phrase.set(event_target_value(&ev))
+                                            />
+                                        </div>
+                                    })}
+                                </div>
+                            })}
+                        </div>
+                        {(can_retry || can_merge).then(|| view! {
+                            <div class="modal-foot">
+                                {can_retry.then(|| {
+                                    let id_r = id_retry.clone();
+                                    view! {
+                                        <button
+                                            class="btn"
+                                            type="button"
+                                            disabled=move || busy.get()
+                                            on:click=move |_| {
+                                                busy.set(true);
+                                                let id_p = id_r.clone();
+                                                spawn_local(async move {
+                                                    let res = api_post("/api/v1/assistant/incidents/retry", json!({ "id": id_p })).await;
+                                                    busy.set(false);
+                                                    match res {
+                                                        Ok(_) => {
+                                                            app.pr_merge_target.set(None);
+                                                            app.toast("ok", "Auto-repair queued");
+                                                            app.trigger_refresh();
+                                                        }
+                                                        Err(e) => app.toast("danger", e.to_string()),
+                                                    }
+                                                });
+                                            }
+                                        >"Retry Auto-Repair"</button>
+                                    }
+                                })}
+                                {can_merge.then(|| {
+                                    let id_m = id_merge.clone();
+                                    let sha_m = sha_merge.clone();
+                                    let exp = expected_for_btn.clone();
+                                    view! {
+                                        <button
+                                            class="btn primary"
+                                            type="button"
+                                            disabled=move || !ack.get() || busy.get() || (high_blast && phrase.get().trim() != exp)
+                                            on:click=move |_| {
+                                                busy.set(true);
+                                                let id_p = id_m.clone();
+                                                let sha_p = sha_m.clone();
+                                                let phrase_val = phrase.get_untracked().trim().to_string();
+                                                spawn_local(async move {
+                                                    let mut body = json!({ "head_sha": sha_p });
+                                                    if !phrase_val.is_empty() {
+                                                        body["confirm_phrase"] = json!(phrase_val);
+                                                    }
+                                                    let res = api_post(&format!("/api/v1/assistant/incidents/{}/merge", url_encode(&id_p)), body).await;
+                                                    busy.set(false);
+                                                    match res {
+                                                        Ok(_) => {
+                                                            app.pr_merge_target.set(None);
+                                                            app.toast("ok", "PR merged");
+                                                            app.trigger_refresh();
+                                                        }
+                                                        Err(e) => app.toast("danger", e.to_string()),
+                                                    }
+                                                });
+                                            }
+                                        >"Approve & Merge"</button>
+                                    }
+                                })}
+                            </div>
+                        })}
                     </div>
-                }
-            }}
-        </Show>
+                </div>
+            }
+        })}
     }
 }
 

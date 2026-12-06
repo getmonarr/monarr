@@ -3,6 +3,7 @@ use crate::api::{
     s_field, schedule_date_str, schedule_detail_str, set_stored, url_encode,
 };
 use crate::components::icons::IconKind;
+use crate::components::modals::{incident_has_pr, is_reviewable_pr};
 use crate::state::{AppState, OpsTab, PipelineTab, Route, SettingsTab};
 use crate::views::schedule::kit::*;
 use leptos::prelude::*;
@@ -571,7 +572,16 @@ pub fn OverviewView() -> impl IntoView {
                 ],
             ),
             dyn_v(move || {
-                let list = incidents.get();
+                let list: Vec<Value> = incidents
+                    .get()
+                    .into_iter()
+                    .filter(|inc| {
+                        !matches!(
+                            s_field(inc, &["status"]),
+                            "deployed" | "resolved" | "dismissed_benign" | "pr_closed"
+                        )
+                    })
+                    .collect();
                 if list.is_empty() {
                     return empty();
                 }
@@ -581,30 +591,58 @@ pub fn OverviewView() -> impl IntoView {
                         let id = s_field(&inc, &["id"]).to_string();
                         let title = s_field(&inc, &["title", "summary", "error"]).to_string();
                         let status = s_field(&inc, &["status"]).to_string();
+                        let (_, _, has_pr) = incident_has_pr(&inc);
+                        let banner_cls = match status.as_str() {
+                            "pr_merged" | "queued" | "researching" | "remediating"
+                            | "verifying" => "banner info",
+                            _ => "banner warn",
+                        };
+                        let detail_raw = inc
+                            .get("verdict")
+                            .map(|v| s_field(v, &["root_cause"]))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| s_field(&inc, &["summary", "error"]));
+                        let detail = if detail_raw.is_empty() || detail_raw == title {
+                            String::new()
+                        } else if detail_raw.chars().count() > 160 {
+                            let mut s: String = detail_raw.chars().take(159).collect();
+                            s.push('…');
+                            s
+                        } else {
+                            detail_raw.to_string()
+                        };
+                        let status_txt = if status == "pr_merged" {
+                            "Merged · awaiting deploy".to_string()
+                        } else {
+                            format!("Status: {status}")
+                        };
+                        let mut info_kids = vec![strong_t(title)];
+                        if !detail.is_empty() {
+                            info_kids.push(div_t("field-hint trunc", detail));
+                        }
+                        info_kids.push(div_t("field-hint", status_txt));
+                        let (btn_cls, btn_lbl) = if is_reviewable_pr(&status, has_pr) {
+                            ("btn xs primary", "Review & Merge PR")
+                        } else {
+                            ("btn xs", "Inspect")
+                        };
                         let inc_c = inc.clone();
                         el(
-                            "banner warn",
+                            banner_cls,
                             vec![
-                                el_s(
-                                    "",
-                                    "min-width:0;",
-                                    vec![
-                                        strong_t(title),
-                                        div_t("field-hint", format!("Status: {status}")),
-                                    ],
-                                ),
+                                el_s("", "min-width:0;flex:1;", info_kids),
                                 el(
                                     "flex",
                                     vec![
-                                        btn("btn xs primary", "Review & Merge PR", move || {
+                                        btn(btn_cls, btn_lbl, move || {
                                             app.pr_merge_target.set(Some(inc_c.clone()))
                                         }),
                                         btn("btn xs", "Dismiss", move || {
-                                            fire_post_silent(
+                                            fire_post(
                                                 app,
                                                 "/api/v1/assistant/incidents/dismiss".to_string(),
                                                 json!({ "id": id }),
-                                                "",
+                                                "Incident dismissed",
                                                 true,
                                             );
                                         }),
