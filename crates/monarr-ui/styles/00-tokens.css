@@ -55,6 +55,8 @@
   --danger-bg: oklch(0.66 0.21 24 / 0.16);
   --danger-border: oklch(0.66 0.21 24 / 0.46);
   --danger-fg: oklch(0.81 0.15 24);
+  --danger-solid-bg: oklch(0.50 0.20 24);
+  --danger-solid-ink: oklch(0.985 0.004 250);
 
   --violet: oklch(0.69 0.17 292);
   --violet-bg: oklch(0.69 0.17 292 / 0.16);
@@ -136,10 +138,10 @@
   --ink-3: oklch(0.51 0.016 252);
   --ink-on-accent: oklch(0.99 0.004 220);
 
-  --accent: oklch(0.54 0.16 226);
-  --accent-hover: oklch(0.48 0.165 226);
-  --accent-bg: oklch(0.54 0.16 226 / 0.1);
-  --accent-border: oklch(0.54 0.16 226 / 0.36);
+  --accent: oklch(0.51 0.16 226);
+  --accent-hover: oklch(0.45 0.165 226);
+  --accent-bg: oklch(0.51 0.16 226 / 0.1);
+  --accent-border: oklch(0.51 0.16 226 / 0.36);
   --accent-fg: oklch(0.42 0.15 226);
 
   --ok: oklch(0.52 0.155 148);

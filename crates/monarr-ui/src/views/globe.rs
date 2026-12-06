@@ -207,11 +207,11 @@ pub fn GlobeView() -> impl IntoView {
                     </div>
 
                     <div class="globe-legend" aria-label="Map Legend and Privacy Mask">
-                        <span class="globe-leg-item"><span class="globe-swatch is-in"></span>"Inbound"</span>
-                        <span class="globe-leg-item"><span class="globe-swatch is-out"></span>"Outbound"</span>
-                        <span class="globe-leg-item"><span class="globe-swatch is-both"></span>"Both"</span>
-                        <span class="globe-leg-item"><span class="globe-swatch is-idle"></span>"Idle"</span>
-                        <span class="globe-leg-item"><span class="globe-swatch is-home"></span>"Home"</span>
+                        <span class="globe-leg-item"><span class="globe-glyph is-in" aria-hidden="true">"↓"</span><span class="globe-swatch is-in"></span>"Inbound"</span>
+                        <span class="globe-leg-item"><span class="globe-glyph is-out" aria-hidden="true">"↑"</span><span class="globe-swatch is-out"></span>"Outbound"</span>
+                        <span class="globe-leg-item"><span class="globe-glyph is-both" aria-hidden="true">"⇅"</span><span class="globe-swatch is-both"></span>"Both"</span>
+                        <span class="globe-leg-item"><span class="globe-glyph is-idle" aria-hidden="true">"◦"</span><span class="globe-swatch is-idle"></span>"Idle"</span>
+                        <span class="globe-leg-item"><span class="globe-glyph is-home" aria-hidden="true">"⌂"</span><span class="globe-swatch is-home"></span>"Home"</span>
                         <button id="globe-priv-btn" class="globe-priv-pill" type="button" data-gaction="togglePrivacy">"Zero-IP"</button>
                     </div>
 

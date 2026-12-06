@@ -28,6 +28,8 @@ pub enum IconKind {
     ChevronRight,
     Close,
     Play,
+    Pause,
+    Clock,
     Tv,
     Movie,
     Youtube,
@@ -132,6 +134,14 @@ pub fn Icon(kind: IconKind, #[prop(default = 16)] size: u32) -> impl IntoView {
         }.into_any(),
         IconKind::Play => view! {
             <polygon points="5 3 19 12 5 21 5 3" />
+        }.into_any(),
+        IconKind::Pause => view! {
+            <rect x="6" y="4" width="4" height="16" />
+            <rect x="14" y="4" width="4" height="16" />
+        }.into_any(),
+        IconKind::Clock => view! {
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 7v5l3 2" />
         }.into_any(),
         IconKind::Tv => view! {
             <rect x="2" y="7" width="20" height="15" rx="2" />

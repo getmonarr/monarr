@@ -230,6 +230,12 @@
   font-size: 12px;
 }
 .globe-leg-item { display: inline-flex; align-items: center; gap: 5px; }
+.globe-glyph { font-size: 13px; font-weight: 700; line-height: 1; display: inline-flex; align-items: center; justify-content: center; width: 14px; }
+.globe-glyph.is-in { color: var(--accent-fg); }
+.globe-glyph.is-out { color: var(--warn-fg); }
+.globe-glyph.is-both { color: var(--violet-fg); }
+.globe-glyph.is-idle { color: var(--ink-3); }
+.globe-glyph.is-home { color: var(--ink-1); }
 .globe-swatch { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 .globe-swatch.is-in { background: var(--accent); }
 .globe-swatch.is-out { background: var(--warn); }

@@ -1,11 +1,14 @@
-use crate::api::{api_get, arr_field, b_field, f_field, s_field, url_encode, window};
+use crate::api::{
+    api_get, api_post, api_post_urlencoded, arr_field, b_field, f_field, s_field, url_encode,
+    window,
+};
 use crate::components::icons::{Icon, IconKind};
 use crate::state::{
     AppState, DetailTarget, LibraryTab, LiveTvSubTab, OpsTab, PipelineTab, RequestsTab, Route,
     SettingsTab,
 };
 use leptos::prelude::*;
-use serde_json::Value;
+use serde_json::{json, Value};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -22,7 +25,13 @@ struct CmdEntry {
 enum CmdAction {
     Nav(Route),
     Detail(String),
+    TransferInspect(String),
     LiveTvChannel(String),
+    AddTorrent,
+    PauseAllTransfers,
+    ResumeAllTransfers,
+    ToggleAltSpeed,
+    OpenBtDials,
     ToggleTheme,
     ToggleDensity,
     ToggleIncognito,
@@ -266,6 +275,41 @@ pub fn CmdPalette() -> impl IntoView {
             });
         }
 
+        if is_admin {
+            all.push(CmdEntry {
+                group: "BT Action",
+                title: "Add Torrent / Magnet".to_string(),
+                subtitle: "Upload .torrent file or add magnet URI".to_string(),
+                action: CmdAction::AddTorrent,
+            });
+            all.push(CmdEntry {
+                group: "BT Action",
+                title: "Pause All Transfers".to_string(),
+                subtitle: "Pause every active torrent across backends".to_string(),
+                action: CmdAction::PauseAllTransfers,
+            });
+            all.push(CmdEntry {
+                group: "BT Action",
+                title: "Resume All Transfers".to_string(),
+                subtitle: "Resume all paused torrents across backends".to_string(),
+                action: CmdAction::ResumeAllTransfers,
+            });
+            all.push(CmdEntry {
+                group: "BT Action",
+                title: "Toggle Alt Speed".to_string(),
+                subtitle: "Switch global alternative speed limits".to_string(),
+                action: CmdAction::ToggleAltSpeed,
+            });
+            if app.is_module_running("bt-native") {
+                all.push(CmdEntry {
+                    group: "BT Action",
+                    title: "Open BT Dials".to_string(),
+                    subtitle: "Presets, RL Auto-Tune, Canary & 54 live tuning dials".to_string(),
+                    action: CmdAction::OpenBtDials,
+                });
+            }
+        }
+
         all.push(CmdEntry {
             group: "Action",
             title: "Toggle Dark / Light Theme".to_string(),
@@ -286,7 +330,7 @@ pub fn CmdPalette() -> impl IntoView {
         });
 
         if !q.is_empty() {
-            for item in catalog_cache.get().iter().take(400) {
+            for item in catalog_cache.get().iter() {
                 let t = s_field(item, &["title"]);
                 if t.to_lowercase().contains(&q) {
                     let id = s_field(item, &["id"]).to_string();
@@ -300,15 +344,19 @@ pub fn CmdPalette() -> impl IntoView {
                     });
                 }
             }
-            for tr in transfer_cache.get().iter().take(300) {
+            for tr in transfer_cache.get().iter() {
                 let name = s_field(tr, &["name"]);
-                if name.to_lowercase().contains(&q) {
-                    let tracker = s_field(tr, &["tracker_host", "category"]);
+                let hash = s_field(tr, &["info_hash", "hash"]);
+                let tracker = s_field(tr, &["tracker_domain", "tracker_host", "category"]);
+                if name.to_lowercase().contains(&q)
+                    || hash.to_lowercase().contains(&q)
+                    || tracker.to_lowercase().contains(&q)
+                {
                     all.push(CmdEntry {
                         group: "Transfer",
                         title: name.to_string(),
                         subtitle: tracker.to_string(),
-                        action: CmdAction::Nav(Route::Pipeline(PipelineTab::Transfers)),
+                        action: CmdAction::TransferInspect(hash.to_string()),
                     });
                 }
             }
@@ -363,9 +411,74 @@ pub fn CmdPalette() -> impl IntoView {
                 item_id: id,
                 initial_tab: "overview".to_string(),
             })),
+            CmdAction::TransferInspect(hash) => {
+                app.focus_transfer_hash.set(Some(hash));
+                app.navigate(Route::Pipeline(PipelineTab::Transfers));
+            }
             CmdAction::LiveTvChannel(id) => {
                 app.livetv_focus_channel.set(Some(id));
                 app.navigate(Route::Ops(OpsTab::LiveTv(LiveTvSubTab::Studio)));
+            }
+            CmdAction::AddTorrent => {
+                app.transfer_add_open.set(true);
+                app.navigate(Route::Pipeline(PipelineTab::Transfers));
+            }
+            CmdAction::PauseAllTransfers => {
+                spawn_local(async move {
+                    match api_post_urlencoded("/api/v2/torrents/pause", "hashes=all").await {
+                        Ok(_) => {
+                            app.toast("ok", "Paused all transfers");
+                            app.trigger_refresh();
+                        }
+                        Err(e) => app.toast("danger", format!("Pause all failed: {e}")),
+                    }
+                });
+            }
+            CmdAction::ResumeAllTransfers => {
+                spawn_local(async move {
+                    match api_post_urlencoded("/api/v2/torrents/resume", "hashes=all").await {
+                        Ok(_) => {
+                            app.toast("ok", "Resumed all transfers");
+                            app.trigger_refresh();
+                        }
+                        Err(e) => app.toast("danger", format!("Resume all failed: {e}")),
+                    }
+                });
+            }
+            CmdAction::ToggleAltSpeed => {
+                spawn_local(async move {
+                    match api_get("/api/v1/transfers/limits").await {
+                        Ok(cur) => {
+                            let next = !b_field(&cur, &["alt_speed_enabled"]);
+                            match api_post(
+                                "/api/v1/transfers/limits",
+                                json!({ "alt_speed_enabled": next }),
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    app.toast(
+                                        "ok",
+                                        if next {
+                                            "Alt speed limits enabled"
+                                        } else {
+                                            "Alt speed limits disabled"
+                                        },
+                                    );
+                                    app.trigger_refresh();
+                                }
+                                Err(e) => {
+                                    app.toast("danger", format!("Toggle alt speed failed: {e}"))
+                                }
+                            }
+                        }
+                        Err(e) => app.toast("danger", format!("Failed to read speed limits: {e}")),
+                    }
+                });
+            }
+            CmdAction::OpenBtDials => {
+                app.transfer_dials_open.set(true);
+                app.navigate(Route::Pipeline(PipelineTab::Transfers));
             }
             CmdAction::ToggleTheme => app.toggle_theme(),
             CmdAction::ToggleDensity => app.toggle_density(),

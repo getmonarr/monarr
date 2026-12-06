@@ -2,21 +2,81 @@ use crate::api::{arr_field, i_field, s_field};
 use crate::components::icons::{Icon, IconKind};
 use leptos::prelude::*;
 use serde_json::Value;
+use wasm_bindgen::JsCast;
+
+// ---------------------------------------------------------------------------
+// Pure-Rust Fixed-Row Viewport Virtualizer (~25-40 DOM rows for 1,500+ items)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VirtualWindow {
+    pub start: usize,
+    pub end: usize,
+    pub top_pad_px: f64,
+    pub bottom_pad_px: f64,
+    pub row_h: f64,
+}
+
+pub fn calc_virtual_window(
+    total: usize,
+    scroll_top: f64,
+    viewport_h: f64,
+    row_h: f64,
+    overscan: usize,
+) -> VirtualWindow {
+    if total == 0 || row_h <= 0.0 {
+        return VirtualWindow {
+            start: 0,
+            end: 0,
+            top_pad_px: 0.0,
+            bottom_pad_px: 0.0,
+            row_h: row_h.max(1.0),
+        };
+    }
+    let first_visible = (scroll_top.max(0.0) / row_h).floor() as usize;
+    let visible_count = (viewport_h / row_h).ceil() as usize + 1;
+    let start = first_visible.saturating_sub(overscan).min(total);
+    let end = (first_visible + visible_count + overscan).min(total);
+    let top_pad_px = (start as f64) * row_h;
+    let bottom_pad_px = (total.saturating_sub(end) as f64) * row_h;
+    VirtualWindow {
+        start,
+        end,
+        top_pad_px,
+        bottom_pad_px,
+        row_h,
+    }
+}
+
+pub fn on_virtual_scroll(sig: RwSignal<f64>) -> impl Fn(web_sys::Event) + Copy {
+    move |ev: web_sys::Event| {
+        if let Some(el) = ev
+            .current_target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        {
+            sig.set(el.scroll_top() as f64);
+        }
+    }
+}
 
 #[component]
-pub fn StatusBadge(tone: &'static str, label: String) -> impl IntoView {
-    let icon = match tone {
+pub fn StatusBadge(
+    tone: &'static str,
+    label: String,
+    #[prop(optional)] icon: Option<IconKind>,
+) -> impl IntoView {
+    let icon_kind = icon.unwrap_or(match tone {
         "ok" => IconKind::Check,
         "warn" => IconKind::Warn,
         "danger" => IconKind::Alert,
         "accent" => IconKind::Play,
         "violet" => IconKind::Shield,
         _ => IconKind::Info,
-    };
+    });
     let cls = format!("badge {tone}");
     view! {
         <span class=cls>
-            <Icon kind=icon size=12 />
+            <Icon kind=icon_kind size=12 />
             <span>{label}</span>
         </span>
     }

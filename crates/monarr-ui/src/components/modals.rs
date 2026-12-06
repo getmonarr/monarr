@@ -17,6 +17,7 @@ pub fn GlobalModals() -> impl IntoView {
         <HelpAssistantModal />
         <PrMergeModal />
         <UnifiedDeleteModal />
+        <TransferRemoveModal />
     }
 }
 
@@ -567,8 +568,7 @@ pub(crate) mod ui_kit {
     }
 
     pub fn btn(cls: &'static str, label: &'static str, cb: Box<dyn Fn()>) -> AnyView {
-        view! { <button class=cls type="button" on:click=move |_| cb()>{label}</button> }
-            .into_any()
+        view! { <button class=cls type="button" on:click=move |_| cb()>{label}</button> }.into_any()
     }
 
     pub fn btn_dis(
@@ -756,7 +756,10 @@ pub(crate) mod ui_kit {
                             spawn_mutation(
                                 app,
                                 "POST",
-                                format!("/api/v1/subtitles/files/{}/download", url_encode(&fid_req)),
+                                format!(
+                                    "/api/v1/subtitles/files/{}/download",
+                                    url_encode(&fid_req)
+                                ),
                                 Some(payload.clone()),
                                 "Subtitle download queued",
                                 Some(tick),
@@ -812,7 +815,12 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String) -> AnyView {
             return;
         }
         spawn_local(async move {
-            match api_get(&format!("/api/v1/subtitles/items/{}/tracks", url_encode(&id))).await {
+            match api_get(&format!(
+                "/api/v1/subtitles/items/{}/tracks",
+                url_encode(&id)
+            ))
+            .await
+            {
                 Ok(v) => {
                     sel_prof.set(if b_field(&v, &["disabled"]) {
                         "__disabled__".to_string()
@@ -877,7 +885,10 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String) -> AnyView {
                     k::dyn_v(Box::new(move || {
                         let mut opts = vec![
                             (String::new(), "Inherit Default Profile".to_string()),
-                            ("__disabled__".to_string(), "Disabled for this Item".to_string()),
+                            (
+                                "__disabled__".to_string(),
+                                "Disabled for this Item".to_string(),
+                            ),
                         ];
                         for p in profiles.get() {
                             opts.push((
@@ -896,7 +907,9 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String) -> AnyView {
                             let id = id_sv.get_value();
                             let chosen = sel_prof.get_untracked();
                             let body = match chosen.as_str() {
-                                "__disabled__" => json!({ "profile_id": Value::Null, "disabled": true }),
+                                "__disabled__" => {
+                                    json!({ "profile_id": Value::Null, "disabled": true })
+                                }
                                 "" => json!({ "profile_id": Value::Null, "disabled": false }),
                                 pid => json!({ "profile_id": pid, "disabled": false }),
                             };
@@ -936,7 +949,10 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String) -> AnyView {
                 if sr.is_null() {
                     return ().into_any();
                 }
-                let heading = format!("Search Candidates ({})", arr_field(&sr, &["candidates"]).len());
+                let heading = format!(
+                    "Search Candidates ({})",
+                    arr_field(&sr, &["candidates"]).len()
+                );
                 k::render_sub_candidates(
                     app,
                     heading,
@@ -1112,13 +1128,36 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String) -> AnyView {
                             return;
                         };
                         let lang = up_lang.get_untracked();
-                        let lang = if lang.trim().is_empty() { "en" } else { lang.trim() };
+                        let lang = if lang.trim().is_empty() {
+                            "en"
+                        } else {
+                            lang.trim()
+                        };
                         let _ = form.append_with_blob_and_filename("file", &file, &file.name());
                         let _ = form.append_with_str("lang", lang);
-                        let _ = form.append_with_str("forced", if up_forced.get_untracked() { "true" } else { "false" });
-                        let _ = form.append_with_str("hi", if up_hi.get_untracked() { "true" } else { "false" });
+                        let _ = form.append_with_str(
+                            "forced",
+                            if up_forced.get_untracked() {
+                                "true"
+                            } else {
+                                "false"
+                            },
+                        );
+                        let _ = form.append_with_str(
+                            "hi",
+                            if up_hi.get_untracked() {
+                                "true"
+                            } else {
+                                "false"
+                            },
+                        );
                         spawn_local(async move {
-                            match api_post_form(&format!("/api/v1/subtitles/files/{}/upload", url_encode(&fid)), &form).await {
+                            match api_post_form(
+                                &format!("/api/v1/subtitles/files/{}/upload", url_encode(&fid)),
+                                &form,
+                            )
+                            .await
+                            {
                                 Ok(_) => {
                                     inp.set_value("");
                                     app.toast("ok", "Subtitle uploaded");
@@ -1627,6 +1666,211 @@ fn UnifiedDeleteModal() -> impl IntoView {
                                         });
                                     }
                                 >"Delete Permanently"</button>
+                            </div>
+                        </div>
+                    </div>
+                }
+            }}
+        </Show>
+    }
+}
+
+#[component]
+fn TransferRemoveModal() -> impl IntoView {
+    let app = expect_context::<AppState>();
+    let delete_policy = RwSignal::new("torrent_only".to_string());
+    let ack = RwSignal::new(false);
+    let busy = RwSignal::new(false);
+    let audit_loading = RwSignal::new(false);
+    let audit_matches = RwSignal::new(Vec::<Value>::new());
+
+    Effect::new(move |_| {
+        if let Some(target) = app.transfer_remove_target.get() {
+            delete_policy.set("torrent_only".to_string());
+            ack.set(false);
+            audit_matches.set(Vec::new());
+            audit_loading.set(true);
+            let hashes = target.hashes.clone();
+            spawn_local(async move {
+                if let Ok(v) = api_get("/api/v1/guardian/audit").await {
+                    let entries = arr_field(&v, &["entries", "items", "transfers"]);
+                    let matched: Vec<Value> = entries
+                        .iter()
+                        .filter(|e| {
+                            let h = s_field(e, &["info_hash", "hash"]);
+                            hashes.iter().any(|t| t.eq_ignore_ascii_case(h))
+                        })
+                        .cloned()
+                        .collect();
+                    audit_matches.set(matched);
+                }
+                audit_loading.set(false);
+            });
+        }
+    });
+
+    view! {
+        <Show when=move || app.transfer_remove_target.get().is_some()>
+            {move || {
+                let target = app.transfer_remove_target.get().unwrap();
+                let hashes = target.hashes.clone();
+                let label = target.label.clone();
+                let tracker = target.tracker.clone();
+                let is_private = target.is_private;
+                let count = hashes.len();
+
+                view! {
+                    <div class="backdrop confirm-layer" on:click=move |_| app.transfer_remove_target.set(None)>
+                        <div class="modal-card narrow" role="dialog" aria-modal="true" aria-label="Remove Transfer Confirmation" on:click=move |ev| ev.stop_propagation()>
+                            <div class="modal-head">
+                                <div style="min-width:0;">
+                                    <h3 class="sensitive-text trunc">{format!("Remove Transfer — {label}")}</h3>
+                                    <div class="card-sub sensitive-text">
+                                        {format!("{count} transfer(s) · {tracker}{}", if is_private { " · Private Tracker" } else { "" })}
+                                    </div>
+                                </div>
+                                <button class="btn sm" type="button" on:click=move |_| app.transfer_remove_target.set(None)>"Close"</button>
+                            </div>
+                            <div class="modal-body">
+                                // Phase 1: Dry-run Hardlink (nlink > 1) & HnR Safety Context
+                                {move || {
+                                    if audit_loading.get() {
+                                        return view! { <div class="subbox field-hint">"Checking HnR obligations & hardlink (nlink > 1) safety..."</div> }.into_any();
+                                    }
+                                    let rows = audit_matches.get();
+                                    let hnr_count = rows
+                                        .iter()
+                                        .filter(|r| s_field(r, &["classification"]).contains("hn_r"))
+                                        .count();
+                                    let hardlink_files: i64 = rows
+                                        .iter()
+                                        .map(|r| i_field(r, &["shared_hardlinks"]).max(0))
+                                        .sum();
+                                    let hl_torrents = rows
+                                        .iter()
+                                        .filter(|r| {
+                                            i_field(r, &["shared_hardlinks"]) > 0
+                                                || s_field(r, &["classification"]).contains("hardlink")
+                                        })
+                                        .count();
+                                    view! {
+                                        <div class="stack" style="gap:8px;">
+                                            {(hnr_count > 0).then(|| view! {
+                                                <div class="banner danger" role="alert">
+                                                    <StatusBadge tone="danger" label=format!("HnR Risk ({hnr_count})") />
+                                                    <span>"Active Hit-and-Run obligation detected! Removing before meeting seed time/ratio may incur tracker penalties."</span>
+                                                </div>
+                                            })}
+                                            {(hardlink_files > 0 || hl_torrents > 0).then(|| view! {
+                                                <div class="banner warn" role="status">
+                                                    <StatusBadge tone="warn" label=format!("Hardlinks nlink > 1 ({hardlink_files} files)") />
+                                                    <span>"Shared library / cross-seed hardlinks detected. safe_hardlink preserves shared inodes (nlink > 1); torrent_only leaves all disk files untouched."</span>
+                                                </div>
+                                            })}
+                                            {(!rows.is_empty()).then(|| view! {
+                                                <div class="subbox stack" style="gap:4px;">
+                                                    <div class="field-label">"Guardian Safety Verdict"</div>
+                                                    {rows.into_iter().take(6).map(|r| {
+                                                        let nm = s_field(&r, &["name"]).to_string();
+                                                        let cls = s_field(&r, &["classification"]).to_string();
+                                                        let reason = s_field(&r, &["reason"]).to_string();
+                                                        let hl = i_field(&r, &["shared_hardlinks"]).max(0);
+                                                        let tone = if cls.contains("hn_r") { "danger" } else if cls.contains("hardlink") || hl > 0 { "warn" } else if cls.contains("eligible") { "ok" } else { "info" };
+                                                        view! {
+                                                            <div class="row" style="font-size:12px;">
+                                                                <span class="sensitive-text trunc" style="flex:1;">{nm}</span>
+                                                                <StatusBadge tone=tone label=format!("{cls} · nlink>1: {hl}") />
+                                                            </div>
+                                                            {(!reason.is_empty()).then(|| view! { <div class="field-hint sensitive-text">{reason}</div> })}
+                                                        }
+                                                    }).collect_view()}
+                                                </div>
+                                            })}
+                                            {(hnr_count == 0 && hardlink_files == 0 && hl_torrents == 0).then(|| view! {
+                                                <div class="subbox field-hint">"No active HnR lock or shared hardlink (nlink > 1) conflicts reported. Default policy keeps all files on disk."</div>
+                                            })}
+                                        </div>
+                                    }.into_any()
+                                }}
+
+                                // Explicit Policy Radio Choice
+                                <div class="subbox stack" style="gap:8px;">
+                                    <div class="field-label">"Delete Policy"</div>
+                                    <label class="check-row">
+                                        <input
+                                            type="radio"
+                                            name="transfer_remove_policy"
+                                            value="torrent_only"
+                                            prop:checked=move || delete_policy.get() == "torrent_only"
+                                            on:change=move |_| delete_policy.set("torrent_only".to_string())
+                                        />
+                                        <span><strong>"Remove torrent only — keep disk files"</strong>" (torrent_only · default)"</span>
+                                    </label>
+                                    <label class="check-row">
+                                        <input
+                                            type="radio"
+                                            name="transfer_remove_policy"
+                                            value="safe_hardlink"
+                                            prop:checked=move || delete_policy.get() == "safe_hardlink"
+                                            on:change=move |_| delete_policy.set("safe_hardlink".to_string())
+                                        />
+                                        <span><strong>"Remove torrent + unshared files"</strong>" (safe_hardlink — preserves nlink > 1 inodes)"</span>
+                                    </label>
+                                </div>
+
+                                // Phase 2 Confirm Gate
+                                <label class="check-row">
+                                    <input
+                                        type="checkbox"
+                                        prop:checked=move || ack.get()
+                                        on:change=move |ev| ack.set(event_target_checked(&ev))
+                                    />
+                                    <span>
+                                        {move || format!(
+                                            "Phase-2 Confirm: remove {count} transfer(s) using policy '{}'",
+                                            delete_policy.get()
+                                        )}
+                                    </span>
+                                </label>
+                            </div>
+                            <div class="modal-foot">
+                                <button class="btn" type="button" on:click=move |_| app.transfer_remove_target.set(None)>"Cancel"</button>
+                                <button
+                                    class="btn danger"
+                                    type="button"
+                                    disabled=move || !ack.get() || busy.get() || audit_loading.get()
+                                    on:click=move |_| {
+                                        busy.set(true);
+                                        let list = hashes.clone();
+                                        let pol = delete_policy.get_untracked();
+                                        spawn_local(async move {
+                                            let mut ok = 0usize;
+                                            let mut first_err: Option<String> = None;
+                                            for h in &list {
+                                                match api_post(
+                                                    &format!("/api/v1/transfers/{}/control", url_encode(h)),
+                                                    json!({ "action": "remove", "delete_policy": pol }),
+                                                ).await {
+                                                    Ok(_) => ok += 1,
+                                                    Err(e) => {
+                                                        if first_err.is_none() {
+                                                            first_err = Some(e.to_string());
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            busy.set(false);
+                                            if let Some(err) = first_err {
+                                                app.toast("danger", format!("Removed {ok}/{}; error: {err}", list.len()));
+                                            } else {
+                                                app.transfer_remove_target.set(None);
+                                                app.escape_tick.update(|n| *n += 1);
+                                                app.toast("ok", format!("Removed {ok} transfer(s) ({pol})"));
+                                            }
+                                            app.trigger_refresh();
+                                        });
+                                    }
+                                >"Remove Transfer"</button>
                             </div>
                         </div>
                     </div>

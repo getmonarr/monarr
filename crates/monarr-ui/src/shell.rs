@@ -16,6 +16,25 @@ use wasm_bindgen_futures::spawn_local;
 pub fn AdminShell(children: Children) -> impl IntoView {
     let app = expect_context::<AppState>();
 
+    let dl_lim_kib = RwSignal::new("0".to_string());
+    let ul_lim_kib = RwSignal::new("0".to_string());
+    let alt_speed = RwSignal::new(false);
+    let lim_busy = RwSignal::new(false);
+
+    Effect::new(move |_| {
+        if app.speed_popover_open.get() {
+            spawn_local(async move {
+                if let Ok(v) = api_get("/api/v1/transfers/limits").await {
+                    let dl = i_field(&v, &["download_limit_bps"]).max(0) / 1024;
+                    let ul = i_field(&v, &["upload_limit_bps"]).max(0) / 1024;
+                    dl_lim_kib.set(dl.to_string());
+                    ul_lim_kib.set(ul.to_string());
+                    alt_speed.set(b_field(&v, &["alt_speed_enabled"]));
+                }
+            });
+        }
+    });
+
     let is_active = move |r: &Route| -> bool {
         let cur = app.route.get();
         matches!(
@@ -230,14 +249,26 @@ pub fn AdminShell(children: Children) -> impl IntoView {
                                     on:click=move |_| app.navigate(Route::Settings(SettingsTab::Setup))
                                 >"Read-Only"</button>
                             })}
-                            <div class="live-rate-pill desktop-only" title="Live aggregate transfer throughput">
+                            <button
+                                class=move || if alt_speed.get() { "live-rate-pill desktop-only alt-on" } else { "live-rate-pill desktop-only" }
+                                type="button"
+                                title="Global speed & Alt-Speed limits (click to configure)"
+                                on:click=move |_| {
+                                    app.modules_popover_open.set(false);
+                                    app.speed_popover_open.update(|v| *v = !*v);
+                                }
+                            >
                                 <span style="color:var(--accent-fg);">{format!("↓ {}", fmt_speed(dl))}</span>
                                 <span style="color:var(--warn-fg);">{format!("↑ {}", fmt_speed(ul))}</span>
-                            </div>
+                                {move || alt_speed.get().then(|| view! { <span class="badge warn">"ALT"</span> })}
+                            </button>
                             <button
                                 class=mod_btn_cls
                                 type="button"
-                                on:click=move |_| app.modules_popover_open.update(|v| *v = !*v)
+                                on:click=move |_| {
+                                    app.speed_popover_open.set(false);
+                                    app.modules_popover_open.update(|v| *v = !*v);
+                                }
                                 title=mod_btn_title
                             >
                                 {format!("{running}/{compiled} mod")}
@@ -296,6 +327,78 @@ pub fn AdminShell(children: Children) -> impl IntoView {
                     </button>
                 </div>
             </header>
+
+            <Show when=move || app.speed_popover_open.get()>
+                <div class="popover-card" role="dialog" aria-label="Global Speed and Alt-Speed Limits">
+                    <div class="row">
+                        <strong>"Global Speed & Alt-Speed"</strong>
+                        <button class="btn xs" type="button" on:click=move |_| app.speed_popover_open.set(false)>"Close"</button>
+                    </div>
+                    <div class="row">
+                        <span class="field-hint">"Alt-Speed Mode"</span>
+                        <button
+                            class=move || if alt_speed.get() { "btn sm warning" } else { "btn sm" }
+                            type="button"
+                            disabled=move || lim_busy.get()
+                            on:click=move |_| {
+                                let next = !alt_speed.get_untracked();
+                                lim_busy.set(true);
+                                spawn_local(async move {
+                                    let res = api_post("/api/v1/transfers/limits", json!({ "alt_speed_enabled": next })).await;
+                                    lim_busy.set(false);
+                                    match res {
+                                        Ok(_) => {
+                                            alt_speed.set(next);
+                                            app.toast("ok", if next { "Alt-Speed enabled" } else { "Alt-Speed disabled" });
+                                        }
+                                        Err(e) => app.toast("danger", format!("Alt-Speed toggle failed: {e}")),
+                                    }
+                                });
+                            }
+                        >
+                            {move || if alt_speed.get() { "Alt-Speed: ON" } else { "Alt-Speed: OFF" }}
+                        </button>
+                    </div>
+                    <div class="two-col">
+                        <div class="field">
+                            <label class="field-label">"DL Cap (KiB/s)"</label>
+                            <input type="number" min="0" class="input-sm mono" prop:value=move || dl_lim_kib.get() on:input=move |ev| dl_lim_kib.set(event_target_value(&ev)) />
+                        </div>
+                        <div class="field">
+                            <label class="field-label">"UL Cap (KiB/s)"</label>
+                            <input type="number" min="0" class="input-sm mono" prop:value=move || ul_lim_kib.get() on:input=move |ev| ul_lim_kib.set(event_target_value(&ev)) />
+                        </div>
+                    </div>
+                    <div class="row">
+                        <span class="field-hint">"0 = Unlimited"</span>
+                        <button
+                            class="btn sm primary"
+                            type="button"
+                            disabled=move || lim_busy.get()
+                            on:click=move |_| {
+                                let dl = dl_lim_kib.get_untracked().trim().parse::<u64>().unwrap_or(0).saturating_mul(1024);
+                                let ul = ul_lim_kib.get_untracked().trim().parse::<u64>().unwrap_or(0).saturating_mul(1024);
+                                let alt = alt_speed.get_untracked();
+                                lim_busy.set(true);
+                                spawn_local(async move {
+                                    let res = api_post(
+                                        "/api/v1/transfers/limits",
+                                        json!({ "download_limit_bps": dl, "upload_limit_bps": ul, "alt_speed_enabled": alt }),
+                                    ).await;
+                                    lim_busy.set(false);
+                                    match res {
+                                        Ok(_) => {
+                                            app.toast("ok", "Global speed limits saved");
+                                            app.trigger_refresh();
+                                        }
+                                        Err(e) => app.toast("danger", format!("Save limits failed: {e}")),
+                                    }
+                                });
+                            }
+                        >"Apply Limits"</button>
+                    </div>
+                </div>
+            </Show>
 
             <Show when=move || app.modules_popover_open.get()>
                 <div class="popover-card" role="dialog" aria-label="Module Status">

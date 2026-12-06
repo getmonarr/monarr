@@ -395,6 +395,14 @@ pub struct DeleteTarget {
 }
 
 #[derive(Clone, Debug)]
+pub struct TransferRemoveTarget {
+    pub hashes: Vec<String>,
+    pub label: String,
+    pub is_private: bool,
+    pub tracker: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct HelpContext {
     pub topic: String,
     pub summary: String,
@@ -420,10 +428,16 @@ pub struct AppState {
     pub cmd_open: RwSignal<bool>,
     pub shortcuts_open: RwSignal<bool>,
     pub modules_popover_open: RwSignal<bool>,
+    pub speed_popover_open: RwSignal<bool>,
     pub detail_target: RwSignal<Option<DetailTarget>>,
     pub isearch_target: RwSignal<Option<ISearchTarget>>,
     pub danger_confirm: RwSignal<Option<DangerConfirmReq>>,
     pub delete_target: RwSignal<Option<DeleteTarget>>,
+    pub transfer_remove_target: RwSignal<Option<TransferRemoveTarget>>,
+    pub focus_transfer_hash: RwSignal<Option<String>>,
+    pub transfer_add_open: RwSignal<bool>,
+    pub transfer_dials_open: RwSignal<bool>,
+    pub escape_tick: RwSignal<u64>,
     pub help_ctx: RwSignal<Option<HelpContext>>,
     pub pr_merge_target: RwSignal<Option<Value>>,
     pub globe_hash_filter: RwSignal<Option<String>>,
@@ -468,10 +482,16 @@ impl AppState {
             cmd_open: RwSignal::new(false),
             shortcuts_open: RwSignal::new(false),
             modules_popover_open: RwSignal::new(false),
+            speed_popover_open: RwSignal::new(false),
             detail_target: RwSignal::new(None),
             isearch_target: RwSignal::new(None),
             danger_confirm: RwSignal::new(None),
             delete_target: RwSignal::new(None),
+            transfer_remove_target: RwSignal::new(None),
+            focus_transfer_hash: RwSignal::new(None),
+            transfer_add_open: RwSignal::new(false),
+            transfer_dials_open: RwSignal::new(false),
+            escape_tick: RwSignal::new(0),
             help_ctx: RwSignal::new(None),
             pr_merge_target: RwSignal::new(None),
             globe_hash_filter: RwSignal::new(None),
@@ -497,6 +517,7 @@ impl AppState {
         self.route.set(target);
         self.mobile_rail_open.set(false);
         self.modules_popover_open.set(false);
+        self.speed_popover_open.set(false);
     }
 
     pub fn toast(&self, kind: &str, msg: impl Into<String>) {

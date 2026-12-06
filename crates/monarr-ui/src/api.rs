@@ -33,6 +33,14 @@ pub fn document() -> web_sys::Document {
     window().document().expect("browser document")
 }
 
+pub fn document_is_visible() -> bool {
+    js_sys::Reflect::get(&document(), &JsValue::from_str("visibilityState"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .map(|s| s == "visible")
+        .unwrap_or(true)
+}
+
 pub fn get_stored(key: &str) -> Option<String> {
     let w = window();
     if let Ok(Some(ls)) = w.local_storage() {
@@ -213,6 +221,13 @@ pub async fn api_req(method: &str, path: &str, body: Option<Value>) -> Result<Va
 pub async fn api_post_form(path: &str, form: &web_sys::FormData) -> Result<Value, ApiError> {
     let (opts, headers) = api_base_init("POST")?;
     opts.set_body(form.as_ref());
+    api_send_req(path, &opts, &headers).await
+}
+
+pub async fn api_post_urlencoded(path: &str, body: &str) -> Result<Value, ApiError> {
+    let (opts, headers) = api_base_init("POST")?;
+    let _ = headers.set("Content-Type", "application/x-www-form-urlencoded");
+    opts.set_body(&JsValue::from_str(body));
     api_send_req(path, &opts, &headers).await
 }
 

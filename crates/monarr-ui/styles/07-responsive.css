@@ -104,6 +104,7 @@
   .btn,
   .btn.sm,
   .btn.xs,
+  .bt-health-btn,
   .subnav-tab,
   .seg-btn,
   .globe-seg-btn,
@@ -133,6 +134,7 @@
   .btn.sm,
   .btn.xs,
   .btn.icon-btn,
+  .bt-health-btn,
   .globe-seg-btn,
   .globe-seg.compact .globe-seg-btn,
   .globe-exit-btn,
@@ -188,6 +190,7 @@
   input:not([type="checkbox"]):not([type="radio"]),
   select {
     min-height: 44px !important;
+    min-width: 44px;
     height: auto;
   }
   summary {

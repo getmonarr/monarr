@@ -58,12 +58,17 @@ fn App() -> impl IntoView {
                     app.cmd_open.set(false);
                     app.shortcuts_open.set(false);
                     app.modules_popover_open.set(false);
+                    app.speed_popover_open.set(false);
                     app.danger_confirm.set(None);
                     app.delete_target.set(None);
+                    app.transfer_remove_target.set(None);
+                    app.transfer_add_open.set(false);
+                    app.transfer_dials_open.set(false);
                     app.isearch_target.set(None);
                     app.help_ctx.set(None);
                     app.pr_merge_target.set(None);
                     app.detail_target.set(None);
+                    app.escape_tick.update(|n| *n += 1);
                     return;
                 }
 
