@@ -1,4 +1,4 @@
-use crate::merkle::compute_piece_merkle_root;
+use crate::merkle::{compute_piece_merkle_root, compute_single_piece_file_merkle_root};
 use crate::metainfo::{TorrentMetainfo, TorrentVersion};
 use crate::partfile::PartfileStore;
 use crate::telemetry::BtTelemetryCounters;
@@ -257,6 +257,7 @@ pub struct V2PieceSlot {
     pub file_offset: u64,
     pub len: usize,
     pub expected_root: Option<[u8; 32]>,
+    pub is_single_piece_file: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -324,6 +325,7 @@ impl PieceMap {
                         file_offset: off,
                         len,
                         expected_root,
+                        is_single_piece_file: num_p == 1,
                     });
                 }
             }
@@ -369,6 +371,12 @@ impl PieceMap {
         self.v2_pieces
             .get(index as usize)
             .and_then(|s| s.expected_root)
+    }
+
+    pub fn is_single_piece_v2_file(&self, index: u32) -> bool {
+        self.v2_pieces
+            .get(index as usize)
+            .is_some_and(|s| s.is_single_piece_file)
     }
 
     pub fn verified_bytes(&self, bf: &Bitfield) -> u64 {
@@ -1566,8 +1574,13 @@ impl DiskIoEngine {
                 MonarrError::Storage(format!("missing BEP-52 hash for piece {piece}"))
             })?;
             let piece_len = map.piece_length as usize;
+            let is_single_piece_file = map.is_single_piece_v2_file(piece);
             let (d, ok) = tokio::task::spawn_blocking(move || {
-                let got = compute_piece_merkle_root(&data, piece_len);
+                let got = if is_single_piece_file {
+                    compute_single_piece_file_merkle_root(&data)
+                } else {
+                    compute_piece_merkle_root(&data, piece_len)
+                };
                 (data, got == expected_v2)
             })
             .await
@@ -1812,10 +1825,12 @@ impl DiskIoEngine {
                         }
                         pos += slice.len;
                     }
-                    if ok
-                        && compute_piece_merkle_root(&piece_buf, map.piece_length as usize)
-                            == expected_v2
-                    {
+                    let got_v2 = if map.is_single_piece_v2_file(piece_idx) {
+                        compute_single_piece_file_merkle_root(&piece_buf)
+                    } else {
+                        compute_piece_merkle_root(&piece_buf, map.piece_length as usize)
+                    };
+                    if ok && got_v2 == expected_v2 {
                         bf.set(piece_idx);
                     }
                     continue;
@@ -2677,7 +2692,11 @@ mod tests {
 
         let after_lib_meta = std::fs::metadata(&library_link).unwrap();
         let after_tor_meta = std::fs::metadata(&torrent_file).unwrap();
-        assert_eq!(after_lib_meta.ino(), orig_ino, "sibling inode must not change");
+        assert_eq!(
+            after_lib_meta.ino(),
+            orig_ino,
+            "sibling inode must not change"
+        );
         assert_eq!(after_lib_meta.nlink(), 1, "sibling link count drops to 1");
         assert_eq!(after_tor_meta.nlink(), 1, "torrent file is now unshared");
         assert_ne!(
@@ -2713,7 +2732,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(std::fs::metadata(&library_link2).unwrap().ino(), cold_orig_ino);
+        assert_eq!(
+            std::fs::metadata(&library_link2).unwrap().ino(),
+            cold_orig_ino
+        );
         assert_eq!(std::fs::read(&library_link2).unwrap(), updated_file1);
         assert_eq!(std::fs::read(&torrent_file).unwrap(), original_file1);
         assert_ne!(

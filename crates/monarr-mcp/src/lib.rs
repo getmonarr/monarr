@@ -962,7 +962,10 @@ mod tests {
                 "rl_bandit": { "active_context": "large_fast", "rl_tunable_dials_count": 48 }
             }))
         }
-        async fn add_transfer(&self, _req: monarr_core::AddTransferRequest) -> Result<TransferInfo> {
+        async fn add_transfer(
+            &self,
+            _req: monarr_core::AddTransferRequest,
+        ) -> Result<TransferInfo> {
             self.control_calls.fetch_add(1, Ordering::SeqCst);
             Ok(TransferInfo {
                 id: "t-added".into(),
@@ -1022,7 +1025,9 @@ mod tests {
             priority: u8,
         ) -> Result<Value> {
             self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(json!({ "ok": true, "info_hash": info_hash, "file_ids": file_ids, "priority": priority }))
+            Ok(
+                json!({ "ok": true, "info_hash": info_hash, "file_ids": file_ids, "priority": priority }),
+            )
         }
         async fn edit_transfer_trackers(&self, info_hash: &str, req: Value) -> Result<Value> {
             self.control_calls.fetch_add(1, Ordering::SeqCst);
@@ -2874,7 +2879,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_dials_preserve_keys_and_telemetry_redacts_session_key_udp_magnet_and_fences_bidi() {
+    async fn mcp_dials_preserve_keys_and_telemetry_redacts_session_key_udp_magnet_and_fences_bidi()
+    {
         let ctrl = Arc::new(DummyControl::new(MonarrConfig::default()));
         ctrl.transfers.write().await.push(TransferInfo {
             id: "t-bidi".into(),
@@ -2976,8 +2982,7 @@ mod tests {
                 .unwrap();
             assert_eq!(resp["result"]["isError"], false, "{tool}");
             assert_eq!(
-                resp["result"]["structuredContent"]["untrusted_external_data"],
-                true,
+                resp["result"]["structuredContent"]["untrusted_external_data"], true,
                 "{tool}"
             );
             let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
@@ -3008,7 +3013,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_enforces_read_only_and_confirm_gates_on_all_six_tools_and_enriches_remove_preview() {
+    async fn mcp_enforces_read_only_and_confirm_gates_on_all_six_tools_and_enriches_remove_preview()
+    {
         let ctrl = Arc::new(DummyControl::new(MonarrConfig::default()));
         ctrl.transfers.write().await.push(TransferInfo {
             id: "t-rem".into(),
@@ -3084,7 +3090,10 @@ mod tests {
                 }))
                 .await
                 .unwrap();
-            assert_eq!(resp["result"]["isError"], true, "read_only must block {tool}");
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "read_only must block {tool}"
+            );
             assert!(
                 resp["result"]["content"][0]["text"]
                     .as_str()
@@ -3149,7 +3158,10 @@ mod tests {
                 }))
                 .await
                 .unwrap();
-            assert_eq!(exec["result"]["isError"], false, "{tool} confirm exec: {exec}");
+            assert_eq!(
+                exec["result"]["isError"], false,
+                "{tool} confirm exec: {exec}"
+            );
             if tool == "monarr_transfer_tune" {
                 let steps = &exec["result"]["structuredContent"]["steps"];
                 assert_eq!(steps["tune"]["ok"], true);

@@ -2500,16 +2500,17 @@ impl McpServer {
         }
 
         if let Ok(audit) = self.control.guardian_audit().await {
-            if let Some(entry) = audit
-                .get("entries")
-                .and_then(Value::as_array)
-                .and_then(|entries| {
-                    entries.iter().find(|e| {
-                        e.get("info_hash")
-                            .and_then(Value::as_str)
-                            .is_some_and(|h| h.eq_ignore_ascii_case(hash))
+            if let Some(entry) =
+                audit
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .and_then(|entries| {
+                        entries.iter().find(|e| {
+                            e.get("info_hash")
+                                .and_then(Value::as_str)
+                                .is_some_and(|h| h.eq_ignore_ascii_case(hash))
+                        })
                     })
-                })
             {
                 if let Some(v) = entry.get("classification") {
                     ctx.entry("hnr_classification".to_string())

@@ -304,22 +304,21 @@ pub fn save_compact_state(resume_dir: &Path, state: &CompactTorrentState) -> Res
         create_dir_all_0700(parent)?;
     }
     let trimmed;
-    let to_write = if state.metainfo_fallback.is_some()
-        && torrent_file_path(resume_dir, &hash).exists()
-    {
-        let mut c = state.clone();
-        c.metainfo_fallback = None;
-        trimmed = c;
-        &trimmed
-    } else {
-        state
-    };
+    let to_write =
+        if state.metainfo_fallback.is_some() && torrent_file_path(resume_dir, &hash).exists() {
+            let mut c = state.clone();
+            c.metainfo_fallback = None;
+            trimmed = c;
+            &trimmed
+        } else {
+            state
+        };
     let envelope = CompactStateEnvelopeRef {
         schema_version: COMPACT_STATE_SCHEMA_VERSION,
         state: to_write,
     };
-    let data = serde_json::to_vec_pretty(&envelope)
-        .map_err(|e| MonarrError::Internal(e.to_string()))?;
+    let data =
+        serde_json::to_vec_pretty(&envelope).map_err(|e| MonarrError::Internal(e.to_string()))?;
     write_file_atomic_0600_with_sync(&target, &data, true)?;
     Ok(())
 }
@@ -361,16 +360,15 @@ pub fn load_all_states_detailed(resume_dir: &Path) -> Result<ResumeLoadReport> {
             let parsed = serde_json::from_slice::<CompactStateEnvelopeOwned>(&raw)
                 .map_err(|e| format!("corrupt compact resume JSON: {e}"))
                 .and_then(|env| {
-                    if env.schema_version == 0
-                        || env.schema_version > COMPACT_STATE_SCHEMA_VERSION
+                    if env.schema_version == 0 || env.schema_version > COMPACT_STATE_SCHEMA_VERSION
                     {
                         return Err(format!(
                             "unsupported compact resume schema_version {}",
                             env.schema_version
                         ));
                     }
-                    let hash = validate_info_hash_hex(&env.state.info_hash)
-                        .map_err(|e| e.to_string())?;
+                    let hash =
+                        validate_info_hash_hex(&env.state.info_hash).map_err(|e| e.to_string())?;
                     Ok((hash, env.state))
                 });
             let (hash, st) = match parsed {
@@ -742,7 +740,10 @@ mod tests {
             "must quarantine exactly 1 corrupt .json"
         );
         assert_eq!(report.recoverable_hashes, vec![corrupt_hash.clone()]);
-        assert!(!corrupt_path.exists(), "corrupt .json should be moved aside");
+        assert!(
+            !corrupt_path.exists(),
+            "corrupt .json should be moved aside"
+        );
         let quarantined = PathBuf::from(format!("{}.corrupt", corrupt_path.display()));
         assert!(
             quarantined.exists(),

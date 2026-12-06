@@ -17861,7 +17861,8 @@ pub(crate) fn validate_config_patch_policy(
             }
         }
     }
-    if candidate.bt_native.approved_private_trackers != current.bt_native.approved_private_trackers {
+    if candidate.bt_native.approved_private_trackers != current.bt_native.approved_private_trackers
+    {
         if let Some(strict) = candidate
             .bt_native
             .approved_private_trackers
@@ -21509,7 +21510,10 @@ mod tests {
 
         // Direct ControlPlane::set_transfer_location must reject /tmp/outside-root with Policy.
         let err_outside = rt
-            .set_transfer_location("0123456789abcdef0123456789abcdef01234567", "/tmp/outside-root")
+            .set_transfer_location(
+                "0123456789abcdef0123456789abcdef01234567",
+                "/tmp/outside-root",
+            )
             .await
             .expect_err("must reject /tmp/outside-root");
         assert!(

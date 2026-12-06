@@ -561,16 +561,18 @@ mod tests {
 
     #[test]
     fn multi_piece_assembly_verifies_sha1_and_converts_to_metainfo() {
-        // Construct a realistic multi-piece info dict (> 3 * 16 KiB = > 49 KiB).
-        let payload = vec![0x5a; 128 * 1024];
-        let mut large_pieces = Vec::new();
-        // Use small piece length so `pieces` field spans > 40 KiB (3+ BEP-9 metadata pieces).
-        let piece_len = 64;
-        for chunk in payload.chunks(piece_len) {
-            large_pieces.extend_from_slice(&Sha1::digest(chunk));
+        // Construct a realistic multi-piece info dict (> 3 * 16 KiB = > 49 KiB)
+        // using a valid BEP-3 piece length (>= 16 KiB) with 2,100 piece hashes (42 KiB).
+        let piece_len: usize = 16 * 1024;
+        let num_pieces: usize = 2_100;
+        let total_len: u64 = (piece_len * num_pieces) as u64;
+        let piece_hash = Sha1::digest(vec![0x5a; piece_len]);
+        let mut large_pieces = Vec::with_capacity(num_pieces * 20);
+        for _ in 0..num_pieces {
+            large_pieces.extend_from_slice(&piece_hash);
         }
         let mut info = BTreeMap::new();
-        info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+        info.insert(b"length".to_vec(), BencodeValue::Int(total_len as i64));
         info.insert(
             b"name".to_vec(),
             BencodeValue::Bytes(b"big-meta.bin".to_vec()),
@@ -612,7 +614,7 @@ mod tests {
         let meta = assembler.into_metainfo(&trackers).unwrap();
         assert_eq!(meta.info_hash_v1, expected_hash);
         assert_eq!(meta.name, "big-meta.bin");
-        assert_eq!(meta.total_size, payload.len() as u64);
+        assert_eq!(meta.total_size, total_len);
         assert_eq!(meta.piece_length, piece_len as u64);
         assert_eq!(
             meta.announce.as_deref(),

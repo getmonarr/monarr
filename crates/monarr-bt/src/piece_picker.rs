@@ -811,7 +811,11 @@ impl PiecePicker {
             for idx in dead_idxs {
                 if let Some(piece) = self.in_flight.remove(&idx) {
                     self.release_piece_buf(piece.data);
-                    let prio = self.piece_priorities.get(idx as usize).copied().unwrap_or(1);
+                    let prio = self
+                        .piece_priorities
+                        .get(idx as usize)
+                        .copied()
+                        .unwrap_or(1);
                     if prio > 0 && !self.have.has(idx) {
                         self.unopened_add(0, prio);
                     }

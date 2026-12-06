@@ -275,7 +275,10 @@ mod tests {
         // Vector 1: file < 16 KiB (1 block) -> root is SHA-256(data) directly, even if piece_length is 256 KiB.
         let small = vec![0x11u8; 500];
         let expected_small: [u8; 32] = Sha256::digest(&small).into();
-        assert_eq!(compute_single_piece_file_merkle_root(&small), expected_small);
+        assert_eq!(
+            compute_single_piece_file_merkle_root(&small),
+            expected_small
+        );
         assert_ne!(
             compute_piece_merkle_root(&small, 256 * 1024),
             expected_small
@@ -405,14 +408,7 @@ mod tests {
             &[r0, r1],
             &[right_uncle]
         ));
-        assert!(!verify_merkle_proof_for_file(
-            &root,
-            0,
-            0,
-            0,
-            &[root],
-            &[]
-        ));
+        assert!(!verify_merkle_proof_for_file(&root, 0, 0, 0, &[root], &[]));
 
         // Single-block file (height == 0) legitimately verifies at base_layer=0, index=0, 0 uncles.
         let single_root = compute_single_piece_file_merkle_root(b"hello bep-52");

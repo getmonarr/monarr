@@ -2247,7 +2247,9 @@ impl TransferRouter {
                     if let Ok(parsed) = url::Url::parse(&url) {
                         if let Some(host) = parsed.host_str() {
                             if is_strict_whitelist_tracker_domain(host) {
-                                return Some(host.trim().trim_end_matches('.').to_ascii_lowercase());
+                                return Some(
+                                    host.trim().trim_end_matches('.').to_ascii_lowercase(),
+                                );
                             }
                         }
                     }
@@ -2264,7 +2266,9 @@ impl TransferRouter {
                     if let Ok(tr_url) = url::Url::parse(trimmed) {
                         if let Some(host) = tr_url.host_str() {
                             if is_strict_whitelist_tracker_domain(host) {
-                                return Some(host.trim().trim_end_matches('.').to_ascii_lowercase());
+                                return Some(
+                                    host.trim().trim_end_matches('.').to_ascii_lowercase(),
+                                );
                             }
                         }
                     } else {

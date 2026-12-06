@@ -645,8 +645,8 @@ impl TorrentMetainfo {
                 .iter()
                 .filter(|f| !f.is_padding && f.length > 0)
                 .fold(0usize, |acc, f| {
-                    let fp = usize::try_from(f.length.div_ceil(self.piece_length))
-                        .unwrap_or(usize::MAX);
+                    let fp =
+                        usize::try_from(f.length.div_ceil(self.piece_length)).unwrap_or(usize::MAX);
                     acc.saturating_add(fp)
                 })
         } else {
@@ -1185,10 +1185,12 @@ mod tests {
             info.insert(b"piece length".to_vec(), BencodeValue::Int(24 * 1024));
             let mut root = BTreeMap::new();
             root.insert(b"info".to_vec(), BencodeValue::Dict(info));
-            assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode())
-                .unwrap_err()
-                .to_string()
-                .contains("power of two"));
+            assert!(
+                TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("power of two")
+            );
         }
 
         // 4. u64 total_size overflow across two i64::MAX files rejected without panic.
@@ -1216,10 +1218,12 @@ mod tests {
             info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0u8; 20]));
             let mut root = BTreeMap::new();
             root.insert(b"info".to_vec(), BencodeValue::Dict(info));
-            assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode())
-                .unwrap_err()
-                .to_string()
-                .contains("overflows u64"));
+            assert!(
+                TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("overflows u64")
+            );
         }
 
         // 5. v2 huge file causing total_piece_count > MAX_TORRENT_PIECES rejected without OOM.
@@ -1237,10 +1241,12 @@ mod tests {
             info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
             let mut root = BTreeMap::new();
             root.insert(b"info".to_vec(), BencodeValue::Dict(info));
-            assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode())
-                .unwrap_err()
-                .to_string()
-                .contains("piece count"));
+            assert!(
+                TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("piece count")
+            );
         }
 
         // 6. files.len() > MAX_TORRENT_FILES (50_000) rejected.
@@ -1259,32 +1265,36 @@ mod tests {
             info.insert(b"name".to_vec(), BencodeValue::Bytes(b"ManyFiles".to_vec()));
             info.insert(b"files".to_vec(), BencodeValue::List(list));
             info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
-            info.insert(
-                b"pieces".to_vec(),
-                BencodeValue::Bytes(vec![0u8; 4 * 20]),
-            );
+            info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0u8; 4 * 20]));
             let mut root = BTreeMap::new();
             root.insert(b"info".to_vec(), BencodeValue::Dict(info));
-            assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode())
-                .unwrap_err()
-                .to_string()
-                .contains("file count"));
+            assert!(
+                TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("file count")
+            );
         }
 
         // 7. pieces_v1.len() mismatch against total_size.div_ceil(piece_length) rejected.
         {
             let mut info = BTreeMap::new();
-            info.insert(b"name".to_vec(), BencodeValue::Bytes(b"mismatch.bin".to_vec()));
+            info.insert(
+                b"name".to_vec(),
+                BencodeValue::Bytes(b"mismatch.bin".to_vec()),
+            );
             info.insert(b"length".to_vec(), BencodeValue::Int(32 * 1024));
             info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
             // Needs 2 pieces, only provide 1.
             info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0u8; 20]));
             let mut root = BTreeMap::new();
             root.insert(b"info".to_vec(), BencodeValue::Dict(info));
-            assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode())
-                .unwrap_err()
-                .to_string()
-                .contains("does not match expected"));
+            assert!(
+                TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("does not match expected")
+            );
         }
     }
 
@@ -1335,17 +1345,13 @@ mod tests {
         assert!(TorrentMetainfo::from_bytes(&dup).is_err());
 
         // File followed by child under same prefix: `a` and `a/b`.
-        let file_then_dir = make_multi(vec![
-            (vec![b"a"], 100, None),
-            (vec![b"a", b"b"], 200, None),
-        ]);
+        let file_then_dir =
+            make_multi(vec![(vec![b"a"], 100, None), (vec![b"a", b"b"], 200, None)]);
         assert!(TorrentMetainfo::from_bytes(&file_then_dir).is_err());
 
         // Child followed by file with ancestor name: `a/b` and `a`.
-        let dir_then_file = make_multi(vec![
-            (vec![b"a", b"b"], 200, None),
-            (vec![b"a"], 100, None),
-        ]);
+        let dir_then_file =
+            make_multi(vec![(vec![b"a", b"b"], 200, None), (vec![b"a"], 100, None)]);
         assert!(TorrentMetainfo::from_bytes(&dir_then_file).is_err());
 
         // Deep collision: `a/b/c` and `a/b`.
@@ -1413,7 +1419,10 @@ mod tests {
         let total_size = (FILE_COUNT as u64) * 1024;
         let piece_count = total_size.div_ceil(16384) as usize;
         let mut info = BTreeMap::new();
-        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"HybridPack".to_vec()));
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"HybridPack".to_vec()),
+        );
         info.insert(b"files".to_vec(), BencodeValue::List(v1_files));
         info.insert(b"file tree".to_vec(), BencodeValue::Dict(tree_root));
         info.insert(b"meta version".to_vec(), BencodeValue::Int(2));
@@ -1520,9 +1529,7 @@ mod tests {
         let mut corrupt_med = med_data.clone();
         corrupt_med[17_000] ^= 0xFF;
         std::fs::write(&p2, &corrupt_med).unwrap();
-        let (verified2, total2) = meta
-            .verify_pieces_against_paths(&[p1, p2, p3])
-            .unwrap();
+        let (verified2, total2) = meta.verify_pieces_against_paths(&[p1, p2, p3]).unwrap();
         assert_eq!((verified2, total2), (3, 4));
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -1385,10 +1385,11 @@ mod tests {
 
         // Verify emitted ST_STATE ACK carries unchanged ack_nr=100 and wnd_size=0.
         let mut ack_buf = [0u8; 64];
-        let (n, _) = tokio::time::timeout(Duration::from_secs(1), peer_sock.recv_from(&mut ack_buf))
-            .await
-            .unwrap()
-            .unwrap();
+        let (n, _) =
+            tokio::time::timeout(Duration::from_secs(1), peer_sock.recv_from(&mut ack_buf))
+                .await
+                .unwrap()
+                .unwrap();
         let (ack_hdr, _, _) = UtpHeader::decode(&ack_buf[..n]).unwrap();
         assert_eq!(ack_hdr.pkt_type, UtpPacketType::State);
         assert_eq!(ack_hdr.ack_nr, 100);

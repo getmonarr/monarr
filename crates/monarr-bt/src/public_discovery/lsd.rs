@@ -655,7 +655,8 @@ mod tests {
     async fn spawn_lsd_loop_refuses_when_disabled_or_vpn_proxy_kill_switch_active() {
         let cancel = tokio_util::sync::CancellationToken::new();
         let strict = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let entries = std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
+        let entries =
+            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
 
         assert!(
             !spawn_lsd_loop(
@@ -684,16 +685,7 @@ mod tests {
             "LSD must not spawn when proxy_url kill-switch is active"
         );
         assert!(
-            !spawn_lsd_loop(
-                cancel,
-                strict,
-                entries,
-                6881,
-                true,
-                Some("wg0"),
-                None,
-            )
-            .unwrap(),
+            !spawn_lsd_loop(cancel, strict, entries, 6881, true, Some("wg0"), None,).unwrap(),
             "LSD must not spawn when bind_interface kill-switch is active"
         );
     }

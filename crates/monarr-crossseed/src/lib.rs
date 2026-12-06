@@ -49,7 +49,7 @@ use monarr_core::{
 use monarr_db::{Database, TrackerSnatchRecord};
 use monarr_indexers::btn_rpc::{validate_sha1_infohash, BtnJsonRpcClient};
 use monarr_kernel::http::HttpClientPool;
-use monarr_metainfo::merkle::compute_piece_merkle_root;
+use monarr_metainfo::merkle::{compute_piece_merkle_root, compute_single_piece_file_merkle_root};
 use monarr_metainfo::metainfo::TorrentVersion;
 use monarr_storage::StorageEngine;
 use reqwest::Client;
@@ -1407,7 +1407,11 @@ fn verify_v2_piece_layers(
             let expected_read =
                 ((f.length - (p_i as u64 * meta.piece_length)) as usize).min(piece_len);
             file.read_exact(&mut buf[..expected_read])?;
-            let got_root = compute_piece_merkle_root(&buf[..expected_read], piece_len);
+            let got_root = if file_pieces == 1 {
+                compute_single_piece_file_merkle_root(&buf[..expected_read])
+            } else {
+                compute_piece_merkle_root(&buf[..expected_read], piece_len)
+            };
             if let Some(hashes) = layer {
                 if hashes.get(p_i) == Some(&got_root) {
                     verified += 1;
@@ -2588,8 +2592,8 @@ mod tests {
     #[test]
     fn verify_partial_pieces_caches_open_file_handles_per_file() {
         let dir = tempdir().unwrap();
-        let f1_bytes = vec![0xABu8; 64 * 1024]; // 4 pieces of 16 KiB
-        let f2_bytes = vec![0xCDu8; 64 * 1024]; // 4 pieces of 16 KiB
+        let f1_bytes = vec![0xABu8; 256 * 1024]; // 16 pieces of 16 KiB
+        let f2_bytes = vec![0xCDu8; 256 * 1024]; // 16 pieces of 16 KiB
         let missing_nfo = vec![0x20u8; 256];
         let p1 = dir.path().join("f1.mkv");
         let p2 = dir.path().join("f2.mkv");
@@ -2603,7 +2607,7 @@ mod tests {
                 (&["f2.mkv"], &f2_bytes),
                 (&["extra.nfo"], &missing_nfo),
             ],
-            4096, // 32 pieces across f1 + f2
+            16_384, // 32 pieces across f1 + f2
             "https://tracker.example/announce",
         );
         let meta = TorrentMetainfo::from_bytes(&raw).unwrap();

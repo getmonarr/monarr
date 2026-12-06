@@ -7327,7 +7327,11 @@ mod tests {
             false,
         ));
         // Mark file 2 (piece 1) as DoNotDownload.
-        entry.picker.lock().unwrap().set_piece_priorities(vec![1, 0]);
+        entry
+            .picker
+            .lock()
+            .unwrap()
+            .set_piece_priorities(vec![1, 0]);
 
         let coord = SwarmCoordinator::new(
             cfg,
@@ -7364,7 +7368,11 @@ mod tests {
         }
 
         // Re-enable file 2 (piece 1), resume downloading, and finish piece 1 -> exactly 1 event=completed&left=0!
-        entry.picker.lock().unwrap().set_piece_priorities(vec![1, 1]);
+        entry
+            .picker
+            .lock()
+            .unwrap()
+            .set_piece_priorities(vec![1, 1]);
         *entry.state.lock().unwrap() = TransferState::Downloading;
         coord
             .finish_piece_write(&entry, 1, 16_384, vec![], epoch, Ok(()))
@@ -7392,30 +7400,29 @@ mod tests {
 
     #[test]
     fn start_lsd_respects_enable_flag_and_vpn_proxy_kill_switches() {
-        let mk = |enable_lsd_public: bool,
-                  proxy_url: Option<&str>,
-                  bind_interface: Option<&str>| {
-            let cfg = BtNativeConfig {
-                private_tracker_mode: PrivateTrackerMode::PublicAllowed,
-                enable_lsd_public,
-                proxy_url: proxy_url.map(ToString::to_string),
-                bind_interface: bind_interface.map(ToString::to_string),
-                ..Default::default()
+        let mk =
+            |enable_lsd_public: bool, proxy_url: Option<&str>, bind_interface: Option<&str>| {
+                let cfg = BtNativeConfig {
+                    private_tracker_mode: PrivateTrackerMode::PublicAllowed,
+                    enable_lsd_public,
+                    proxy_url: proxy_url.map(ToString::to_string),
+                    bind_interface: bind_interface.map(ToString::to_string),
+                    ..Default::default()
+                };
+                SwarmCoordinator::new(
+                    cfg,
+                    [0u8; 20],
+                    Client::builder().no_proxy().build().unwrap(),
+                    DiskIoEngine::new(64 * 1024),
+                    EventBus::default(),
+                    Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+                    Arc::new(BtTelemetryCounters::default()),
+                    Arc::new(BtTuningDials::default()),
+                    Arc::new(BandwidthLimiter::new(0)),
+                    Arc::new(BandwidthLimiter::new(0)),
+                    Arc::new(AtomicBool::new(false)),
+                )
             };
-            SwarmCoordinator::new(
-                cfg,
-                [0u8; 20],
-                Client::builder().no_proxy().build().unwrap(),
-                DiskIoEngine::new(64 * 1024),
-                EventBus::default(),
-                Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-                Arc::new(BtTelemetryCounters::default()),
-                Arc::new(BtTuningDials::default()),
-                Arc::new(BandwidthLimiter::new(0)),
-                Arc::new(BandwidthLimiter::new(0)),
-                Arc::new(AtomicBool::new(false)),
-            )
-        };
         assert!(!mk(false, None, None).start_lsd());
         assert!(!mk(true, Some("socks5h://127.0.0.1:1080"), None).start_lsd());
         assert!(!mk(true, None, Some("wg0")).start_lsd());
@@ -7443,12 +7450,10 @@ mod tests {
         let hash_v1: [u8; 20] = Sha1::digest(&raw_info).into();
 
         // Start with magnet placeholder entry.
-        let mut placeholder = crate::parse_magnet_uri(&format!(
-            "magnet:?xt=urn:btih:{}",
-            hex::encode(hash_v1)
-        ))
-        .unwrap()
-        .0;
+        let mut placeholder =
+            crate::parse_magnet_uri(&format!("magnet:?xt=urn:btih:{}", hex::encode(hash_v1)))
+                .unwrap()
+                .0;
         placeholder.is_private = false;
         let cfg = BtNativeConfig {
             resume_dir: dir.path().to_path_buf(),
@@ -7552,6 +7557,9 @@ mod tests {
             peer_tok.is_cancelled(),
             "BEP-9 resolution to private=1 must disconnect active peers"
         );
-        assert_eq!(coord.telemetry.bep9_private_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            coord.telemetry.bep9_private_drops.load(Ordering::Relaxed),
+            1
+        );
     }
 }

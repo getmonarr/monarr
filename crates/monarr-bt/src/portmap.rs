@@ -91,11 +91,17 @@ fn build_portmap_http_client() -> Result<Client> {
         .map_err(|e| MonarrError::Network(format!("failed to build portmap HTTP client: {e}")))
 }
 
-async fn read_response_text_capped(mut resp: reqwest::Response, max_bytes: usize) -> Option<String> {
+async fn read_response_text_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Option<String> {
     if !resp.status().is_success() {
         return None;
     }
-    if resp.content_length().is_some_and(|len| len > max_bytes as u64) {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
         return None;
     }
     let initial_cap = resp
@@ -406,7 +412,8 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         // Cloud IMDS (169.254.169.254) and loopback must be rejected.
-        let imds_ssdp = "HTTP/1.1 200 OK\r\nLOCATION: http://169.254.169.254/latest/meta-data/\r\n\r\n";
+        let imds_ssdp =
+            "HTTP/1.1 200 OK\r\nLOCATION: http://169.254.169.254/latest/meta-data/\r\n\r\n";
         assert!(parse_ssdp_location(imds_ssdp).is_none());
         let loop_ssdp = "HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:8787/rootDesc.xml\r\n\r\n";
         assert!(parse_ssdp_location(loop_ssdp).is_none());
@@ -430,7 +437,9 @@ mod tests {
         tokio::spawn(async move {
             if let Ok((mut s, _)) = target_listener.accept().await {
                 target_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
             }
         });
         tokio::spawn(async move {

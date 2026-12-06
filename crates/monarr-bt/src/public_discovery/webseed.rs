@@ -147,7 +147,8 @@ async fn fetch_range_bytes(
     } else {
         len.max(piece_len)
     };
-    if status == reqwest::StatusCode::OK && start.saturating_add(len as u64) > max_response_bytes as u64
+    if status == reqwest::StatusCode::OK
+        && start.saturating_add(len as u64) > max_response_bytes as u64
     {
         return Err(MonarrError::Transfer {
             backend: "native_bt".into(),
@@ -264,14 +265,9 @@ pub async fn run_webseed_worker(
                     meta.is_single_file,
                     coord.cfg.ssrf_mitigation,
                 )?;
-                let chunk = fetch_range_bytes(
-                    &coord,
-                    &file_url,
-                    slice.file_offset,
-                    slice.len,
-                    piece_len,
-                )
-                .await?;
+                let chunk =
+                    fetch_range_bytes(&coord, &file_url, slice.file_offset, slice.len, piece_len)
+                        .await?;
                 piece_buf.extend_from_slice(&chunk);
             }
             Ok(piece_buf)

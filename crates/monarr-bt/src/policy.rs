@@ -458,9 +458,7 @@ mod tests {
         ));
         assert!(check_strict_whitelist_interlock(&meta, &[]).is_err());
         // Approving a subdomain must NOT approve the parent restricted domain.
-        assert!(
-            check_strict_whitelist_interlock(&meta, &["sub.landof.tv".to_string()]).is_err()
-        );
+        assert!(check_strict_whitelist_interlock(&meta, &["sub.landof.tv".to_string()]).is_err());
         assert!(check_strict_whitelist_interlock(&meta, &["landof.tv".to_string()]).is_ok());
         assert!(check_strict_whitelist_interlock(&meta, &["landof.tv.".to_string()]).is_ok());
 
@@ -476,9 +474,10 @@ mod tests {
 
         assert!(check_strict_whitelist_url("https://landof.tv./passkey/announce", &[]).is_err());
         assert!(check_strict_whitelist_url("udp://landof.tv.:1337/announce", &[]).is_err());
-        assert!(
-            check_strict_whitelist_url("https://sub.landof.tv./announce", &["sub.landof.tv".into()])
-                .is_ok()
-        );
+        assert!(check_strict_whitelist_url(
+            "https://sub.landof.tv./announce",
+            &["sub.landof.tv".into()]
+        )
+        .is_ok());
     }
 }
