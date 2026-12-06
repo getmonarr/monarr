@@ -2865,12 +2865,15 @@ impl TransferBackend for NativeBtEngine {
                 *st = TransferState::Seeding;
                 entry.sync_state_atomic(TransferState::Seeding);
             }
+            self.coordinator.dial_scheduler.unregister(&key);
+            self.coordinator.set_swarm_downloading(&key, false);
         } else if !wanted_complete && cur_state == TransferState::Seeding {
             if let Ok(mut st) = entry.state.lock() {
                 *st = TransferState::Downloading;
                 entry.sync_state_atomic(TransferState::Downloading);
             }
             self.coordinator.dial_scheduler.register_downloading(&key);
+            self.coordinator.set_swarm_downloading(&key, true);
         }
         entry.mark_dirty();
         let resume_dir = self.cfg.resume_dir.clone();
@@ -4331,8 +4334,8 @@ impl NativeBtEngine {
     }
 
     pub async fn rename_file(&self, info_hash: &str, old_path: &str, new_path: &str) -> Result<()> {
+        let old_rel = sanitize_relative_path_str(old_path)?;
         let new_rel = sanitize_relative_path_str(new_path)?;
-        let old_rel = PathBuf::from(old_path.trim());
         let key = info_hash.to_ascii_lowercase();
         let entry = {
             let guard = self.entries.read().await;
@@ -4352,7 +4355,7 @@ impl NativeBtEngine {
         let layout = entry.content_layout_val();
         let old_resolved = meta.resolved_file_paths_with_layout(&save_path, layout);
 
-        let file_idx = if meta.is_single_file {
+        let (file_idx, matched_with_root_prefix) = if meta.is_single_file {
             if meta.files.is_empty() {
                 return Err(MonarrError::NotFound("torrent has no files".into()));
             }
@@ -4361,15 +4364,24 @@ impl NativeBtEngine {
                     "single-file torrent rename target must be a single filename".into(),
                 ));
             }
-            0
-        } else {
-            meta.files
+            (0, false)
+        } else if let Some(idx) = meta.files.iter().position(|f| f.relative_path == old_rel) {
+            (idx, false)
+        } else if let Some(stripped_old) = old_rel
+            .strip_prefix(&meta.name)
+            .ok()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            let idx = meta
+                .files
                 .iter()
-                .position(|f| {
-                    f.relative_path == old_rel
-                        || Path::new(&meta.name).join(&f.relative_path) == old_rel
-                })
-                .ok_or_else(|| MonarrError::NotFound(format!("file '{old_path}' not found")))?
+                .position(|f| f.relative_path == stripped_old)
+                .ok_or_else(|| MonarrError::NotFound(format!("file '{old_path}' not found")))?;
+            (idx, true)
+        } else {
+            return Err(MonarrError::NotFound(format!(
+                "file '{old_path}' not found"
+            )));
         };
         let src = old_resolved
             .get(file_idx)
@@ -4377,15 +4389,29 @@ impl NativeBtEngine {
             .0
             .clone();
 
+        let target_rel = if !meta.is_single_file && matched_with_root_prefix {
+            match new_rel.strip_prefix(&meta.name) {
+                Ok(stripped) if !stripped.as_os_str().is_empty() => stripped.to_path_buf(),
+                Ok(_) => {
+                    return Err(MonarrError::Config(format!(
+                        "invalid rename destination '{new_path}'"
+                    )));
+                }
+                Err(_) => new_rel,
+            }
+        } else {
+            new_rel
+        };
+
         let new_root_override = if meta.is_single_file {
-            meta.files[0].relative_path = new_rel.clone();
-            let name_str = new_rel
+            meta.files[0].relative_path = target_rel.clone();
+            let name_str = target_rel
                 .to_str()
                 .ok_or_else(|| MonarrError::Config("rename target must be valid UTF-8".into()))?;
             meta.name = name_str.to_string();
             Some(name_str.to_string())
         } else {
-            meta.files[file_idx].relative_path = new_rel.clone();
+            meta.files[file_idx].relative_path = target_rel.clone();
             None
         };
         let new_resolved = meta.resolved_file_paths_with_layout(&save_path, layout);
@@ -4460,7 +4486,7 @@ impl NativeBtEngine {
         entry.mark_dirty();
         let resume_dir = self.cfg.resume_dir.clone();
         let snapshot = entry.to_compact_state();
-        let manifest_rel = new_rel;
+        let manifest_rel = target_rel;
         tokio::task::spawn_blocking(move || -> Result<()> {
             let mut manifest =
                 load_rename_manifest(&resume_dir, &info_hash_hex).unwrap_or_default();
@@ -4514,9 +4540,12 @@ impl NativeBtEngine {
         let old_resolved = meta.resolved_file_paths_with_layout(&save_path, layout);
 
         let mut moved = false;
+        let old_meta_name = meta.name.clone();
         let mut updated_root_name: Option<String> = None;
         let mut updated_file_renames: Vec<(usize, PathBuf)> = Vec::new();
-        if old_rel == Path::new(&meta.name) {
+        let mut old_subfolder_rel: Option<PathBuf> = None;
+        let mut new_subfolder_rel: Option<PathBuf> = None;
+        if !meta.is_single_file && old_rel == Path::new(&meta.name) {
             if new_rel.components().count() != 1 {
                 return Err(MonarrError::Config(
                     "root folder rename target must be a single folder name".into(),
@@ -4527,20 +4556,57 @@ impl NativeBtEngine {
                 updated_root_name = Some(new_name.to_string());
                 moved = true;
             }
-        } else {
+        } else if !meta.is_single_file {
+            let direct_matches = meta.files.iter().any(|f| {
+                f.relative_path
+                    .strip_prefix(&old_rel)
+                    .is_ok_and(|suffix| !suffix.as_os_str().is_empty())
+            });
+            let (effective_old, effective_new) = if direct_matches {
+                (old_rel.clone(), new_rel.clone())
+            } else if let Some(stripped_old) = old_rel
+                .strip_prefix(&meta.name)
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                let eff_new = match new_rel.strip_prefix(&meta.name) {
+                    Ok(stripped_new) => stripped_new.to_path_buf(),
+                    Err(_) => new_rel.clone(),
+                };
+                (stripped_old.to_path_buf(), eff_new)
+            } else {
+                (old_rel.clone(), new_rel.clone())
+            };
+
             for (idx, f) in meta.files.iter_mut().enumerate() {
-                if let Ok(suffix) = f.relative_path.strip_prefix(&old_rel) {
-                    let updated = new_rel.join(suffix);
+                if let Ok(suffix) = f.relative_path.strip_prefix(&effective_old) {
+                    if suffix.as_os_str().is_empty() {
+                        continue;
+                    }
+                    let updated = if effective_new.as_os_str().is_empty() {
+                        suffix.to_path_buf()
+                    } else {
+                        effective_new.join(suffix)
+                    };
                     f.relative_path = updated.clone();
                     updated_file_renames.push((idx, updated));
                     moved = true;
                 }
+            }
+            if moved {
+                old_subfolder_rel = Some(effective_old);
+                new_subfolder_rel = Some(effective_new);
             }
         }
         if !moved {
             return Err(MonarrError::NotFound(format!(
                 "folder '{old_path}' not found in torrent"
             )));
+        }
+        if updated_root_name.as_deref() == Some(old_meta_name.as_str())
+            || (updated_root_name.is_none() && old_subfolder_rel == new_subfolder_rel)
+        {
+            return Ok(());
         }
         let new_resolved = meta.resolved_file_paths_with_layout(&save_path, layout);
         if new_resolved.len() != old_resolved.len() {
@@ -4577,7 +4643,20 @@ impl NativeBtEngine {
             .collect();
         let save_root = save_path.clone();
         let old_folder_cleanup = if updated_root_name.is_some() {
-            Some(save_path.join(&old_rel))
+            (!matches!(layout, TransferContentLayout::NoSubfolder) && old_rel != new_rel)
+                .then(|| save_path.join(&old_rel))
+        } else if let (Some(old_sub), Some(new_sub)) = (old_subfolder_rel, new_subfolder_rel) {
+            if old_sub != new_sub {
+                let base = match layout {
+                    TransferContentLayout::Original | TransferContentLayout::Subfolder => {
+                        save_path.join(&meta.name)
+                    }
+                    TransferContentLayout::NoSubfolder => save_path.clone(),
+                };
+                Some(base.join(old_sub))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -4610,7 +4689,9 @@ impl NativeBtEngine {
                 return Err(err);
             }
             if let Some(old_dir) = old_folder_cleanup {
-                cleanup_empty_torrent_dirs(&old_dir);
+                if !old_dir.is_symlink() && ensure_no_symlink_escape(&save_root, &old_dir).is_ok() {
+                    cleanup_empty_torrent_dirs(&old_dir);
+                }
             }
             Ok(())
         })
@@ -6476,6 +6557,203 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(b0.as_ref(), alpha_bytes.as_slice());
+    }
+
+    #[tokio::test]
+    async fn rename_file_and_folder_handle_root_prefixed_non_prefixed_and_root_paths() {
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("downloads");
+        let resume_dir = dir.path().join("resume");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        std::fs::create_dir_all(&resume_dir).unwrap();
+
+        let alpha_bytes = vec![0x11u8; 16_384];
+        let bravo_bytes = vec![0x22u8; 16_384];
+        let charlie_bytes = vec![0x33u8; 16_384];
+        let raw = build_multi_file_test_torrent(
+            "http://127.0.0.1:9999/announce",
+            "burnin-sample-multi",
+            &[
+                ("01-alpha.bin", alpha_bytes.clone()),
+                ("02-bravo.bin", bravo_bytes.clone()),
+                ("subdir/03-charlie.bin", charlie_bytes.clone()),
+            ],
+            16_384,
+            false,
+        );
+        std::fs::create_dir_all(dl_dir.join("burnin-sample-multi/subdir")).unwrap();
+        std::fs::write(
+            dl_dir.join("burnin-sample-multi/01-alpha.bin"),
+            &alpha_bytes,
+        )
+        .unwrap();
+        std::fs::write(
+            dl_dir.join("burnin-sample-multi/02-bravo.bin"),
+            &bravo_bytes,
+        )
+        .unwrap();
+        std::fs::write(
+            dl_dir.join("burnin-sample-multi/subdir/03-charlie.bin"),
+            &charlie_bytes,
+        )
+        .unwrap();
+
+        let make_cfg = || BtNativeConfig {
+            resume_dir: resume_dir.clone(),
+            download_dir: dl_dir.clone(),
+            listen_addr: "127.0.0.1:0".into(),
+            enable_utp: false,
+            enable_port_mapping: false,
+            ssrf_mitigation: false,
+            ..Default::default()
+        };
+
+        let db1 = Database::open_in_memory().unwrap();
+        let engine1 = NativeBtEngine::new(
+            make_cfg(),
+            db1.clone(),
+            StorageEngine::new(db1),
+            EventBus::default(),
+        )
+        .unwrap();
+        let added = engine1
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::TorrentBytes(raw),
+                save_path: Some(dl_dir.clone()),
+                category: None,
+                tags: vec![],
+                paused: false,
+                skip_hash_check: true,
+                preferred_backend: None,
+                tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(added.state, TransferState::Seeding);
+
+        // 1. Root-prefixed rename_file must NOT double-prefix the root folder name.
+        engine1
+            .rename_file(
+                &added.info_hash,
+                "burnin-sample-multi/01-alpha.bin",
+                "burnin-sample-multi/renamed-alpha.bin",
+            )
+            .await
+            .unwrap();
+        assert!(dl_dir
+            .join("burnin-sample-multi/renamed-alpha.bin")
+            .exists());
+        assert!(!dl_dir
+            .join("burnin-sample-multi/burnin-sample-multi/renamed-alpha.bin")
+            .exists());
+        assert!(!dl_dir.join("burnin-sample-multi/01-alpha.bin").exists());
+
+        // 2. Non-prefixed rename_file continues to work cleanly.
+        engine1
+            .rename_file(&added.info_hash, "02-bravo.bin", "renamed-bravo.bin")
+            .await
+            .unwrap();
+        assert!(dl_dir
+            .join("burnin-sample-multi/renamed-bravo.bin")
+            .exists());
+        assert!(!dl_dir.join("burnin-sample-multi/02-bravo.bin").exists());
+
+        // 3. Invalid rename_file targets (root name itself or path traversal) must be rejected.
+        let root_target_err = engine1
+            .rename_file(
+                &added.info_hash,
+                "burnin-sample-multi/renamed-alpha.bin",
+                "burnin-sample-multi",
+            )
+            .await;
+        assert!(matches!(root_target_err, Err(MonarrError::Config(_))));
+        let traversal_err = engine1
+            .rename_file(
+                &added.info_hash,
+                "burnin-sample-multi/renamed-alpha.bin",
+                "burnin-sample-multi/../escape.bin",
+            )
+            .await;
+        assert!(matches!(traversal_err, Err(MonarrError::Policy(_))));
+
+        // 4. Root-prefixed rename_folder on a subfolder must succeed (no 404) and clean up old dir.
+        engine1
+            .rename_folder(
+                &added.info_hash,
+                "burnin-sample-multi/subdir",
+                "burnin-sample-multi/subdir2",
+            )
+            .await
+            .unwrap();
+        assert!(dl_dir
+            .join("burnin-sample-multi/subdir2/03-charlie.bin")
+            .exists());
+        assert!(!dl_dir.join("burnin-sample-multi/subdir").exists());
+
+        // 5. rename_folder on a file path must fail with NotFound (not treat a file as a folder).
+        let file_as_folder_err = engine1
+            .rename_folder(
+                &added.info_hash,
+                "burnin-sample-multi/renamed-alpha.bin",
+                "burnin-sample-multi/other",
+            )
+            .await;
+        assert!(matches!(file_as_folder_err, Err(MonarrError::NotFound(_))));
+
+        // 6. Non-prefixed rename_folder on a subfolder works and cleans up old dir.
+        engine1
+            .rename_folder(&added.info_hash, "subdir2", "subdir3")
+            .await
+            .unwrap();
+        assert!(dl_dir
+            .join("burnin-sample-multi/subdir3/03-charlie.bin")
+            .exists());
+        assert!(!dl_dir.join("burnin-sample-multi/subdir2").exists());
+
+        // 7. Renaming the root folder itself moves all files and cleans up the old root folder.
+        engine1
+            .rename_folder(
+                &added.info_hash,
+                "burnin-sample-multi",
+                "burnin-renamed-root",
+            )
+            .await
+            .unwrap();
+        let expected_paths = vec![
+            dl_dir.join("burnin-renamed-root/renamed-alpha.bin"),
+            dl_dir.join("burnin-renamed-root/renamed-bravo.bin"),
+            dl_dir.join("burnin-renamed-root/subdir3/03-charlie.bin"),
+        ];
+        for p in &expected_paths {
+            assert!(p.exists(), "expected renamed file at {}", p.display());
+        }
+        assert!(!dl_dir.join("burnin-sample-multi").exists());
+        drop(engine1);
+
+        // 8. Restart engine and confirm all renames persisted and pass fastresume stat verification.
+        let db2 = Database::open_in_memory().unwrap();
+        let engine2 = NativeBtEngine::new(
+            make_cfg(),
+            db2.clone(),
+            StorageEngine::new(db2),
+            EventBus::default(),
+        )
+        .unwrap();
+        let info = engine2
+            .get_transfer(&added.info_hash)
+            .await
+            .unwrap()
+            .expect("torrent present after restart");
+        assert_eq!(info.state, TransferState::Seeding);
+        assert_ne!(info.client_state.as_deref(), Some("missingFiles"));
+        let persisted_paths: Vec<PathBuf> = info.files.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(persisted_paths, expected_paths);
     }
 
     #[tokio::test]

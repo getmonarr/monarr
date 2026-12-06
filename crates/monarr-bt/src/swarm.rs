@@ -1160,6 +1160,7 @@ pub struct SwarmCoordinator {
     dial_limiter: Option<Arc<DialRateLimiter>>,
     half_open_sem: Option<Arc<tokio::sync::Semaphore>>,
     active_downloading_swarms: Arc<AtomicUsize>,
+    downloading_swarms: Arc<Mutex<HashSet<String>>>,
     ipv6_disabled_until: Arc<Mutex<Option<Instant>>>,
     detached_stop_inflight: Arc<AtomicUsize>,
     detached_stop_notify: Arc<Notify>,
@@ -1241,6 +1242,7 @@ impl SwarmCoordinator {
             dial_limiter,
             half_open_sem,
             active_downloading_swarms: Arc::new(AtomicUsize::new(0)),
+            downloading_swarms: Arc::new(Mutex::new(HashSet::new())),
             ipv6_disabled_until: Arc::new(Mutex::new(None)),
             detached_stop_inflight: Arc::new(AtomicUsize::new(0)),
             detached_stop_notify: Arc::new(Notify::new()),
@@ -1287,6 +1289,7 @@ impl SwarmCoordinator {
         self.announce_scheduler.clear();
         self.choke_scheduler.clear();
         self.dial_scheduler.clear();
+        self.clear_downloading_swarms();
         if let Ok(mut m) = self.scheduled_entries.lock() {
             m.clear();
         }
@@ -1306,6 +1309,7 @@ impl SwarmCoordinator {
         self.announce_scheduler.clear();
         self.choke_scheduler.clear();
         self.dial_scheduler.clear();
+        self.clear_downloading_swarms();
     }
 
     /// Cancel and await any running TCP/uTP listener tasks so subsequent restarts bind cleanly.
@@ -1376,12 +1380,39 @@ impl SwarmCoordinator {
         self.detached_stop_inflight.load(Ordering::Acquire)
     }
 
+    pub fn set_swarm_downloading(&self, info_hash: &str, downloading: bool) {
+        if let Ok(mut g) = self.downloading_swarms.lock() {
+            let changed = if downloading {
+                g.insert(info_hash.to_string())
+            } else {
+                !g.is_empty() && g.remove(info_hash)
+            };
+            if changed {
+                self.active_downloading_swarms
+                    .store(g.len(), Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn clear_downloading_swarms(&self) {
+        if let Ok(mut g) = self.downloading_swarms.lock() {
+            g.clear();
+        }
+        self.active_downloading_swarms.store(0, Ordering::Relaxed);
+    }
+
     pub fn refresh_active_downloading_swarms(&self) -> usize {
         if let Ok(guard) = self.entries.try_read() {
-            let count = guard
-                .values()
-                .filter(|e| e.current_state() == TransferState::Downloading)
-                .count();
+            let mut active = HashSet::new();
+            for (hash, entry) in guard.iter() {
+                if entry.current_state() == TransferState::Downloading {
+                    active.insert(hash.clone());
+                }
+            }
+            let count = active.len();
+            if let Ok(mut g) = self.downloading_swarms.lock() {
+                *g = active;
+            }
             self.active_downloading_swarms
                 .store(count, Ordering::Relaxed);
             count
@@ -3067,7 +3098,6 @@ impl SwarmCoordinator {
             );
             pk.set_active_downloading_swarms(Arc::clone(&self.active_downloading_swarms));
         }
-        self.refresh_active_downloading_swarms();
         let token = {
             let Ok(mut g) = entry.swarm_cancel.lock() else {
                 return;
@@ -3088,6 +3118,7 @@ impl SwarmCoordinator {
 
         let state_now = entry.current_state();
         entry.sync_state_atomic(state_now);
+        self.set_swarm_downloading(&hash, state_now == TransferState::Downloading);
         if matches!(
             state_now,
             TransferState::Downloading | TransferState::FetchingMetadata
@@ -3215,6 +3246,7 @@ impl SwarmCoordinator {
         self.announce_scheduler.unschedule(&hash);
         self.choke_scheduler.mark_no_peers(&hash);
         self.dial_scheduler.unregister(&hash);
+        self.set_swarm_downloading(&hash, false);
         if let Ok(mut g) = self.scheduled_entries.lock() {
             g.remove(&hash);
         }
@@ -3223,7 +3255,6 @@ impl SwarmCoordinator {
 
     pub async fn stop_swarm(&self, entry: &Arc<TorrentRuntimeEntry>, flush_stopped: bool) {
         self.unregister_and_cancel_swarm(entry);
-        self.refresh_active_downloading_swarms();
         if flush_stopped {
             let stop_epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
             let _ = self
@@ -3242,7 +3273,6 @@ impl SwarmCoordinator {
     /// tracker announce in a tracked background task guarded by `lifecycle_epoch` + `announce_lock`.
     pub fn stop_swarm_detached(&self, entry: &Arc<TorrentRuntimeEntry>, flush_stopped: bool) {
         self.unregister_and_cancel_swarm(entry);
-        self.refresh_active_downloading_swarms();
         if flush_stopped {
             let stop_epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
             let stop_tok = CancellationToken::new();
@@ -3478,11 +3508,11 @@ impl SwarmCoordinator {
             return;
         }
 
-        self.refresh_active_downloading_swarms();
-        let active_dl = self
-            .active_downloading_swarms
-            .load(Ordering::Relaxed)
-            .max(1);
+        let mut active_dl = self.active_downloading_swarms.load(Ordering::Relaxed);
+        if active_dl == 0 {
+            active_dl = self.refresh_active_downloading_swarms();
+        }
+        let active_dl = active_dl.max(1);
         let now = Instant::now();
         let mut to_dial = Vec::new();
         let batch_cap = if active_dl > 1 && self.half_open_sem.is_some() {
@@ -6108,7 +6138,7 @@ impl SwarmCoordinator {
             }
             self.dial_scheduler
                 .register_downloading(&new_meta.info_hash_v1_hex);
-            self.refresh_active_downloading_swarms();
+            self.set_swarm_downloading(&new_meta.info_hash_v1_hex, true);
         } else if let Ok(mut st) = entry.state.lock() {
             *st = TransferState::Paused;
             entry.sync_state_atomic(TransferState::Paused);
@@ -6674,7 +6704,7 @@ impl SwarmCoordinator {
         self.check_and_emit_not_interested(entry, None);
         self.sweep_seeding_peers(entry);
         entry.notify_dial();
-        self.refresh_active_downloading_swarms();
+        self.set_swarm_downloading(&meta.info_hash_v1_hex, false);
 
         if self.cfg.fsync_on_complete {
             if let Err(e) = self.disk.sync_torrent_files(entry.piece_map_arc()).await {
@@ -9696,5 +9726,132 @@ mod tests {
                 >= 1,
             "vpn_kill_switch_blocks must increment when VPN kill-switch blocks bind"
         );
+    }
+
+    #[tokio::test]
+    async fn active_downloading_swarms_tracks_lifecycle_incrementally() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BtNativeConfig {
+            resume_dir: dir.path().join("resume"),
+            download_dir: dir.path().join("dl"),
+            listen_addr: "127.0.0.1:0".into(),
+            enable_utp: false,
+            enable_port_mapping: false,
+            ssrf_mitigation: false,
+            ..Default::default()
+        };
+        let entries: Arc<tokio::sync::RwLock<HashMap<String, Arc<TorrentRuntimeEntry>>>> =
+            Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+        let coord = SwarmCoordinator::new(
+            cfg.clone(),
+            *b"-MN0006-000000000099",
+            reqwest::Client::new(),
+            DiskIoEngine::new(1024 * 1024),
+            EventBus::new(16),
+            Arc::clone(&entries),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let make_entry = |name: &str, state: TransferState| {
+            let mut info = std::collections::BTreeMap::new();
+            info.insert(
+                b"length".to_vec(),
+                crate::bencode::BencodeValue::Int(16_384),
+            );
+            info.insert(
+                b"name".to_vec(),
+                crate::bencode::BencodeValue::Bytes(name.as_bytes().to_vec()),
+            );
+            info.insert(
+                b"piece length".to_vec(),
+                crate::bencode::BencodeValue::Int(16_384),
+            );
+            info.insert(
+                b"pieces".to_vec(),
+                crate::bencode::BencodeValue::Bytes(vec![0xAB; 20]),
+            );
+            let mut root = std::collections::BTreeMap::new();
+            root.insert(
+                b"announce".to_vec(),
+                crate::bencode::BencodeValue::Bytes(b"http://127.0.0.1:9/announce".to_vec()),
+            );
+            root.insert(b"info".to_vec(), crate::bencode::BencodeValue::Dict(info));
+            let raw = crate::bencode::BencodeValue::Dict(root).encode();
+            let meta = TorrentMetainfo::from_bytes(&raw).unwrap();
+            let policy = SwarmPolicy::derive(&meta, &cfg);
+            let bf = if state == TransferState::Seeding {
+                Bitfield::full(1)
+            } else {
+                Bitfield::new(1)
+            };
+            let hash = meta.info_hash_v1_hex.clone();
+            let entry = Arc::new(TorrentRuntimeEntry::new(
+                meta,
+                policy,
+                dir.path().join("dl"),
+                None,
+                Vec::new(),
+                state,
+                bf,
+                0,
+                0,
+                0,
+                None,
+                Utc::now(),
+                None,
+                0,
+                0,
+                false,
+            ));
+            (hash, entry)
+        };
+
+        let (h_dl1, dl1) = make_entry("dl1.bin", TransferState::Downloading);
+        let (h_dl2, dl2) = make_entry("dl2.bin", TransferState::Downloading);
+        let (h_seed, seed) = make_entry("seed.bin", TransferState::Seeding);
+        {
+            let mut g = entries.write().await;
+            g.insert(h_dl1.clone(), Arc::clone(&dl1));
+            g.insert(h_dl2.clone(), Arc::clone(&dl2));
+            g.insert(h_seed.clone(), Arc::clone(&seed));
+        }
+
+        assert_eq!(coord.active_downloading_swarms.load(Ordering::Relaxed), 0);
+
+        coord
+            .start_swarm_with_delay(Arc::clone(&seed), Duration::from_secs(600))
+            .await;
+        assert_eq!(coord.active_downloading_swarms.load(Ordering::Relaxed), 0);
+
+        coord
+            .start_swarm_with_delay(Arc::clone(&dl1), Duration::from_secs(600))
+            .await;
+        assert_eq!(coord.active_downloading_swarms.load(Ordering::Relaxed), 1);
+
+        coord
+            .start_swarm_with_delay(Arc::clone(&dl2), Duration::from_secs(600))
+            .await;
+        assert_eq!(coord.active_downloading_swarms.load(Ordering::Relaxed), 2);
+
+        coord.stop_swarm(&dl1, false).await;
+        assert_eq!(coord.active_downloading_swarms.load(Ordering::Relaxed), 1);
+
+        coord.stop_swarm_detached(&dl2, false);
+        assert_eq!(coord.active_downloading_swarms.load(Ordering::Relaxed), 0);
+
+        // Stopping a seeding torrent leaves count at 0 without underflow.
+        coord.stop_swarm(&seed, false).await;
+        assert_eq!(coord.active_downloading_swarms.load(Ordering::Relaxed), 0);
+
+        // Explicit refresh resyncs from entry fast_state.
+        assert_eq!(coord.refresh_active_downloading_swarms(), 2);
+        assert_eq!(coord.active_downloading_swarms.load(Ordering::Relaxed), 2);
+
+        coord.begin_shutdown();
+        assert_eq!(coord.active_downloading_swarms.load(Ordering::Relaxed), 0);
     }
 }
