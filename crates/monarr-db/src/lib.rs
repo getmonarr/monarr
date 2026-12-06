@@ -511,6 +511,7 @@ struct ManagedConn {
     conn: Connection,
     is_file_backed: bool,
     last_hold_ms: u128,
+    last_caller: Option<&'static std::panic::Location<'static>>,
     cached_inode_stats: Option<InodeStats>,
 }
 
@@ -631,6 +632,7 @@ impl Database {
                 conn,
                 is_file_backed,
                 last_hold_ms: 0,
+                last_caller: None,
                 cached_inode_stats: None,
             })),
         };
@@ -1748,7 +1750,11 @@ impl Database {
         Ok(())
     }
 
-    fn lock_managed_and_run<F, R>(conn: &Arc<Mutex<ManagedConn>>, f: F) -> Result<R>
+    fn lock_managed_and_run<F, R>(
+        conn: &Arc<Mutex<ManagedConn>>,
+        caller: &'static std::panic::Location<'static>,
+        f: F,
+    ) -> Result<R>
     where
         F: FnOnce(&mut ManagedConn) -> Result<R>,
     {
@@ -1758,63 +1764,99 @@ impl Database {
             .map_err(|_| MonarrError::Database("db mutex poisoned".into()))?;
         let wait_ms = wait_started.elapsed().as_millis();
         if wait_ms >= 25 {
+            let fmt_loc = |loc: &std::panic::Location<'_>| {
+                format!("{}:{}:{}", loc.file(), loc.line(), loc.column())
+            };
+            let prev_caller = guard
+                .last_caller
+                .map_or_else(|| "none".to_string(), fmt_loc);
+            let waiter_caller = fmt_loc(caller);
             tracing::warn!(
                 wait_ms,
                 prev_hold_ms = guard.last_hold_ms,
+                prev_caller = %prev_caller,
+                waiter_caller = %waiter_caller,
                 "monarr-db mutex contention detected"
             );
         }
         let hold_started = std::time::Instant::now();
         let res = f(&mut guard);
         guard.last_hold_ms = hold_started.elapsed().as_millis();
+        guard.last_caller = Some(caller);
         res
     }
 
-    fn lock_conn_and_run<F, R>(conn: &Arc<Mutex<ManagedConn>>, f: F) -> Result<R>
+    fn lock_conn_and_run<F, R>(
+        conn: &Arc<Mutex<ManagedConn>>,
+        caller: &'static std::panic::Location<'static>,
+        f: F,
+    ) -> Result<R>
     where
         F: FnOnce(&mut Connection) -> Result<R>,
     {
-        Self::lock_managed_and_run(conn, |managed| f(&mut managed.conn))
+        Self::lock_managed_and_run(conn, caller, |managed| f(&mut managed.conn))
     }
 
-    async fn with_managed_conn<F, T>(&self, f: F) -> Result<T>
+    #[track_caller]
+    fn with_managed_conn<F, T>(
+        &self,
+        f: F,
+    ) -> impl std::future::Future<Output = Result<T>> + Send + 'static
     where
         F: FnOnce(&mut ManagedConn) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
+        let caller = std::panic::Location::caller();
         let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || Self::lock_managed_and_run(&conn, f))
-            .await
-            .map_err(|e| MonarrError::Database(format!("blocking db task failed: {e}")))?
+        async move {
+            tokio::task::spawn_blocking(move || Self::lock_managed_and_run(&conn, caller, f))
+                .await
+                .map_err(|e| MonarrError::Database(format!("blocking db task failed: {e}")))?
+        }
     }
 
-    pub async fn with_conn<F, T>(&self, f: F) -> Result<T>
+    #[track_caller]
+    pub fn with_conn<F, T>(
+        &self,
+        f: F,
+    ) -> impl std::future::Future<Output = Result<T>> + Send + 'static
     where
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
+        let caller = std::panic::Location::caller();
         let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || Self::lock_conn_and_run(&conn, f))
-            .await
-            .map_err(|e| MonarrError::Database(format!("blocking db task failed: {e}")))?
+        async move {
+            tokio::task::spawn_blocking(move || Self::lock_conn_and_run(&conn, caller, f))
+                .await
+                .map_err(|e| MonarrError::Database(format!("blocking db task failed: {e}")))?
+        }
     }
 
     /// Run a SQLite read/extract closure under the exclusive connection mutex, release the
     /// mutex immediately, and then perform CPU-heavy decoding/mapping (`post_op`) off-lock.
-    pub async fn with_conn_map<F, R, G, T>(&self, db_op: F, post_op: G) -> Result<T>
+    #[track_caller]
+    pub fn with_conn_map<F, R, G, T>(
+        &self,
+        db_op: F,
+        post_op: G,
+    ) -> impl std::future::Future<Output = Result<T>> + Send + 'static
     where
         F: FnOnce(&mut Connection) -> Result<R> + Send + 'static,
         R: Send + 'static,
         G: FnOnce(R) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
+        let caller = std::panic::Location::caller();
         let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
-            let raw = Self::lock_conn_and_run(&conn, db_op)?;
-            post_op(raw)
-        })
-        .await
-        .map_err(|e| MonarrError::Database(format!("blocking db task failed: {e}")))?
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let raw = Self::lock_conn_and_run(&conn, caller, db_op)?;
+                post_op(raw)
+            })
+            .await
+            .map_err(|e| MonarrError::Database(format!("blocking db task failed: {e}")))?
+        }
     }
 
     /// Fetch raw protected-inode tuples in bounded keyset chunks using covering indexes so each
@@ -2441,7 +2483,7 @@ impl Database {
                 .await;
         }
 
-        const MEDIA_FILE_CHUNK: i64 = 2_000;
+        const MEDIA_FILE_CHUNK: i64 = 1_000;
         let mut all = Vec::new();
         let mut cursor: Option<(String, String)> = None;
 
@@ -3760,7 +3802,7 @@ impl Database {
     }
 
     pub async fn list_catalog_nodes_for_kind(&self, kind: MediaKind) -> Result<Vec<CatalogNode>> {
-        const ITEM_CHUNK: usize = 8;
+        const ITEM_CHUNK: usize = 4;
         let kind_s = kind.as_str().to_string();
         let item_ids: Vec<String> = self
             .with_conn(move |conn| {
@@ -7206,7 +7248,7 @@ impl Database {
     pub async fn list_all_media_file_details(
         &self,
     ) -> Result<HashMap<String, Vec<MediaFileDetailsRow>>> {
-        const DETAIL_CHUNK: i64 = 750;
+        const DETAIL_CHUNK: i64 = 400;
         let mut out: HashMap<String, Vec<MediaFileDetailsRow>> = HashMap::new();
         let mut cursor: Option<String> = None;
 
@@ -12753,6 +12795,312 @@ mod tests {
         assert_eq!(changes_after_one, changes_before + 1);
         assert_eq!(new_size, 999_999);
         assert_eq!(new_ph.as_deref(), Some("ph-2"));
+        assert!(!shm_path.exists());
+    }
+
+    #[tokio::test]
+    async fn caller_attribution_and_chunked_readers_match_across_boundaries() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("monarr.db");
+        let shm_path = dir.path().join("monarr.db-shm");
+        let db = Database::open(&db_path).unwrap();
+
+        // 1. Fresh handle starts with `last_caller == None` and populates callsite locations on
+        //    `with_conn`, `with_conn_map`, and `with_managed_conn` outside helper internals.
+        assert!(db.conn.lock().unwrap().last_caller.is_none());
+
+        let expected_with_conn_line = line!() + 1;
+        db.with_conn(|_conn| Ok(())).await.unwrap();
+        let conn_caller = db
+            .conn
+            .lock()
+            .unwrap()
+            .last_caller
+            .expect("with_conn must record last_caller");
+        assert_eq!(conn_caller.file(), file!());
+        assert_eq!(conn_caller.line(), expected_with_conn_line);
+
+        let expected_with_conn_map_line = line!() + 1;
+        let mapped = db.with_conn_map(|_| Ok(21), |v| Ok(v * 2)).await.unwrap();
+        assert_eq!(mapped, 42);
+        let map_caller = db
+            .conn
+            .lock()
+            .unwrap()
+            .last_caller
+            .expect("with_conn_map must record last_caller");
+        assert_eq!(map_caller.file(), file!());
+        assert_eq!(map_caller.line(), expected_with_conn_map_line);
+
+        let expected_with_managed_line = line!() + 1;
+        let prev_in_managed = db.with_managed_conn(|m| Ok(m.last_caller)).await.unwrap();
+        assert_eq!(
+            prev_in_managed.map(|l| (l.file(), l.line())),
+            Some((file!(), expected_with_conn_map_line))
+        );
+        let managed_caller = db
+            .conn
+            .lock()
+            .unwrap()
+            .last_caller
+            .expect("with_managed_conn must record last_caller");
+        assert_eq!(managed_caller.file(), file!());
+        assert_eq!(managed_caller.line(), expected_with_managed_line);
+
+        // Exercise contention attribution path (wait_ms >= 25) and verify waiter caller overwrites.
+        let (tx_locked, rx_locked) = tokio::sync::oneshot::channel();
+        let db_holder = db.clone();
+        let holder = tokio::spawn(async move {
+            db_holder
+                .with_conn(move |_conn| {
+                    let _ = tx_locked.send(());
+                    std::thread::sleep(std::time::Duration::from_millis(35));
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        rx_locked.await.unwrap();
+        let expected_waiter_line = line!() + 1;
+        db.with_conn(|_conn| Ok(())).await.unwrap();
+        holder.await.unwrap();
+        let waiter_caller = db
+            .conn
+            .lock()
+            .unwrap()
+            .last_caller
+            .expect("contended waiter must record last_caller");
+        assert_eq!(waiter_caller.file(), file!());
+        assert_eq!(waiter_caller.line(), expected_waiter_line);
+
+        // 2. Seed multi-chunk boundaries:
+        //    - 10 TV catalog items (> ITEM_CHUNK = 4 -> 3 chunks) + 4 Movie items, with nodes
+        //    - 1050 active media files (> MEDIA_FILE_CHUNK = 1000 -> 2 chunks) + 20 superseded
+        //    - 1050 media_file_details (> DETAIL_CHUNK = 400 -> 3 chunks)
+        let now = Utc::now();
+        let shared_imported = DateTime::parse_from_rfc3339("2026-02-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let mut items = Vec::with_capacity(14);
+        let mut nodes = Vec::with_capacity(38);
+        for i in 0..10usize {
+            let item_id = format!("tv-{i:02}");
+            items.push(CatalogItem {
+                id: item_id.clone(),
+                kind: MediaKind::Tv,
+                title: format!("Series {i:02}"),
+                year: Some(2025),
+                external_id: Some(format!("tvdb:{}", 2000 + i)),
+                monitored: true,
+                quality_profile: "default".into(),
+                root_path: PathBuf::from(format!("/media/tv/series-{i:02}")),
+                status: "continuing".into(),
+                metadata_json: serde_json::json!({}),
+                created_at: now,
+                updated_at: now,
+            });
+            for ep in 1..=3i32 {
+                nodes.push(CatalogNode {
+                    id: format!("tv-{i:02}-s01e{ep:02}"),
+                    catalog_item_id: item_id.clone(),
+                    parent_node_id: None,
+                    node_kind: CatalogNodeKind::Episode,
+                    index_number: Some(1),
+                    secondary_index: Some(ep),
+                    title: format!("Episode {ep}"),
+                    monitored: true,
+                    air_or_release_at: Some(now),
+                    status: NodeStatus::Available,
+                    cutoff_met: true,
+                    domain_meta: serde_json::json!({ "ep": ep }),
+                    created_at: now,
+                    updated_at: now,
+                });
+            }
+        }
+        for i in 0..4usize {
+            let item_id = format!("mv-{i:02}");
+            items.push(CatalogItem {
+                id: item_id.clone(),
+                kind: MediaKind::Movie,
+                title: format!("Movie {i:02}"),
+                year: Some(2025),
+                external_id: Some(format!("tmdb:{}", 3000 + i)),
+                monitored: true,
+                quality_profile: "default".into(),
+                root_path: PathBuf::from(format!("/media/movies/movie-{i:02}")),
+                status: "available".into(),
+                metadata_json: serde_json::json!({}),
+                created_at: now,
+                updated_at: now,
+            });
+            nodes.push(CatalogNode {
+                id: format!("mv-{i:02}-node-0"),
+                catalog_item_id: item_id,
+                parent_node_id: None,
+                node_kind: CatalogNodeKind::Edition,
+                index_number: Some(1),
+                secondary_index: None,
+                title: "Theatrical".into(),
+                monitored: true,
+                air_or_release_at: None,
+                status: NodeStatus::Available,
+                cutoff_met: true,
+                domain_meta: serde_json::json!({}),
+                created_at: now,
+                updated_at: now,
+            });
+        }
+        db.upsert_catalog_items_batch(&items).await.unwrap();
+        db.upsert_catalog_nodes_batch(&nodes).await.unwrap();
+
+        let active_count = 1_050usize;
+        let superseded_count = 20usize;
+        let mut media_files = Vec::with_capacity(active_count + superseded_count);
+        let mut detail_rows = Vec::with_capacity(active_count);
+        for i in 0..(active_count + superseded_count) {
+            let item_idx = i % items.len();
+            let item_id = items[item_idx].id.clone();
+            let mf_id = format!("mf-b4-{i:04}");
+            let imported_at = if i < 1_020 { shared_imported } else { now };
+            media_files.push(MediaFileEntry {
+                id: mf_id.clone(),
+                catalog_item_id: item_id,
+                path: PathBuf::from(format!("/media/lib/{}/file-{i:04}.mkv", items[item_idx].id)),
+                size_bytes: 2_000_000 + i as u64,
+                dev: 1,
+                ino: 50_000 + i as u64,
+                quality_label: "Bluray-1080p".into(),
+                score: 100 + (i % 17) as i32,
+                source_info_hash: Some(format!("hash-b4-{i:04}")),
+                imported_at,
+            });
+            if i < active_count {
+                detail_rows.push(MediaFileDetailsRow {
+                    media_file_id: mf_id,
+                    node_ids: vec![format!("n-{i:04}")],
+                    quality_json: serde_json::json!({ "quality": "Bluray-1080p" }),
+                    custom_formats_json: serde_json::json!(["x265"]),
+                    release_group: Some(format!("GRP{}", i % 5)),
+                    scene_name: Some(format!("Scene.Release.{i:04}")),
+                    edition: None,
+                    languages_json: serde_json::json!(["English"]),
+                    original_file_path: Some(format!("/dl/orig-{i:04}.mkv")),
+                    updated_at: now,
+                });
+            }
+        }
+        db.insert_media_files_batch(&media_files).await.unwrap();
+        for i in active_count..(active_count + superseded_count) {
+            db.mark_media_file_superseded(&format!("mf-b4-{i:04}"))
+                .await
+                .unwrap();
+        }
+        db.upsert_media_file_details_batch(&detail_rows)
+            .await
+            .unwrap();
+
+        // Compare chunked `list_media_files(None)` against per-item `list_media_files(Some(id))`.
+        let mut chunked_active = db.list_media_files(None).await.unwrap();
+        assert_eq!(chunked_active.len(), active_count);
+        let all_inc_sup = db
+            .list_media_files_including_superseded(None)
+            .await
+            .unwrap();
+        assert_eq!(all_inc_sup.len(), active_count + superseded_count);
+
+        let mut expected_active = Vec::new();
+        for item in &items {
+            expected_active.extend(db.list_media_files(Some(item.id.clone())).await.unwrap());
+        }
+        chunked_active.sort_by(|a, b| a.id.cmp(&b.id));
+        expected_active.sort_by(|a, b| a.id.cmp(&b.id));
+        let summarize_mf = |v: &[MediaFileEntry]| {
+            v.iter()
+                .map(|m| {
+                    (
+                        m.id.clone(),
+                        m.catalog_item_id.clone(),
+                        m.path.clone(),
+                        m.size_bytes,
+                        m.quality_label.clone(),
+                        m.score,
+                        m.source_info_hash.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            summarize_mf(&chunked_active),
+            summarize_mf(&expected_active)
+        );
+
+        // Compare chunked `list_all_media_file_details()` against per-item queries.
+        let chunked_details = db.list_all_media_file_details().await.unwrap();
+        let total_details: usize = chunked_details.values().map(|v| v.len()).sum();
+        assert_eq!(total_details, active_count);
+        for item in &items {
+            let mut got = chunked_details.get(&item.id).cloned().unwrap_or_default();
+            let mut expected = db.list_media_file_details_for_item(&item.id).await.unwrap();
+            got.sort_by(|a, b| a.media_file_id.cmp(&b.media_file_id));
+            expected.sort_by(|a, b| a.media_file_id.cmp(&b.media_file_id));
+            let summarize_det = |v: &[MediaFileDetailsRow]| {
+                v.iter()
+                    .map(|d| {
+                        (
+                            d.media_file_id.clone(),
+                            d.node_ids.clone(),
+                            d.release_group.clone(),
+                            d.scene_name.clone(),
+                            d.original_file_path.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(summarize_det(&got), summarize_det(&expected));
+        }
+
+        // Compare chunked `list_catalog_nodes_for_kind(MediaKind::Tv)` (> 4 TV items) against per-item.
+        let chunked_tv_nodes = db.list_catalog_nodes_for_kind(MediaKind::Tv).await.unwrap();
+        assert_eq!(chunked_tv_nodes.len(), 30);
+        let mut expected_tv_nodes = Vec::new();
+        for i in 0..10usize {
+            expected_tv_nodes.extend(db.list_catalog_nodes(&format!("tv-{i:02}")).await.unwrap());
+        }
+        let summarize_nodes = |v: &[CatalogNode]| {
+            v.iter()
+                .map(|n| {
+                    (
+                        n.id.clone(),
+                        n.catalog_item_id.clone(),
+                        n.index_number,
+                        n.secondary_index,
+                        n.title.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            summarize_nodes(&chunked_tv_nodes),
+            summarize_nodes(&expected_tv_nodes)
+        );
+
+        // Verify PRAGMA locking_mode = EXCLUSIVE, PRAGMA synchronous = FULL, and no `-shm`.
+        let (locking_mode, synchronous): (String, i64) = db
+            .with_conn(|conn| {
+                let lm: String = conn
+                    .query_row("PRAGMA locking_mode;", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let sync: i64 = conn
+                    .query_row("PRAGMA synchronous;", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok((lm, sync))
+            })
+            .await
+            .unwrap();
+        assert!(locking_mode.eq_ignore_ascii_case("exclusive"));
+        assert_eq!(synchronous, 2);
         assert!(!shm_path.exists());
     }
 }
