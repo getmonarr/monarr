@@ -55,6 +55,8 @@
   --danger-bg: oklch(0.66 0.21 24 / 0.16);
   --danger-border: oklch(0.66 0.21 24 / 0.46);
   --danger-fg: oklch(0.81 0.15 24);
+  --danger-solid-bg: oklch(0.50 0.20 24);
+  --danger-solid-ink: oklch(0.985 0.004 250);
 
   --violet: oklch(0.69 0.17 292);
   --violet-bg: oklch(0.69 0.17 292 / 0.16);
@@ -136,10 +138,10 @@
   --ink-3: oklch(0.51 0.016 252);
   --ink-on-accent: oklch(0.99 0.004 220);
 
-  --accent: oklch(0.54 0.16 226);
-  --accent-hover: oklch(0.48 0.165 226);
-  --accent-bg: oklch(0.54 0.16 226 / 0.1);
-  --accent-border: oklch(0.54 0.16 226 / 0.36);
+  --accent: oklch(0.51 0.16 226);
+  --accent-hover: oklch(0.45 0.165 226);
+  --accent-bg: oklch(0.51 0.16 226 / 0.1);
+  --accent-border: oklch(0.51 0.16 226 / 0.36);
   --accent-fg: oklch(0.42 0.15 226);
 
   --ok: oklch(0.52 0.155 148);
@@ -788,9 +790,9 @@ kbd {
   color: var(--danger-fg);
 }
 .btn.danger:hover:not(:disabled) {
-  background: var(--danger);
-  border-color: var(--danger);
-  color: #fff;
+  background: var(--danger-solid-bg);
+  border-color: var(--danger-solid-bg);
+  color: var(--danger-solid-ink);
 }
 
 /* Inputs & Form Controls */
@@ -1366,6 +1368,88 @@ span.trunc { display: inline-block; vertical-align: bottom; }
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--bg-inset);
+}
+
+/* BT Power Console: Health Strip, Sticky Batch Bar, Virtualized Table & Dials */
+.bt-health-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.bt-health-pill {
+  display: inline-flex;
+  align-items: center;
+}
+.bt-health-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  border-radius: var(--radius-pill);
+}
+.bt-health-btn:hover .badge {
+  filter: brightness(1.08);
+}
+.batch-bar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px solid var(--accent-border);
+  box-shadow: var(--shadow-sm);
+}
+.vscroll-table {
+  max-height: 62vh;
+  overflow-y: auto;
+}
+.sortable-th {
+  cursor: pointer;
+  user-select: none;
+}
+.sortable-th:hover {
+  color: var(--ink-1);
+}
+tbody tr.row-selected {
+  background: var(--accent-bg);
+}
+tbody tr.row-focused {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.vpad-row,
+.vpad-row:hover {
+  background: transparent !important;
+}
+.dial-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
+  gap: 10px;
+}
+.dial-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+button.live-rate-pill {
+  cursor: pointer;
+}
+button.live-rate-pill:hover {
+  border-color: var(--accent-border);
+  background: var(--bg-hover);
+}
+button.live-rate-pill.alt-on {
+  border-color: var(--warn-border);
+  background: var(--warn-bg);
 }
 /* ==========================================================================
    Domain Views: Library Posters, Provenance Stepper, Schedule, Pipeline, Ops
@@ -2128,6 +2212,12 @@ span.trunc { display: inline-block; vertical-align: bottom; }
   font-size: 12px;
 }
 .globe-leg-item { display: inline-flex; align-items: center; gap: 5px; }
+.globe-glyph { font-size: 13px; font-weight: 700; line-height: 1; display: inline-flex; align-items: center; justify-content: center; width: 14px; }
+.globe-glyph.is-in { color: var(--accent-fg); }
+.globe-glyph.is-out { color: var(--warn-fg); }
+.globe-glyph.is-both { color: var(--violet-fg); }
+.globe-glyph.is-idle { color: var(--ink-3); }
+.globe-glyph.is-home { color: var(--ink-1); }
 .globe-swatch { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 .globe-swatch.is-in { background: var(--accent); }
 .globe-swatch.is-out { background: var(--warn); }
@@ -2494,6 +2584,7 @@ span.trunc { display: inline-block; vertical-align: bottom; }
   .btn,
   .btn.sm,
   .btn.xs,
+  .bt-health-btn,
   .subnav-tab,
   .seg-btn,
   .globe-seg-btn,
@@ -2523,6 +2614,7 @@ span.trunc { display: inline-block; vertical-align: bottom; }
   .btn.sm,
   .btn.xs,
   .btn.icon-btn,
+  .bt-health-btn,
   .globe-seg-btn,
   .globe-seg.compact .globe-seg-btn,
   .globe-exit-btn,
@@ -2578,6 +2670,7 @@ span.trunc { display: inline-block; vertical-align: bottom; }
   input:not([type="checkbox"]):not([type="radio"]),
   select {
     min-height: 44px !important;
+    min-width: 44px;
     height: auto;
   }
   summary {
