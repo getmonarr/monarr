@@ -107,10 +107,13 @@ pub struct BtTelemetryCounters {
     pub ssrf_blocks: AtomicU64,
     pub vpn_kill_switch_blocks: AtomicU64,
     pub mse_handshakes_succeeded: AtomicU64,
+    pub mse_handshakes_failed: AtomicU64,
     pub mse_rc4_sessions: AtomicU64,
     pub dht_bep42_rejected: AtomicU64,
     pub utp_connections_accepted: AtomicU64,
     pub utp_dials_succeeded: AtomicU64,
+    pub utp_dials_failed: AtomicU64,
+    pub utp_retransmits: AtomicU64,
     pub webseed_bytes_downloaded: AtomicU64,
 
     recent_security_events: Mutex<VecDeque<BtSecurityEvent>>,
@@ -259,16 +262,19 @@ impl BtTelemetryCounters {
             ssrf_blocks: self.ssrf_blocks.load(Ordering::Relaxed),
             vpn_kill_switch_blocks: self.vpn_kill_switch_blocks.load(Ordering::Relaxed),
             mse_handshakes_succeeded: self.mse_handshakes_succeeded.load(Ordering::Relaxed),
+            mse_handshakes_failed: self.mse_handshakes_failed.load(Ordering::Relaxed),
             mse_rc4_sessions: self.mse_rc4_sessions.load(Ordering::Relaxed),
             dht_bep42_rejected: self.dht_bep42_rejected.load(Ordering::Relaxed),
             utp_connections_accepted: self.utp_connections_accepted.load(Ordering::Relaxed),
             utp_dials_succeeded: self.utp_dials_succeeded.load(Ordering::Relaxed),
+            utp_dials_failed: self.utp_dials_failed.load(Ordering::Relaxed),
+            utp_retransmits: self.utp_retransmits.load(Ordering::Relaxed),
             webseed_bytes_downloaded: self.webseed_bytes_downloaded.load(Ordering::Relaxed),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BtGlobalCountersSnapshot {
     pub total_verified_downloaded_bytes: u64,
     pub total_flushed_uploaded_bytes: u64,
@@ -388,6 +394,8 @@ pub struct BtGlobalCountersSnapshot {
     #[serde(default)]
     pub mse_handshakes_succeeded: u64,
     #[serde(default)]
+    pub mse_handshakes_failed: u64,
+    #[serde(default)]
     pub mse_rc4_sessions: u64,
     #[serde(default)]
     pub dht_bep42_rejected: u64,
@@ -395,6 +403,10 @@ pub struct BtGlobalCountersSnapshot {
     pub utp_connections_accepted: u64,
     #[serde(default)]
     pub utp_dials_succeeded: u64,
+    #[serde(default)]
+    pub utp_dials_failed: u64,
+    #[serde(default)]
+    pub utp_retransmits: u64,
     #[serde(default)]
     pub webseed_bytes_downloaded: u64,
 }
@@ -500,6 +512,200 @@ pub struct BtEngineTelemetry {
     #[serde(default)]
     pub recent_security_events: Vec<BtSecurityEvent>,
     pub torrents: Vec<BtTorrentTelemetry>,
+}
+
+/// Additive network-guard / VPN kill-switch health snapshot for telemetry and diagnostics.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BtNetGuardTelemetry {
+    pub bind_interface: Option<String>,
+    pub interface_index: Option<u32>,
+    pub interface_up: bool,
+    pub active_ipv4: Option<String>,
+    pub active_ipv6: Option<String>,
+    pub proxy_configured: bool,
+    pub kill_switch_tripped: bool,
+    pub dns_leak_risk: bool,
+    pub kill_switch_blocks: u64,
+    pub ssrf_blocks: u64,
+}
+
+impl From<&crate::net_guard::NetGuardStatus> for BtNetGuardTelemetry {
+    fn from(status: &crate::net_guard::NetGuardStatus) -> Self {
+        Self {
+            bind_interface: status.bind_interface.clone(),
+            interface_index: status.interface_index,
+            interface_up: status.interface_up,
+            active_ipv4: None,
+            active_ipv6: None,
+            proxy_configured: false,
+            kill_switch_tripped: status.bind_interface.is_some() && !status.interface_up,
+            dns_leak_risk: status.dns_leak_risk,
+            kill_switch_blocks: 0,
+            ssrf_blocks: 0,
+        }
+    }
+}
+
+/// Additive NAT port-mapping (PCP / NAT-PMP / UPnP) reachability snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BtPortMapTelemetry {
+    pub protocol: String,
+    pub active: bool,
+    pub mapped_external_ip: Option<String>,
+    pub mapped_external_port: Option<u16>,
+    pub lease_secs: Option<u32>,
+    pub last_error: Option<String>,
+}
+
+impl From<&crate::portmap::PortMapStatus> for BtPortMapTelemetry {
+    fn from(status: &crate::portmap::PortMapStatus) -> Self {
+        let protocol = match status.protocol {
+            crate::portmap::PortMapProtocol::None => "none",
+            crate::portmap::PortMapProtocol::Pcp => "pcp",
+            crate::portmap::PortMapProtocol::NatPmp => "natpmp",
+            crate::portmap::PortMapProtocol::Upnp => "upnp",
+        }
+        .to_string();
+        Self {
+            protocol,
+            active: status.active,
+            mapped_external_ip: status.external_ip.map(|ip| ip.to_string()),
+            mapped_external_port: status.external_port,
+            lease_secs: status.lease_secs,
+            last_error: status.last_error.clone(),
+        }
+    }
+}
+
+/// Additive uTP (BEP-29 / LEDBAT) congestion, queueing delay, and buffer-utilization snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BtUtpTelemetry {
+    pub active_connections: usize,
+    pub mean_queue_delay_ms: f64,
+    pub retransmits_total: u64,
+    pub buffer_used_bytes: usize,
+    pub buffer_cap_bytes: usize,
+    pub buffer_utilization_pct: f64,
+    pub dials_succeeded: u64,
+    pub dials_failed: u64,
+    pub connections_accepted: u64,
+}
+
+/// Additive disk I/O read/write/fsync latency and SHA-1 hash queue depth snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BtDiskIoTelemetry {
+    pub read_latency_ema_ms: f64,
+    pub read_latency_p95_ms: f64,
+    pub write_latency_ema_ms: f64,
+    pub write_latency_p95_ms: f64,
+    pub fsync_latency_ema_ms: f64,
+    pub fsync_latency_p95_ms: f64,
+    pub hash_queue_depth: usize,
+    pub write_queue_pending_bytes: u64,
+}
+
+/// Additive optional subsystem telemetry bundle (ready to flatten onto `BtEngineTelemetry`
+/// or pass alongside `BtEngineTelemetry` in `diagnose_telemetry_with_extras`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BtEngineTelemetryExtras {
+    #[serde(default)]
+    pub network_guard: Option<BtNetGuardTelemetry>,
+    #[serde(default)]
+    pub port_mapping: Option<BtPortMapTelemetry>,
+    #[serde(default)]
+    pub utp_stats: Option<BtUtpTelemetry>,
+    #[serde(default)]
+    pub disk_io_stats: Option<BtDiskIoTelemetry>,
+}
+
+/// Lightweight O(1) engine telemetry summary omitting `Vec<BtTorrentTelemetry>` and
+/// `Vec<BtSecurityEvent>` for high-frequency JSONL logging without 10 MiB rotation storms.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BtEngineSummaryTelemetry {
+    pub captured_at: DateTime<Utc>,
+    pub uptime_secs: u64,
+    #[serde(default)]
+    pub tuning_epoch: u64,
+    pub listen_port: u16,
+    pub listener_running: bool,
+    #[serde(default)]
+    pub strict_private_mode_active: bool,
+    #[serde(default)]
+    pub dht_socket_running: bool,
+    pub active_torrents: usize,
+    #[serde(default)]
+    pub downloading_torrents: usize,
+    #[serde(default)]
+    pub seeding_torrents: usize,
+    pub connected_peers_total: usize,
+    #[serde(default)]
+    pub global_active_peers: usize,
+    pub banned_ips_count: usize,
+    pub process_rss_bytes: Option<u64>,
+    #[serde(default)]
+    pub host_memory: HostMemorySnapshot,
+    pub disk_cache: DiskCacheStats,
+    pub counters: BtGlobalCountersSnapshot,
+    pub overall_compliant: bool,
+    #[serde(default)]
+    pub violations_count: usize,
+    #[serde(default)]
+    pub security_events_count: usize,
+    #[serde(default)]
+    pub network_guard: Option<BtNetGuardTelemetry>,
+    #[serde(default)]
+    pub port_mapping: Option<BtPortMapTelemetry>,
+    #[serde(default)]
+    pub utp_stats: Option<BtUtpTelemetry>,
+    #[serde(default)]
+    pub disk_io_stats: Option<BtDiskIoTelemetry>,
+}
+
+impl BtEngineSummaryTelemetry {
+    /// Project a full `BtEngineTelemetry` snapshot (plus optional subsystem extras) into an
+    /// O(1)-size summary suitable for periodic JSONL persistence.
+    pub fn from_full(
+        snap: &BtEngineTelemetry,
+        extras: Option<&BtEngineTelemetryExtras>,
+    ) -> Self {
+        Self {
+            captured_at: snap.captured_at,
+            uptime_secs: snap.uptime_secs,
+            tuning_epoch: snap.tuning_epoch,
+            listen_port: snap.listen_port,
+            listener_running: snap.listener_running,
+            strict_private_mode_active: snap.strict_private_mode_active,
+            dht_socket_running: snap.dht_socket_running,
+            active_torrents: snap.active_torrents,
+            downloading_torrents: snap.downloading_torrents,
+            seeding_torrents: snap.seeding_torrents,
+            connected_peers_total: snap.connected_peers_total,
+            global_active_peers: snap.global_active_peers,
+            banned_ips_count: snap.banned_ips_count,
+            process_rss_bytes: snap.process_rss_bytes,
+            host_memory: snap.host_memory,
+            disk_cache: snap.disk_cache.clone(),
+            counters: snap.counters.clone(),
+            overall_compliant: snap.compliance_audit.overall_compliant,
+            violations_count: snap.compliance_audit.violations.len(),
+            security_events_count: snap.recent_security_events.len(),
+            network_guard: extras.and_then(|e| e.network_guard.clone()),
+            port_mapping: extras.and_then(|e| e.port_mapping.clone()),
+            utp_stats: extras.and_then(|e| e.utp_stats.clone()),
+            disk_io_stats: extras.and_then(|e| e.disk_io_stats.clone()),
+        }
+    }
+}
+
+impl From<&BtEngineTelemetry> for BtEngineSummaryTelemetry {
+    fn from(snap: &BtEngineTelemetry) -> Self {
+        Self::from_full(snap, None)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
@@ -928,6 +1134,15 @@ pub fn append_telemetry_jsonl(resume_dir: &Path, snapshot: &BtEngineTelemetry) -
     append_secure_jsonl(resume_dir, "telemetry.jsonl", snapshot)
 }
 
+/// Append a lightweight O(1) `BtEngineSummaryTelemetry` line to `telemetry.jsonl` (0600)
+/// without embedding per-torrent arrays or security event history.
+pub fn append_summary_telemetry_jsonl(
+    resume_dir: &Path,
+    summary: &BtEngineSummaryTelemetry,
+) -> Result<()> {
+    append_secure_jsonl(resume_dir, "telemetry.jsonl", summary)
+}
+
 pub fn append_security_event_jsonl(resume_dir: &Path, ev: &BtSecurityEvent) -> Result<()> {
     append_secure_jsonl(resume_dir, "security_events.jsonl", ev)
 }
@@ -1028,6 +1243,106 @@ mod tests {
         assert_eq!(
             classify_memory_pressure(&base, 700.0),
             (MemoryPressureLevel::Critical, 1_500)
+        );
+    }
+
+    #[test]
+    fn enriched_counters_and_summary_telemetry_jsonl_are_compact_and_serde_default() {
+        let counters = BtTelemetryCounters::default();
+        counters.utp_dials_failed.fetch_add(3, Ordering::Relaxed);
+        counters.utp_retransmits.fetch_add(17, Ordering::Relaxed);
+        counters
+            .mse_handshakes_failed
+            .fetch_add(2, Ordering::Relaxed);
+        let snap_c = counters.snapshot();
+        assert_eq!(snap_c.utp_dials_failed, 3);
+        assert_eq!(snap_c.utp_retransmits, 17);
+        assert_eq!(snap_c.mse_handshakes_failed, 2);
+
+        // Deserializing old JSON without the new fields succeeds via #[serde(default)].
+        let empty_extras: BtEngineTelemetryExtras = serde_json::from_str("{}").unwrap();
+        assert!(empty_extras.network_guard.is_none());
+        assert!(empty_extras.port_mapping.is_none());
+        assert!(empty_extras.utp_stats.is_none());
+        assert!(empty_extras.disk_io_stats.is_none());
+
+        let extras = BtEngineTelemetryExtras {
+            network_guard: Some(BtNetGuardTelemetry {
+                bind_interface: Some("wg0".to_string()),
+                interface_index: Some(4),
+                interface_up: true,
+                kill_switch_tripped: false,
+                ..BtNetGuardTelemetry::default()
+            }),
+            port_mapping: Some(BtPortMapTelemetry {
+                protocol: "pcp".to_string(),
+                active: true,
+                mapped_external_port: Some(51413),
+                ..BtPortMapTelemetry::default()
+            }),
+            utp_stats: Some(BtUtpTelemetry {
+                active_connections: 12,
+                mean_queue_delay_ms: 14.5,
+                retransmits_total: 17,
+                ..BtUtpTelemetry::default()
+            }),
+            disk_io_stats: Some(BtDiskIoTelemetry {
+                read_latency_ema_ms: 3.2,
+                write_latency_ema_ms: 7.4,
+                fsync_latency_ema_ms: 12.1,
+                hash_queue_depth: 2,
+                ..BtDiskIoTelemetry::default()
+            }),
+        };
+
+        let summary = BtEngineSummaryTelemetry {
+            captured_at: Utc::now(),
+            uptime_secs: 120,
+            tuning_epoch: 3,
+            listen_port: 6881,
+            listener_running: true,
+            strict_private_mode_active: true,
+            dht_socket_running: false,
+            active_torrents: 2500,
+            downloading_torrents: 2,
+            seeding_torrents: 2498,
+            connected_peers_total: 40,
+            global_active_peers: 40,
+            banned_ips_count: 1,
+            process_rss_bytes: Some(96 * 1024 * 1024),
+            host_memory: HostMemorySnapshot::default(),
+            disk_cache: DiskCacheStats {
+                max_bytes: 16 * 1024 * 1024,
+                used_bytes: 4 * 1024 * 1024,
+                entry_count: 64,
+                hits: 1000,
+                misses: 50,
+            },
+            counters: snap_c,
+            overall_compliant: true,
+            violations_count: 0,
+            security_events_count: 0,
+            network_guard: extras.network_guard,
+            port_mapping: extras.port_mapping,
+            utp_stats: extras.utp_stats,
+            disk_io_stats: extras.disk_io_stats,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        append_summary_telemetry_jsonl(dir.path(), &summary).unwrap();
+        let path = dir.path().join("telemetry.jsonl");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            raw.len() < 4096,
+            "O(1) summary JSONL line must stay compact (< 4 KiB), got {} bytes",
+            raw.len()
+        );
+        let parsed: BtEngineSummaryTelemetry = serde_json::from_str(raw.trim()).unwrap();
+        assert_eq!(parsed.active_torrents, 2500);
+        assert_eq!(parsed.counters.utp_retransmits, 17);
+        assert_eq!(
+            parsed.port_mapping.as_ref().unwrap().mapped_external_port,
+            Some(51413)
         );
     }
 }

@@ -16,6 +16,33 @@ pub const CONFIG_LEASHED_DIAL_KEYS: &[&str] = &[
     "max_global_peers",
 ];
 
+/// Ordered coupled dial pairs `(low_key, high_key)` that must always satisfy `low <= high`.
+pub const COUPLED_DIAL_INVARIANTS: &[(&str, &str)] = &[
+    ("min_pipeline_depth", "max_pipeline_depth"),
+    ("bdp_window_min_ms", "bdp_window_max_ms"),
+    ("disk_backpressure_threshold_mib", "write_queue_max_mib"),
+    ("refill_watermark_std_pct", "refill_watermark_fast_pct"),
+    ("owner_quota_slow", "owner_quota_std_1m"),
+    ("owner_quota_std_1m", "owner_quota_med_3m"),
+    ("owner_quota_med_3m", "owner_quota_fast_8m"),
+    ("endgame_tail_age_gate_ms", "endgame_age_gate_ms"),
+    ("endgame_age_gate_ms", "endgame_wide_age_gate_ms"),
+];
+
+/// Validate every coupled dial ordering invariant (`low <= high`) against a merged dial map.
+pub fn validate_coupled_invariants(merged: &BTreeMap<String, u64>) -> Result<()> {
+    for &(low_k, high_k) in COUPLED_DIAL_INVARIANTS {
+        if let (Some(&low_v), Some(&high_v)) = (merged.get(low_k), merged.get(high_k)) {
+            if low_v > high_v {
+                return Err(MonarrError::Config(format!(
+                    "{low_k} ({low_v}) cannot exceed {high_k} ({high_v})"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Returns `true` if `key` is a registered live dial safe for autonomous RL optimization.
 pub fn is_rl_tunable(key: &str) -> bool {
     DIAL_SPECS.iter().any(|s| s.key == key) && !CONFIG_LEASHED_DIAL_KEYS.contains(&key)
@@ -988,33 +1015,11 @@ impl BtTuningDials {
         }
 
         // Reject coupled inversions inside a single patch or against live peer fields.
-        let min_pipe = patch
-            .get("min_pipeline_depth")
-            .copied()
-            .unwrap_or_else(|| self.min_pipeline_depth.load(Ordering::Relaxed));
-        let max_pipe = patch
-            .get("max_pipeline_depth")
-            .copied()
-            .unwrap_or_else(|| self.max_pipeline_depth.load(Ordering::Relaxed));
-        if min_pipe > max_pipe {
-            return Err(MonarrError::Config(format!(
-                "min_pipeline_depth ({min_pipe}) cannot exceed max_pipeline_depth ({max_pipe})"
-            )));
+        let mut merged = self.snapshot();
+        for (key, &val) in patch {
+            merged.insert(key.clone(), val);
         }
-
-        let bdp_min = patch
-            .get("bdp_window_min_ms")
-            .copied()
-            .unwrap_or_else(|| self.bdp_window_min_ms.load(Ordering::Relaxed));
-        let bdp_max = patch
-            .get("bdp_window_max_ms")
-            .copied()
-            .unwrap_or_else(|| self.bdp_window_max_ms.load(Ordering::Relaxed));
-        if bdp_min > bdp_max {
-            return Err(MonarrError::Config(format!(
-                "bdp_window_min_ms ({bdp_min}) cannot exceed bdp_window_max_ms ({bdp_max})"
-            )));
-        }
+        validate_coupled_invariants(&merged)?;
 
         for (slot, val) in validated {
             slot.store(val, Ordering::Release);
@@ -1126,6 +1131,7 @@ impl BtTuningDials {
         let Some(map) = val.get("dials").and_then(|v| v.as_object()) else {
             return Ok(0);
         };
+        let mut raw_values = BTreeMap::new();
         let mut to_apply = BTreeMap::new();
         for (k, v) in map {
             if !is_rl_tunable(k) {
@@ -1135,26 +1141,51 @@ impl BtTuningDials {
                 continue;
             };
             if let Some(spec) = DIAL_SPECS.iter().find(|s| s.key == k) {
+                raw_values.insert(k.clone(), num);
                 to_apply.insert(k.clone(), num.clamp(spec.hard_min, spec.hard_max));
             }
         }
-        // Preserve coupled invariants even if persisted JSON had stale pairs.
-        if let (Some(&min_p), Some(&max_p)) = (
-            to_apply.get("min_pipeline_depth"),
-            to_apply.get("max_pipeline_depth"),
-        ) {
-            if min_p > max_p {
-                to_apply.remove("min_pipeline_depth");
-                to_apply.remove("max_pipeline_depth");
+        // Preserve ALL coupled invariants against merged live values (checking both raw persisted
+        // values and clamped values so partial/single-key inversions like min_pipeline_depth=1500
+        // or disk_backpressure_threshold_mib > live write_queue_max_mib are cleanly rejected).
+        let live = self.snapshot();
+        loop {
+            let mut removed_any = false;
+            for &(low_k, high_k) in COUPLED_DIAL_INVARIANTS {
+                let low_raw = raw_values
+                    .get(low_k)
+                    .copied()
+                    .or_else(|| live.get(low_k).copied());
+                let high_raw = raw_values
+                    .get(high_k)
+                    .copied()
+                    .or_else(|| live.get(high_k).copied());
+                let low_clamped = to_apply
+                    .get(low_k)
+                    .copied()
+                    .or_else(|| live.get(low_k).copied());
+                let high_clamped = to_apply
+                    .get(high_k)
+                    .copied()
+                    .or_else(|| live.get(high_k).copied());
+
+                let raw_inverted = matches!((low_raw, high_raw), (Some(l), Some(h)) if l > h);
+                let clamped_inverted =
+                    matches!((low_clamped, high_clamped), (Some(l), Some(h)) if l > h);
+
+                if raw_inverted || clamped_inverted {
+                    if to_apply.remove(low_k).is_some() {
+                        removed_any = true;
+                    }
+                    raw_values.remove(low_k);
+                    if to_apply.remove(high_k).is_some() {
+                        removed_any = true;
+                    }
+                    raw_values.remove(high_k);
+                }
             }
-        }
-        if let (Some(&b_min), Some(&b_max)) = (
-            to_apply.get("bdp_window_min_ms"),
-            to_apply.get("bdp_window_max_ms"),
-        ) {
-            if b_min > b_max {
-                to_apply.remove("bdp_window_min_ms");
-                to_apply.remove("bdp_window_max_ms");
+            if !removed_any {
+                break;
             }
         }
         let mut applied = 0usize;
@@ -1163,6 +1194,9 @@ impl BtTuningDials {
                 slot.store(num, Ordering::Release);
                 applied += 1;
             }
+        }
+        if applied > 0 {
+            self.tuning_epoch.fetch_add(1, Ordering::AcqRel);
         }
         Ok(applied)
     }
@@ -1309,5 +1343,75 @@ mod tests {
         assert_eq!(fresh.max_unchoked_peers.load(Ordering::Relaxed), 12);
         assert_eq!(fresh.connection_speed_per_sec.load(Ordering::Relaxed), 30);
         assert_eq!(fresh.max_peers_per_torrent.load(Ordering::Relaxed), 50);
+        assert_eq!(fresh.epoch(), 2);
+    }
+
+    #[test]
+    fn coupled_dial_bounds_enforced_in_apply_patch_and_load_learned_with_epoch_bump() {
+        let dials = BtTuningDials::default();
+        assert_eq!(dials.epoch(), 1);
+
+        // 1. disk_backpressure_threshold_mib > write_queue_max_mib rejected in apply_patch.
+        let mut bad_disk = BTreeMap::new();
+        bad_disk.insert("disk_backpressure_threshold_mib".to_string(), 64);
+        assert!(dials.apply_patch(&bad_disk).is_err());
+        assert_eq!(dials.epoch(), 1);
+
+        // 2. refill_watermark_std_pct > refill_watermark_fast_pct rejected.
+        let mut bad_refill = BTreeMap::new();
+        bad_refill.insert("refill_watermark_std_pct".to_string(), 90);
+        assert!(dials.apply_patch(&bad_refill).is_err());
+
+        // 3. non-monotonic owner_quota_* rejected.
+        let mut bad_quota = BTreeMap::new();
+        bad_quota.insert("owner_quota_med_3m".to_string(), 60); // > fast_8m (56)
+        assert!(dials.apply_patch(&bad_quota).is_err());
+        let mut bad_quota2 = BTreeMap::new();
+        bad_quota2.insert("owner_quota_slow".to_string(), 16);
+        bad_quota2.insert("owner_quota_std_1m".to_string(), 12);
+        assert!(dials.apply_patch(&bad_quota2).is_err());
+
+        // 4. endgame_tail_age_gate_ms <= endgame_age_gate_ms <= endgame_wide_age_gate_ms enforced.
+        let mut bad_endgame = BTreeMap::new();
+        bad_endgame.insert("endgame_tail_age_gate_ms".to_string(), 1800); // > age_gate (1500)
+        assert!(dials.apply_patch(&bad_endgame).is_err());
+        let mut bad_endgame2 = BTreeMap::new();
+        bad_endgame2.insert("endgame_age_gate_ms".to_string(), 2900); // > wide (2800)
+        assert!(dials.apply_patch(&bad_endgame2).is_err());
+
+        // Valid coupled patch succeeds.
+        let mut good_disk = BTreeMap::new();
+        good_disk.insert("write_queue_max_mib".to_string(), 64);
+        good_disk.insert("disk_backpressure_threshold_mib".to_string(), 48);
+        assert_eq!(dials.apply_patch(&good_disk).unwrap(), 2);
+
+        // 5. load_learned rejects single-key inversions against live values AND bumps tuning_epoch.
+        let dir = tempfile::tempdir().unwrap();
+        let learned_path = dir.path().join("dials_learned.json");
+        let payload = serde_json::json!({
+            "version": 1,
+            "dials": {
+                "min_pipeline_depth": 1500,
+                "disk_backpressure_threshold_mib": 80,
+                "refill_watermark_std_pct": 90,
+                "owner_quota_med_3m": 60,
+                "endgame_tail_age_gate_ms": 1900,
+                "max_unchoked_peers": 10
+            }
+        });
+        std::fs::write(&learned_path, serde_json::to_vec(&payload).unwrap()).unwrap();
+
+        let fresh = BtTuningDials::default();
+        assert_eq!(fresh.epoch(), 1);
+        let applied = fresh.load_learned(dir.path()).unwrap();
+        // Only max_unchoked_peers is valid; all 5 single-key inversions are rejected.
+        assert_eq!(applied, 1);
+        assert_eq!(fresh.epoch(), 2, "load_learned must bump tuning_epoch when applied > 0");
+        assert_eq!(fresh.max_unchoked_peers.load(Ordering::Relaxed), 10);
+        assert_eq!(fresh.min_pipeline_depth.load(Ordering::Relaxed), 48);
+        assert_eq!(fresh.disk_backpressure_threshold_mib.load(Ordering::Relaxed), 32);
+        assert_eq!(fresh.refill_watermark_std_pct.load(Ordering::Relaxed), 75);
+        assert_eq!(fresh.owner_quota_med_3m.load(Ordering::Relaxed), 36);
+        assert_eq!(fresh.endgame_tail_age_gate_ms.load(Ordering::Relaxed), 1500);
     }
 }

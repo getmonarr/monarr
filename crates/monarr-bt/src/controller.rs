@@ -1,7 +1,8 @@
-use crate::bandit::{classify_context, ContextualDialBandit};
+use crate::bandit::ContextualDialBandit;
 use crate::dials::{BtTuningDials, DialSpec, LeashEnvelope};
 use crate::telemetry::{
-    classify_memory_pressure, BtEngineTelemetry, BtGlobalCountersSnapshot, MemoryPressureLevel,
+    classify_memory_pressure, BtEngineTelemetry, BtEngineTelemetryExtras, BtGlobalCountersSnapshot,
+    MemoryPressureLevel,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use monarr_core::{MonarrError, Result, TransferState};
@@ -21,6 +22,9 @@ const MIN_CANARY_TTL_SECS: u64 = 15;
 const MAX_CANARY_TTL_SECS: u64 = 900;
 const CANARY_REGRESSION_THRESHOLD_PCT: f64 = 5.0;
 const CANARY_WARMUP_SECS: u64 = 30;
+const CANARY_MIN_EVAL_SAMPLES: usize = 6;
+const CANARY_ROLLING_WINDOW_SECS: f64 = 30.0;
+const CANARY_MAX_ROLLING_SAMPLES: usize = 12;
 const RSS_HARD_CEILING_BYTES: u64 = 320 * 1024 * 1024;
 const CONTROLLER_COOLDOWN_SECS: u64 = 10;
 const HOST_PRESSURE_RECOVERY_COOLDOWN_SECS: u64 = 15;
@@ -90,10 +94,18 @@ pub struct CanaryState {
 }
 
 #[derive(Debug, Clone)]
+struct CanaryEvalSample {
+    window_secs: f64,
+    goodput_bps: u64,
+    wire_overhead_pct: f64,
+}
+
+#[derive(Debug, Clone)]
 struct ActiveCanary {
     started_at: Instant,
     expires_at: Instant,
     state: CanaryState,
+    samples: VecDeque<CanaryEvalSample>,
 }
 
 #[derive(Debug, Default)]
@@ -217,7 +229,15 @@ impl BtTuningController {
         }
 
         // Canary watchdog strictly takes precedence over autonomous tuning.
-        if let Some(active) = g.canary.as_ref() {
+        if let Some(active) = g.canary.as_mut() {
+            if active.samples.len() >= CANARY_MAX_ROLLING_SAMPLES {
+                active.samples.pop_front();
+            }
+            active.samples.push_back(CanaryEvalSample {
+                window_secs: sample.window_secs.max(1.0),
+                goodput_bps: sample.goodput_bps,
+                wire_overhead_pct: sample.wire_overhead_pct,
+            });
             if let Some(reason) =
                 check_canary_regression(active, &sample, now, self.rss_hard_ceiling_bytes)
             {
@@ -244,8 +264,10 @@ impl BtTuningController {
         {
             return Some(decision);
         }
-        if pressure_level != MemoryPressureLevel::Normal {
-            // Never allow deterministic cap-raises or RL exploration to fight active host pressure.
+        if pressure_level != MemoryPressureLevel::Normal || g.pressure_baseline.is_some() {
+            // Never allow deterministic cap-raises or RL exploration to fight active host pressure
+            // or smooth post-pressure recovery hysteresis.
+            g.bandit.cancel_active_trial_neutral_at(now);
             return None;
         }
 
@@ -258,6 +280,9 @@ impl BtTuningController {
         {
             if let Some((patch, reason)) = self.propose_deterministic_patch(&sample) {
                 if let Ok(new_epoch) = self.dials.apply_patch(&patch) {
+                    // Cancel any in-flight bandit trial neutrally so bandit rollbacks NEVER
+                    // overwrite authoritative deterministic safety overrides.
+                    g.bandit.cancel_active_trial_neutral_at(now);
                     g.last_auto_tune_at = Some(now);
                     let decision = ControllerDecision {
                         ts_utc: Utc::now(),
@@ -272,20 +297,35 @@ impl BtTuningController {
             }
         }
 
-        // 2. Contextual UCB1 Bandit RL over the 48 safe dials across LargeFast/SmallSwarm/SlowRare/Seeding.
-        if let Some(ctx) = classify_context(snap, sample.goodput_bps) {
-            let reward = ContextualDialBandit::compute_reward(
+        // 2. Discounted-UCB Contextual Bandit RL over actuated active-regime dials.
+        if let Some(ctx) = g.bandit.observe_context(snap) {
+            let safe_dt = sample.window_secs.max(1.0);
+            let normalized_stalls =
+                ((sample.pipeline_empty_stalls_delta as f64 / safe_dt) * 5.0).round() as u64;
+            let reward = ContextualDialBandit::compute_reward_with_ceiling(
                 ctx,
                 sample.goodput_bps,
                 sample.upload_goodput_bps,
                 sample.wire_overhead_pct,
-                sample.pipeline_empty_stalls_delta,
+                normalized_stalls,
                 sample.rss_bytes,
                 sample.corrupt_pieces_delta,
                 sample.protocol_errors_delta,
+                self.rss_hard_ceiling_bytes,
             );
-            let tripwire = sample.protocol_errors_delta > 0 || sample.corrupt_pieces_delta >= 3;
-            if let Some(act) = g.bandit.step(&self.dials, ctx, reward, tripwire, now) {
+            // Only trigger bandit safety tripwire on local memory ceiling breaches (never external
+            // peer corrupt pieces or malformed protocol frames).
+            let tripwire = sample
+                .rss_bytes
+                .is_some_and(|rss| rss > self.rss_hard_ceiling_bytes);
+            if let Some(act) = g.bandit.step_in_regime(
+                &self.dials,
+                ctx,
+                &sample.regime,
+                reward,
+                tripwire,
+                now,
+            ) {
                 let decision = ControllerDecision {
                     ts_utc: Utc::now(),
                     tuning_epoch: self.dials.epoch(),
@@ -343,11 +383,12 @@ impl BtTuningController {
 
         let previous_dials = self.dials.snapshot();
         let new_epoch = self.dials.apply_patch(&patch)?;
+        // Cancel any in-flight bandit trial neutrally so it never interferes with manual canary.
+        g.bandit.cancel_active_trial_neutral_at(now);
 
-        let latest = g.windows.back();
-        let baseline_goodput_bps = latest.map(|w| w.goodput_bps).unwrap_or(0);
-        let baseline_wire_overhead_pct = latest.map(|w| w.wire_overhead_pct).unwrap_or(0.0);
-        let baseline_rss_bytes = latest.and_then(|w| w.rss_bytes).unwrap_or(0);
+        // Compute rolling >=30s baseline over recent positive-dt windows to suppress 5s piece-hash jitter.
+        let (baseline_goodput_bps, baseline_wire_overhead_pct, baseline_rss_bytes) =
+            compute_rolling_canary_baseline(&g.windows);
 
         let started_utc = Utc::now();
         let expires_utc = started_utc + ChronoDuration::seconds(ttl as i64);
@@ -368,6 +409,7 @@ impl BtTuningController {
             started_at: now,
             expires_at: now + Duration::from_secs(ttl),
             state: canary_state.clone(),
+            samples: VecDeque::new(),
         });
         Self::push_decision(
             &mut g.decisions,
@@ -483,6 +525,17 @@ impl BtTuningController {
 
     /// Analyze live counters, recent causal windows, dials, and RL state into actionable bottlenecks.
     pub fn diagnose_telemetry(&self, snap: &BtEngineTelemetry) -> Value {
+        self.diagnose_telemetry_with_extras(snap, None)
+    }
+
+    /// Analyze live counters, optional subsystem extras (`network_guard`, `port_mapping`,
+    /// `utp_stats`, `disk_io_stats`), recent causal windows, dials, and RL state into
+    /// actionable root-cause bottlenecks.
+    pub fn diagnose_telemetry_with_extras(
+        &self,
+        snap: &BtEngineTelemetry,
+        extras: Option<&BtEngineTelemetryExtras>,
+    ) -> Value {
         let dials = self.dials.snapshot();
         let (last_win, rl_status, ctrl_pressure) = if let Ok(g) = self.state.lock() {
             (
@@ -566,18 +619,22 @@ impl BtTuningController {
             .process_rss_bytes
             .map(|b| b / (1024 * 1024))
             .unwrap_or(0);
+        let ceiling_mib = self.rss_hard_ceiling_bytes / (1024 * 1024);
         let in_flight_delta = last_win
             .as_ref()
             .map(|w| w.in_flight_cap_hits_delta)
             .unwrap_or(0);
         let cap_val = dials.get("max_in_flight_pieces_cap").copied().unwrap_or(0);
-        if rss_mib > 512 || in_flight_delta > 500 || (c.in_flight_cap_hits > 1000 && cap_val <= 160)
+        if rss_mib > ceiling_mib
+            || in_flight_delta > 500
+            || (c.in_flight_cap_hits > 1000 && cap_val <= 160)
         {
             bottlenecks.push(json!({
                 "id": "in_flight_memory_pressure",
-                "severity": if rss_mib > 700 { "high" } else { "medium" },
+                "severity": if rss_mib > ceiling_mib { "high" } else { "medium" },
                 "metric": {
                     "rss_mib": rss_mib,
+                    "rss_hard_ceiling_mib": ceiling_mib,
                     "in_flight_cap_hits": c.in_flight_cap_hits,
                     "in_flight_cap_hits_delta": in_flight_delta,
                     "max_in_flight_pieces_cap": cap_val,
@@ -636,6 +693,221 @@ impl BtTuningController {
             }));
         }
 
+        // Expanded root-cause 1: Tracker rejection / dormant / outage.
+        let max_torrent_failures = snap
+            .torrents
+            .iter()
+            .map(|t| t.consecutive_failures)
+            .max()
+            .unwrap_or(0);
+        let failing_torrents = snap
+            .torrents
+            .iter()
+            .filter(|t| t.consecutive_failures >= 3)
+            .count();
+        let total_tracker_outage = c.announces_failed > 0 && c.announces_ok == 0;
+        let majority_tracker_failures =
+            c.announces_failed >= 3 && c.announces_failed.saturating_mul(2) >= c.announces_total.max(1);
+        if c.announces_dormant > 0
+            || c.announces_suppressed_permanent > 0
+            || total_tracker_outage
+            || majority_tracker_failures
+            || max_torrent_failures >= 3
+        {
+            let severity = if c.announces_suppressed_permanent > 0
+                || c.announces_dormant > 0
+                || total_tracker_outage
+            {
+                "high"
+            } else {
+                "medium"
+            };
+            bottlenecks.push(json!({
+                "id": "tracker_outage_or_rejection",
+                "severity": severity,
+                "metric": {
+                    "announces_total": c.announces_total,
+                    "announces_ok": c.announces_ok,
+                    "announces_failed": c.announces_failed,
+                    "announces_dormant": c.announces_dormant,
+                    "announces_suppressed_permanent": c.announces_suppressed_permanent,
+                    "announces_retried_backoff": c.announces_retried_backoff,
+                    "failing_torrents": failing_torrents,
+                    "max_consecutive_failures": max_torrent_failures,
+                },
+                "summary": "Tracker announces are failing, permanently rejected, or in dormant backoff.",
+                "suggested_action": "Inspect recent_announces error strings for unregistered/passkey/DNS errors or tracker downtime."
+            }));
+        }
+
+        // Expanded root-cause 2: Choke starvation (peers connected/evicted while choked with 0 goodput).
+        let stalled_downloading_with_peers = snap
+            .torrents
+            .iter()
+            .filter(|t| {
+                t.state == TransferState::Downloading
+                    && t.connected_peers >= 3
+                    && t.download_rate_bps == 0
+            })
+            .count();
+        if c.evictions_choked_idle >= 5
+            || (stalled_downloading_with_peers > 0 && c.evictions_choked_idle > 0)
+            || (snap.downloading_torrents > 0
+                && snap.connected_peers_total >= 4
+                && stalled_downloading_with_peers == snap.downloading_torrents
+                && c.pipeline_empty_stalls > 0)
+        {
+            bottlenecks.push(json!({
+                "id": "choke_starvation",
+                "severity": if stalled_downloading_with_peers > 0 { "high" } else { "medium" },
+                "metric": {
+                    "evictions_choked_idle": c.evictions_choked_idle,
+                    "evictions_unchoked_snub": c.evictions_unchoked_snub,
+                    "stalled_downloading_with_peers": stalled_downloading_with_peers,
+                    "connected_peers_total": snap.connected_peers_total,
+                    "dead_choked_idle_evict_ms": dials.get("dead_choked_idle_evict_ms"),
+                },
+                "summary": "Connected peers are choking downloads or being evicted as choked-idle.",
+                "suggested_action": "Verify upload reciprocity/slots, inbound port reachability, and peer turnover cadence."
+            }));
+        }
+
+        // Expanded root-cause 3: uTP LEDBAT congestion / queueing delay / retransmits.
+        let utp_stats = extras.and_then(|e| e.utp_stats.as_ref());
+        let utp_delay_ms = utp_stats.map(|u| u.mean_queue_delay_ms).unwrap_or(0.0);
+        let utp_buf_pct = utp_stats.map(|u| u.buffer_utilization_pct).unwrap_or(0.0);
+        let utp_retransmits = utp_stats
+            .map(|u| u.retransmits_total.max(c.utp_retransmits))
+            .unwrap_or(c.utp_retransmits);
+        let utp_dials_failed = utp_stats
+            .map(|u| u.dials_failed.max(c.utp_dials_failed))
+            .unwrap_or(c.utp_dials_failed);
+        let utp_dials_ok = utp_stats
+            .map(|u| u.dials_succeeded.max(c.utp_dials_succeeded))
+            .unwrap_or(c.utp_dials_succeeded);
+        let utp_dial_failure_spike =
+            utp_dials_failed >= 10 && utp_dials_failed > utp_dials_ok.saturating_mul(2);
+        if utp_delay_ms >= 80.0
+            || utp_buf_pct >= 80.0
+            || utp_retransmits >= 50
+            || utp_dial_failure_spike
+        {
+            bottlenecks.push(json!({
+                "id": "utp_congestion",
+                "severity": if utp_delay_ms >= 100.0 || utp_buf_pct >= 90.0 { "high" } else { "medium" },
+                "metric": {
+                    "active_connections": utp_stats.map(|u| u.active_connections).unwrap_or(0),
+                    "mean_queue_delay_ms": (utp_delay_ms * 100.0).round() / 100.0,
+                    "buffer_utilization_pct": (utp_buf_pct * 100.0).round() / 100.0,
+                    "utp_retransmits": utp_retransmits,
+                    "utp_dials_succeeded": utp_dials_ok,
+                    "utp_dials_failed": utp_dials_failed,
+                },
+                "summary": "uTP (LEDBAT) exhibits elevated queueing delay, retransmits, or UDP dial failures.",
+                "suggested_action": "Check upstream bufferbloat, UDP MTU/firewall drops, or uTP buffer budget saturation."
+            }));
+        }
+
+        // Expanded root-cause 4: net_guard VPN kill-switch blocks / bound interface down.
+        let ng_stats = extras.and_then(|e| e.network_guard.as_ref());
+        let ks_blocks = ng_stats
+            .map(|n| n.kill_switch_blocks.max(c.vpn_kill_switch_blocks))
+            .unwrap_or(c.vpn_kill_switch_blocks);
+        let ks_tripped = ng_stats.is_some_and(|n| {
+            n.kill_switch_tripped || (n.bind_interface.is_some() && !n.interface_up)
+        });
+        let dns_leak_risk = ng_stats.is_some_and(|n| n.dns_leak_risk);
+        if ks_blocks > 0 || ks_tripped || dns_leak_risk {
+            bottlenecks.push(json!({
+                "id": "vpn_kill_switch_blocked",
+                "severity": if ks_tripped || ks_blocks > 0 { "high" } else { "medium" },
+                "metric": {
+                    "bind_interface": ng_stats.and_then(|n| n.bind_interface.as_deref()),
+                    "interface_up": ng_stats.map(|n| n.interface_up),
+                    "kill_switch_tripped": ks_tripped,
+                    "vpn_kill_switch_blocks": ks_blocks,
+                    "dns_leak_risk": dns_leak_risk,
+                    "ssrf_blocks": ng_stats.map(|n| n.ssrf_blocks.max(c.ssrf_blocks)).unwrap_or(c.ssrf_blocks),
+                },
+                "summary": "Network guard VPN kill-switch blocked outbound traffic or bound interface is down.",
+                "suggested_action": "Verify VPN tunnel interface health/up state and configured [bt_native].bind_interface."
+            }));
+        }
+
+        // Expanded root-cause 5: portmap firewalled / unmapped state.
+        let pm_stats = extras.and_then(|e| e.port_mapping.as_ref());
+        let portmap_unmapped = pm_stats.is_some_and(|pm| !pm.active);
+        if portmap_unmapped || !snap.listener_running {
+            bottlenecks.push(json!({
+                "id": "portmap_firewalled",
+                "severity": if !snap.listener_running || pm_stats.and_then(|p| p.last_error.as_ref()).is_some() {
+                    "high"
+                } else {
+                    "medium"
+                },
+                "metric": {
+                    "listener_running": snap.listener_running,
+                    "listen_port": snap.listen_port,
+                    "protocol": pm_stats.map(|p| p.protocol.as_str()).unwrap_or("none"),
+                    "active": pm_stats.map(|p| p.active).unwrap_or(false),
+                    "mapped_external_port": pm_stats.and_then(|p| p.mapped_external_port),
+                    "last_error": pm_stats.and_then(|p| p.last_error.as_deref()),
+                    "inbound_connections_accepted": c.inbound_connections_accepted,
+                },
+                "summary": "NAT port mapping is inactive/firewalled or inbound listener is not running.",
+                "suggested_action": "Enable PCP/NAT-PMP/UPnP on router or configure an explicit port forward on listen_port."
+            }));
+        }
+
+        // Expanded root-cause 6: Disk read/write/fsync latency & I/O faults.
+        let disk_stats = extras.and_then(|e| e.disk_io_stats.as_ref());
+        let disk_read_ema = disk_stats.map(|d| d.read_latency_ema_ms).unwrap_or(0.0);
+        let disk_read_p95 = disk_stats.map(|d| d.read_latency_p95_ms).unwrap_or(0.0);
+        let disk_write_ema = disk_stats.map(|d| d.write_latency_ema_ms).unwrap_or(0.0);
+        let disk_write_p95 = disk_stats.map(|d| d.write_latency_p95_ms).unwrap_or(0.0);
+        let disk_fsync_ema = disk_stats.map(|d| d.fsync_latency_ema_ms).unwrap_or(0.0);
+        let disk_fsync_p95 = disk_stats.map(|d| d.fsync_latency_p95_ms).unwrap_or(0.0);
+        let hash_q = disk_stats.map(|d| d.hash_queue_depth).unwrap_or(0);
+        let has_disk_errors = c.total_disk_read_errors > 0
+            || c.total_disk_write_errors > 0
+            || c.disk_fault_stops > 0;
+        let has_disk_latency = disk_read_ema >= 25.0
+            || disk_read_p95 >= 100.0
+            || disk_write_ema >= 50.0
+            || disk_write_p95 >= 200.0
+            || disk_fsync_ema >= 100.0
+            || disk_fsync_p95 >= 300.0
+            || hash_q >= 32;
+        if has_disk_errors || has_disk_latency {
+            let severity = if has_disk_errors
+                || disk_read_p95 >= 250.0
+                || disk_write_p95 >= 500.0
+                || disk_fsync_p95 >= 500.0
+            {
+                "high"
+            } else {
+                "medium"
+            };
+            bottlenecks.push(json!({
+                "id": "disk_io_latency",
+                "severity": severity,
+                "metric": {
+                    "read_latency_ema_ms": (disk_read_ema * 100.0).round() / 100.0,
+                    "read_latency_p95_ms": (disk_read_p95 * 100.0).round() / 100.0,
+                    "write_latency_ema_ms": (disk_write_ema * 100.0).round() / 100.0,
+                    "write_latency_p95_ms": (disk_write_p95 * 100.0).round() / 100.0,
+                    "fsync_latency_ema_ms": (disk_fsync_ema * 100.0).round() / 100.0,
+                    "fsync_latency_p95_ms": (disk_fsync_p95 * 100.0).round() / 100.0,
+                    "hash_queue_depth": hash_q,
+                    "disk_read_errors": c.total_disk_read_errors,
+                    "disk_write_errors": c.total_disk_write_errors,
+                    "disk_fault_stops": c.disk_fault_stops,
+                },
+                "summary": "Elevated disk read/write/fsync latency, SHA-1 hash queue depth, or storage I/O faults.",
+                "suggested_action": "Inspect NAS HDD/SSD SMART health, ZFS/NFS sync latency, and competing disk workloads."
+            }));
+        }
+
         json!({
             "summary": if bottlenecks.is_empty() {
                 "healthy: no active multi-swarm or storage bottlenecks detected".to_string()
@@ -650,6 +922,10 @@ impl BtTuningController {
             "connected_peers_total": snap.connected_peers_total,
             "rss_mib": rss_mib,
             "host_memory": snap.host_memory,
+            "network_guard": ng_stats,
+            "port_mapping": pm_stats,
+            "utp_stats": utp_stats,
+            "disk_io_stats": disk_stats,
             "bottlenecks": bottlenecks,
             "rl_bandit": rl_status,
         })
@@ -766,12 +1042,24 @@ impl BtTuningController {
     ) -> Option<ControllerDecision> {
         let current = self.dials.snapshot();
         if let Some(targets) = Self::pressure_target_caps(level) {
+            // Cancel any in-flight bandit trial neutrally BEFORE applying safety caps so a
+            // stale bandit rollback can NEVER overwrite pressure caps or restore unproven trials.
+            let cancelled_trial = g.bandit.active_trial().cloned();
+            g.bandit.cancel_active_trial_neutral_at(now);
+
             g.calm_normal_ticks = 0;
             if g.pressure_baseline.is_none() {
                 let mut base = BTreeMap::new();
                 for (k, _) in targets {
                     if let Some(&v) = current.get(k) {
-                        base.insert(k.to_string(), v);
+                        // If an unproven bandit trial was actively perturbing this memory dial,
+                        // record its pre-trial proven value as the recovery target.
+                        let safe_v = cancelled_trial
+                            .as_ref()
+                            .filter(|t| t.dial_key == k)
+                            .map(|t| t.prev_val)
+                            .unwrap_or(v);
+                        base.insert(k.to_string(), safe_v);
                     }
                 }
                 g.pressure_baseline = Some(base);
@@ -843,6 +1131,7 @@ impl BtTuningController {
             return None;
         }
         let new_epoch = self.dials.apply_patch(&patch).ok()?;
+        g.bandit.cancel_active_trial_neutral_at(now);
         g.last_pressure_tune_at = Some(now);
         let decision = ControllerDecision {
             ts_utc: Utc::now(),
@@ -868,35 +1157,53 @@ impl BtTuningController {
         };
         let mut patch = BTreeMap::new();
 
+        // Normalize all counter deltas by window duration (`dt`) so stalled ticks never misfire.
+        let dt = sample.window_secs.max(1.0);
+        let dup_bps = (sample.duplicate_bytes_delta as f64) / dt;
+        let stalls_per_sec = (sample.pipeline_empty_stalls_delta as f64) / dt;
+        let write_wait_us_per_sec = (sample.write_budget_wait_us_delta as f64) / dt;
+        let in_flight_hits_per_sec = (sample.in_flight_cap_hits_delta as f64) / dt;
+
         // Priority 1: Guard duplicate wire waste during endgame only (steady-state has unverified in-flight pieces).
         if sample.regime == "endgame"
             && sample.wire_overhead_pct > 0.50
-            && sample.duplicate_bytes_delta >= 256_000
-            && sample.pipeline_empty_stalls_delta < 100
+            && dup_bps >= 51_200.0
+            && stalls_per_sec < 20.0
         {
+            let mut next_wide = current
+                .get("endgame_wide_age_gate_ms")
+                .copied()
+                .unwrap_or(2800);
             if let (Some(&wide_cur), Some(wide_spec)) = (
                 current.get("endgame_wide_age_gate_ms"),
                 spec_by_key("endgame_wide_age_gate_ms"),
             ) {
-                let next = wide_cur.saturating_add(200).min(wide_spec.hard_max);
-                if next != wide_cur {
-                    patch.insert("endgame_wide_age_gate_ms".to_string(), next);
+                next_wide = wide_cur.saturating_add(200).min(wide_spec.hard_max);
+                if next_wide != wide_cur {
+                    patch.insert("endgame_wide_age_gate_ms".to_string(), next_wide);
                 }
             }
+            let mut next_age = current.get("endgame_age_gate_ms").copied().unwrap_or(1500);
             if let (Some(&age_cur), Some(age_spec)) = (
                 current.get("endgame_age_gate_ms"),
                 spec_by_key("endgame_age_gate_ms"),
             ) {
-                let next = age_cur.saturating_add(150).min(age_spec.hard_max);
-                if next != age_cur {
-                    patch.insert("endgame_age_gate_ms".to_string(), next);
+                next_age = age_cur
+                    .saturating_add(150)
+                    .min(age_spec.hard_max)
+                    .min(next_wide);
+                if next_age != age_cur {
+                    patch.insert("endgame_age_gate_ms".to_string(), next_age);
                 }
             }
             if let (Some(&tail_cur), Some(tail_spec)) = (
                 current.get("endgame_tail_age_gate_ms"),
                 spec_by_key("endgame_tail_age_gate_ms"),
             ) {
-                let next = tail_cur.saturating_add(150).min(tail_spec.hard_max);
+                let next = tail_cur
+                    .saturating_add(150)
+                    .min(tail_spec.hard_max)
+                    .min(next_age);
                 if next != tail_cur {
                     patch.insert("endgame_tail_age_gate_ms".to_string(), next);
                 }
@@ -936,8 +1243,8 @@ impl BtTuningController {
                 return Some((
                     patch,
                     format!(
-                        "wire_overhead_pct {:.2}% > 0.50% (dup={}B): widening endgame age gates",
-                        sample.wire_overhead_pct, sample.duplicate_bytes_delta
+                        "wire_overhead_pct {:.2}% > 0.50% (dup={:.0}B/s): widening endgame age gates",
+                        sample.wire_overhead_pct, dup_bps
                     ),
                 ));
             }
@@ -945,7 +1252,7 @@ impl BtTuningController {
 
         // Priority 1b: Tighten EFT convergence/preempt gates cleanly when peers drain empty in endgame with low waste.
         if sample.regime == "endgame"
-            && sample.pipeline_empty_stalls_delta > 25
+            && stalls_per_sec > 5.0
             && sample.wire_overhead_pct < 0.20
             && sample.eft_slow_peer_gated_hits_delta == 0
         {
@@ -959,7 +1266,7 @@ impl BtTuningController {
                     patch.insert("eft_convergence_margin_ms".to_string(), next);
                 }
             }
-            if sample.pipeline_empty_stalls_delta > 40
+            if stalls_per_sec > 8.0
                 && sample.wire_overhead_pct < 0.15
                 && sample.eft_straggler_preemptions_delta == 0
             {
@@ -978,30 +1285,32 @@ impl BtTuningController {
                 return Some((
                     patch,
                     format!(
-                        "pipeline_empty_stalls={} in endgame with low waste: tightening eft convergence/preempt gates",
-                        sample.pipeline_empty_stalls_delta
+                        "pipeline_empty_stalls={stalls_per_sec:.1}/s in endgame with low waste: tightening eft convergence/preempt gates"
                     ),
                 ));
             }
         }
 
-        // 2. Back off in-flight piece budget if disk writes or multi-swarm RSS show pressure.
+        // 2. Back off in-flight piece budget if disk writes or RSS exceed `self.rss_hard_ceiling_bytes`.
         let rss = sample.rss_bytes.unwrap_or(0);
-        let rss_limit_bytes = (320u64 + (sample.downloading_torrents as u64).saturating_mul(8))
-            .min(640)
-            * 1024
-            * 1024;
-        if sample.write_budget_wait_us_delta >= 250_000 || rss > rss_limit_bytes {
+        let rss_limit_bytes = self.rss_hard_ceiling_bytes;
+        let cap_floor = if self.rss_hard_ceiling_bytes < RSS_HARD_CEILING_BYTES {
+            48
+        } else {
+            128
+        };
+        if write_wait_us_per_sec >= 20_000.0 || rss > rss_limit_bytes {
             if let Some(&cap_cur) = current.get("max_in_flight_pieces_cap") {
-                let next = cap_cur.saturating_sub(32).max(128);
+                let next = cap_cur.saturating_sub(32).max(cap_floor);
                 if next != cap_cur {
                     patch.insert("max_in_flight_pieces_cap".to_string(), next);
                     return Some((
                         patch,
                         format!(
-                            "backpressure detected (write_wait={}us, rss={} MiB, dl={}): reducing max_in_flight_pieces_cap",
-                            sample.write_budget_wait_us_delta,
+                            "backpressure detected (write_wait={:.0}us/s, rss={} MiB > ceiling={} MiB, dl={}): reducing max_in_flight_pieces_cap",
+                            write_wait_us_per_sec,
                             rss / (1024 * 1024),
+                            rss_limit_bytes / (1024 * 1024),
                             sample.downloading_torrents
                         ),
                     ));
@@ -1010,8 +1319,8 @@ impl BtTuningController {
         }
 
         // Priority 3: Open more in-flight pieces if picker hits cap cleanly with spare RAM & I/O.
-        if sample.in_flight_cap_hits_delta > 1000
-            && sample.write_budget_wait_us_delta < 50_000
+        if in_flight_hits_per_sec > 200.0
+            && write_wait_us_per_sec < 10_000.0
             && rss < rss_limit_bytes.saturating_sub(32 * 1024 * 1024)
         {
             if let (Some(&cap_cur), Some(cap_spec)) = (
@@ -1025,8 +1334,7 @@ impl BtTuningController {
                     return Some((
                         patch,
                         format!(
-                            "in_flight_cap_hits={} with clean storage & RAM: raising max_in_flight_pieces_cap",
-                            sample.in_flight_cap_hits_delta
+                            "in_flight_cap_hits={in_flight_hits_per_sec:.1}/s with clean storage & RAM: raising max_in_flight_pieces_cap"
                         ),
                     ));
                 }
@@ -1034,16 +1342,20 @@ impl BtTuningController {
         }
 
         // Priority 4: Raise standard refill watermark if peer pipelines drain empty cleanly.
-        if sample.pipeline_empty_stalls_delta > 50 && sample.wire_overhead_pct < 0.15 {
+        if stalls_per_sec > 10.0 && sample.wire_overhead_pct < 0.15 {
             if let Some(&wm_cur) = current.get("refill_watermark_std_pct") {
-                let next = wm_cur.saturating_add(2).min(88);
+                let fast_cap = current
+                    .get("refill_watermark_fast_pct")
+                    .copied()
+                    .unwrap_or(87)
+                    .min(88);
+                let next = wm_cur.saturating_add(2).min(fast_cap);
                 if next != wm_cur {
                     patch.insert("refill_watermark_std_pct".to_string(), next);
                     return Some((
                         patch,
                         format!(
-                            "pipeline_empty_stalls={} with low overhead: raising refill_watermark_std_pct",
-                            sample.pipeline_empty_stalls_delta
+                            "pipeline_empty_stalls={stalls_per_sec:.1}/s with low overhead: raising refill_watermark_std_pct"
                         ),
                     ));
                 }
@@ -1146,22 +1458,22 @@ impl BtTuningController {
         };
 
         let mut hints = Vec::new();
-        if ifc_d > 1000 {
+        if (ifc_d as f64) / safe_dt > 200.0 {
             hints.push("in_flight_cap_saturated".to_string());
         }
-        if oqc_d > 500 {
+        if (oqc_d as f64) / safe_dt > 100.0 {
             hints.push("owner_quota_saturated".to_string());
         }
         if wire_overhead_pct > 0.20 || (wire_d > 0 && (dup_d as f64 / wire_d as f64) > 0.002) {
             hints.push("endgame_waste_high".to_string());
         }
-        if pes_d > 50 {
+        if (pes_d as f64) / safe_dt > 10.0 {
             hints.push("pipeline_empty_stalls".to_string());
         }
-        if wbw_d > 50_000 {
+        if (wbw_d as f64) / safe_dt > 10_000.0 {
             hints.push("disk_write_backpressure".to_string());
         }
-        if hos_d > 10 {
+        if (hos_d as f64) / safe_dt > 2.0 {
             hints.push("half_open_saturated".to_string());
         }
 
@@ -1251,18 +1563,62 @@ fn classify_regime(snap: &BtEngineTelemetry) -> String {
     }
 }
 
+/// Compute a duration-weighted rolling baseline over the trailing `>= 30s` window
+/// (up to `CANARY_MIN_EVAL_SAMPLES` / `CANARY_ROLLING_WINDOW_SECS`) so single-window
+/// piece-verification jitter does not bias canary baselines.
+fn compute_rolling_canary_baseline(windows: &VecDeque<TelemetryWindowSample>) -> (u64, f64, u64) {
+    let mut dur_sum = 0.0;
+    let mut gp_weighted = 0.0;
+    let mut ovh_weighted = 0.0;
+    let mut rss_sum = 0u128;
+    let mut rss_cnt = 0u128;
+    let mut count = 0usize;
+
+    for w in windows.iter().rev() {
+        if w.window_secs <= 0.0 {
+            continue;
+        }
+        let dt = w.window_secs;
+        dur_sum += dt;
+        gp_weighted += (w.goodput_bps as f64) * dt;
+        ovh_weighted += w.wire_overhead_pct * dt;
+        if let Some(r) = w.rss_bytes {
+            rss_sum = rss_sum.saturating_add(u128::from(r));
+            rss_cnt += 1;
+        }
+        count += 1;
+        if dur_sum >= CANARY_ROLLING_WINDOW_SECS && count >= CANARY_MIN_EVAL_SAMPLES {
+            break;
+        }
+    }
+
+    if dur_sum > 0.0 {
+        let gp = (gp_weighted / dur_sum).round() as u64;
+        let ovh = ((ovh_weighted / dur_sum) * 1000.0).round() / 1000.0;
+        let rss = if rss_cnt > 0 {
+            (rss_sum / rss_cnt) as u64
+        } else {
+            0
+        };
+        (gp, ovh, rss)
+    } else {
+        let latest = windows.back();
+        (
+            latest.map(|w| w.goodput_bps).unwrap_or(0),
+            latest.map(|w| w.wire_overhead_pct).unwrap_or(0.0),
+            latest.and_then(|w| w.rss_bytes).unwrap_or(0),
+        )
+    }
+}
+
 fn check_canary_regression(
     active: &ActiveCanary,
     sample: &TelemetryWindowSample,
     now: Instant,
     rss_hard_ceiling_bytes: u64,
 ) -> Option<String> {
-    if sample.corrupt_pieces_delta > 0 {
-        return Some(format!(
-            "canary tripwire: corrupt_pieces_delta={} > 0",
-            sample.corrupt_pieces_delta
-        ));
-    }
+    // External peers sending corrupt SHA-1 pieces are NOT caused by dial mutations; do NOT
+    // roll back dial canaries on `corrupt_pieces_delta`.
     if sample.protocol_errors_delta > 0 {
         return Some(format!(
             "canary tripwire: protocol_errors_delta={} > 0",
@@ -1280,21 +1636,53 @@ fn check_canary_regression(
             ));
         }
     }
-    if sample.wire_overhead_pct > active.state.baseline_wire_overhead_pct + 0.25 {
-        return Some(format!(
-            "canary tripwire: wire_overhead_pct {:.2}% exceeded baseline {:.2}% + 0.25%",
-            sample.wire_overhead_pct, active.state.baseline_wire_overhead_pct
-        ));
+
+    // Duration-weighted rolling window metrics across observed canary samples.
+    let mut dur_sum = 0.0;
+    let mut gp_weighted = 0.0;
+    let mut ovh_weighted = 0.0;
+    for s in &active.samples {
+        dur_sum += s.window_secs;
+        gp_weighted += (s.goodput_bps as f64) * s.window_secs;
+        ovh_weighted += s.wire_overhead_pct * s.window_secs;
     }
-    let elapsed = now.saturating_duration_since(active.started_at);
-    let base_goodput = active.state.baseline_goodput_bps;
-    if elapsed >= Duration::from_secs(CANARY_WARMUP_SECS)
-        && base_goodput >= 512 * 1024
-        && (sample.goodput_bps as f64) < (base_goodput as f64) * 0.95
+    let rolling_goodput_bps = if dur_sum > 0.0 {
+        (gp_weighted / dur_sum).round() as u64
+    } else {
+        sample.goodput_bps
+    };
+    let rolling_wire_overhead_pct = if dur_sum > 0.0 {
+        ovh_weighted / dur_sum
+    } else {
+        sample.wire_overhead_pct
+    };
+
+    if active.samples.len() >= 2
+        && rolling_wire_overhead_pct > active.state.baseline_wire_overhead_pct + 0.25
     {
         return Some(format!(
-            "canary >5% goodput regression: current={} B/s < 95% of baseline={} B/s",
-            sample.goodput_bps, base_goodput
+            "canary tripwire: rolling wire_overhead_pct {:.2}% exceeded baseline {:.2}% + 0.25%",
+            rolling_wire_overhead_pct, active.state.baseline_wire_overhead_pct
+        ));
+    }
+
+    let elapsed = now.saturating_duration_since(active.started_at);
+    let base_goodput = active.state.baseline_goodput_bps;
+    let min_ratio = (1.0 - active.state.rollback_threshold_pct / 100.0).clamp(0.5, 0.99);
+    if elapsed >= Duration::from_secs(CANARY_WARMUP_SECS)
+        && active.samples.len() >= CANARY_MIN_EVAL_SAMPLES
+        && dur_sum >= CANARY_ROLLING_WINDOW_SECS
+        && base_goodput >= 512 * 1024
+        && (rolling_goodput_bps as f64) < (base_goodput as f64) * min_ratio
+    {
+        return Some(format!(
+            "canary >{:.1}% rolling goodput regression ({} samples / {:.0}s): current={} B/s < {:.0}% of baseline={} B/s",
+            active.state.rollback_threshold_pct,
+            active.samples.len(),
+            dur_sum,
+            rolling_goodput_bps,
+            min_ratio * 100.0,
+            base_goodput
         ));
     }
     if now >= active.expires_at {
@@ -1319,89 +1707,12 @@ mod tests {
         wire_rx_bytes: u64,
         dup_bytes: u64,
     ) -> BtEngineTelemetry {
-        let mut counters = BtGlobalCountersSnapshot {
+        let counters = BtGlobalCountersSnapshot {
             total_verified_downloaded_bytes: verified_bytes,
-            total_flushed_uploaded_bytes: 0,
             total_wire_rx_bytes: wire_rx_bytes,
-            total_wire_tx_bytes: 0,
             total_duplicate_block_bytes: dup_bytes,
-            total_corrupt_pieces: 0,
-            total_corrupt_bytes: 0,
-            total_pieces_verified: 0,
-            total_pieces_served: 0,
-            total_disk_read_errors: 0,
-            total_disk_write_errors: 0,
-            disk_fault_stops: 0,
-            disk_fault_recoveries: 0,
-            malformed_torrent_stops: 0,
-            inbound_connections_accepted: 0,
-            inbound_connections_rejected_banned: 0,
-            inbound_connections_rejected_unknown: 0,
-            inbound_connections_rejected_cap: 0,
-            inbound_connections_rejected_ip_limit: 0,
-            outbound_dials_attempted: 0,
-            outbound_dials_succeeded: 0,
-            outbound_dials_failed: 0,
-            handshake_failures: 0,
-            protocol_errors: 0,
-            corrupt_auto_bans: 0,
-            announces_total: 0,
-            announces_ok: 0,
-            announces_failed: 0,
-            announces_suppressed_min_interval: 0,
-            announces_suppressed_permanent: 0,
-            announces_dormant: 0,
-            announces_retried_backoff: 0,
-            bep27_tracker_switches: 0,
-            parked_stops_delivered: 0,
-            parked_stops_abandoned: 0,
-            events_started_sent: 0,
-            events_completed_sent: 0,
-            events_stopped_sent: 0,
-            events_periodic_sent: 0,
-            bep27_private_guards_enforced: 0,
-            bep10_private_drops: 0,
-            bep9_private_drops: 0,
-            utp_dht_crosstalk_blocked: 0,
-            strict_whitelist_blocks: 0,
-            infohash_collision_blocks: 0,
-            dht_queries_sent: 0,
-            dht_peers_discovered: 0,
-            pex_messages_rx: 0,
-            pex_messages_tx: 0,
-            pex_peers_discovered: 0,
-            write_queue_pending_bytes: 0,
-            file_pool_hits: 0,
-            file_pool_misses: 0,
-            snubbed_peers_evicted: 0,
-            in_flight_cap_hits: 0,
-            owner_quota_cap_hits: 0,
-            picker_scan_iters_total: 0,
-            pipeline_empty_stalls: 0,
-            pipeline_reqq_clamped_hits: 0,
-            tx_channel_full_drops: 0,
-            half_open_saturated_count: 0,
-            dial_connect_timeouts: 0,
-            dial_conn_refused: 0,
-            handshake_timeouts: 0,
-            evictions_uninterested: 0,
-            evictions_choked_idle: 0,
-            evictions_unchoked_snub: 0,
-            evictions_slow_turnover: 0,
-            write_budget_wait_count: 0,
-            write_budget_wait_us_total: 0,
-            eft_slow_peer_gated_hits: 0,
-            eft_straggler_preemptions: 0,
-            ssrf_blocks: 0,
-            vpn_kill_switch_blocks: 0,
-            mse_handshakes_succeeded: 0,
-            mse_rc4_sessions: 0,
-            dht_bep42_rejected: 0,
-            utp_connections_accepted: 0,
-            utp_dials_succeeded: 0,
-            webseed_bytes_downloaded: 0,
+            ..BtGlobalCountersSnapshot::default()
         };
-        let _ = &mut counters;
         BtEngineTelemetry {
             captured_at: Utc::now(),
             uptime_secs: 10,
@@ -1556,69 +1867,90 @@ mod tests {
         let ctrl = BtTuningController::new(Arc::clone(&dials));
         let t0 = Instant::now();
 
-        let s0 = dummy_snap(dials.epoch(), 0.25, 0, 0, 0);
-        ctrl.tick(&s0, t0);
-        let s1 = dummy_snap(dials.epoch(), 0.35, 100_000_000, 100_100_000, 0);
-        ctrl.tick(&s1, t0 + Duration::from_secs(5)); // baseline = 20 MB/s
+        // Build a 30s rolling baseline at 20 MB/s (6 windows x 5s).
+        let mut ver = 0u64;
+        let mut wire = 0u64;
+        let mut t = t0;
+        let s0 = dummy_snap(dials.epoch(), 0.25, ver, wire, 0);
+        ctrl.tick(&s0, t);
+        for _ in 0..6 {
+            t += Duration::from_secs(5);
+            ver += 100_000_000;
+            wire += 100_050_000;
+            let s = dummy_snap(dials.epoch(), 0.35, ver, wire, 0);
+            ctrl.tick(&s, t);
+        }
 
-        // 1. > 5% goodput regression after 30s warmup triggers automatic rollback.
+        // 1. > 5% goodput regression evaluated over >=30s (>=6 samples) rolling window triggers rollback.
         let mut patch = BTreeMap::new();
         patch.insert("max_in_flight_pieces_cap".to_string(), 320);
-        ctrl.start_canary_patch_at(
-            patch.clone(),
-            Some(120),
-            Some("test reg".into()),
-            t0 + Duration::from_secs(5),
-        )
-        .unwrap();
+        ctrl.start_canary_patch_at(patch.clone(), Some(120), Some("test reg".into()), t)
+            .unwrap();
         assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 320);
 
-        let s2 = dummy_snap(dials.epoch(), 0.50, 180_000_000, 180_080_000, 0); // dt=30s -> 2.67 MB/s (< 95% of 20 MB/s)
-        let rb = ctrl
-            .tick(&s2, t0 + Duration::from_secs(35))
-            .expect("5% regression after 30s must auto-rollback");
-        assert_eq!(rb.source, "canary_rollback");
+        // First 5 samples at low rate (10 MB/s) should NOT abort early before 6 samples / 30s.
+        for i in 1..=6 {
+            t += Duration::from_secs(5);
+            ver += 50_000_000; // 10 MB/s (< 95% of 20 MB/s)
+            wire += 50_020_000;
+            let s = dummy_snap(dials.epoch(), 0.50, ver, wire, 0);
+            let res = ctrl.tick(&s, t);
+            if i < 6 {
+                assert!(
+                    res.is_none(),
+                    "canary must wait for >=6 samples / >=30s rolling window (sample {i})"
+                );
+            } else {
+                let rb = res.expect("5% rolling regression after 30s/6 samples must auto-rollback");
+                assert_eq!(rb.source, "canary_rollback");
+            }
+        }
         assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 384);
 
-        // 2. Corrupt piece tripwire triggers immediate rollback even before 30s.
-        ctrl.start_canary_patch_at(
-            patch.clone(),
-            Some(120),
-            Some("test trip".into()),
-            t0 + Duration::from_secs(35),
-        )
-        .unwrap();
-        let mut s3 = dummy_snap(dials.epoch(), 0.55, 280_000_000, 280_080_000, 0);
-        s3.counters.total_corrupt_pieces = 1;
+        // 2. External-peer corrupt_pieces_delta must NOT abort dial canary, whereas protocol_errors does.
+        ctrl.start_canary_patch_at(patch.clone(), Some(120), Some("test trip".into()), t)
+            .unwrap();
+        t += Duration::from_secs(5);
+        ver += 100_000_000;
+        wire += 100_050_000;
+        let mut s_corrupt = dummy_snap(dials.epoch(), 0.55, ver, wire, 0);
+        s_corrupt.counters.total_corrupt_pieces = 2;
+        assert!(
+            ctrl.tick(&s_corrupt, t).is_none(),
+            "external-peer corrupt_pieces_delta must not abort dial canary"
+        );
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 320);
+
+        t += Duration::from_secs(5);
+        ver += 100_000_000;
+        wire += 100_050_000;
+        let mut s_proto = dummy_snap(dials.epoch(), 0.58, ver, wire, 0);
+        s_proto.counters.total_corrupt_pieces = 2;
+        s_proto.counters.protocol_errors = 1;
         let rb2 = ctrl
-            .tick(&s3, t0 + Duration::from_secs(40))
-            .expect("corrupt piece must trigger immediate rollback");
+            .tick(&s_proto, t)
+            .expect("protocol_errors must trigger immediate canary rollback");
         assert_eq!(rb2.source, "canary_rollback");
         assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 384);
 
         // 3. TTL expiry reverts if not explicitly committed.
-        ctrl.start_canary_patch_at(
-            patch.clone(),
-            Some(20),
-            Some("test ttl".into()),
-            t0 + Duration::from_secs(40),
-        )
-        .unwrap();
-        let s4 = dummy_snap(dials.epoch(), 0.70, 680_000_000, 680_080_000, 0); // 20s @ 20 MB/s (no goodput drop)
+        ctrl.start_canary_patch_at(patch.clone(), Some(20), Some("test ttl".into()), t)
+            .unwrap();
+        t += Duration::from_secs(20);
+        ver += 400_000_000; // 20 MB/s
+        wire += 400_080_000;
+        let mut s4 = dummy_snap(dials.epoch(), 0.70, ver, wire, 0);
+        s4.counters.total_corrupt_pieces = 2;
+        s4.counters.protocol_errors = 1;
         let rb3 = ctrl
-            .tick(&s4, t0 + Duration::from_secs(60))
+            .tick(&s4, t)
             .expect("expired TTL must revert canary");
         assert_eq!(rb3.source, "canary_rollback");
         assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 384);
 
         // 4. Manual commit promotes canary permanently.
-        ctrl.start_canary_patch_at(
-            patch,
-            Some(120),
-            Some("commit test".into()),
-            t0 + Duration::from_secs(60),
-        )
-        .unwrap();
+        ctrl.start_canary_patch_at(patch, Some(120), Some("commit test".into()), t)
+            .unwrap();
         let res = ctrl.commit_canary().unwrap();
         assert!(res["canary"].is_null());
         assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 320);
@@ -1719,5 +2051,257 @@ mod tests {
                 .load(Ordering::Relaxed),
             32
         );
+    }
+
+    #[test]
+    fn bandit_trial_on_in_flight_cap_cancelled_neutrally_on_critical_pressure_and_never_restores_pre_pressure_cap() {
+        use crate::bandit::{ActiveTrial, WorkloadContext};
+
+        let dials = Arc::new(BtTuningDials::default());
+        let ctrl = BtTuningController::new(Arc::clone(&dials));
+        let t0 = Instant::now();
+
+        // Warm up prev_counters.
+        let s0 = dummy_snap(dials.epoch(), 0.25, 0, 0, 0);
+        ctrl.tick(&s0, t0);
+
+        // Start an active bandit trial specifically perturbing `max_in_flight_pieces_cap` 384 -> 416.
+        let mut trial_patch = BTreeMap::new();
+        trial_patch.insert("max_in_flight_pieces_cap".to_string(), 416);
+        dials.apply_patch(&trial_patch).unwrap();
+        {
+            let mut g = ctrl.state.lock().unwrap();
+            g.bandit.total_trials = 1;
+            g.bandit.set_active_trial_for_test(ActiveTrial {
+                context: WorkloadContext::LargeFast,
+                arm_key: "max_in_flight_pieces_cap+".to_string(),
+                dial_key: "max_in_flight_pieces_cap".to_string(),
+                prev_val: 384,
+                trial_val: 416,
+                baseline_reward: 20.0,
+                baseline_std: 0.0,
+                started_at: t0,
+                reward_sum: 0.0,
+                reward_sq_sum: 0.0,
+                reward_samples: 0,
+            });
+        }
+        assert_eq!(
+            ctrl.state
+                .lock()
+                .unwrap()
+                .bandit
+                .active_trial()
+                .map(|tr| tr.dial_key.as_str()),
+            Some("max_in_flight_pieces_cap")
+        );
+        let rollbacks_before = ctrl.state.lock().unwrap().bandit.rolled_back_trials;
+
+        // Now fire MemoryPressureLevel::Critical!
+        let mut t = t0 + Duration::from_secs(5);
+        let mut ver = 50_000_000u64;
+        let mut s_crit = dummy_snap(dials.epoch(), 0.45, ver, ver, 0);
+        s_crit.host_memory = HostMemorySnapshot {
+            process_rss_bytes: Some(150 * 1024 * 1024),
+            process_swap_bytes: Some(64 * 1024 * 1024), // >= 32 MiB -> Critical
+            host_mem_total_bytes: Some(4 * 1024 * 1024 * 1024),
+            host_mem_available_bytes: Some(200 * 1024 * 1024),
+            host_swap_used_bytes: Some(512 * 1024 * 1024),
+            ..HostMemorySnapshot::default()
+        };
+        let dec = ctrl
+            .tick(&s_crit, t)
+            .expect("Critical pressure must fire immediately");
+        assert_eq!(dec.source, "host_memory_pressure");
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 48);
+        {
+            let g = ctrl.state.lock().unwrap();
+            assert!(
+                g.bandit.active_trial().is_none(),
+                "active bandit trial must be neutrally cancelled when Critical pressure fires"
+            );
+            assert_eq!(
+                g.bandit.rolled_back_trials, rollbacks_before,
+                "neutral cancellation must NOT increment rolled_back_trials or penalize arm"
+            );
+            assert!(
+                g.bandit
+                    .contexts
+                    .get(&WorkloadContext::LargeFast)
+                    .and_then(|p| p.arms.get("max_in_flight_pieces_cap+"))
+                    .is_none(),
+                "neutral cancellation must NOT write a negative Q penalty"
+            );
+        }
+
+        // Next ticks under initial Normal recovery hysteresis MUST keep cap at 48
+        // (bandit must NEVER roll back to pre-pressure 384/416!).
+        for _ in 0..4 {
+            t += Duration::from_secs(5);
+            ver += 20_000_000; // sharp goodput drop that WOULD have triggered a bandit rollback
+            let mut s_norm = dummy_snap(dials.epoch(), 0.50, ver, ver, 0);
+            s_norm.host_memory = HostMemorySnapshot {
+                process_rss_bytes: Some(80 * 1024 * 1024),
+                process_swap_bytes: Some(0),
+                host_mem_total_bytes: Some(4 * 1024 * 1024 * 1024),
+                host_mem_available_bytes: Some(2 * 1024 * 1024 * 1024),
+                host_swap_used_bytes: Some(0),
+                ..HostMemorySnapshot::default()
+            };
+            let _ = ctrl.tick(&s_norm, t);
+            assert_eq!(
+                dials.max_in_flight_pieces_cap.load(Ordering::Relaxed),
+                48,
+                "bandit must NEVER restore pre-pressure cap during pressure or recovery hysteresis"
+            );
+        }
+
+        // After full calm recovery, cap restores smoothly to the proven pre-trial value (384),
+        // NEVER to the unproven 416 trial value.
+        for _ in 0..30 {
+            t += Duration::from_secs(5);
+            ver += 100_000_000;
+            let mut s_norm = dummy_snap(dials.epoch(), 0.60, ver, ver, 0);
+            s_norm.host_memory = HostMemorySnapshot {
+                process_rss_bytes: Some(80 * 1024 * 1024),
+                process_swap_bytes: Some(0),
+                host_mem_total_bytes: Some(4 * 1024 * 1024 * 1024),
+                host_mem_available_bytes: Some(2 * 1024 * 1024 * 1024),
+                host_swap_used_bytes: Some(0),
+                ..HostMemorySnapshot::default()
+            };
+            let _ = ctrl.tick(&s_norm, t);
+            if ctrl.state.lock().unwrap().pressure_baseline.is_none() {
+                break;
+            }
+        }
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 384);
+    }
+
+    #[test]
+    fn rate_normalized_thresholds_prevent_misfire_on_stalled_windows() {
+        let dials = Arc::new(BtTuningDials::default());
+        let ctrl = BtTuningController::new(Arc::clone(&dials));
+        let t0 = Instant::now();
+        let s0 = dummy_snap(dials.epoch(), 0.40, 0, 0, 0);
+        ctrl.tick(&s0, t0);
+
+        // Over a stalled 60s window, 300_000 us write wait is only 5_000 us/s (< 20_000 us/s),
+        // and 150 pipeline stalls is only 2.5/s (< 10/s) — must NOT trigger deterministic backoff!
+        let mut s1 = dummy_snap(dials.epoch(), 0.50, 600_000_000, 600_000_000, 0);
+        s1.counters.write_budget_wait_us_total = 300_000;
+        s1.counters.pipeline_empty_stalls = 150;
+        let dec = ctrl.tick(&s1, t0 + Duration::from_secs(60));
+        assert!(
+            dec.as_ref().is_none_or(|d| d.source != "deterministic"),
+            "stalled 60s window with low rates must not misfire deterministic guard: {dec:?}"
+        );
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 384);
+        assert_eq!(dials.refill_watermark_std_pct.load(Ordering::Relaxed), 75);
+    }
+
+    #[test]
+    fn constrained_256m_container_budget_backs_off_at_rss_hard_ceiling_not_320mib() {
+        let dials = Arc::new(BtTuningDials::default());
+        let budget = ContainerMemoryBudget::from_cgroup_limit(Some(256 * 1024 * 1024));
+        assert!(budget.constrained_256m);
+        assert_eq!(budget.bt_rss_hard_ceiling_mib, 200);
+
+        let ctrl = BtTuningController::with_budget(Arc::clone(&dials), &budget);
+        assert_eq!(ctrl.rss_hard_ceiling_bytes(), 200 * 1024 * 1024);
+
+        let t0 = Instant::now();
+        let s0 = dummy_snap(dials.epoch(), 0.30, 0, 0, 0);
+        ctrl.tick(&s0, t0);
+
+        // RSS = 210 MiB (> 200 MiB container ceiling, but << old hardcoded 320 MiB floor!).
+        let mut s1 = dummy_snap(dials.epoch(), 0.40, 100_000_000, 100_000_000, 0);
+        s1.process_rss_bytes = Some(210 * 1024 * 1024);
+        let dec = ctrl
+            .tick(&s1, t0 + Duration::from_secs(5))
+            .expect("256 MiB container must back off at 200 MiB rss_hard_ceiling_bytes");
+        assert_eq!(dec.source, "deterministic");
+        assert_eq!(dec.patch.get("max_in_flight_pieces_cap"), Some(&352));
+        assert_eq!(dials.max_in_flight_pieces_cap.load(Ordering::Relaxed), 352);
+    }
+
+    #[test]
+    fn expanded_diagnose_telemetry_catches_tracker_vpn_portmap_utp_choke_and_disk_latency() {
+        use crate::telemetry::{
+            BtDiskIoTelemetry, BtNetGuardTelemetry, BtPortMapTelemetry, BtUtpTelemetry,
+        };
+
+        let dials = Arc::new(BtTuningDials::default());
+        let ctrl = BtTuningController::new(Arc::clone(&dials));
+
+        let mut snap = dummy_snap(dials.epoch(), 0.30, 0, 0, 0);
+        snap.torrents[0].download_rate_bps = 0;
+        snap.torrents[0].connected_peers = 8;
+        snap.torrents[0].consecutive_failures = 5;
+        snap.counters.announces_total = 5;
+        snap.counters.announces_ok = 0;
+        snap.counters.announces_failed = 5;
+        snap.counters.announces_dormant = 1;
+        snap.counters.evictions_choked_idle = 6;
+        snap.counters.vpn_kill_switch_blocks = 4;
+        snap.counters.utp_retransmits = 75;
+
+        let extras = BtEngineTelemetryExtras {
+            network_guard: Some(BtNetGuardTelemetry {
+                bind_interface: Some("wg0".to_string()),
+                interface_index: None,
+                interface_up: false,
+                kill_switch_tripped: true,
+                kill_switch_blocks: 4,
+                ..BtNetGuardTelemetry::default()
+            }),
+            port_mapping: Some(BtPortMapTelemetry {
+                protocol: "none".to_string(),
+                active: false,
+                last_error: Some("NAT-PMP timeout".to_string()),
+                ..BtPortMapTelemetry::default()
+            }),
+            utp_stats: Some(BtUtpTelemetry {
+                active_connections: 6,
+                mean_queue_delay_ms: 112.0,
+                retransmits_total: 75,
+                buffer_used_bytes: 7_500_000,
+                buffer_cap_bytes: 8 * 1024 * 1024,
+                buffer_utilization_pct: 89.4,
+                ..BtUtpTelemetry::default()
+            }),
+            disk_io_stats: Some(BtDiskIoTelemetry {
+                read_latency_ema_ms: 35.0,
+                read_latency_p95_ms: 140.0,
+                write_latency_ema_ms: 65.0,
+                write_latency_p95_ms: 250.0,
+                fsync_latency_ema_ms: 120.0,
+                fsync_latency_p95_ms: 410.0,
+                hash_queue_depth: 40,
+                write_queue_pending_bytes: 32 * 1024 * 1024,
+            }),
+        };
+
+        let diag = ctrl.diagnose_telemetry_with_extras(&snap, Some(&extras));
+        let ids: Vec<&str> = diag["bottlenecks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b["id"].as_str())
+            .collect();
+
+        for expected in [
+            "tracker_outage_or_rejection",
+            "choke_starvation",
+            "utp_congestion",
+            "vpn_kill_switch_blocked",
+            "portmap_firewalled",
+            "disk_io_latency",
+        ] {
+            assert!(
+                ids.contains(&expected),
+                "expected diagnose_telemetry_with_extras to detect '{expected}', got {ids:?}"
+            );
+        }
     }
 }
