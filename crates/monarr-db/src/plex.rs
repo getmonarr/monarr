@@ -312,36 +312,98 @@ impl Database {
     }
 
     pub async fn list_plex_items(&self, section_key: Option<&str>) -> Result<Vec<PlexItemRow>> {
+        const PLEX_CHUNK: i64 = 1_000;
         let sec_opt = section_key.map(ToOwned::to_owned);
-        self.with_conn_map(
-            move |conn| {
-                if let Some(sec) = sec_opt {
-                    let mut stmt = conn
-                        .prepare_cached(
-                            "SELECT rating_key, section_key, item_type, parent_rating_key, title, year,
-                                    catalog_item_id, catalog_node_id, match_confidence, file_path,
-                                    guid_json, thumb_path, art_path, view_count, last_viewed_at,
-                                    added_at, updated_at
-                             FROM plex_items WHERE section_key = ?1 ORDER BY title",
-                        )
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    collect_rows(&mut stmt, params![sec], map_raw_plex_item)
-                } else {
-                    let mut stmt = conn
-                        .prepare_cached(
-                            "SELECT rating_key, section_key, item_type, parent_rating_key, title, year,
-                                    catalog_item_id, catalog_node_id, match_confidence, file_path,
-                                    guid_json, thumb_path, art_path, view_count, last_viewed_at,
-                                    added_at, updated_at
-                             FROM plex_items ORDER BY title",
-                        )
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    collect_rows(&mut stmt, [], map_raw_plex_item)
-                }
-            },
-            |raw| Ok(raw.into_iter().map(build_plex_item).collect()),
-        )
-        .await
+        let mut all = Vec::new();
+        let mut cursor: Option<(String, String)> = None;
+
+        loop {
+            let sec_clone = sec_opt.clone();
+            let cur = cursor.clone();
+            let (rows, last_key) = self
+                .with_conn_map(
+                    move |conn| {
+                        let sql = match (sec_clone.is_some(), cur.is_some()) {
+                            (true, true) => {
+                                "SELECT rating_key, section_key, item_type, parent_rating_key, title, year,
+                                        catalog_item_id, catalog_node_id, match_confidence, file_path,
+                                        guid_json, thumb_path, art_path, view_count, last_viewed_at,
+                                        added_at, updated_at
+                                 FROM plex_items
+                                 WHERE section_key = ?1 AND (title, rating_key) > (?2, ?3)
+                                 ORDER BY title ASC, rating_key ASC
+                                 LIMIT ?4"
+                            }
+                            (true, false) => {
+                                "SELECT rating_key, section_key, item_type, parent_rating_key, title, year,
+                                        catalog_item_id, catalog_node_id, match_confidence, file_path,
+                                        guid_json, thumb_path, art_path, view_count, last_viewed_at,
+                                        added_at, updated_at
+                                 FROM plex_items
+                                 WHERE section_key = ?1
+                                 ORDER BY title ASC, rating_key ASC
+                                 LIMIT ?2"
+                            }
+                            (false, true) => {
+                                "SELECT rating_key, section_key, item_type, parent_rating_key, title, year,
+                                        catalog_item_id, catalog_node_id, match_confidence, file_path,
+                                        guid_json, thumb_path, art_path, view_count, last_viewed_at,
+                                        added_at, updated_at
+                                 FROM plex_items
+                                 WHERE (title, rating_key) > (?1, ?2)
+                                 ORDER BY title ASC, rating_key ASC
+                                 LIMIT ?3"
+                            }
+                            (false, false) => {
+                                "SELECT rating_key, section_key, item_type, parent_rating_key, title, year,
+                                        catalog_item_id, catalog_node_id, match_confidence, file_path,
+                                        guid_json, thumb_path, art_path, view_count, last_viewed_at,
+                                        added_at, updated_at
+                                 FROM plex_items
+                                 ORDER BY title ASC, rating_key ASC
+                                 LIMIT ?1"
+                            }
+                        };
+                        let mut stmt = conn
+                            .prepare_cached(sql)
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        match (sec_clone, cur) {
+                            (Some(sec), Some((title, rk))) => collect_rows(
+                                &mut stmt,
+                                params![sec, title, rk, PLEX_CHUNK],
+                                map_raw_plex_item,
+                            ),
+                            (Some(sec), None) => {
+                                collect_rows(&mut stmt, params![sec, PLEX_CHUNK], map_raw_plex_item)
+                            }
+                            (None, Some((title, rk))) => collect_rows(
+                                &mut stmt,
+                                params![title, rk, PLEX_CHUNK],
+                                map_raw_plex_item,
+                            ),
+                            (None, None) => {
+                                collect_rows(&mut stmt, params![PLEX_CHUNK], map_raw_plex_item)
+                            }
+                        }
+                    },
+                    |raw| {
+                        let last_key = raw.last().map(|r| (r.4.clone(), r.0.clone()));
+                        let items: Vec<PlexItemRow> =
+                            raw.into_iter().map(build_plex_item).collect();
+                        Ok((items, last_key))
+                    },
+                )
+                .await?;
+
+            let batch_len = rows.len();
+            all.extend(rows);
+            cursor = last_key;
+            if batch_len < PLEX_CHUNK as usize {
+                break;
+            }
+        }
+
+        Ok(all)
     }
 
     pub async fn get_plex_item_for_catalog(
@@ -432,56 +494,83 @@ impl Database {
     }
 
     pub async fn list_all_external_ids(&self) -> Result<Vec<monarr_core::ExternalIdRef>> {
-        self.with_conn_map(
-            |conn| {
-                let mut stmt = conn
-                    .prepare_cached("SELECT catalog_item_id, scheme, value FROM external_ids")
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                collect_rows(&mut stmt, [], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })
-            },
-            |raw| {
-                Ok(raw
-                    .into_iter()
-                    .map(|(catalog_item_id, scheme_raw, value)| {
-                        let scheme = match scheme_raw.as_str() {
-                            "imdb" => monarr_core::ExternalIdScheme::Imdb,
-                            "tmdb" => monarr_core::ExternalIdScheme::Tmdb,
-                            "tvdb" => monarr_core::ExternalIdScheme::Tvdb,
-                            "tvmaze" => monarr_core::ExternalIdScheme::TvMaze,
-                            "anilist" => monarr_core::ExternalIdScheme::AniList,
-                            "mal" => monarr_core::ExternalIdScheme::Mal,
-                            "anidb" => monarr_core::ExternalIdScheme::AniDb,
-                            "musicbrainz_artist" => {
-                                monarr_core::ExternalIdScheme::MusicBrainzArtist
-                            }
-                            "musicbrainz_release_group" => {
-                                monarr_core::ExternalIdScheme::MusicBrainzReleaseGroup
-                            }
-                            "isbn13" => monarr_core::ExternalIdScheme::Isbn13,
-                            "asin" => monarr_core::ExternalIdScheme::Asin,
-                            "comicvine" => monarr_core::ExternalIdScheme::ComicVine,
-                            "mangadex" => monarr_core::ExternalIdScheme::MangaDex,
-                            "stashdb" => monarr_core::ExternalIdScheme::StashDb,
-                            "tpdb" => monarr_core::ExternalIdScheme::Tpdb,
-                            "youtube_channel" => monarr_core::ExternalIdScheme::YouTubeChannel,
-                            _ => monarr_core::ExternalIdScheme::RssFeed,
-                        };
-                        monarr_core::ExternalIdRef {
-                            catalog_item_id,
-                            scheme,
-                            value,
-                        }
-                    })
-                    .collect())
-            },
-        )
-        .await
+        const EXT_CHUNK: i64 = 4_000;
+        let mut all = Vec::new();
+        let mut cursor = 0i64;
+
+        loop {
+            let (rows, last_rowid) = self
+                .with_conn_map(
+                    move |conn| {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT rowid, catalog_item_id, scheme, value
+                                 FROM external_ids
+                                 WHERE rowid > ?1
+                                 ORDER BY rowid ASC
+                                 LIMIT ?2",
+                            )
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        collect_rows(&mut stmt, params![cursor, EXT_CHUNK], |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                            ))
+                        })
+                    },
+                    move |raw| {
+                        let last_rowid = raw.last().map(|r| r.0).unwrap_or(cursor);
+                        let items: Vec<monarr_core::ExternalIdRef> = raw
+                            .into_iter()
+                            .map(|(_, catalog_item_id, scheme_raw, value)| {
+                                let scheme = match scheme_raw.as_str() {
+                                    "imdb" => monarr_core::ExternalIdScheme::Imdb,
+                                    "tmdb" => monarr_core::ExternalIdScheme::Tmdb,
+                                    "tvdb" => monarr_core::ExternalIdScheme::Tvdb,
+                                    "tvmaze" => monarr_core::ExternalIdScheme::TvMaze,
+                                    "anilist" => monarr_core::ExternalIdScheme::AniList,
+                                    "mal" => monarr_core::ExternalIdScheme::Mal,
+                                    "anidb" => monarr_core::ExternalIdScheme::AniDb,
+                                    "musicbrainz_artist" => {
+                                        monarr_core::ExternalIdScheme::MusicBrainzArtist
+                                    }
+                                    "musicbrainz_release_group" => {
+                                        monarr_core::ExternalIdScheme::MusicBrainzReleaseGroup
+                                    }
+                                    "isbn13" => monarr_core::ExternalIdScheme::Isbn13,
+                                    "asin" => monarr_core::ExternalIdScheme::Asin,
+                                    "comicvine" => monarr_core::ExternalIdScheme::ComicVine,
+                                    "mangadex" => monarr_core::ExternalIdScheme::MangaDex,
+                                    "stashdb" => monarr_core::ExternalIdScheme::StashDb,
+                                    "tpdb" => monarr_core::ExternalIdScheme::Tpdb,
+                                    "youtube_channel" => {
+                                        monarr_core::ExternalIdScheme::YouTubeChannel
+                                    }
+                                    _ => monarr_core::ExternalIdScheme::RssFeed,
+                                };
+                                monarr_core::ExternalIdRef {
+                                    catalog_item_id,
+                                    scheme,
+                                    value,
+                                }
+                            })
+                            .collect();
+                        Ok((items, last_rowid))
+                    },
+                )
+                .await?;
+
+            let batch_len = rows.len();
+            all.extend(rows);
+            if batch_len < EXT_CHUNK as usize {
+                break;
+            }
+            cursor = last_rowid;
+        }
+
+        Ok(all)
     }
 
     pub async fn get_or_init_kv_string(

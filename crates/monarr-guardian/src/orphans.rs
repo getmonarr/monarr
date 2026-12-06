@@ -221,7 +221,8 @@ pub fn scan_orphans_with_context(
         };
     }
 
-    let mut active_paths: HashSet<PathBuf> = HashSet::new();
+    let total_transfer_files: usize = active_transfers.iter().map(|t| t.files.len()).sum();
+    let mut active_paths: HashSet<PathBuf> = HashSet::with_capacity(total_transfer_files);
     for t in active_transfers {
         if t.files.is_empty() && t.total_bytes > 0 {
             return OrphanScanReport {
@@ -286,29 +287,32 @@ pub fn scan_orphans_with_context(
             .filter_entry(|e| !should_skip_orphan_entry(e, &skip_prefixes));
 
         for entry in walker.filter_map(|e| e.ok()) {
-            let p = entry.path().to_path_buf();
-            if entry.file_type().is_symlink() {
+            let ft = entry.file_type();
+            if ft.is_symlink() {
                 continue;
             }
-            if entry.file_type().is_dir() {
-                if p != *root && is_dir_truly_empty(&p) && empty_dirs.len() < MAX_ORPHAN_REPORT_ROWS
+            let p = entry.path();
+            if ft.is_dir() {
+                if empty_dirs.len() < MAX_ORPHAN_REPORT_ROWS
+                    && p != root.as_path()
+                    && is_dir_truly_empty(p)
                 {
-                    empty_dirs.push(p);
+                    empty_dirs.push(p.to_path_buf());
                 }
                 continue;
             }
-            if !entry.file_type().is_file() {
+            if !ft.is_file() {
                 continue;
             }
 
-            if active_paths.contains(&p)
-                || inode_ctx.library_paths.contains(&p)
-                || inode_ctx.crossseed_paths.contains(&p)
+            if active_paths.contains(p)
+                || inode_ctx.library_paths.contains(p)
+                || inode_ctx.crossseed_paths.contains(p)
             {
                 continue;
             }
 
-            let Ok(sym_meta) = fs::symlink_metadata(&p) else {
+            let Ok(sym_meta) = fs::symlink_metadata(p) else {
                 continue;
             };
             if sym_meta.file_type().is_symlink() {
@@ -336,8 +340,8 @@ pub fn scan_orphans_with_context(
             total_candidates += 1;
             if candidates.len() < MAX_ORPHAN_REPORT_ROWS {
                 candidates.push(OrphanCandidate {
-                    id: orphan_id_for_path(&p),
-                    path: p,
+                    id: orphan_id_for_path(p),
+                    path: p.to_path_buf(),
                     dev,
                     ino,
                     size_bytes,
@@ -448,6 +452,24 @@ impl OrphanManager {
         hydration_complete: bool,
         extra_skip_dirs: &[PathBuf],
     ) -> Result<OrphanScanReport> {
+        let (report, _) = self
+            .scan_and_record_with_transfers_and_ctx(
+                cfg,
+                transfers,
+                hydration_complete,
+                extra_skip_dirs,
+            )
+            .await?;
+        Ok(report)
+    }
+
+    async fn scan_and_record_with_transfers_and_ctx(
+        &self,
+        cfg: &GuardianConfig,
+        transfers: &[TransferInfo],
+        hydration_complete: bool,
+        extra_skip_dirs: &[PathBuf],
+    ) -> Result<(OrphanScanReport, Option<ProtectedInodeContext>)> {
         let now = Utc::now();
         if self.download_roots.is_empty()
             || !hydration_complete
@@ -456,14 +478,17 @@ impl OrphanManager {
                 .iter()
                 .any(|t| t.files.is_empty() && t.total_bytes > 0)
         {
-            return Ok(scan_orphans_with_context(
-                &self.download_roots,
-                transfers,
-                &ProtectedInodeContext::default(),
-                cfg,
-                extra_skip_dirs,
-                hydration_complete,
-                now,
+            return Ok((
+                scan_orphans_with_context(
+                    &self.download_roots,
+                    transfers,
+                    &ProtectedInodeContext::default(),
+                    cfg,
+                    extra_skip_dirs,
+                    hydration_complete,
+                    now,
+                ),
+                None,
             ));
         }
 
@@ -473,9 +498,9 @@ impl OrphanManager {
         let cfg_owned = cfg.clone();
         let extra = extra_skip_dirs.to_vec();
 
-        let report = tokio::task::spawn_blocking(move || {
+        let (report, inode_ctx) = tokio::task::spawn_blocking(move || {
             let inode_ctx = build_protected_inode_context(raw_ctx);
-            scan_orphans_with_context(
+            let report = scan_orphans_with_context(
                 &roots,
                 &transfers_owned,
                 &inode_ctx,
@@ -483,7 +508,8 @@ impl OrphanManager {
                 &extra,
                 hydration_complete,
                 now,
-            )
+            );
+            (report, inode_ctx)
         })
         .await
         .map_err(|e| MonarrError::Internal(format!("orphan scan blocking task failed: {e}")))?;
@@ -510,7 +536,7 @@ impl OrphanManager {
             self.store.upsert_orphan_detected_batch(&records).await?;
         }
 
-        Ok(report)
+        Ok((report, Some(inode_ctx)))
     }
 
     /// Stage verified `nlink <= 1` detected orphans into `.RecycleBin` via atomic `fs::rename`.
@@ -523,10 +549,30 @@ impl OrphanManager {
         ids: Option<&[String]>,
         dry_run_override: Option<bool>,
     ) -> Result<OrphanCleanReport> {
+        let (transfers, hydration_complete) = self.fetch_hydrated_transfers_checked().await?;
+        self.stage_orphans_with_transfers_to_recycle(
+            cfg,
+            mutation_policy,
+            &transfers,
+            hydration_complete,
+            ids,
+            dry_run_override,
+        )
+        .await
+    }
+
+    async fn stage_orphans_with_transfers_to_recycle(
+        &self,
+        cfg: &GuardianConfig,
+        mutation_policy: &MutationPolicy,
+        transfers: &[TransferInfo],
+        hydration_complete: bool,
+        ids: Option<&[String]>,
+        dry_run_override: Option<bool>,
+    ) -> Result<OrphanCleanReport> {
         let dry_run = Self::policy_forces_dry_run(cfg, mutation_policy, dry_run_override);
         let now = Utc::now();
 
-        let (transfers, hydration_complete) = self.fetch_hydrated_transfers_checked().await?;
         if !hydration_complete {
             return Ok(OrphanCleanReport {
                 dry_run: true,
@@ -539,8 +585,8 @@ impl OrphanManager {
             });
         }
 
-        let scan_rep = self
-            .scan_and_record_with_transfers(cfg, &transfers, true, &[])
+        let (scan_rep, mut inode_ctx_opt) = self
+            .scan_and_record_with_transfers_and_ctx(cfg, transfers, true, &[])
             .await?;
         if scan_rep.aborted {
             return Ok(OrphanCleanReport {
@@ -572,8 +618,13 @@ impl OrphanManager {
         let mut skipped = Vec::new();
 
         if !detected.is_empty() {
-            let raw_ctx = self.store.database().load_protected_inode_raw().await?;
-            let inode_ctx = build_protected_inode_context(raw_ctx);
+            let inode_ctx = match inode_ctx_opt.take() {
+                Some(ctx) => ctx,
+                None => {
+                    let raw_ctx = self.store.database().load_protected_inode_raw().await?;
+                    build_protected_inode_context(raw_ctx)
+                }
+            };
             let mut active_inodes: Option<HashSet<(u64, u64)>> = None;
 
             for rec in detected {
@@ -609,7 +660,7 @@ impl OrphanManager {
                     ));
                     continue;
                 };
-                let active = active_inodes.get_or_insert_with(|| collect_active_inodes(&transfers));
+                let active = active_inodes.get_or_insert_with(|| collect_active_inodes(transfers));
                 if is_protected_inode(dev_now, ino_now, nlink_now, active, &inode_ctx) {
                     skipped.push(format!(
                         "{}: protected inode (nlink={})",
@@ -1027,13 +1078,30 @@ mod tests {
             }],
             10,
         );
+        let active_transfers = vec![active_transfer];
         let rep = mgr
-            .scan_and_record_with_transfers(&cfg, &[active_transfer], true, &[])
+            .scan_and_record_with_transfers(&cfg, &active_transfers, true, &[])
             .await
             .unwrap();
         assert!(!rep.aborted);
         assert_eq!(rep.total_candidates, 1);
         assert_eq!(rep.candidates[0].path, stale_orphan);
+
+        // Staging dry-run reuses the scan context and leaves files and -shm untouched.
+        let stage_rep = mgr
+            .stage_orphans_with_transfers_to_recycle(
+                &cfg,
+                &MutationPolicy::default(),
+                &active_transfers,
+                true,
+                Some(&[rep.candidates[0].id.clone()]),
+                Some(true),
+            )
+            .await
+            .unwrap();
+        assert!(stage_rep.dry_run);
+        assert_eq!(stage_rep.staged, vec![stale_orphan.clone()]);
+        assert!(stale_orphan.exists());
         assert!(
             !shm_path.exists(),
             "monarr.db-shm must stay absent after guardian orphan scan"

@@ -1646,9 +1646,33 @@ impl Database {
                 ON media_files(path, dev, ino) WHERE superseded = 0;
             CREATE INDEX IF NOT EXISTS idx_inode_nlink_shared
                 ON inode_index(dev, ino) WHERE nlink > 1;
+            CREATE INDEX IF NOT EXISTS idx_inode_dev_ino_size_nlink
+                ON inode_index(dev, ino, size_bytes, nlink);
+            CREATE INDEX IF NOT EXISTS idx_media_files_item_active_path
+                ON media_files(catalog_item_id, path, id) WHERE superseded = 0;
+            CREATE INDEX IF NOT EXISTS idx_media_files_active_imported_desc
+                ON media_files(imported_at DESC, id DESC) WHERE superseded = 0;
+            CREATE INDEX IF NOT EXISTS idx_media_files_all_imported_desc
+                ON media_files(imported_at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_catalog_items_kind_title_id
+                ON catalog_items(kind, title, id);
+            CREATE INDEX IF NOT EXISTS idx_catalog_items_title_id
+                ON catalog_items(title, id);
             CREATE INDEX IF NOT EXISTS idx_catalog_nodes_wanted_tv
                 ON catalog_nodes(catalog_item_id, index_number, secondary_index)
                 WHERE node_kind = 'episode' AND monitored = 1;
+            CREATE INDEX IF NOT EXISTS idx_catalog_nodes_wanted_missing_tv
+                ON catalog_nodes(catalog_item_id, index_number, secondary_index)
+                WHERE node_kind = 'episode' AND monitored = 1 AND status != 'available';
+            CREATE INDEX IF NOT EXISTS idx_catalog_nodes_wanted_cutoff_tv
+                ON catalog_nodes(catalog_item_id, index_number, secondary_index)
+                WHERE node_kind = 'episode' AND monitored = 1 AND status = 'available' AND cutoff_met = 0;
+            CREATE INDEX IF NOT EXISTS idx_plex_items_title_rk
+                ON plex_items(title, rating_key);
+            CREATE INDEX IF NOT EXISTS idx_plex_items_sec_title_rk
+                ON plex_items(section_key, title, rating_key);
+            CREATE INDEX IF NOT EXISTS idx_transfers_added_hash
+                ON transfers(added_at DESC, info_hash DESC);
             CREATE INDEX IF NOT EXISTS idx_catalog_artwork_kind_item_pinned
                 ON catalog_artwork(kind, catalog_item_id, pinned);
             CREATE INDEX IF NOT EXISTS idx_metadata_sync_retry_item
@@ -1705,38 +1729,22 @@ impl Database {
         .map_err(|e| MonarrError::Database(format!("blocking db task failed: {e}")))?
     }
 
-    /// Fetch raw protected-inode tuples using covering indexes so callers can build
-    /// `HashSet`s after the database mutex has been released.
+    /// Fetch raw protected-inode tuples in bounded keyset chunks using covering indexes so each
+    /// mutex hold stays brief and `HashSet`s are built after releasing the database lock.
     pub async fn load_protected_inode_raw(&self) -> Result<ProtectedInodeRaw> {
-        self.with_conn(|conn| {
-            let mut raw = ProtectedInodeRaw::default();
-            {
-                let mut stmt = conn
-                    .prepare_cached("SELECT path, dev, ino FROM media_files WHERE superseded = 0")
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let rows = stmt
-                    .query_map([], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, i64>(2)?,
-                        ))
-                    })
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for row in rows {
-                    raw.media_files
-                        .push(row.map_err(|e| MonarrError::Database(e.to_string()))?);
-                }
-            }
-            {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT source_info_hash, candidate_info_hash, link_path, source_path
-                         FROM crossseed_records",
-                    )
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let rows = stmt
-                    .query_map([], |r| {
+        const MEDIA_FILE_CHUNK: i64 = 2_000;
+        const INODE_GROUP_CHUNK: i64 = 2_500;
+
+        let mut raw = ProtectedInodeRaw {
+            crossseed_rows: self
+                .with_conn(|conn| {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT source_info_hash, candidate_info_hash, link_path, source_path
+                             FROM crossseed_records",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    collect_rows(&mut stmt, [], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
@@ -1744,39 +1752,128 @@ impl Database {
                             r.get::<_, Option<String>>(3)?,
                         ))
                     })
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for row in rows {
-                    raw.crossseed_rows
-                        .push(row.map_err(|e| MonarrError::Database(e.to_string()))?);
-                }
-            }
-            {
-                let mut cnt_stmt = conn
-                    .prepare_cached("SELECT COUNT(*) FROM inode_index")
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let inode_count: i64 = cnt_stmt
-                    .query_row([], |r| r.get(0))
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                raw.inode_count = inode_count.max(0) as u64;
+                })
+                .await?,
+            ..Default::default()
+        };
 
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT dev, ino FROM inode_index WHERE nlink > 1
-                         UNION
-                         SELECT dev, ino FROM inode_index GROUP BY dev, ino HAVING COUNT(*) > 1",
-                    )
+        let mut mf_cursor: Option<String> = None;
+        loop {
+            let cursor = mf_cursor.clone();
+            let batch = self
+                .with_conn(move |conn| {
+                    let mut stmt = if cursor.is_some() {
+                        conn.prepare_cached(
+                            "SELECT path, dev, ino FROM media_files
+                             WHERE superseded = 0 AND path > ?1
+                             ORDER BY path ASC LIMIT ?2",
+                        )
+                    } else {
+                        conn.prepare_cached(
+                            "SELECT path, dev, ino FROM media_files
+                             WHERE superseded = 0
+                             ORDER BY path ASC LIMIT ?1",
+                        )
+                    }
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let rows = stmt
-                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for row in rows {
-                    raw.shared_inodes
-                        .push(row.map_err(|e| MonarrError::Database(e.to_string()))?);
-                }
+                    if let Some(last_path) = cursor {
+                        collect_rows(&mut stmt, params![last_path, MEDIA_FILE_CHUNK], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, i64>(2)?,
+                            ))
+                        })
+                    } else {
+                        collect_rows(&mut stmt, params![MEDIA_FILE_CHUNK], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, i64>(2)?,
+                            ))
+                        })
+                    }
+                })
+                .await?;
+            let batch_len = batch.len();
+            if let Some(last) = batch.last() {
+                mf_cursor = Some(last.0.clone());
             }
-            Ok(raw)
-        })
-        .await
+            raw.media_files.extend(batch);
+            if batch_len < MEDIA_FILE_CHUNK as usize {
+                break;
+            }
+        }
+
+        let mut inode_cursor: Option<(i64, i64)> = None;
+        loop {
+            let cursor = inode_cursor;
+            let (batch_len, last_key, chunk_count, chunk_shared) = self
+                .with_conn_map(
+                    move |conn| {
+                        let mut stmt = if cursor.is_some() {
+                            conn.prepare_cached(
+                                "SELECT dev, ino, COUNT(*), MAX(nlink)
+                                 FROM inode_index
+                                 WHERE (dev, ino) > (?1, ?2)
+                                 GROUP BY dev, ino
+                                 ORDER BY dev ASC, ino ASC
+                                 LIMIT ?3",
+                            )
+                        } else {
+                            conn.prepare_cached(
+                                "SELECT dev, ino, COUNT(*), MAX(nlink)
+                                 FROM inode_index
+                                 GROUP BY dev, ino
+                                 ORDER BY dev ASC, ino ASC
+                                 LIMIT ?1",
+                            )
+                        }
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        if let Some((dev, ino)) = cursor {
+                            collect_rows(&mut stmt, params![dev, ino, INODE_GROUP_CHUNK], |r| {
+                                Ok((
+                                    r.get::<_, i64>(0)?,
+                                    r.get::<_, i64>(1)?,
+                                    r.get::<_, i64>(2)?,
+                                    r.get::<_, i64>(3)?,
+                                ))
+                            })
+                        } else {
+                            collect_rows(&mut stmt, params![INODE_GROUP_CHUNK], |r| {
+                                Ok((
+                                    r.get::<_, i64>(0)?,
+                                    r.get::<_, i64>(1)?,
+                                    r.get::<_, i64>(2)?,
+                                    r.get::<_, i64>(3)?,
+                                ))
+                            })
+                        }
+                    },
+                    |rows| {
+                        let batch_len = rows.len();
+                        let last_key = rows.last().map(|(dev, ino, _, _)| (*dev, *ino));
+                        let mut chunk_count = 0u64;
+                        let mut shared = Vec::new();
+                        for (dev, ino, cnt, max_nlink) in rows {
+                            chunk_count += cnt.max(0) as u64;
+                            if max_nlink > 1 || cnt > 1 {
+                                shared.push((dev, ino));
+                            }
+                        }
+                        Ok((batch_len, last_key, chunk_count, shared))
+                    },
+                )
+                .await?;
+            raw.inode_count += chunk_count;
+            raw.shared_inodes.extend(chunk_shared);
+            inode_cursor = last_key;
+            if batch_len < INODE_GROUP_CHUNK as usize {
+                break;
+            }
+        }
+
+        Ok(raw)
     }
 
     pub async fn journal_mode(&self) -> Result<String> {
@@ -1946,33 +2043,88 @@ impl Database {
     }
 
     pub async fn list_catalog_items(&self, kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
-        self.with_conn_map(
-            move |conn| {
-                let sql = if kind.is_some() {
-                    "SELECT id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at
-                     FROM catalog_items WHERE kind = ?1 ORDER BY title ASC"
-                } else {
-                    "SELECT id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at
-                     FROM catalog_items ORDER BY title ASC"
-                };
-                let mut stmt = conn
-                    .prepare_cached(sql)
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let rows = if let Some(k) = kind {
-                    stmt.query_map(params![k.as_str()], map_raw_catalog_item)
-                } else {
-                    stmt.query_map([], map_raw_catalog_item)
-                }
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let mut items = Vec::new();
-                for row in rows {
-                    items.push(row.map_err(|e| MonarrError::Database(e.to_string()))?);
-                }
-                Ok(items)
-            },
-            |raw| Ok(raw.into_iter().map(build_catalog_item).collect()),
-        )
-        .await
+        const CATALOG_ITEM_CHUNK: i64 = 100;
+        let mut all = Vec::new();
+        let mut cursor: Option<(String, String)> = None;
+
+        loop {
+            let cur = cursor.clone();
+            let (items, last_key) = self
+                .with_conn_map(
+                    move |conn| {
+                        let sql = match (kind.is_some(), cur.is_some()) {
+                            (true, true) => {
+                                "SELECT id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at
+                                 FROM catalog_items
+                                 WHERE kind = ?1 AND (title, id) > (?2, ?3)
+                                 ORDER BY title ASC, id ASC
+                                 LIMIT ?4"
+                            }
+                            (true, false) => {
+                                "SELECT id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at
+                                 FROM catalog_items
+                                 WHERE kind = ?1
+                                 ORDER BY title ASC, id ASC
+                                 LIMIT ?2"
+                            }
+                            (false, true) => {
+                                "SELECT id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at
+                                 FROM catalog_items
+                                 WHERE (title, id) > (?1, ?2)
+                                 ORDER BY title ASC, id ASC
+                                 LIMIT ?3"
+                            }
+                            (false, false) => {
+                                "SELECT id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at
+                                 FROM catalog_items
+                                 ORDER BY title ASC, id ASC
+                                 LIMIT ?1"
+                            }
+                        };
+                        let mut stmt = conn
+                            .prepare_cached(sql)
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        match (kind, cur) {
+                            (Some(k), Some((t, id))) => collect_rows(
+                                &mut stmt,
+                                params![k.as_str(), t, id, CATALOG_ITEM_CHUNK],
+                                map_raw_catalog_item,
+                            ),
+                            (Some(k), None) => collect_rows(
+                                &mut stmt,
+                                params![k.as_str(), CATALOG_ITEM_CHUNK],
+                                map_raw_catalog_item,
+                            ),
+                            (None, Some((t, id))) => collect_rows(
+                                &mut stmt,
+                                params![t, id, CATALOG_ITEM_CHUNK],
+                                map_raw_catalog_item,
+                            ),
+                            (None, None) => collect_rows(
+                                &mut stmt,
+                                params![CATALOG_ITEM_CHUNK],
+                                map_raw_catalog_item,
+                            ),
+                        }
+                    },
+                    |raw| {
+                        let last_key = raw.last().map(|r| (r.2.clone(), r.0.clone()));
+                        let items: Vec<CatalogItem> =
+                            raw.into_iter().map(build_catalog_item).collect();
+                        Ok((items, last_key))
+                    },
+                )
+                .await?;
+
+            let chunk_len = items.len();
+            all.extend(items);
+            cursor = last_key;
+            if chunk_len < CATALOG_ITEM_CHUNK as usize {
+                break;
+            }
+        }
+
+        Ok(all)
     }
 
     /// Return fast SQL `(tv_series_count, movie_count)` counts from `catalog_items` without loading rows.
@@ -2160,44 +2312,96 @@ impl Database {
         catalog_item_id: Option<String>,
         include_superseded: bool,
     ) -> Result<Vec<MediaFileEntry>> {
-        self.with_conn_map(
-            move |conn| {
-                let sql = match (catalog_item_id.is_some(), include_superseded) {
-                    (true, true) => {
-                        "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
-                         FROM media_files WHERE catalog_item_id = ?1 ORDER BY path ASC"
-                    }
-                    (true, false) => {
-                        "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
-                         FROM media_files WHERE catalog_item_id = ?1 AND superseded = 0 ORDER BY path ASC"
-                    }
-                    (false, true) => {
-                        "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
-                         FROM media_files ORDER BY imported_at DESC"
-                    }
-                    (false, false) => {
-                        "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
-                         FROM media_files WHERE superseded = 0 ORDER BY imported_at DESC"
-                    }
-                };
-                let mut stmt = conn
-                    .prepare_cached(sql)
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let rows = if let Some(id) = catalog_item_id {
-                    stmt.query_map(params![id], map_raw_media_file)
-                } else {
-                    stmt.query_map([], map_raw_media_file)
-                }
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let mut out = Vec::new();
-                for r in rows {
-                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-                }
-                Ok(out)
-            },
-            |raw| Ok(raw.into_iter().map(build_media_file).collect()),
-        )
-        .await
+        if let Some(id) = catalog_item_id {
+            return self
+                .with_conn_map(
+                    move |conn| {
+                        let sql = if include_superseded {
+                            "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
+                             FROM media_files WHERE catalog_item_id = ?1 ORDER BY path ASC"
+                        } else {
+                            "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
+                             FROM media_files WHERE catalog_item_id = ?1 AND superseded = 0 ORDER BY path ASC"
+                        };
+                        let mut stmt = conn
+                            .prepare_cached(sql)
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        collect_rows(&mut stmt, params![id], map_raw_media_file)
+                    },
+                    |raw| Ok(raw.into_iter().map(build_media_file).collect()),
+                )
+                .await;
+        }
+
+        const MEDIA_FILE_CHUNK: i64 = 2_000;
+        let mut all = Vec::new();
+        let mut cursor: Option<(String, String)> = None;
+
+        loop {
+            let cur = cursor.clone();
+            let (entries, last_key) = self
+                .with_conn_map(
+                    move |conn| {
+                        let sql = match (include_superseded, cur.is_some()) {
+                            (true, true) => {
+                                "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
+                                 FROM media_files
+                                 WHERE (imported_at, id) < (?1, ?2)
+                                 ORDER BY imported_at DESC, id DESC
+                                 LIMIT ?3"
+                            }
+                            (true, false) => {
+                                "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
+                                 FROM media_files
+                                 ORDER BY imported_at DESC, id DESC
+                                 LIMIT ?1"
+                            }
+                            (false, true) => {
+                                "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
+                                 FROM media_files
+                                 WHERE superseded = 0 AND (imported_at, id) < (?1, ?2)
+                                 ORDER BY imported_at DESC, id DESC
+                                 LIMIT ?3"
+                            }
+                            (false, false) => {
+                                "SELECT id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at
+                                 FROM media_files
+                                 WHERE superseded = 0
+                                 ORDER BY imported_at DESC, id DESC
+                                 LIMIT ?1"
+                            }
+                        };
+                        let mut stmt = conn
+                            .prepare_cached(sql)
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        if let Some((imported_at, id)) = cur {
+                            collect_rows(
+                                &mut stmt,
+                                params![imported_at, id, MEDIA_FILE_CHUNK],
+                                map_raw_media_file,
+                            )
+                        } else {
+                            collect_rows(&mut stmt, params![MEDIA_FILE_CHUNK], map_raw_media_file)
+                        }
+                    },
+                    |raw| {
+                        let last_key = raw.last().map(|r| (r.9.clone(), r.0.clone()));
+                        let entries: Vec<MediaFileEntry> =
+                            raw.into_iter().map(build_media_file).collect();
+                        Ok((entries, last_key))
+                    },
+                )
+                .await?;
+
+            let chunk_len = entries.len();
+            all.extend(entries);
+            cursor = last_key;
+            if chunk_len < MEDIA_FILE_CHUNK as usize {
+                break;
+            }
+        }
+
+        Ok(all)
     }
 
     pub async fn get_media_file(&self, id: &str) -> Result<Option<MediaFileEntry>> {
@@ -2270,67 +2474,91 @@ impl Database {
         .await
     }
 
-    /// Upsert a batch of `InodeRecord` entries in a single SQLite WAL transaction.
+    /// Upsert a batch of `InodeRecord` entries in bounded SQLite WAL transactions, skipping
+    /// redundant WAL writes when metadata is unchanged.
     pub async fn upsert_inodes_batch(&self, records: &[InodeRecord]) -> Result<usize> {
+        const UPSERT_CHUNK: usize = 200;
         if records.is_empty() {
             return Ok(0);
         }
-        let batch: Vec<RawInodeTuple> = records
-            .iter()
-            .map(|rec| {
-                (
-                    rec.path.to_string_lossy().into_owned(),
-                    rec.dev as i64,
-                    rec.ino as i64,
-                    rec.nlink as i64,
-                    rec.size_bytes as i64,
-                    rec.partial_hash.clone(),
-                    rec.source_transfer_hash.clone(),
-                    rec.modified_at.to_rfc3339(),
-                )
-            })
-            .collect();
-        self.with_conn(move |conn| {
-            let tx = conn
-                .unchecked_transaction()
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut count = 0usize;
-            {
-                let mut stmt = tx
-                    .prepare_cached(
-                        "INSERT INTO inode_index (path, dev, ino, nlink, size_bytes, partial_hash, source_transfer_hash, modified_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                         ON CONFLICT(path) DO UPDATE SET
-                           dev = excluded.dev,
-                           ino = excluded.ino,
-                           nlink = excluded.nlink,
-                           size_bytes = excluded.size_bytes,
-                           partial_hash = COALESCE(excluded.partial_hash, inode_index.partial_hash),
-                           source_transfer_hash = COALESCE(excluded.source_transfer_hash, inode_index.source_transfer_hash),
-                           modified_at = excluded.modified_at",
+        let mut total = 0usize;
+        for chunk in records.chunks(UPSERT_CHUNK) {
+            let batch: Vec<RawInodeTuple> = chunk
+                .iter()
+                .map(|rec| {
+                    (
+                        rec.path.to_string_lossy().into_owned(),
+                        rec.dev as i64,
+                        rec.ino as i64,
+                        rec.nlink as i64,
+                        rec.size_bytes as i64,
+                        rec.partial_hash.clone(),
+                        rec.source_transfer_hash.clone(),
+                        rec.modified_at.to_rfc3339(),
                     )
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                for (path_s, dev, ino, nlink, size_bytes, partial_hash, source_hash, mod_s) in &batch
-                {
-                    stmt.execute(params![
-                        path_s,
-                        dev,
-                        ino,
-                        nlink,
-                        size_bytes,
-                        partial_hash,
-                        source_hash,
-                        mod_s,
-                    ])
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    count += 1;
-                }
-            }
-            tx.commit()
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            Ok(count)
-        })
-        .await
+                })
+                .collect();
+            let count = self
+                .with_conn(move |conn| {
+                    let tx = conn
+                        .unchecked_transaction()
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let mut count = 0usize;
+                    {
+                        let mut stmt = tx
+                            .prepare_cached(
+                                "INSERT INTO inode_index (path, dev, ino, nlink, size_bytes, partial_hash, source_transfer_hash, modified_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                                 ON CONFLICT(path) DO UPDATE SET
+                                   dev = excluded.dev,
+                                   ino = excluded.ino,
+                                   nlink = excluded.nlink,
+                                   size_bytes = excluded.size_bytes,
+                                   partial_hash = COALESCE(excluded.partial_hash, inode_index.partial_hash),
+                                   source_transfer_hash = COALESCE(excluded.source_transfer_hash, inode_index.source_transfer_hash),
+                                   modified_at = excluded.modified_at
+                                 WHERE inode_index.dev != excluded.dev
+                                    OR inode_index.ino != excluded.ino
+                                    OR inode_index.nlink != excluded.nlink
+                                    OR inode_index.size_bytes != excluded.size_bytes
+                                    OR inode_index.modified_at != excluded.modified_at
+                                    OR (excluded.partial_hash IS NOT NULL AND inode_index.partial_hash IS NOT excluded.partial_hash)
+                                    OR (excluded.source_transfer_hash IS NOT NULL AND inode_index.source_transfer_hash IS NOT excluded.source_transfer_hash)",
+                            )
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        for (
+                            path_s,
+                            dev,
+                            ino,
+                            nlink,
+                            size_bytes,
+                            partial_hash,
+                            source_hash,
+                            mod_s,
+                        ) in &batch
+                        {
+                            stmt.execute(params![
+                                path_s,
+                                dev,
+                                ino,
+                                nlink,
+                                size_bytes,
+                                partial_hash,
+                                source_hash,
+                                mod_s,
+                            ])
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                            count += 1;
+                        }
+                    }
+                    tx.commit()
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    Ok(count)
+                })
+                .await?;
+            total += count;
+        }
+        Ok(total)
     }
 
     pub async fn find_inodes_by_size(&self, size_bytes: u64) -> Result<Vec<InodeRecord>> {
@@ -2399,44 +2627,115 @@ impl Database {
         .await
     }
 
-    /// Aggregate file count, unique `(dev, ino)` count, shared hardlink paths, and byte savings.
+    /// Aggregate file count, unique `(dev, ino)` count, shared hardlink paths, and byte savings
+    /// in bounded covering-index chunks so the connection mutex is never held long on large scans.
     pub async fn inode_stats(&self) -> Result<InodeStats> {
-        self.with_conn(|conn| {
-            let (total_files, shared_hardlink_files, total_bytes): (i64, i64, i64) = conn
-                .query_row(
-                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN nlink > 1 THEN 1 ELSE 0 END), 0), COALESCE(SUM(size_bytes), 0)
-                     FROM inode_index",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        const GROUP_CHUNK: i64 = 2_500;
+        let mut total_files = 0i128;
+        let mut unique_inodes = 0u64;
+        let mut shared_hardlink_files = 0i128;
+        let mut total_bytes = 0i128;
+        let mut unique_bytes = 0i128;
+        let mut cursor: Option<(i64, i64)> = None;
+
+        loop {
+            let cur = cursor;
+            let (batch_len, last_key, c_files, c_shared, c_total_sz, c_max_sz) = self
+                .with_conn_map(
+                    move |conn| {
+                        let mut stmt = if cur.is_some() {
+                            conn.prepare_cached(
+                                "SELECT dev, ino, COUNT(*),
+                                        COALESCE(SUM(CASE WHEN nlink > 1 THEN 1 ELSE 0 END), 0),
+                                        COALESCE(SUM(size_bytes), 0),
+                                        COALESCE(MAX(size_bytes), 0)
+                                 FROM inode_index
+                                 WHERE (dev, ino) > (?1, ?2)
+                                 GROUP BY dev, ino
+                                 ORDER BY dev ASC, ino ASC
+                                 LIMIT ?3",
+                            )
+                        } else {
+                            conn.prepare_cached(
+                                "SELECT dev, ino, COUNT(*),
+                                        COALESCE(SUM(CASE WHEN nlink > 1 THEN 1 ELSE 0 END), 0),
+                                        COALESCE(SUM(size_bytes), 0),
+                                        COALESCE(MAX(size_bytes), 0)
+                                 FROM inode_index
+                                 GROUP BY dev, ino
+                                 ORDER BY dev ASC, ino ASC
+                                 LIMIT ?1",
+                            )
+                        }
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        if let Some((dev, ino)) = cur {
+                            collect_rows(&mut stmt, params![dev, ino, GROUP_CHUNK], |r| {
+                                Ok((
+                                    r.get::<_, i64>(0)?,
+                                    r.get::<_, i64>(1)?,
+                                    r.get::<_, i64>(2)?,
+                                    r.get::<_, i64>(3)?,
+                                    r.get::<_, i64>(4)?,
+                                    r.get::<_, i64>(5)?,
+                                ))
+                            })
+                        } else {
+                            collect_rows(&mut stmt, params![GROUP_CHUNK], |r| {
+                                Ok((
+                                    r.get::<_, i64>(0)?,
+                                    r.get::<_, i64>(1)?,
+                                    r.get::<_, i64>(2)?,
+                                    r.get::<_, i64>(3)?,
+                                    r.get::<_, i64>(4)?,
+                                    r.get::<_, i64>(5)?,
+                                ))
+                            })
+                        }
+                    },
+                    |rows| {
+                        let batch_len = rows.len();
+                        let last_key = rows.last().map(|r| (r.0, r.1));
+                        let mut c_files = 0i128;
+                        let mut c_shared = 0i128;
+                        let mut c_total_sz = 0i128;
+                        let mut c_max_sz = 0i128;
+                        for (_, _, cnt, shared, sum_sz, max_sz) in rows {
+                            c_files += i128::from(cnt);
+                            c_shared += i128::from(shared);
+                            c_total_sz += i128::from(sum_sz);
+                            c_max_sz += i128::from(max_sz);
+                        }
+                        Ok((batch_len, last_key, c_files, c_shared, c_total_sz, c_max_sz))
+                    },
                 )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                .await?;
 
-            let (unique_inodes, unique_bytes): (i64, i64) = conn
-                .query_row(
-                    "SELECT COUNT(*), COALESCE(SUM(max_sz), 0)
-                     FROM (SELECT dev, ino, MAX(size_bytes) AS max_sz FROM inode_index GROUP BY dev, ino)",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            total_files += c_files;
+            unique_inodes += batch_len as u64;
+            shared_hardlink_files += c_shared;
+            total_bytes += c_total_sz;
+            unique_bytes += c_max_sz;
+            cursor = last_key;
 
-            let total_files_u = total_files.max(0) as u64;
-            let unique_inodes_u = unique_inodes.max(0) as u64;
-            let shared_u = shared_hardlink_files.max(0) as u64;
-            let total_bytes_u = total_bytes.max(0) as u64;
-            let unique_bytes_u = unique_bytes.max(0) as u64;
-            let saved_bytes = total_bytes_u.saturating_sub(unique_bytes_u);
+            if batch_len < GROUP_CHUNK as usize {
+                break;
+            }
+        }
 
-            Ok(InodeStats {
-                total_files: total_files_u,
-                unique_inodes: unique_inodes_u,
-                shared_hardlink_files: shared_u,
-                total_bytes: total_bytes_u,
-                unique_bytes: unique_bytes_u,
-                saved_bytes,
-            })
+        let total_files_u = u64::try_from(total_files.max(0)).unwrap_or(u64::MAX);
+        let shared_u = u64::try_from(shared_hardlink_files.max(0)).unwrap_or(u64::MAX);
+        let total_bytes_u = u64::try_from(total_bytes.max(0)).unwrap_or(u64::MAX);
+        let unique_bytes_u = u64::try_from(unique_bytes.max(0)).unwrap_or(u64::MAX);
+        let saved_bytes = total_bytes_u.saturating_sub(unique_bytes_u);
+
+        Ok(InodeStats {
+            total_files: total_files_u,
+            unique_inodes,
+            shared_hardlink_files: shared_u,
+            total_bytes: total_bytes_u,
+            unique_bytes: unique_bytes_u,
+            saved_bytes,
         })
-        .await
     }
 
     // ---- Transfers snapshot ----
@@ -2490,45 +2789,76 @@ impl Database {
     }
 
     pub async fn list_persisted_transfers(&self) -> Result<Vec<TransferInfo>> {
-        self.with_conn_map(
-            |conn| {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT info_hash, name, backend, state, is_private, tracker_domain, tracker_status, category, save_path, total_bytes, downloaded_bytes, uploaded_bytes, ratio, seed_time_secs, added_at, completed_at
-                         FROM transfers ORDER BY added_at DESC",
-                    )
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let rows = stmt
-                    .query_map([], |row| {
-                        Ok(RawPersistedTransferRow {
-                            info_hash: row.get(0)?,
-                            name: row.get(1)?,
-                            backend_str: row.get(2)?,
-                            state_str: row.get(3)?,
-                            is_private: row.get(4)?,
-                            tracker_domain: row.get(5)?,
-                            tracker_status: row.get(6)?,
-                            category: row.get(7)?,
-                            save_path: row.get(8)?,
-                            total_bytes: row.get(9)?,
-                            downloaded_bytes: row.get(10)?,
-                            uploaded_bytes: row.get(11)?,
-                            ratio: row.get(12)?,
-                            seed_time_secs: row.get(13)?,
-                            added_str: row.get(14)?,
-                            completed_str: row.get(15)?,
-                        })
-                    })
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let mut out = Vec::new();
-                for r in rows {
-                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-                }
-                Ok(out)
-            },
-            |raw| Ok(raw.into_iter().map(build_persisted_transfer).collect()),
-        )
-        .await
+        const TRANSFER_CHUNK: i64 = 400;
+        let mut all = Vec::new();
+        let mut cursor: Option<(String, String)> = None;
+
+        loop {
+            let cur = cursor.clone();
+            let (rows, last_key) = self
+                .with_conn_map(
+                    move |conn| {
+                        let sql = if cur.is_some() {
+                            "SELECT info_hash, name, backend, state, is_private, tracker_domain, tracker_status, category, save_path, total_bytes, downloaded_bytes, uploaded_bytes, ratio, seed_time_secs, added_at, completed_at
+                             FROM transfers
+                             WHERE (added_at, info_hash) < (?1, ?2)
+                             ORDER BY added_at DESC, info_hash DESC
+                             LIMIT ?3"
+                        } else {
+                            "SELECT info_hash, name, backend, state, is_private, tracker_domain, tracker_status, category, save_path, total_bytes, downloaded_bytes, uploaded_bytes, ratio, seed_time_secs, added_at, completed_at
+                             FROM transfers
+                             ORDER BY added_at DESC, info_hash DESC
+                             LIMIT ?1"
+                        };
+                        let mut stmt = conn
+                            .prepare_cached(sql)
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<_> {
+                            Ok(RawPersistedTransferRow {
+                                info_hash: row.get(0)?,
+                                name: row.get(1)?,
+                                backend_str: row.get(2)?,
+                                state_str: row.get(3)?,
+                                is_private: row.get(4)?,
+                                tracker_domain: row.get(5)?,
+                                tracker_status: row.get(6)?,
+                                category: row.get(7)?,
+                                save_path: row.get(8)?,
+                                total_bytes: row.get(9)?,
+                                downloaded_bytes: row.get(10)?,
+                                uploaded_bytes: row.get(11)?,
+                                ratio: row.get(12)?,
+                                seed_time_secs: row.get(13)?,
+                                added_str: row.get(14)?,
+                                completed_str: row.get(15)?,
+                            })
+                        };
+                        if let Some((added, hash)) = cur {
+                            collect_rows(&mut stmt, params![added, hash, TRANSFER_CHUNK], map_row)
+                        } else {
+                            collect_rows(&mut stmt, params![TRANSFER_CHUNK], map_row)
+                        }
+                    },
+                    |raw| {
+                        let last_key = raw
+                            .last()
+                            .map(|r| (r.added_str.clone(), r.info_hash.clone()));
+                        let out: Vec<TransferInfo> =
+                            raw.into_iter().map(build_persisted_transfer).collect();
+                        Ok((out, last_key))
+                    },
+                )
+                .await?;
+
+            let chunk_len = rows.len();
+            all.extend(rows);
+            cursor = last_key;
+            if chunk_len < TRANSFER_CHUNK as usize {
+                break;
+            }
+        }
+
+        Ok(all)
     }
 
     // ---- Indexer Health ----
@@ -3180,82 +3510,143 @@ impl Database {
     }
 
     pub async fn list_catalog_nodes_for_kind(&self, kind: MediaKind) -> Result<Vec<CatalogNode>> {
+        const ITEM_CHUNK: usize = 8;
         let kind_s = kind.as_str().to_string();
-        self.with_conn_map(
-            move |conn| {
+        let item_ids: Vec<String> = self
+            .with_conn(move |conn| {
                 let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT n.id, n.catalog_item_id, n.parent_node_id, n.node_kind, n.index_number,
-                                n.secondary_index, n.title, n.monitored, n.air_or_release_at, n.status,
-                                n.cutoff_met, n.domain_meta_json, n.created_at, n.updated_at
-                         FROM catalog_nodes n
-                         INNER JOIN catalog_items c ON c.id = n.catalog_item_id
-                         WHERE c.kind = ?1
-                         ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC",
-                    )
+                    .prepare_cached("SELECT id FROM catalog_items WHERE kind = ?1 ORDER BY id ASC")
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                collect_rows(&mut stmt, params![kind_s], map_raw_catalog_node)
-            },
-            |raw| Ok(raw.into_iter().map(build_catalog_node).collect()),
-        )
-        .await
+                collect_rows(&mut stmt, params![kind_s], |r| r.get(0))
+            })
+            .await?;
+
+        if item_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut all = Vec::new();
+        for chunk in item_ids.chunks(ITEM_CHUNK) {
+            let chunk_ids = chunk.to_vec();
+            let placeholders = (1..=chunk_ids.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT n.id, n.catalog_item_id, n.parent_node_id, n.node_kind, n.index_number,
+                        n.secondary_index, n.title, n.monitored, n.air_or_release_at, n.status,
+                        n.cutoff_met, n.domain_meta_json, n.created_at, n.updated_at
+                 FROM catalog_nodes n
+                 WHERE n.catalog_item_id IN ({placeholders})
+                 ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC"
+            );
+            let nodes = self
+                .with_conn_map(
+                    move |conn| {
+                        let mut stmt = conn
+                            .prepare_cached(&sql)
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        collect_rows(
+                            &mut stmt,
+                            rusqlite::params_from_iter(chunk_ids.iter()),
+                            map_raw_catalog_node,
+                        )
+                    },
+                    |raw| Ok(raw.into_iter().map(build_catalog_node).collect::<Vec<_>>()),
+                )
+                .await?;
+            all.extend(nodes);
+        }
+
+        Ok(all)
     }
 
     async fn query_wanted_tv_nodes(&self, require_air_date: bool) -> Result<Vec<WantedTvNodeRow>> {
-        self.with_conn_map(
-            move |conn| {
-                let sql = if require_air_date {
-                    "SELECT n.id, n.catalog_item_id, c.title, c.quality_profile,
-                            n.index_number, n.secondary_index, n.title, n.air_or_release_at
-                     FROM catalog_nodes n
-                     INNER JOIN catalog_items c ON c.id = n.catalog_item_id
-                     WHERE c.kind = 'tv' AND c.monitored = 1
-                       AND n.node_kind = 'episode' AND n.monitored = 1
-                       AND n.status != 'available' AND n.air_or_release_at IS NOT NULL
-                     ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC"
-                } else {
-                    "SELECT n.id, n.catalog_item_id, c.title, c.quality_profile,
-                            n.index_number, n.secondary_index, n.title, n.air_or_release_at
-                     FROM catalog_nodes n
-                     INNER JOIN catalog_items c ON c.id = n.catalog_item_id
-                     WHERE c.kind = 'tv' AND c.monitored = 1
-                       AND n.node_kind = 'episode' AND n.monitored = 1
-                       AND n.status != 'available'
-                     ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC"
-                };
+        const ITEM_CHUNK: usize = 10;
+        let item_ids: Vec<String> = self
+            .with_conn(|conn| {
                 let mut stmt = conn
-                    .prepare_cached(sql)
+                    .prepare_cached(
+                        "SELECT id FROM catalog_items
+                         WHERE kind = 'tv' AND monitored = 1
+                         ORDER BY id ASC",
+                    )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                collect_rows(&mut stmt, [], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, Option<i64>>(4)?,
-                        row.get::<_, Option<i64>>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, Option<String>>(7)?,
-                    ))
-                })
-            },
-            |raw| {
-                Ok(raw
-                    .into_iter()
-                    .map(|r| WantedTvNodeRow {
-                        node_id: r.0,
-                        catalog_item_id: r.1,
-                        series_title: r.2,
-                        quality_profile: r.3,
-                        season: r.4.map(|v| v as i32),
-                        episode: r.5.map(|v| v as i32),
-                        title: r.6,
-                        air_or_release_at: parse_rfc3339_opt_utc(r.7.as_deref()),
-                    })
-                    .collect())
-            },
-        )
-        .await
+                collect_rows(&mut stmt, [], |r| r.get(0))
+            })
+            .await?;
+
+        if item_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut all = Vec::new();
+        for chunk in item_ids.chunks(ITEM_CHUNK) {
+            let chunk_ids = chunk.to_vec();
+            let placeholders = (1..=chunk_ids.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let air_filter = if require_air_date {
+                " AND n.air_or_release_at IS NOT NULL"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "SELECT n.id, n.catalog_item_id, c.title, c.quality_profile,
+                        n.index_number, n.secondary_index, n.title, n.air_or_release_at
+                 FROM catalog_nodes n
+                 INNER JOIN catalog_items c ON c.id = n.catalog_item_id
+                 WHERE n.catalog_item_id IN ({placeholders})
+                   AND c.kind = 'tv' AND c.monitored = 1
+                   AND n.node_kind = 'episode' AND n.monitored = 1
+                   AND n.status != 'available'{air_filter}
+                 ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC"
+            );
+            let rows = self
+                .with_conn_map(
+                    move |conn| {
+                        let mut stmt = conn
+                            .prepare_cached(&sql)
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        collect_rows(
+                            &mut stmt,
+                            rusqlite::params_from_iter(chunk_ids.iter()),
+                            |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, String>(1)?,
+                                    row.get::<_, String>(2)?,
+                                    row.get::<_, String>(3)?,
+                                    row.get::<_, Option<i64>>(4)?,
+                                    row.get::<_, Option<i64>>(5)?,
+                                    row.get::<_, String>(6)?,
+                                    row.get::<_, Option<String>>(7)?,
+                                ))
+                            },
+                        )
+                    },
+                    |raw| {
+                        Ok(raw
+                            .into_iter()
+                            .map(|r| WantedTvNodeRow {
+                                node_id: r.0,
+                                catalog_item_id: r.1,
+                                series_title: r.2,
+                                quality_profile: r.3,
+                                season: r.4.map(|v| v as i32),
+                                episode: r.5.map(|v| v as i32),
+                                title: r.6,
+                                air_or_release_at: parse_rfc3339_opt_utc(r.7.as_deref()),
+                            })
+                            .collect::<Vec<_>>())
+                    },
+                )
+                .await?;
+            all.extend(rows);
+        }
+
+        Ok(all)
     }
 
     pub async fn list_wanted_missing_tv_nodes(&self) -> Result<Vec<WantedTvNodeRow>> {
@@ -3267,154 +3658,244 @@ impl Database {
     }
 
     pub async fn list_wanted_cutoff_tv_nodes(&self) -> Result<Vec<WantedCutoffTvNodeRow>> {
-        self.with_conn_map(
-            move |conn| {
+        const ITEM_CHUNK: usize = 10;
+        let item_ids: Vec<String> = self
+            .with_conn(|conn| {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT n.id, n.catalog_item_id, c.title, c.quality_profile,
-                                n.index_number, n.secondary_index, n.title, n.air_or_release_at,
-                                mf.quality_label, mf.score
-                         FROM catalog_nodes n
-                         INNER JOIN catalog_items c ON c.id = n.catalog_item_id
-                         LEFT JOIN media_files mf ON mf.id = json_extract(n.domain_meta_json, '$.episode_file_id')
-                         WHERE c.kind = 'tv' AND c.monitored = 1
-                           AND n.node_kind = 'episode' AND n.monitored = 1
-                           AND n.status = 'available' AND n.cutoff_met = 0
-                         ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC",
+                        "SELECT id FROM catalog_items
+                         WHERE kind = 'tv' AND monitored = 1
+                         ORDER BY id ASC",
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                collect_rows(&mut stmt, [], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, Option<i64>>(4)?,
-                        row.get::<_, Option<i64>>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, Option<String>>(7)?,
-                        row.get::<_, Option<String>>(8)?,
-                        row.get::<_, Option<i64>>(9)?,
-                    ))
-                })
-            },
-            |raw| {
-                Ok(raw
-                    .into_iter()
-                    .map(|r| WantedCutoffTvNodeRow {
-                        node_id: r.0,
-                        catalog_item_id: r.1,
-                        series_title: r.2,
-                        quality_profile: r.3,
-                        season: r.4.map(|v| v as i32),
-                        episode: r.5.map(|v| v as i32),
-                        title: r.6,
-                        air_or_release_at: parse_rfc3339_opt_utc(r.7.as_deref()),
-                        current_quality: r.8,
-                        current_score: r.9.map(|v| v as i32),
-                    })
-                    .collect())
-            },
-        )
-        .await
+                collect_rows(&mut stmt, [], |r| r.get(0))
+            })
+            .await?;
+
+        if item_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut all = Vec::new();
+        for chunk in item_ids.chunks(ITEM_CHUNK) {
+            let chunk_ids = chunk.to_vec();
+            let placeholders = (1..=chunk_ids.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT n.id, n.catalog_item_id, c.title, c.quality_profile,
+                        n.index_number, n.secondary_index, n.title, n.air_or_release_at,
+                        mf.quality_label, mf.score
+                 FROM catalog_nodes n
+                 INNER JOIN catalog_items c ON c.id = n.catalog_item_id
+                 LEFT JOIN media_files mf ON mf.id = json_extract(n.domain_meta_json, '$.episode_file_id')
+                 WHERE n.catalog_item_id IN ({placeholders})
+                   AND c.kind = 'tv' AND c.monitored = 1
+                   AND n.node_kind = 'episode' AND n.monitored = 1
+                   AND n.status = 'available' AND n.cutoff_met = 0
+                 ORDER BY n.catalog_item_id ASC, COALESCE(n.index_number, 0) ASC, COALESCE(n.secondary_index, 0) ASC"
+            );
+            let rows = self
+                .with_conn_map(
+                    move |conn| {
+                        let mut stmt = conn
+                            .prepare_cached(&sql)
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        collect_rows(
+                            &mut stmt,
+                            rusqlite::params_from_iter(chunk_ids.iter()),
+                            |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, String>(1)?,
+                                    row.get::<_, String>(2)?,
+                                    row.get::<_, String>(3)?,
+                                    row.get::<_, Option<i64>>(4)?,
+                                    row.get::<_, Option<i64>>(5)?,
+                                    row.get::<_, String>(6)?,
+                                    row.get::<_, Option<String>>(7)?,
+                                    row.get::<_, Option<String>>(8)?,
+                                    row.get::<_, Option<i64>>(9)?,
+                                ))
+                            },
+                        )
+                    },
+                    |raw| {
+                        Ok(raw
+                            .into_iter()
+                            .map(|r| WantedCutoffTvNodeRow {
+                                node_id: r.0,
+                                catalog_item_id: r.1,
+                                series_title: r.2,
+                                quality_profile: r.3,
+                                season: r.4.map(|v| v as i32),
+                                episode: r.5.map(|v| v as i32),
+                                title: r.6,
+                                air_or_release_at: parse_rfc3339_opt_utc(r.7.as_deref()),
+                                current_quality: r.8,
+                                current_score: r.9.map(|v| v as i32),
+                            })
+                            .collect::<Vec<_>>())
+                    },
+                )
+                .await?;
+            all.extend(rows);
+        }
+
+        Ok(all)
     }
 
     pub async fn list_wanted_cutoff_movies(&self) -> Result<Vec<WantedCutoffMovieRow>> {
-        self.with_conn_map(
-            move |conn| {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT c.id, c.kind, c.title, c.year, c.external_id, c.monitored,
-                                c.quality_profile, c.root_path, c.status, c.metadata_json,
-                                c.created_at, c.updated_at,
-                                mf.id, mf.path, mf.size_bytes, mf.dev, mf.ino,
-                                mf.quality_label, mf.score, mf.source_info_hash, mf.imported_at,
-                                mfd.node_ids_json, mfd.quality_json, mfd.custom_formats_json,
-                                mfd.release_group, mfd.scene_name, mfd.edition,
-                                mfd.languages_json, mfd.original_file_path, mfd.updated_at,
-                                qp.profile_json
-                         FROM catalog_items c
-                         INNER JOIN media_files mf
-                           ON mf.catalog_item_id = c.id
-                          AND mf.superseded = 0
-                          AND mf.id = (
-                              SELECT mf2.id FROM media_files mf2
-                              WHERE mf2.catalog_item_id = c.id AND mf2.superseded = 0
-                              ORDER BY mf2.path ASC
-                              LIMIT 1
-                          )
-                         LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
-                         LEFT JOIN quality_profiles qp
-                           ON qp.kind = 'movie'
-                          AND (LOWER(qp.name) = LOWER(c.quality_profile) OR LOWER(qp.id) = LOWER(c.quality_profile))
-                         WHERE c.kind = 'movie' AND c.monitored = 1 AND c.status = 'available'
-                         ORDER BY c.title ASC",
-                    )
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                collect_rows(&mut stmt, [], |row| {
-                    let item_raw: RawCatalogItemTuple = (
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                        row.get(7)?,
-                        row.get(8)?,
-                        row.get(9)?,
-                        row.get(10)?,
-                        row.get(11)?,
-                    );
-                    let mf_id: String = row.get(12)?;
-                    let mf_raw: RawMediaFileTuple = (
-                        mf_id.clone(),
-                        item_raw.0.clone(),
-                        row.get(13)?,
-                        row.get(14)?,
-                        row.get(15)?,
-                        row.get(16)?,
-                        row.get(17)?,
-                        row.get(18)?,
-                        row.get(19)?,
-                        row.get(20)?,
-                    );
-                    let detail_raw: Option<RawMediaFileDetailsTuple> = row
-                        .get::<_, Option<String>>(21)?
-                        .map(|nj| {
-                            (
-                                mf_id,
-                                nj,
-                                row.get(22).unwrap_or_else(|_| "{}".into()),
-                                row.get(23).unwrap_or_else(|_| "[]".into()),
-                                row.get(24).unwrap_or(None),
-                                row.get(25).unwrap_or(None),
-                                row.get(26).unwrap_or(None),
-                                row.get(27).unwrap_or_else(|_| "[]".into()),
-                                row.get(28).unwrap_or(None),
-                                row.get(29).unwrap_or_default(),
-                            )
-                        });
-                    let profile_json_raw: Option<String> = row.get(30)?;
-                    Ok((item_raw, mf_raw, detail_raw, profile_json_raw))
-                })
-            },
-            |raw| {
-                Ok(raw
-                    .into_iter()
-                    .map(|(item_raw, mf_raw, detail_raw, profile_json_raw)| {
-                        WantedCutoffMovieRow {
-                            item: build_catalog_item(item_raw),
-                            media_file: build_media_file(mf_raw),
-                            details: detail_raw.map(build_media_file_details),
-                            profile_json: profile_json_raw
-                                .and_then(|s| serde_json::from_str(&s).ok()),
+        const MOVIE_CHUNK: i64 = 75;
+        let mut all = Vec::new();
+        let mut cursor: Option<(String, String)> = None;
+
+        loop {
+            let cur = cursor.clone();
+            let (rows, last_key) = self
+                .with_conn_map(
+                    move |conn| {
+                        let sql = if cur.is_some() {
+                            "SELECT c.id, c.kind, c.title, c.year, c.external_id, c.monitored,
+                                    c.quality_profile, c.root_path, c.status, c.metadata_json,
+                                    c.created_at, c.updated_at,
+                                    mf.id, mf.path, mf.size_bytes, mf.dev, mf.ino,
+                                    mf.quality_label, mf.score, mf.source_info_hash, mf.imported_at,
+                                    mfd.node_ids_json, mfd.quality_json, mfd.custom_formats_json,
+                                    mfd.release_group, mfd.scene_name, mfd.edition,
+                                    mfd.languages_json, mfd.original_file_path, mfd.updated_at,
+                                    qp.profile_json
+                             FROM catalog_items c
+                             INNER JOIN media_files mf
+                               ON mf.catalog_item_id = c.id
+                              AND mf.superseded = 0
+                              AND mf.id = (
+                                  SELECT mf2.id FROM media_files mf2
+                                  WHERE mf2.catalog_item_id = c.id AND mf2.superseded = 0
+                                  ORDER BY mf2.path ASC
+                                  LIMIT 1
+                              )
+                             LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
+                             LEFT JOIN quality_profiles qp
+                               ON qp.kind = 'movie'
+                              AND (LOWER(qp.name) = LOWER(c.quality_profile) OR LOWER(qp.id) = LOWER(c.quality_profile))
+                             WHERE c.kind = 'movie' AND c.monitored = 1 AND c.status = 'available'
+                               AND (c.title, c.id) > (?1, ?2)
+                             ORDER BY c.title ASC, c.id ASC
+                             LIMIT ?3"
+                        } else {
+                            "SELECT c.id, c.kind, c.title, c.year, c.external_id, c.monitored,
+                                    c.quality_profile, c.root_path, c.status, c.metadata_json,
+                                    c.created_at, c.updated_at,
+                                    mf.id, mf.path, mf.size_bytes, mf.dev, mf.ino,
+                                    mf.quality_label, mf.score, mf.source_info_hash, mf.imported_at,
+                                    mfd.node_ids_json, mfd.quality_json, mfd.custom_formats_json,
+                                    mfd.release_group, mfd.scene_name, mfd.edition,
+                                    mfd.languages_json, mfd.original_file_path, mfd.updated_at,
+                                    qp.profile_json
+                             FROM catalog_items c
+                             INNER JOIN media_files mf
+                               ON mf.catalog_item_id = c.id
+                              AND mf.superseded = 0
+                              AND mf.id = (
+                                  SELECT mf2.id FROM media_files mf2
+                                  WHERE mf2.catalog_item_id = c.id AND mf2.superseded = 0
+                                  ORDER BY mf2.path ASC
+                                  LIMIT 1
+                              )
+                             LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
+                             LEFT JOIN quality_profiles qp
+                               ON qp.kind = 'movie'
+                              AND (LOWER(qp.name) = LOWER(c.quality_profile) OR LOWER(qp.id) = LOWER(c.quality_profile))
+                             WHERE c.kind = 'movie' AND c.monitored = 1 AND c.status = 'available'
+                             ORDER BY c.title ASC, c.id ASC
+                             LIMIT ?1"
+                        };
+                        let mut stmt = conn
+                            .prepare_cached(sql)
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<_> {
+                            let item_raw: RawCatalogItemTuple = (
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                                row.get(5)?,
+                                row.get(6)?,
+                                row.get(7)?,
+                                row.get(8)?,
+                                row.get(9)?,
+                                row.get(10)?,
+                                row.get(11)?,
+                            );
+                            let mf_id: String = row.get(12)?;
+                            let mf_raw: RawMediaFileTuple = (
+                                mf_id.clone(),
+                                item_raw.0.clone(),
+                                row.get(13)?,
+                                row.get(14)?,
+                                row.get(15)?,
+                                row.get(16)?,
+                                row.get(17)?,
+                                row.get(18)?,
+                                row.get(19)?,
+                                row.get(20)?,
+                            );
+                            let detail_raw: Option<RawMediaFileDetailsTuple> = row
+                                .get::<_, Option<String>>(21)?
+                                .map(|nj| {
+                                    (
+                                        mf_id,
+                                        nj,
+                                        row.get(22).unwrap_or_else(|_| "{}".into()),
+                                        row.get(23).unwrap_or_else(|_| "[]".into()),
+                                        row.get(24).unwrap_or(None),
+                                        row.get(25).unwrap_or(None),
+                                        row.get(26).unwrap_or(None),
+                                        row.get(27).unwrap_or_else(|_| "[]".into()),
+                                        row.get(28).unwrap_or(None),
+                                        row.get(29).unwrap_or_default(),
+                                    )
+                                });
+                            let profile_json_raw: Option<String> = row.get(30)?;
+                            Ok((item_raw, mf_raw, detail_raw, profile_json_raw))
+                        };
+                        if let Some((title, id)) = cur {
+                            collect_rows(&mut stmt, params![title, id, MOVIE_CHUNK], map_row)
+                        } else {
+                            collect_rows(&mut stmt, params![MOVIE_CHUNK], map_row)
                         }
-                    })
-                    .collect())
-            },
-        )
-        .await
+                    },
+                    |raw| {
+                        let last_key = raw.last().map(|(item_raw, _, _, _)| (item_raw.2.clone(), item_raw.0.clone()));
+                        let out = raw
+                            .into_iter()
+                            .map(|(item_raw, mf_raw, detail_raw, profile_json_raw)| {
+                                WantedCutoffMovieRow {
+                                    item: build_catalog_item(item_raw),
+                                    media_file: build_media_file(mf_raw),
+                                    details: detail_raw.map(build_media_file_details),
+                                    profile_json: profile_json_raw
+                                        .and_then(|s| serde_json::from_str(&s).ok()),
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        Ok((out, last_key))
+                    },
+                )
+                .await?;
+
+            let chunk_len = rows.len();
+            all.extend(rows);
+            cursor = last_key;
+            if chunk_len < MOVIE_CHUNK as usize {
+                break;
+            }
+        }
+
+        Ok(all)
     }
 
     pub async fn list_catalog_nodes_in_date_range(
@@ -4450,33 +4931,69 @@ impl Database {
     }
 
     pub async fn list_latest_watch_events_map(&self) -> Result<HashMap<String, DateTime<Utc>>> {
-        self.with_conn_map(
-            |conn| {
-                let mut stmt = conn
-                    .prepare_cached("SELECT catalog_item_id, watched_at FROM watch_events")
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                collect_rows(&mut stmt, [], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-            },
-            |raw| {
-                let mut out: HashMap<String, DateTime<Utc>> = HashMap::new();
-                for (item_id, watched_s) in raw {
-                    if let Ok(dt) = DateTime::parse_from_rfc3339(&watched_s) {
-                        let utc = dt.with_timezone(&Utc);
-                        out.entry(item_id)
-                            .and_modify(|prev| {
-                                if utc > *prev {
-                                    *prev = utc;
-                                }
-                            })
-                            .or_insert(utc);
-                    }
-                }
-                Ok(out)
-            },
-        )
-        .await
+        const WATCH_CHUNK: i64 = 4_000;
+        let mut out: HashMap<String, DateTime<Utc>> = HashMap::new();
+        let mut cursor = 0i64;
+
+        loop {
+            let (batch_len, last_rowid, entries) = self
+                .with_conn_map(
+                    move |conn| {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT rowid, catalog_item_id, watched_at
+                                 FROM watch_events
+                                 WHERE rowid > ?1
+                                 ORDER BY rowid ASC
+                                 LIMIT ?2",
+                            )
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        collect_rows(&mut stmt, params![cursor, WATCH_CHUNK], |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                            ))
+                        })
+                    },
+                    move |raw| {
+                        let batch_len = raw.len();
+                        let last_rowid = raw.last().map(|(rid, _, _)| *rid).unwrap_or(cursor);
+                        let mut chunk_map: HashMap<String, DateTime<Utc>> = HashMap::new();
+                        for (_, item_id, watched_s) in raw {
+                            if let Ok(dt) = DateTime::parse_from_rfc3339(&watched_s) {
+                                let utc = dt.with_timezone(&Utc);
+                                chunk_map
+                                    .entry(item_id)
+                                    .and_modify(|prev| {
+                                        if utc > *prev {
+                                            *prev = utc;
+                                        }
+                                    })
+                                    .or_insert(utc);
+                            }
+                        }
+                        Ok((batch_len, last_rowid, chunk_map))
+                    },
+                )
+                .await?;
+
+            for (item_id, utc) in entries {
+                out.entry(item_id)
+                    .and_modify(|prev| {
+                        if utc > *prev {
+                            *prev = utc;
+                        }
+                    })
+                    .or_insert(utc);
+            }
+            if batch_len < WATCH_CHUNK as usize {
+                break;
+            }
+            cursor = last_rowid;
+        }
+
+        Ok(out)
     }
 
     pub async fn watch_telemetry_summary(
@@ -6321,45 +6838,82 @@ impl Database {
     pub async fn list_all_media_file_details(
         &self,
     ) -> Result<HashMap<String, Vec<MediaFileDetailsRow>>> {
-        self.with_conn_map(
-            move |conn| {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT f.catalog_item_id, d.media_file_id, d.node_ids_json, d.quality_json,
-                                d.custom_formats_json, d.release_group, d.scene_name, d.edition,
-                                d.languages_json, d.original_file_path, d.updated_at
-                         FROM media_file_details d
-                         INNER JOIN media_files f ON f.id = d.media_file_id",
-                    )
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                collect_rows(&mut stmt, [], |row| {
-                    let catalog_item_id: String = row.get(0)?;
-                    let detail: RawMediaFileDetailsTuple = (
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                        row.get(7)?,
-                        row.get(8)?,
-                        row.get(9)?,
-                        row.get(10)?,
-                    );
-                    Ok((catalog_item_id, detail))
-                })
-            },
-            |raw| {
-                let mut out: HashMap<String, Vec<MediaFileDetailsRow>> = HashMap::new();
-                for (cid, detail_raw) in raw {
-                    out.entry(cid)
-                        .or_default()
-                        .push(build_media_file_details(detail_raw));
-                }
-                Ok(out)
-            },
-        )
-        .await
+        const DETAIL_CHUNK: i64 = 750;
+        let mut out: HashMap<String, Vec<MediaFileDetailsRow>> = HashMap::new();
+        let mut cursor: Option<String> = None;
+
+        loop {
+            let cur = cursor.clone();
+            let (batch_len, last_id, decoded) = self
+                .with_conn_map(
+                    move |conn| {
+                        let mut stmt = if cur.is_some() {
+                            conn.prepare_cached(
+                                "SELECT f.catalog_item_id, d.media_file_id, d.node_ids_json, d.quality_json,
+                                        d.custom_formats_json, d.release_group, d.scene_name, d.edition,
+                                        d.languages_json, d.original_file_path, d.updated_at
+                                 FROM media_file_details d
+                                 INNER JOIN media_files f ON f.id = d.media_file_id
+                                 WHERE d.media_file_id > ?1
+                                 ORDER BY d.media_file_id ASC
+                                 LIMIT ?2",
+                            )
+                        } else {
+                            conn.prepare_cached(
+                                "SELECT f.catalog_item_id, d.media_file_id, d.node_ids_json, d.quality_json,
+                                        d.custom_formats_json, d.release_group, d.scene_name, d.edition,
+                                        d.languages_json, d.original_file_path, d.updated_at
+                                 FROM media_file_details d
+                                 INNER JOIN media_files f ON f.id = d.media_file_id
+                                 ORDER BY d.media_file_id ASC
+                                 LIMIT ?1",
+                            )
+                        }
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<_> {
+                            let catalog_item_id: String = row.get(0)?;
+                            let detail: RawMediaFileDetailsTuple = (
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                                row.get(5)?,
+                                row.get(6)?,
+                                row.get(7)?,
+                                row.get(8)?,
+                                row.get(9)?,
+                                row.get(10)?,
+                            );
+                            Ok((catalog_item_id, detail))
+                        };
+                        if let Some(last_id) = cur {
+                            collect_rows(&mut stmt, params![last_id, DETAIL_CHUNK], map_row)
+                        } else {
+                            collect_rows(&mut stmt, params![DETAIL_CHUNK], map_row)
+                        }
+                    },
+                    |raw| {
+                        let batch_len = raw.len();
+                        let last_id = raw.last().map(|(_, d)| d.0.clone());
+                        let decoded: Vec<(String, MediaFileDetailsRow)> = raw
+                            .into_iter()
+                            .map(|(cid, detail_raw)| (cid, build_media_file_details(detail_raw)))
+                            .collect();
+                        Ok((batch_len, last_id, decoded))
+                    },
+                )
+                .await?;
+
+            for (cid, detail) in decoded {
+                out.entry(cid).or_default().push(detail);
+            }
+            if batch_len < DETAIL_CHUNK as usize {
+                break;
+            }
+            cursor = last_id;
+        }
+
+        Ok(out)
     }
 
     pub async fn upsert_tracker_snatch(&self, rec: &TrackerSnatchRecord) -> Result<()> {
@@ -10821,7 +11375,18 @@ mod tests {
             "idx_media_files_active_item_path",
             "idx_media_files_active_covering",
             "idx_inode_nlink_shared",
+            "idx_inode_dev_ino_size_nlink",
+            "idx_media_files_item_active_path",
+            "idx_media_files_active_imported_desc",
+            "idx_media_files_all_imported_desc",
+            "idx_catalog_items_kind_title_id",
+            "idx_catalog_items_title_id",
             "idx_catalog_nodes_wanted_tv",
+            "idx_catalog_nodes_wanted_missing_tv",
+            "idx_catalog_nodes_wanted_cutoff_tv",
+            "idx_plex_items_title_rk",
+            "idx_plex_items_sec_title_rk",
+            "idx_transfers_added_hash",
             "idx_catalog_artwork_kind_item_pinned",
             "idx_metadata_sync_retry_item",
             "idx_postprocess_jobs_prio_upd",
@@ -11001,6 +11566,450 @@ mod tests {
             elapsed_ms < 2000,
             "12 concurrent DB reads unexpectedly slow: {elapsed_ms}ms"
         );
+        assert!(!shm_path.exists());
+    }
+
+    #[tokio::test]
+    async fn chunked_queries_preserve_exact_results_across_cursor_boundaries_without_shm() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("monarr.db");
+        let shm_path = dir.path().join("monarr.db-shm");
+        let db = Database::open(&db_path).unwrap();
+        let now_s = Utc::now().to_rfc3339();
+        let shared_added_s = "2026-01-15T12:00:00Z".to_string();
+
+        db.with_conn(move |conn| {
+            let tx = conn.transaction().unwrap();
+            {
+                // 260 catalog items (> 100 chunk size) with duplicate titles to verify (title, id) cursors.
+                let mut cat = tx
+                    .prepare(
+                        "INSERT INTO catalog_items
+                            (id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, 2024, ?4, 1, 'default', '/data/media/item', 'available', ?5, ?6, ?6)",
+                    )
+                    .unwrap();
+                for i in 0..260usize {
+                    let kind = if i < 130 { "tv" } else { "movie" };
+                    let title = if i % 10 == 0 {
+                        "Duplicate Title".to_string()
+                    } else {
+                        format!("Title {i:04}")
+                    };
+                    let meta = if i % 2 == 0 {
+                        r#"{"tmdb_id":123,"poster_url":"p.jpg","fanart_url":"f.jpg","overview":"ok"}"#
+                    } else {
+                        "{}"
+                    };
+                    cat.execute(params![
+                        format!("item-{i:04}"),
+                        kind,
+                        title,
+                        format!("tmdb:{}", 1000 + i),
+                        meta,
+                        now_s
+                    ])
+                    .unwrap();
+                }
+            }
+            {
+                // 2250 media_files (2150 active, 100 superseded; duplicate imported_at across chunks) + details.
+                let mut mf = tx
+                    .prepare(
+                        "INSERT INTO media_files
+                            (id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at, superseded)
+                         VALUES (?1, ?2, ?3, 1000000, 1, ?4, 'Bluray-1080p', 100, ?5, ?6, ?7)",
+                    )
+                    .unwrap();
+                let mut mfd = tx
+                    .prepare(
+                        "INSERT INTO media_file_details
+                            (media_file_id, node_ids_json, quality_json, custom_formats_json, languages_json, mediainfo_json, mediainfo_probed_at, updated_at)
+                         VALUES (?1, '[]', '{}', '[]', '[]', '{}', ?2, ?2)",
+                    )
+                    .unwrap();
+                for i in 0..2250usize {
+                    let item_idx = i % 260;
+                    let sup = if i >= 2150 { 1 } else { 0 };
+                    let imp = if i < 2100 { &shared_added_s } else { &now_s };
+                    let id = format!("mf-{i:05}");
+                    mf.execute(params![
+                        id,
+                        format!("item-{item_idx:04}"),
+                        format!("/data/media/library/item-{item_idx:04}/file-{i:05}.mkv"),
+                        (100_000 + i) as i64,
+                        format!("hash{:05}", i % 450),
+                        imp,
+                        sup
+                    ])
+                    .unwrap();
+                    mfd.execute(params![id, now_s]).unwrap();
+                }
+            }
+            {
+                // 5400 inodes (100 pairs with nlink=2, 100 duplicate (dev, ino) pairs with nlink=1, 5000 unique => 5200 unique groups).
+                let mut ino = tx
+                    .prepare(
+                        "INSERT INTO inode_index (path, dev, ino, nlink, size_bytes, partial_hash, source_transfer_hash, modified_at)
+                         VALUES (?1, 1, ?2, ?3, ?4, NULL, NULL, ?5)",
+                    )
+                    .unwrap();
+                for i in 0..5400usize {
+                    let (inode_num, nlink) = if i < 200 {
+                        (1000 + (i / 2) as i64, 2i64)
+                    } else if i < 400 {
+                        (2000 + ((i - 200) / 2) as i64, 1i64)
+                    } else {
+                        (10_000 + i as i64, 1i64)
+                    };
+                    ino.execute(params![
+                        format!("/data/downloads/item-{i:05}.mkv"),
+                        inode_num,
+                        nlink,
+                        1_000i64,
+                        now_s
+                    ])
+                    .unwrap();
+                }
+            }
+            {
+                // 450 transfers with duplicate added_at across 400-row chunk boundary.
+                let mut tr = tx
+                    .prepare(
+                        "INSERT INTO transfers
+                            (info_hash, name, backend, state, is_private, tracker_domain, save_path, total_bytes, downloaded_bytes, uploaded_bytes, ratio, seed_time_secs, added_at, updated_at)
+                         VALUES (?1, ?2, 'qbittorrent', 'Seeding', 1, 'tracker.org', '/data/downloads', 1000, 1000, 2000, 2.0, 86400, ?3, ?4)",
+                    )
+                    .unwrap();
+                for i in 0..450usize {
+                    tr.execute(params![
+                        format!("hash{i:036}"),
+                        format!("Release {i:04}"),
+                        shared_added_s,
+                        now_s
+                    ])
+                    .unwrap();
+                }
+            }
+            {
+                // 240 catalog_nodes across 12 monitored TV items (> ITEM_CHUNK).
+                let mut cn = tx
+                    .prepare(
+                        "INSERT INTO catalog_nodes
+                            (id, catalog_item_id, parent_node_id, node_kind, index_number, secondary_index, title, monitored, air_or_release_at, status, cutoff_met, domain_meta_json, created_at, updated_at)
+                         VALUES (?1, ?2, NULL, 'episode', ?3, ?4, ?5, 1, ?6, ?7, 0, ?8, ?6, ?6)",
+                    )
+                    .unwrap();
+                for i in 0..240usize {
+                    let show = i % 12;
+                    let season = (i / 120) + 1;
+                    let ep = (i / 12) + 1;
+                    let status = if i % 4 == 0 { "wanted" } else { "available" };
+                    cn.execute(params![
+                        format!("node-{i:04}"),
+                        format!("item-{show:04}"),
+                        season as i64,
+                        ep as i64,
+                        format!("Ep {i}"),
+                        now_s,
+                        status,
+                        format!(r#"{{"episode_file_id":"mf-{:05}"}}"#, i)
+                    ])
+                    .unwrap();
+                }
+            }
+            {
+                // 1150 plex_items across 2 sections with duplicate titles spanning 1000-row chunk boundary.
+                let mut px = tx
+                    .prepare(
+                        "INSERT INTO plex_items
+                            (rating_key, section_key, item_type, parent_rating_key, title, year, catalog_item_id, match_confidence, file_path, guid_json, thumb_path, art_path, view_count, updated_at)
+                         VALUES (?1, ?2, 'movie', NULL, ?3, 2024, NULL, 'exact', ?4, '[]', NULL, NULL, 0, ?5)",
+                    )
+                    .unwrap();
+                for i in 0..1150usize {
+                    let sec = if i % 2 == 0 { "1" } else { "2" };
+                    let title = if i % 15 == 0 {
+                        "Dup Plex".to_string()
+                    } else {
+                        format!("Plex {i:04}")
+                    };
+                    px.execute(params![
+                        format!("rk-{i:04}"),
+                        sec,
+                        title,
+                        format!("/plex/{i:04}.mkv"),
+                        now_s
+                    ])
+                    .unwrap();
+                }
+            }
+            {
+                // 240 external_ids and 50 watch_events.
+                let mut ext = tx
+                    .prepare(
+                        "INSERT INTO external_ids (id, catalog_item_id, scheme, value) VALUES (?1, ?2, 'tmdb', ?3)",
+                    )
+                    .unwrap();
+                for i in 0..240usize {
+                    ext.execute(params![
+                        format!("ext-{i:04}"),
+                        format!("item-{:04}", i),
+                        format!("{}", 5000 + i)
+                    ])
+                    .unwrap();
+                }
+                let mut we = tx
+                    .prepare(
+                        "INSERT INTO watch_events (id, catalog_item_id, media_file_id, profile_name, position_secs, duration_secs, completed, watched_at)
+                         VALUES (?1, ?2, ?3, 'default', 100.0, 200.0, 1, ?4)",
+                    )
+                    .unwrap();
+                for i in 0..50usize {
+                    we.execute(params![
+                        format!("we-{i:03}"),
+                        format!("item-{:04}", i),
+                        format!("mf-{i:05}"),
+                        now_s
+                    ])
+                    .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let (
+            all_cat,
+            tv_cat,
+            mv_cat,
+            active_mf,
+            all_mf,
+            transfers,
+            stats,
+            raw_ctx,
+            tv_nodes,
+            miss_tv,
+            cutoff_tv,
+            cutoff_mv,
+            mfd_map,
+            cov,
+            all_plex,
+            sec1_plex,
+            ext_ids,
+            watch_map,
+        ) = tokio::join!(
+            db.list_catalog_items(None),
+            db.list_catalog_items(Some(MediaKind::Tv)),
+            db.list_catalog_items(Some(MediaKind::Movie)),
+            db.list_media_files(None),
+            db.list_media_files_including_superseded(None),
+            db.list_persisted_transfers(),
+            db.inode_stats(),
+            db.load_protected_inode_raw(),
+            db.list_catalog_nodes_for_kind(MediaKind::Tv),
+            db.list_wanted_missing_tv_nodes(),
+            db.list_wanted_cutoff_tv_nodes(),
+            db.list_wanted_cutoff_movies(),
+            db.list_all_media_file_details(),
+            db.metadata_coverage_stats(),
+            db.list_plex_items(None),
+            db.list_plex_items(Some("1")),
+            db.list_all_external_ids(),
+            db.list_latest_watch_events_map(),
+        );
+
+        let all_cat = all_cat.unwrap();
+        let tv_cat = tv_cat.unwrap();
+        let mv_cat = mv_cat.unwrap();
+        assert_eq!(all_cat.len(), 260);
+        assert_eq!(tv_cat.len(), 130);
+        assert_eq!(mv_cat.len(), 130);
+        assert_eq!(
+            all_cat
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            260
+        );
+
+        let active_mf = active_mf.unwrap();
+        let all_mf = all_mf.unwrap();
+        assert_eq!(active_mf.len(), 2150);
+        assert_eq!(all_mf.len(), 2250);
+        assert_eq!(
+            all_mf
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            2250
+        );
+
+        let transfers = transfers.unwrap();
+        assert_eq!(transfers.len(), 450);
+        assert_eq!(
+            transfers
+                .iter()
+                .map(|t| t.info_hash.as_str())
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            450
+        );
+
+        let stats = stats.unwrap();
+        assert_eq!(stats.total_files, 5400);
+        assert_eq!(stats.unique_inodes, 5200);
+        assert_eq!(stats.shared_hardlink_files, 200);
+        assert_eq!(stats.total_bytes, 5_400_000);
+        assert_eq!(stats.unique_bytes, 5_200_000);
+        assert_eq!(stats.saved_bytes, 200_000);
+
+        let raw_ctx = raw_ctx.unwrap();
+        assert_eq!(raw_ctx.media_files.len(), 2150);
+        assert_eq!(raw_ctx.inode_count, 5400);
+        assert_eq!(raw_ctx.shared_inodes.len(), 200);
+
+        assert_eq!(tv_nodes.unwrap().len(), 240);
+        assert_eq!(miss_tv.unwrap().len(), 60);
+        assert_eq!(cutoff_tv.unwrap().len(), 180);
+        assert_eq!(cutoff_mv.unwrap().len(), 130);
+
+        let total_details: usize = mfd_map.unwrap().values().map(|v| v.len()).sum();
+        assert_eq!(total_details, 2250);
+
+        let cov = cov.unwrap();
+        assert_eq!(cov.total_items, 260);
+        assert_eq!(cov.missing_poster, 130);
+
+        assert_eq!(all_plex.unwrap().len(), 1150);
+        assert_eq!(sec1_plex.unwrap().len(), 575);
+        assert_eq!(ext_ids.unwrap().len(), 240);
+        assert_eq!(watch_map.unwrap().len(), 50);
+
+        // Verify keyset plans avoid temporary B-tree sorts on primary index-backed scans.
+        db.with_conn(|conn| {
+            for (label, sql) in [
+                ("cat_items kind", "EXPLAIN QUERY PLAN SELECT id FROM catalog_items WHERE kind = 'tv' AND (title, id) > ('A', '1') ORDER BY title ASC, id ASC LIMIT 100"),
+                ("mf active", "EXPLAIN QUERY PLAN SELECT id FROM media_files WHERE superseded = 0 AND (imported_at, id) < ('2026-01-01', '1') ORDER BY imported_at DESC, id DESC LIMIT 2000"),
+                ("transfers", "EXPLAIN QUERY PLAN SELECT info_hash FROM transfers WHERE (added_at, info_hash) < ('2026-01-01', '1') ORDER BY added_at DESC, info_hash DESC LIMIT 400"),
+                ("inode_stats", "EXPLAIN QUERY PLAN SELECT dev, ino, COUNT(*), COALESCE(SUM(CASE WHEN nlink > 1 THEN 1 ELSE 0 END), 0), COALESCE(SUM(size_bytes), 0), COALESCE(MAX(size_bytes), 0) FROM inode_index WHERE (dev, ino) > (1, 1000) GROUP BY dev, ino ORDER BY dev ASC, ino ASC LIMIT 2500"),
+                ("plex sec", "EXPLAIN QUERY PLAN SELECT rating_key FROM plex_items WHERE section_key = '1' AND (title, rating_key) > ('A', '1') ORDER BY title ASC, rating_key ASC LIMIT 1000"),
+            ] {
+                let mut stmt = conn.prepare(sql).unwrap();
+                let plan: String = stmt
+                    .query_map([], |r| r.get::<_, String>(3))
+                    .unwrap()
+                    .filter_map(|r| r.ok())
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                assert!(
+                    !plan.contains("TEMP B-TREE"),
+                    "{label} unexpectedly used temp B-tree sort: {plan}"
+                );
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            !shm_path.exists(),
+            "monarr.db-shm must never materialize under PRAGMA locking_mode = EXCLUSIVE"
+        );
+    }
+
+    #[tokio::test]
+    async fn upsert_inodes_batch_chunks_and_skips_unchanged_rows() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("monarr.db");
+        let shm_path = dir.path().join("monarr.db-shm");
+        let db = Database::open(&db_path).unwrap();
+        let fixed_mod = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let mut records: Vec<InodeRecord> = (0..450usize)
+            .map(|i| InodeRecord {
+                path: PathBuf::from(format!("/data/downloads/file-{i:04}.mkv")),
+                dev: 1,
+                ino: 10_000 + i as u64,
+                nlink: 1,
+                size_bytes: 500_000 + i as u64,
+                partial_hash: (i == 0).then(|| "ph-1".to_string()),
+                source_transfer_hash: (i == 0).then(|| "th-1".to_string()),
+                modified_at: fixed_mod,
+            })
+            .collect();
+
+        let inserted = db.upsert_inodes_batch(&records).await.unwrap();
+        assert_eq!(inserted, 450);
+
+        let changes_before: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT total_changes()", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+
+        // Re-upserting identical rows (with None hashes) must skip SQLite row writes while preserving hashes.
+        records[0].partial_hash = None;
+        records[0].source_transfer_hash = None;
+        let re_processed = db.upsert_inodes_batch(&records).await.unwrap();
+        assert_eq!(re_processed, 450);
+
+        let (changes_after_noop, preserved_ph, preserved_th): (i64, Option<String>, Option<String>) =
+            db.with_conn(|conn| {
+                let tc: i64 = conn
+                    .query_row("SELECT total_changes()", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let (ph, th): (Option<String>, Option<String>) = conn
+                    .query_row(
+                        "SELECT partial_hash, source_transfer_hash FROM inode_index WHERE path = '/data/downloads/file-0000.mkv'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok((tc, ph, th))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            changes_after_noop, changes_before,
+            "unchanged inode re-scan must not issue redundant SQLite row updates"
+        );
+        assert_eq!(preserved_ph.as_deref(), Some("ph-1"));
+        assert_eq!(preserved_th.as_deref(), Some("th-1"));
+
+        // Modifying 1 row must update only that row and return total batch size.
+        records[0].size_bytes = 999_999;
+        records[0].partial_hash = Some("ph-2".to_string());
+        let updated = db.upsert_inodes_batch(&records).await.unwrap();
+        assert_eq!(updated, 450);
+
+        let (changes_after_one, new_size, new_ph): (i64, i64, Option<String>) = db
+            .with_conn(|conn| {
+                let tc: i64 = conn
+                    .query_row("SELECT total_changes()", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let (sz, ph): (i64, Option<String>) = conn
+                    .query_row(
+                        "SELECT size_bytes, partial_hash FROM inode_index WHERE path = '/data/downloads/file-0000.mkv'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok((tc, sz, ph))
+            })
+            .await
+            .unwrap();
+        assert_eq!(changes_after_one, changes_before + 1);
+        assert_eq!(new_size, 999_999);
+        assert_eq!(new_ph.as_deref(), Some("ph-2"));
         assert!(!shm_path.exists());
     }
 }
