@@ -1396,6 +1396,9 @@ impl FileHandlePool {
         path: &Path,
         need_write: bool,
     ) -> Result<Arc<File>> {
+        #[cfg(any(test, feature = "bt-chaos-hooks"))]
+        crate::chaos_hooks::check_fault(crate::chaos_hooks::StorageFaultOp::Open, path)?;
+
         if let Ok(mut g) = self.inner.lock() {
             let mut evict_hardlinked = false;
             let mut hit: Option<Arc<File>> = None;
@@ -1723,6 +1726,9 @@ fn is_cow_or_virtual_fs(file: &File) -> bool {
 }
 
 fn statvfs_available_bytes_direct(path: &Path) -> Result<u64> {
+    #[cfg(any(test, feature = "bt-chaos-hooks"))]
+    crate::chaos_hooks::check_fault(crate::chaos_hooks::StorageFaultOp::StatSpace, path)?;
+
     let mut probe = path;
     while !probe.exists() {
         let Some(parent) = probe.parent() else {
@@ -3042,6 +3048,11 @@ impl DiskIoEngine {
                             canon_root.as_deref(),
                             &slice.path,
                             true,
+                        )?;
+                        #[cfg(any(test, feature = "bt-chaos-hooks"))]
+                        crate::chaos_hooks::check_fault(
+                            crate::chaos_hooks::StorageFaultOp::Write,
+                            &slice.path,
                         )?;
                         write_all_at_file(&file, slice.file_offset, &data[pos..pos + slice.len])?;
                     }

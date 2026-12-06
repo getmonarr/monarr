@@ -11,6 +11,7 @@ workspace = true
 [features]
 default = []
 bt-public-discovery = []
+bt-chaos-hooks = []
 
 [dependencies]
 async-trait.workspace = true

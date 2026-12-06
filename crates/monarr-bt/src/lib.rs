@@ -1,4 +1,6 @@
 pub mod bandit;
+#[cfg(any(test, feature = "bt-chaos-hooks"))]
+pub mod chaos_hooks;
 pub mod controller;
 pub mod dials;
 pub mod disk_recovery;
