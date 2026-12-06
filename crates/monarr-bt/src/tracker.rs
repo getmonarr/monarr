@@ -1111,13 +1111,14 @@ async fn announce_http(
 
     if let Some(proxy) = crate::net_guard::non_empty_opt(proxy_url) {
         if crate::net_guard::is_socks5_proxy(proxy) {
-            let (status, raw) = crate::net_guard::http_get_via_socks5(
+            let (status, raw) = crate::net_guard::http_get_via_socks5_with_policy(
                 proxy,
                 &url,
                 user_agent,
                 timeout,
                 bind_interface,
                 ssrf_mitigation,
+                &params.approved_private_trackers,
                 MAX_TRACKER_RESPONSE_BYTES,
             )
             .await?;

@@ -604,6 +604,7 @@ pub struct TorrentRuntimeEntry {
     pub ul_meter: Arc<RateMeter>,
     pub have_tx: broadcast::Sender<u32>,
     pub swarm_cancel: Mutex<Option<CancellationToken>>,
+    pub recheck_cancel: Mutex<Option<CancellationToken>>,
     pub last_state_save: Mutex<Option<Instant>>,
     pub last_hillclimb_at: Mutex<Option<Instant>>,
     pub last_dead_sweep_at: Mutex<Option<Instant>>,
@@ -693,13 +694,14 @@ impl TorrentRuntimeEntry {
             ul_meter: Arc::new(RateMeter::new()),
             have_tx,
             swarm_cancel: Mutex::new(None),
+            recheck_cancel: Mutex::new(None),
             last_state_save: Mutex::new(None),
             last_hillclimb_at: Mutex::new(None),
             last_dead_sweep_at: Mutex::new(None),
             dial_notify: Arc::new(Notify::new()),
             metadata_ready_notify: Arc::new(Notify::new()),
             piece_slot_notify: Arc::new(Notify::new()),
-            piece_buf_pool: Arc::new(PieceBufferPool::with_byte_cap(8, 2 * 1024 * 1024)),
+            piece_buf_pool: Arc::new(PieceBufferPool::with_byte_cap(8, 32 * 1024 * 1024)),
             files_deleted: Arc::new(std::sync::RwLock::new(false)),
             lifecycle_epoch: AtomicU64::new(0),
             announce_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -809,7 +811,17 @@ impl TorrentRuntimeEntry {
         }
     }
 
+    pub fn with_piece_buf_pool(mut self, pool: Arc<PieceBufferPool>) -> Self {
+        self.piece_buf_pool = pool;
+        self
+    }
+
     pub fn advance_lifecycle_epoch(&self) -> u64 {
+        if let Ok(mut g) = self.recheck_cancel.lock() {
+            if let Some(tok) = g.take() {
+                tok.cancel();
+            }
+        }
         self.lifecycle_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
 

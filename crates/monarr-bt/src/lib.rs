@@ -360,24 +360,27 @@ impl NativeBtEngine {
                 };
                 let hash = meta.info_hash_v1_hex.clone();
                 let meta_for_idx = meta.clone();
-                let entry = Arc::new(TorrentRuntimeEntry::new(
-                    meta,
-                    policy,
-                    st.save_path,
-                    st.category,
-                    st.tags,
-                    st.state,
-                    bf,
-                    st.downloaded_bytes,
-                    st.uploaded_bytes,
-                    st.seed_time_secs,
-                    st.tracker_status,
-                    st.added_at,
-                    st.completed_at,
-                    st.download_limit_bps,
-                    st.upload_limit_bps,
-                    st.completed_sent,
-                ));
+                let entry = Arc::new(
+                    TorrentRuntimeEntry::new(
+                        meta,
+                        policy,
+                        st.save_path,
+                        st.category,
+                        st.tags,
+                        st.state,
+                        bf,
+                        st.downloaded_bytes,
+                        st.uploaded_bytes,
+                        st.seed_time_secs,
+                        st.tracker_status,
+                        st.added_at,
+                        st.completed_at,
+                        st.download_limit_bps,
+                        st.upload_limit_bps,
+                        st.completed_sent,
+                    )
+                    .with_piece_buf_pool(self.disk.piece_buffer_pool()),
+                );
                 if let Ok(mut g) = entry.content_layout.lock() {
                     *g = st.content_layout;
                 }
@@ -1358,24 +1361,27 @@ impl NativeBtEngine {
         let info_hash_v2_hex = meta.info_hash_v2_hex.clone();
         let meta_trackers = meta.all_announce_urls();
         let meta_for_idx = meta.clone();
-        let entry = Arc::new(TorrentRuntimeEntry::new(
-            meta,
-            policy,
-            save_path,
-            req.category,
-            req.tags,
-            state,
-            bitfield,
-            downloaded_bytes,
-            uploaded_bytes,
-            seed_time_secs,
-            None,
-            added_at,
-            completed_at,
-            0,
-            0,
-            pre_verified,
-        ));
+        let entry = Arc::new(
+            TorrentRuntimeEntry::new(
+                meta,
+                policy,
+                save_path,
+                req.category,
+                req.tags,
+                state,
+                bitfield,
+                downloaded_bytes,
+                uploaded_bytes,
+                seed_time_secs,
+                None,
+                added_at,
+                completed_at,
+                0,
+                0,
+                pre_verified,
+            )
+            .with_piece_buf_pool(self.disk.piece_buffer_pool()),
+        );
         if let Ok(mut g) = entry.piece_map.write() {
             *g = Arc::clone(&piece_map);
         }
@@ -2400,6 +2406,10 @@ impl TransferBackend for NativeBtEngine {
                     })?
                 };
                 let recheck_epoch = entry.advance_lifecycle_epoch();
+                let recheck_cancel = tokio_util::sync::CancellationToken::new();
+                if let Ok(mut g) = entry.recheck_cancel.lock() {
+                    *g = Some(recheck_cancel.clone());
+                }
                 let was_active = matches!(
                     entry.current_state(),
                     TransferState::Downloading | TransferState::Seeding | TransferState::Queued
@@ -2433,13 +2443,15 @@ impl TransferBackend for NativeBtEngine {
                     let map = entry.piece_map_arc();
                     let prios = entry.file_priorities_vec();
                     let Ok(bf) = disk
-                        .verify_bitfield_with_partfile(
+                        .verify_bitfield_with_partfile_cancellable(
                             Arc::clone(&map),
                             Some(prios.clone()),
                             Some((
                                 Arc::clone(&coordinator.partfile),
                                 meta.info_hash_v1_hex.clone(),
                             )),
+                            &recheck_cancel,
+                            None,
                         )
                         .await
                     else {
@@ -3362,16 +3374,11 @@ impl NativeBtEngine {
                 .store((new_idx + 1) as u32, Ordering::Relaxed);
         }
         drop(guard);
-        for (_, _, entry) in ordered {
-            let info = Self::to_transfer_info(&entry);
-            let _ = BtOpsStore::sync_transfer_ops_columns(
-                &self.db,
-                &info,
-                Some(entry.queue_position.load(Ordering::Relaxed)),
-                entry.metainfo_arc().info_hash_v2_hex.as_deref(),
-            )
-            .await;
-        }
+        let updates: Vec<(String, u32)> = ordered
+            .iter()
+            .map(|(h, _, entry)| (h.clone(), entry.queue_position.load(Ordering::Relaxed)))
+            .collect();
+        let _ = BtOpsStore::batch_sync_queue_positions(&self.db, &updates).await;
         self.rebalance_queue().await;
         Ok(())
     }

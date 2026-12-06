@@ -490,39 +490,42 @@ async fn leecher_rejects_corrupt_peer_blocks_and_recovers_from_honest_seeder() {
     swarm_ports.lock().unwrap().push(bad_port);
     let info_hash = meta.info_hash_v1;
     tokio::spawn(async move {
-        if let Ok((mut sock, _)) = bad_listener.accept().await {
-            if let Ok(hs) = Handshake::read_from(&mut sock).await {
-                // Verify BEP-27: private torrent handshake must NOT set BEP-10 bit.
-                assert_eq!(hs.reserved[5] & 0x10, 0);
-                let mut bad_id = *b"-XX0001-000000000000";
-                bad_id[19] = b'9';
-                let _ = sock
-                    .write_all(&Handshake::new_with_caps(info_hash, bad_id, false, true).encode())
-                    .await;
-                let _ = PeerMessage::HaveAll.write_to(&mut sock).await;
-                let _ = PeerMessage::Unchoke.write_to(&mut sock).await;
-                let mut sent = 0;
-                while let Ok(msg) = PeerMessage::read_from(&mut sock).await {
-                    if let PeerMessage::Request {
+        while let Ok((mut sock, _)) = bad_listener.accept().await {
+            let Ok(hs) = Handshake::read_from(&mut sock).await else {
+                // Plaintext-only mock rejects MSE-first attempt so client falls back cleanly.
+                continue;
+            };
+            // Verify BEP-27: private torrent handshake must NOT set BEP-10 bit.
+            assert_eq!(hs.reserved[5] & 0x10, 0);
+            let mut bad_id = *b"-XX0001-000000000000";
+            bad_id[19] = b'9';
+            let _ = sock
+                .write_all(&Handshake::new_with_caps(info_hash, bad_id, false, true).encode())
+                .await;
+            let _ = PeerMessage::HaveAll.write_to(&mut sock).await;
+            let _ = PeerMessage::Unchoke.write_to(&mut sock).await;
+            let mut sent = 0;
+            while let Ok(msg) = PeerMessage::read_from(&mut sock).await {
+                if let PeerMessage::Request {
+                    index,
+                    begin,
+                    length,
+                } = msg
+                {
+                    let _ = PeerMessage::Piece {
                         index,
                         begin,
-                        length,
-                    } = msg
-                    {
-                        let _ = PeerMessage::Piece {
-                            index,
-                            begin,
-                            block: bytes::Bytes::from(vec![0xFFu8; length as usize]),
-                        }
-                        .write_to(&mut sock)
-                        .await;
-                        sent += 1;
-                        if sent >= 2 {
-                            break;
-                        }
+                        block: bytes::Bytes::from(vec![0xFFu8; length as usize]),
+                    }
+                    .write_to(&mut sock)
+                    .await;
+                    sent += 1;
+                    if sent >= 2 {
+                        break;
                     }
                 }
             }
+            break;
         }
     });
 
@@ -1066,8 +1069,6 @@ async fn slow_tracker_does_not_block_add_transfer_and_completes_started_in_backg
 #[cfg(not(feature = "bt-public-discovery"))]
 #[tokio::test]
 async fn trickled_piece_frame_across_pump_tick_does_not_corrupt_framing() {
-    use tokio::io::AsyncReadExt;
-
     let file1 = vec![0x33u8; 16_384];
     let file2 = vec![0x77u8; 16_384];
     let (raw_torrent, meta) = build_multifile_private_torrent(
@@ -1085,10 +1086,10 @@ async fn trickled_piece_frame_across_pump_tick_does_not_corrupt_framing() {
     let f1_clone = file1.clone();
     let f2_clone = file2.clone();
     tokio::spawn(async move {
-        if let Ok((mut sock, _)) = peer_listener.accept().await {
-            let mut hs_buf = [0u8; 68];
-            if sock.read_exact(&mut hs_buf).await.is_err() {
-                return;
+        while let Ok((mut sock, _)) = peer_listener.accept().await {
+            if Handshake::read_from(&mut sock).await.is_err() {
+                // Plaintext-only mock rejects MSE-first attempt so client falls back cleanly.
+                continue;
             }
             let reply_hs = Handshake::new(hash, *b"-UT3550-tricklepeer1", false).encode();
             let _ = sock.write_all(&reply_hs).await;
@@ -1126,6 +1127,7 @@ async fn trickled_piece_frame_across_pump_tick_does_not_corrupt_framing() {
                     Err(_) => break,
                 }
             }
+            break;
         }
     });
 
@@ -1422,8 +1424,10 @@ async fn public_ut_pex_discovers_second_seeder_and_completes() {
     let s2_addr = s2_listener.local_addr().unwrap();
     let s2_payload = payload.clone();
     tokio::spawn(async move {
-        if let Ok((mut sock, _)) = s2_listener.accept().await {
-            let hs = Handshake::read_from(&mut sock).await.unwrap();
+        while let Ok((mut sock, _)) = s2_listener.accept().await {
+            let Ok(hs) = Handshake::read_from(&mut sock).await else {
+                continue;
+            };
             assert_eq!(hs.info_hash, info_hash);
             let sid = monarr_bt::policy::generate_honest_peer_id("-MN0100-").unwrap();
             let _ = sock
@@ -1449,6 +1453,7 @@ async fn public_ut_pex_discovers_second_seeder_and_completes() {
                     .await;
                 }
             }
+            break;
         }
     });
 
@@ -1456,8 +1461,10 @@ async fn public_ut_pex_discovers_second_seeder_and_completes() {
     let p1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let p1_addr = p1_listener.local_addr().unwrap();
     tokio::spawn(async move {
-        if let Ok((mut sock, _)) = p1_listener.accept().await {
-            let hs = Handshake::read_from(&mut sock).await.unwrap();
+        while let Ok((mut sock, _)) = p1_listener.accept().await {
+            let Ok(hs) = Handshake::read_from(&mut sock).await else {
+                continue;
+            };
             assert!(
                 hs.supports_extensions(),
                 "public swarm must advertise BEP-10"
@@ -1480,6 +1487,7 @@ async fn public_ut_pex_discovers_second_seeder_and_completes() {
             .write_to(&mut sock)
             .await;
             while PeerMessage::read_from(&mut sock).await.is_ok() {}
+            break;
         }
     });
 
@@ -1632,8 +1640,10 @@ async fn high_latency_loopback_bdp_completes_cleanly() {
 
     let s_payload = payload.clone();
     tokio::spawn(async move {
-        if let Ok((mut sock, _)) = seeder.accept().await {
-            let _ = Handshake::read_from(&mut sock).await.unwrap();
+        while let Ok((mut sock, _)) = seeder.accept().await {
+            if Handshake::read_from(&mut sock).await.is_err() {
+                continue;
+            }
             let sid = monarr_bt::policy::generate_honest_peer_id("-MN0100-").unwrap();
             let _ = sock
                 .write_all(&Handshake::new_with_caps(info_hash, sid, true, true).encode())
@@ -1664,6 +1674,7 @@ async fn high_latency_loopback_bdp_completes_cleanly() {
                     .await;
                 }
             }
+            break;
         }
     });
 
@@ -2321,8 +2332,10 @@ async fn bep27_strict_multitracker_switch_drops_peers_and_resets_counters() {
     let hash_hex = meta.info_hash_v1_hex.clone();
 
     tokio::spawn(async move {
-        if let Ok((mut sock, _)) = peer_a.accept().await {
-            let _ = Handshake::read_from(&mut sock).await;
+        while let Ok((mut sock, _)) = peer_a.accept().await {
+            if Handshake::read_from(&mut sock).await.is_err() {
+                continue;
+            }
             let pid = monarr_bt::policy::generate_honest_peer_id("-MN0100-").unwrap();
             let _ = sock
                 .write_all(&Handshake::new_with_caps(info_hash, pid, false, true).encode())
@@ -2339,6 +2352,7 @@ async fn bep27_strict_multitracker_switch_drops_peers_and_resets_counters() {
                     Ok(_) => {}
                 }
             }
+            break;
         }
     });
 
