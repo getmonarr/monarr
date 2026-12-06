@@ -1,16 +1,23 @@
 use crate::bencode::{decode_with_raw_info, BencodeValue};
-use crate::merkle::{compute_file_merkle_root, compute_piece_merkle_root};
+use crate::merkle::{
+    compute_file_merkle_root, compute_piece_merkle_root, compute_single_piece_file_merkle_root,
+};
 use monarr_core::{MonarrError, Result, TransferContentLayout};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest as Sha1Digest, Sha1};
 use sha2::Sha256;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 const MAX_FILE_TREE_DEPTH: usize = 32;
 pub const MAX_METADATA_SIZE: usize = 4 * 1024 * 1024;
+pub const MAX_TORRENT_BYTES: usize = 16 * 1024 * 1024;
+pub const MIN_PIECE_LENGTH: u64 = 16 * 1024;
+pub const MAX_PIECE_LENGTH: u64 = 64 * 1024 * 1024;
+pub const MAX_TORRENT_FILES: usize = 50_000;
+pub const MAX_TORRENT_PIECES: usize = 1_000_000;
 
 fn append_bencode_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes.len().to_string().as_bytes());
@@ -185,8 +192,19 @@ fn parse_v2_file_tree(
             "BEP-52 file tree node is not a dict".into(),
         ));
     };
+    if map.contains_key(b"".as_slice()) && map.len() > 1 {
+        return Err(MonarrError::Policy(format!(
+            "BEP-52 file tree node '{}' collides as both file and directory",
+            prefix.display()
+        )));
+    }
     for (k_bytes, val) in map {
         if k_bytes.is_empty() {
+            if out.len() >= MAX_TORRENT_FILES {
+                return Err(MonarrError::Parse(format!(
+                    "torrent file count exceeds maximum of {MAX_TORRENT_FILES}"
+                )));
+            }
             let length = val
                 .dict_get("length")
                 .and_then(BencodeValue::as_int)
@@ -229,8 +247,53 @@ fn parse_v2_file_tree(
     Ok(())
 }
 
+fn validate_unique_content_paths(files: &[MetainfoFile]) -> Result<()> {
+    let mut seen_files: HashSet<&Path> = HashSet::with_capacity(files.len());
+    let mut seen_dirs: HashSet<&Path> = HashSet::new();
+    for f in files {
+        if f.is_padding {
+            continue;
+        }
+        let p = f.relative_path.as_path();
+        if !seen_files.insert(p) {
+            return Err(MonarrError::Policy(format!(
+                "duplicate file path '{}' in torrent metainfo",
+                p.display()
+            )));
+        }
+        if seen_dirs.contains(p) {
+            return Err(MonarrError::Policy(format!(
+                "file path '{}' collides with directory prefix in torrent metainfo",
+                p.display()
+            )));
+        }
+        let mut ancestor = p.parent();
+        while let Some(dir) = ancestor {
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            if seen_files.contains(dir) {
+                return Err(MonarrError::Policy(format!(
+                    "file path '{}' collides with existing file '{}' in torrent metainfo",
+                    p.display(),
+                    dir.display()
+                )));
+            }
+            seen_dirs.insert(dir);
+            ancestor = dir.parent();
+        }
+    }
+    Ok(())
+}
+
 impl TorrentMetainfo {
     pub fn from_bytes(raw: &[u8]) -> Result<Self> {
+        if raw.len() > MAX_TORRENT_BYTES {
+            return Err(MonarrError::Parse(format!(
+                "torrent metainfo exceeds maximum size of {MAX_TORRENT_BYTES} bytes (got {})",
+                raw.len()
+            )));
+        }
         let (root, raw_info_opt) = decode_with_raw_info(raw)?;
         let raw_info = raw_info_opt
             .ok_or_else(|| MonarrError::Parse("torrent missing 'info' dictionary".into()))?;
@@ -261,10 +324,19 @@ impl TorrentMetainfo {
             .dict_get("piece length")
             .and_then(BencodeValue::as_int)
             .and_then(|v| u64::try_from(v).ok())
-            .filter(|&v| v > 0)
             .ok_or_else(|| {
                 MonarrError::Parse("torrent info missing valid 'piece length'".into())
             })?;
+        if !(MIN_PIECE_LENGTH..=MAX_PIECE_LENGTH).contains(&piece_length) {
+            return Err(MonarrError::Parse(format!(
+                "torrent 'piece length' {piece_length} outside allowed range {MIN_PIECE_LENGTH}..={MAX_PIECE_LENGTH}"
+            )));
+        }
+        if has_v2 && !piece_length.is_power_of_two() {
+            return Err(MonarrError::Parse(format!(
+                "BEP-52 'piece length' {piece_length} must be a power of two"
+            )));
+        }
 
         let mut pieces_v1 = Vec::new();
         if let Some(raw_pieces) = info.dict_get("pieces").and_then(BencodeValue::as_bytes) {
@@ -273,6 +345,13 @@ impl TorrentMetainfo {
                     "torrent 'pieces' length is not a multiple of 20".into(),
                 ));
             }
+            let count = raw_pieces.len() / 20;
+            if count > MAX_TORRENT_PIECES {
+                return Err(MonarrError::Parse(format!(
+                    "torrent piece count {count} exceeds maximum of {MAX_TORRENT_PIECES}"
+                )));
+            }
+            pieces_v1.reserve_exact(count);
             for chunk in raw_pieces.chunks_exact(20) {
                 let mut h = [0u8; 20];
                 h.copy_from_slice(chunk);
@@ -301,6 +380,16 @@ impl TorrentMetainfo {
         let (mut files, is_single_file) = if let Some(list) =
             info.dict_get("files").and_then(BencodeValue::as_list)
         {
+            if list.len() > MAX_TORRENT_FILES {
+                return Err(MonarrError::Parse(format!(
+                    "torrent file count {} exceeds maximum of {MAX_TORRENT_FILES}",
+                    list.len()
+                )));
+            }
+            let v2_roots: HashMap<&Path, [u8; 32]> = v2_files
+                .iter()
+                .filter_map(|vf| vf.pieces_root.map(|r| (vf.relative_path.as_path(), r)))
+                .collect();
             let mut out = Vec::with_capacity(list.len());
             for entry in list {
                 let length = entry
@@ -329,10 +418,7 @@ impl TorrentMetainfo {
                     validate_path_component(seg, "file path")?;
                     rel.push(seg);
                 }
-                let pieces_root = v2_files
-                    .iter()
-                    .find(|vf| vf.relative_path == rel)
-                    .and_then(|vf| vf.pieces_root);
+                let pieces_root = v2_roots.get(rel.as_path()).copied();
                 out.push(MetainfoFile {
                     relative_path: rel,
                     length,
@@ -363,6 +449,52 @@ impl TorrentMetainfo {
             )
         };
 
+        if files.len() > MAX_TORRENT_FILES {
+            return Err(MonarrError::Parse(format!(
+                "torrent file count {} exceeds maximum of {MAX_TORRENT_FILES}",
+                files.len()
+            )));
+        }
+        validate_unique_content_paths(&files)?;
+
+        let mut total_size: u64 = 0;
+        for f in &files {
+            total_size = total_size
+                .checked_add(f.length)
+                .ok_or_else(|| MonarrError::Parse("torrent total size overflows u64".into()))?;
+        }
+
+        if !pieces_v1.is_empty() {
+            let expected_v1 = total_size.div_ceil(piece_length);
+            if pieces_v1.len() as u64 != expected_v1 {
+                return Err(MonarrError::Parse(format!(
+                    "torrent 'pieces' count {} does not match expected {expected_v1} for total_size {total_size} and piece_length {piece_length}",
+                    pieces_v1.len()
+                )));
+            }
+            if pieces_v1.len() > MAX_TORRENT_PIECES {
+                return Err(MonarrError::Parse(format!(
+                    "torrent piece count {} exceeds maximum of {MAX_TORRENT_PIECES}",
+                    pieces_v1.len()
+                )));
+            }
+        } else if protocol_version == TorrentVersion::V2 {
+            let mut v2_pieces: u64 = 0;
+            for f in &files {
+                if !f.is_padding && f.length > 0 {
+                    let fp = f.length.div_ceil(piece_length);
+                    v2_pieces = v2_pieces.checked_add(fp).ok_or_else(|| {
+                        MonarrError::Parse("torrent piece count overflows u64".into())
+                    })?;
+                    if v2_pieces > MAX_TORRENT_PIECES as u64 {
+                        return Err(MonarrError::Parse(format!(
+                            "torrent piece count exceeds maximum of {MAX_TORRENT_PIECES}"
+                        )));
+                    }
+                }
+            }
+        }
+
         let mut piece_layers: BTreeMap<[u8; 32], Vec<[u8; 32]>> = BTreeMap::new();
         if let Some(BencodeValue::Dict(pl_map)) = root.dict_get("piece layers") {
             for (k_bytes, val) in pl_map {
@@ -381,7 +513,13 @@ impl TorrentMetainfo {
                         "BEP-52 piece layer length is not a multiple of 32".into(),
                     ));
                 }
-                let mut hashes = Vec::with_capacity(raw_layer.len() / 32);
+                let layer_count = raw_layer.len() / 32;
+                if layer_count > MAX_TORRENT_PIECES {
+                    return Err(MonarrError::Parse(format!(
+                        "BEP-52 piece layer count {layer_count} exceeds maximum of {MAX_TORRENT_PIECES}"
+                    )));
+                }
+                let mut hashes = Vec::with_capacity(layer_count);
                 for chunk in raw_layer.chunks_exact(32) {
                     let mut h = [0u8; 32];
                     h.copy_from_slice(chunk);
@@ -406,7 +544,6 @@ impl TorrentMetainfo {
             }
         }
 
-        let total_size: u64 = files.iter().map(|f| f.length).sum();
         let is_private = info.dict_get("private").and_then(BencodeValue::as_int) == Some(1);
         let source = info
             .dict_get("source")
@@ -507,8 +644,11 @@ impl TorrentMetainfo {
             self.files
                 .iter()
                 .filter(|f| !f.is_padding && f.length > 0)
-                .map(|f| f.length.div_ceil(self.piece_length) as usize)
-                .sum()
+                .fold(0usize, |acc, f| {
+                    let fp = usize::try_from(f.length.div_ceil(self.piece_length))
+                        .unwrap_or(usize::MAX);
+                    acc.saturating_add(fp)
+                })
         } else {
             0
         }
@@ -659,12 +799,20 @@ impl TorrentMetainfo {
                 let file_pieces = f.length.div_ceil(self.piece_length) as usize;
                 total += file_pieces;
                 let mut file = File::open(path)?;
-                let mut buf = vec![0u8; piece_len];
+                let buf_len = usize::try_from(f.length)
+                    .unwrap_or(piece_len)
+                    .min(piece_len);
+                let mut buf = vec![0u8; buf_len];
+                let is_single_piece_file = f.length <= self.piece_length;
                 for p_i in 0..file_pieces {
                     let expected_read =
                         ((f.length - (p_i as u64 * self.piece_length)) as usize).min(piece_len);
                     file.read_exact(&mut buf[..expected_read])?;
-                    let got_root = compute_piece_merkle_root(&buf[..expected_read], piece_len);
+                    let got_root = if is_single_piece_file {
+                        compute_single_piece_file_merkle_root(&buf[..expected_read])
+                    } else {
+                        compute_piece_merkle_root(&buf[..expected_read], piece_len)
+                    };
                     if let Some(hashes) = layer {
                         if hashes.get(p_i) == Some(&got_root) {
                             verified += 1;
@@ -995,5 +1143,388 @@ mod tests {
         assert_eq!(meta.files.len(), 1);
         assert_eq!(meta.files[0].pieces_root, Some(root_hash));
         assert_eq!(meta.info_hash_v1, meta.truncated_v2_hash().unwrap());
+    }
+
+    #[test]
+    fn from_bytes_enforces_size_piece_length_overflow_and_count_bounds() {
+        // 1. Raw input > MAX_TORRENT_BYTES (16 MiB) rejected immediately.
+        let oversized = vec![b'0'; MAX_TORRENT_BYTES + 1];
+        assert!(TorrentMetainfo::from_bytes(&oversized)
+            .unwrap_err()
+            .to_string()
+            .contains("maximum size"));
+
+        // 2. piece_length < 16 KiB or > 64 MiB rejected.
+        for bad_pl in [1i64, 8_192, (MAX_PIECE_LENGTH as i64) + 1, i64::MAX] {
+            let mut info = BTreeMap::new();
+            info.insert(b"name".to_vec(), BencodeValue::Bytes(b"badpl.bin".to_vec()));
+            info.insert(b"length".to_vec(), BencodeValue::Int(1024));
+            info.insert(b"piece length".to_vec(), BencodeValue::Int(bad_pl));
+            info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0u8; 20]));
+            let mut root = BTreeMap::new();
+            root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+            let err = TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap_err();
+            assert!(
+                err.to_string().contains("piece length"),
+                "expected piece_length error for {bad_pl}, got {err}"
+            );
+        }
+
+        // 3. v2 non-power-of-two piece_length rejected (while v1 accepts 24 KiB).
+        {
+            let mut leaf = BTreeMap::new();
+            leaf.insert(b"length".to_vec(), BencodeValue::Int(1024));
+            let mut fnode = BTreeMap::new();
+            fnode.insert(b"".to_vec(), BencodeValue::Dict(leaf));
+            let mut tree = BTreeMap::new();
+            tree.insert(b"v2.bin".to_vec(), BencodeValue::Dict(fnode));
+            let mut info = BTreeMap::new();
+            info.insert(b"file tree".to_vec(), BencodeValue::Dict(tree));
+            info.insert(b"meta version".to_vec(), BencodeValue::Int(2));
+            info.insert(b"name".to_vec(), BencodeValue::Bytes(b"v2.bin".to_vec()));
+            info.insert(b"piece length".to_vec(), BencodeValue::Int(24 * 1024));
+            let mut root = BTreeMap::new();
+            root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+            assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode())
+                .unwrap_err()
+                .to_string()
+                .contains("power of two"));
+        }
+
+        // 4. u64 total_size overflow across two i64::MAX files rejected without panic.
+        {
+            let make_huge = |fname: &[u8]| {
+                BencodeValue::Dict(BTreeMap::from([
+                    (b"length".to_vec(), BencodeValue::Int(i64::MAX)),
+                    (
+                        b"path".to_vec(),
+                        BencodeValue::List(vec![BencodeValue::Bytes(fname.to_vec())]),
+                    ),
+                ]))
+            };
+            let mut info = BTreeMap::new();
+            info.insert(b"name".to_vec(), BencodeValue::Bytes(b"Huge".to_vec()));
+            info.insert(
+                b"files".to_vec(),
+                BencodeValue::List(vec![
+                    make_huge(b"a.bin"),
+                    make_huge(b"b.bin"),
+                    make_huge(b"c.bin"),
+                ]),
+            );
+            info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+            info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0u8; 20]));
+            let mut root = BTreeMap::new();
+            root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+            assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode())
+                .unwrap_err()
+                .to_string()
+                .contains("overflows u64"));
+        }
+
+        // 5. v2 huge file causing total_piece_count > MAX_TORRENT_PIECES rejected without OOM.
+        {
+            let mut leaf = BTreeMap::new();
+            leaf.insert(b"length".to_vec(), BencodeValue::Int(i64::MAX));
+            let mut fnode = BTreeMap::new();
+            fnode.insert(b"".to_vec(), BencodeValue::Dict(leaf));
+            let mut tree = BTreeMap::new();
+            tree.insert(b"huge.bin".to_vec(), BencodeValue::Dict(fnode));
+            let mut info = BTreeMap::new();
+            info.insert(b"file tree".to_vec(), BencodeValue::Dict(tree));
+            info.insert(b"meta version".to_vec(), BencodeValue::Int(2));
+            info.insert(b"name".to_vec(), BencodeValue::Bytes(b"huge.bin".to_vec()));
+            info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+            let mut root = BTreeMap::new();
+            root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+            assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode())
+                .unwrap_err()
+                .to_string()
+                .contains("piece count"));
+        }
+
+        // 6. files.len() > MAX_TORRENT_FILES (50_000) rejected.
+        {
+            let mut list = Vec::with_capacity(MAX_TORRENT_FILES + 1);
+            for i in 0..=MAX_TORRENT_FILES {
+                let mut fd = BTreeMap::new();
+                fd.insert(b"length".to_vec(), BencodeValue::Int(1));
+                fd.insert(
+                    b"path".to_vec(),
+                    BencodeValue::List(vec![BencodeValue::Bytes(format!("f{i}").into_bytes())]),
+                );
+                list.push(BencodeValue::Dict(fd));
+            }
+            let mut info = BTreeMap::new();
+            info.insert(b"name".to_vec(), BencodeValue::Bytes(b"ManyFiles".to_vec()));
+            info.insert(b"files".to_vec(), BencodeValue::List(list));
+            info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+            info.insert(
+                b"pieces".to_vec(),
+                BencodeValue::Bytes(vec![0u8; 4 * 20]),
+            );
+            let mut root = BTreeMap::new();
+            root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+            assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode())
+                .unwrap_err()
+                .to_string()
+                .contains("file count"));
+        }
+
+        // 7. pieces_v1.len() mismatch against total_size.div_ceil(piece_length) rejected.
+        {
+            let mut info = BTreeMap::new();
+            info.insert(b"name".to_vec(), BencodeValue::Bytes(b"mismatch.bin".to_vec()));
+            info.insert(b"length".to_vec(), BencodeValue::Int(32 * 1024));
+            info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+            // Needs 2 pieces, only provide 1.
+            info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0u8; 20]));
+            let mut root = BTreeMap::new();
+            root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+            assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode())
+                .unwrap_err()
+                .to_string()
+                .contains("does not match expected"));
+        }
+    }
+
+    #[test]
+    fn from_bytes_rejects_duplicate_and_colliding_paths_but_allows_bep47_padding() {
+        type MultiFileSpec<'a> = (Vec<&'a [u8]>, i64, Option<&'a str>);
+        let make_multi = |entries: Vec<MultiFileSpec<'_>>| {
+            let total: i64 = entries.iter().map(|(_, len, _)| *len).sum();
+            let piece_count = (total as u64).div_ceil(16384) as usize;
+            let list = entries
+                .into_iter()
+                .map(|(parts, len, attr)| {
+                    let mut fd = BTreeMap::new();
+                    fd.insert(b"length".to_vec(), BencodeValue::Int(len));
+                    fd.insert(
+                        b"path".to_vec(),
+                        BencodeValue::List(
+                            parts
+                                .into_iter()
+                                .map(|p| BencodeValue::Bytes(p.to_vec()))
+                                .collect(),
+                        ),
+                    );
+                    if let Some(a) = attr {
+                        fd.insert(b"attr".to_vec(), BencodeValue::Bytes(a.as_bytes().to_vec()));
+                    }
+                    BencodeValue::Dict(fd)
+                })
+                .collect();
+            let mut info = BTreeMap::new();
+            info.insert(b"name".to_vec(), BencodeValue::Bytes(b"Release".to_vec()));
+            info.insert(b"files".to_vec(), BencodeValue::List(list));
+            info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+            info.insert(
+                b"pieces".to_vec(),
+                BencodeValue::Bytes(vec![0u8; piece_count * 20]),
+            );
+            let mut root = BTreeMap::new();
+            root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+            BencodeValue::Dict(root).encode()
+        };
+
+        // Exact duplicate path.
+        let dup = make_multi(vec![
+            (vec![b"a", b"b"], 100, None),
+            (vec![b"a", b"b"], 200, None),
+        ]);
+        assert!(TorrentMetainfo::from_bytes(&dup).is_err());
+
+        // File followed by child under same prefix: `a` and `a/b`.
+        let file_then_dir = make_multi(vec![
+            (vec![b"a"], 100, None),
+            (vec![b"a", b"b"], 200, None),
+        ]);
+        assert!(TorrentMetainfo::from_bytes(&file_then_dir).is_err());
+
+        // Child followed by file with ancestor name: `a/b` and `a`.
+        let dir_then_file = make_multi(vec![
+            (vec![b"a", b"b"], 200, None),
+            (vec![b"a"], 100, None),
+        ]);
+        assert!(TorrentMetainfo::from_bytes(&dir_then_file).is_err());
+
+        // Deep collision: `a/b/c` and `a/b`.
+        let deep_collision = make_multi(vec![
+            (vec![b"a", b"b", b"c"], 200, None),
+            (vec![b"a", b"b"], 100, None),
+        ]);
+        assert!(TorrentMetainfo::from_bytes(&deep_collision).is_err());
+
+        // Valid siblings + duplicate BEP-47 padding paths (`.pad/4096`) must succeed.
+        let valid_with_padding = make_multi(vec![
+            (vec![b"a", b"one.bin"], 12_288, None),
+            (vec![b".pad", b"4096"], 4_096, Some("p")),
+            (vec![b"a", b"two.bin"], 12_288, None),
+            (vec![b".pad", b"4096"], 4_096, Some("p")),
+        ]);
+        let parsed = TorrentMetainfo::from_bytes(&valid_with_padding).unwrap();
+        assert_eq!(parsed.files.len(), 4);
+
+        // BEP-52 file tree node with both `""` leaf and nested child must be rejected.
+        let mut leaf_meta = BTreeMap::new();
+        leaf_meta.insert(b"length".to_vec(), BencodeValue::Int(100));
+        let mut child_node = BTreeMap::new();
+        child_node.insert(b"".to_vec(), BencodeValue::Dict(leaf_meta.clone()));
+        let mut colliding_dir = BTreeMap::new();
+        colliding_dir.insert(b"".to_vec(), BencodeValue::Dict(leaf_meta));
+        colliding_dir.insert(b"b".to_vec(), BencodeValue::Dict(child_node));
+        let mut tree = BTreeMap::new();
+        tree.insert(b"a".to_vec(), BencodeValue::Dict(colliding_dir));
+        let mut info = BTreeMap::new();
+        info.insert(b"file tree".to_vec(), BencodeValue::Dict(tree));
+        info.insert(b"meta version".to_vec(), BencodeValue::Int(2));
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"Collide".to_vec()));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+        let mut root = BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        assert!(TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).is_err());
+    }
+
+    #[test]
+    fn from_bytes_parses_hybrid_torrent_with_hash_map_lookup() {
+        const FILE_COUNT: usize = 5_000;
+        let mut v1_files = Vec::with_capacity(FILE_COUNT);
+        let mut tree_root = BTreeMap::new();
+        for i in 0..FILE_COUNT {
+            let fname = format!("file_{i:05}.bin");
+            let mut pr = [0u8; 32];
+            pr[..8].copy_from_slice(&(i as u64).to_be_bytes());
+
+            let mut fd = BTreeMap::new();
+            fd.insert(b"length".to_vec(), BencodeValue::Int(1024));
+            fd.insert(
+                b"path".to_vec(),
+                BencodeValue::List(vec![BencodeValue::Bytes(fname.as_bytes().to_vec())]),
+            );
+            v1_files.push(BencodeValue::Dict(fd));
+
+            let mut leaf = BTreeMap::new();
+            leaf.insert(b"length".to_vec(), BencodeValue::Int(1024));
+            leaf.insert(b"pieces root".to_vec(), BencodeValue::Bytes(pr.to_vec()));
+            let mut fnode = BTreeMap::new();
+            fnode.insert(b"".to_vec(), BencodeValue::Dict(leaf));
+            tree_root.insert(fname.into_bytes(), BencodeValue::Dict(fnode));
+        }
+        let total_size = (FILE_COUNT as u64) * 1024;
+        let piece_count = total_size.div_ceil(16384) as usize;
+        let mut info = BTreeMap::new();
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"HybridPack".to_vec()));
+        info.insert(b"files".to_vec(), BencodeValue::List(v1_files));
+        info.insert(b"file tree".to_vec(), BencodeValue::Dict(tree_root));
+        info.insert(b"meta version".to_vec(), BencodeValue::Int(2));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+        info.insert(
+            b"pieces".to_vec(),
+            BencodeValue::Bytes(vec![0u8; piece_count * 20]),
+        );
+        let mut root = BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let raw = BencodeValue::Dict(root).encode();
+
+        let meta = TorrentMetainfo::from_bytes(&raw).unwrap();
+        assert_eq!(meta.protocol_version, TorrentVersion::Hybrid);
+        assert_eq!(meta.files.len(), FILE_COUNT);
+        for (i, f) in meta.files.iter().enumerate() {
+            let mut expected = [0u8; 32];
+            expected[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            assert_eq!(f.pieces_root, Some(expected));
+        }
+    }
+
+    #[test]
+    fn verify_pieces_against_paths_handles_single_piece_and_multi_piece_v2_files() {
+        let piece_len: usize = 256 * 1024;
+        let small_data = vec![0xA1u8; 500]; // < 16 KiB single-piece
+        let med_data = vec![0xB2u8; 20 * 1024]; // 16 KiB < len < 256 KiB single-piece
+        let large_data = vec![0xC3u8; 300 * 1024]; // > 256 KiB multi-piece (2 pieces)
+
+        let small_root = compute_single_piece_file_merkle_root(&small_data);
+        let med_root = compute_single_piece_file_merkle_root(&med_data);
+        let large_p0 = compute_piece_merkle_root(&large_data[..piece_len], piece_len);
+        let large_p1 = compute_piece_merkle_root(&large_data[piece_len..], piece_len);
+        let large_root = compute_file_merkle_root(&[large_p0, large_p1], piece_len);
+
+        let make_leaf = |len: usize, root: [u8; 32]| {
+            let mut leaf = BTreeMap::new();
+            leaf.insert(b"length".to_vec(), BencodeValue::Int(len as i64));
+            leaf.insert(b"pieces root".to_vec(), BencodeValue::Bytes(root.to_vec()));
+            let mut node = BTreeMap::new();
+            node.insert(b"".to_vec(), BencodeValue::Dict(leaf));
+            BencodeValue::Dict(node)
+        };
+
+        let mut tree = BTreeMap::new();
+        tree.insert(
+            b"01_small.bin".to_vec(),
+            make_leaf(small_data.len(), small_root),
+        );
+        tree.insert(b"02_med.bin".to_vec(), make_leaf(med_data.len(), med_root));
+        tree.insert(
+            b"03_large.bin".to_vec(),
+            make_leaf(large_data.len(), large_root),
+        );
+
+        let mut info = BTreeMap::new();
+        info.insert(b"file tree".to_vec(), BencodeValue::Dict(tree));
+        info.insert(b"meta version".to_vec(), BencodeValue::Int(2));
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"V2Mixed".to_vec()));
+        info.insert(
+            b"piece length".to_vec(),
+            BencodeValue::Int(piece_len as i64),
+        );
+
+        // Per BEP-52, only multi-piece files appear in `piece layers`.
+        let mut large_layer = Vec::with_capacity(64);
+        large_layer.extend_from_slice(&large_p0);
+        large_layer.extend_from_slice(&large_p1);
+        let mut layers = BTreeMap::new();
+        layers.insert(large_root.to_vec(), BencodeValue::Bytes(large_layer));
+
+        let mut root = BTreeMap::new();
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        root.insert(b"piece layers".to_vec(), BencodeValue::Dict(layers));
+        let raw = BencodeValue::Dict(root).encode();
+
+        let meta = TorrentMetainfo::from_bytes(&raw).unwrap();
+        assert_eq!(meta.protocol_version, TorrentVersion::V2);
+        assert_eq!(meta.total_piece_count(), 4);
+
+        let unique = format!(
+            "monarr-metainfo-v2-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("01_small.bin");
+        let p2 = dir.join("02_med.bin");
+        let p3 = dir.join("03_large.bin");
+        std::fs::write(&p1, &small_data).unwrap();
+        std::fs::write(&p2, &med_data).unwrap();
+        std::fs::write(&p3, &large_data).unwrap();
+
+        let (verified, total) = meta
+            .verify_pieces_against_paths(&[p1.clone(), p2.clone(), p3.clone()])
+            .unwrap();
+        assert_eq!((verified, total), (4, 4));
+
+        // Corrupt 1 byte in the 20 KiB single-piece file -> drops from 4/4 to 3/4.
+        let mut corrupt_med = med_data.clone();
+        corrupt_med[17_000] ^= 0xFF;
+        std::fs::write(&p2, &corrupt_med).unwrap();
+        let (verified2, total2) = meta
+            .verify_pieces_against_paths(&[p1, p2, p3])
+            .unwrap();
+        assert_eq!((verified2, total2), (3, 4));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
