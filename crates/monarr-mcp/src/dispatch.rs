@@ -4188,6 +4188,116 @@ mod parity_tests {
     }
 
     #[tokio::test]
+    async fn mcp_confirm_token_enforcing_tools_declare_optional_string_in_tools_list() {
+        let src = include_str!("dispatch.rs");
+        let fn_start = src
+            .find("pub(crate) async fn dispatch_tool")
+            .expect("dispatch_tool fn start");
+        let fn_end = src[fn_start..]
+            .find("other => Err(MonarrError::NotFound")
+            .map(|rel| fn_start + rel)
+            .expect("dispatch_tool fallback arm");
+        let dispatch_body = &src[fn_start..fn_end];
+
+        let mut current_tool: Option<String> = None;
+        let mut enforcing_tools: HashSet<String> = HashSet::new();
+        for line in dispatch_body.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("\"monarr_") {
+                if let Some(end_q) = rest.find('"') {
+                    let after_q = rest[end_q + 1..].trim_start();
+                    if after_q.starts_with("=>") || after_q.starts_with('|') {
+                        current_tool = Some(format!("monarr_{}", &rest[..end_q]));
+                    }
+                }
+            }
+            if let Some(ref tool_name) = current_tool {
+                if trimmed.contains("enforce_confirm_or_preview")
+                    || trimmed.contains("guard_live_mutation")
+                    || trimmed.contains("confirm_token")
+                {
+                    enforcing_tools.insert(tool_name.clone());
+                }
+            }
+        }
+
+        // Guard against parser regressions and ensure all 6 F-005 tools are checked.
+        let expected_fixed_required: &[(&str, &[&str])] = &[
+            ("monarr_transfer_tune", &["info_hash"]),
+            (
+                "monarr_transfer_migrate",
+                &["source_backend", "target_backend"],
+            ),
+            ("monarr_bt_strict_mode", &["enabled"]),
+            ("monarr_queue_hygiene", &[]),
+            ("monarr_retention_evaluate", &[]),
+            ("monarr_transfer_blocklist", &["info_hash"]),
+        ];
+        for (tool, _) in expected_fixed_required {
+            assert!(
+                enforcing_tools.contains(*tool),
+                "expected '{tool}' to be detected as enforcing confirm_token in dispatch_tool"
+            );
+        }
+
+        let db = Database::open_in_memory().unwrap();
+        let ctrl = Arc::new(ParityControl::default());
+        let mcp = McpServer::with_config_and_db(ctrl, McpConfig::default(), db);
+        let resp = mcp
+            .handle_jsonrpc(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .await
+            .expect("tools/list response");
+        let tools = resp["result"]["tools"]
+            .as_array()
+            .expect("tools/list must return tools array");
+
+        for tool_name in &enforcing_tools {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"].as_str() == Some(tool_name.as_str()))
+                .unwrap_or_else(|| panic!("enforcing tool '{tool_name}' missing from tools/list"));
+            let schema = &tool["inputSchema"];
+            let props = schema["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("missing properties object on '{tool_name}'"));
+            let ct = props.get("confirm_token").unwrap_or_else(|| {
+                panic!(
+                    "tool '{tool_name}' enforces confirm_token in dispatch_tool but omits confirm_token from inputSchema.properties"
+                )
+            });
+            assert_eq!(
+                ct["type"], "string",
+                "confirm_token on '{tool_name}' must have type 'string', got: {ct}"
+            );
+            let req: Vec<&str> = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            assert!(
+                !req.contains(&"confirm_token"),
+                "confirm_token on '{tool_name}' must be optional (not in required): {req:?}"
+            );
+        }
+
+        for (tool_name, expected_req) in expected_fixed_required {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"].as_str() == Some(*tool_name))
+                .unwrap_or_else(|| panic!("tool '{tool_name}' missing from tools/list"));
+            let actual_req: Vec<&str> = tool["inputSchema"]
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            assert_eq!(
+                actual_req, *expected_req,
+                "required fields regression on '{tool_name}'"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn livetv_mcp_tools_enforce_toolset_fencing_and_confirm_tokens() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 

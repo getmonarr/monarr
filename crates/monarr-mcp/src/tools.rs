@@ -749,7 +749,8 @@ pub fn all_tool_definitions() -> Value {
                     "location": { "type": "string" },
                     "file_ids": { "type": "array", "items": { "type": "integer" } },
                     "priority": { "type": "integer" },
-                    "trackers": { "type": "object" }
+                    "trackers": { "type": "object" },
+                    "confirm_token": { "type": "string", "description": "Confirmation token returned by the preview call to authorize this action." }
                 }
             }
         },
@@ -793,7 +794,8 @@ pub fn all_tool_definitions() -> Value {
                     "remove_source": { "type": "boolean" },
                     "skip_hash_check": { "type": "boolean" },
                     "start_paused": { "type": "boolean" },
-                    "flip_tracker_route": { "type": "boolean" }
+                    "flip_tracker_route": { "type": "boolean" },
+                    "confirm_token": { "type": "string", "description": "Confirmation token returned by the preview call to authorize this action." }
                 }
             }
         },
@@ -880,7 +882,8 @@ pub fn all_tool_definitions() -> Value {
                 "type": "object",
                 "required": ["enabled"],
                 "properties": {
-                    "enabled": { "type": "boolean" }
+                    "enabled": { "type": "boolean" },
+                    "confirm_token": { "type": "string", "description": "Confirmation token returned by the preview call to authorize this action." }
                 }
             }
         },
@@ -958,7 +961,10 @@ pub fn all_tool_definitions() -> Value {
             "description": "Evaluate download queue hygiene (Cleanuperr/Decluttarr/Swaparr) for malware payloads, unregistered trackers, and stalled transfers while respecting HnR locks.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "dry_run": { "type": "boolean", "default": true } }
+                "properties": {
+                    "dry_run": { "type": "boolean", "default": true },
+                    "confirm_token": { "type": "string", "description": "Confirmation token returned by the preview call to authorize this action." }
+                }
             }
         },
         {
@@ -1039,7 +1045,8 @@ pub fn all_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "min_unwatched_days": { "type": "integer" },
-                    "dry_run": { "type": "boolean", "default": true }
+                    "dry_run": { "type": "boolean", "default": true },
+                    "confirm_token": { "type": "string", "description": "Confirmation token returned by the preview call to authorize this action." }
                 }
             }
         },
@@ -1088,7 +1095,8 @@ pub fn all_tool_definitions() -> Value {
                 "required": ["info_hash"],
                 "properties": {
                     "info_hash": { "type": "string" },
-                    "reason": { "type": "string" }
+                    "reason": { "type": "string" },
+                    "confirm_token": { "type": "string", "description": "Confirmation token returned by the preview call to authorize this action." }
                 }
             }
         },
