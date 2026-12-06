@@ -1002,8 +1002,9 @@ def handle_repair(req):
         else:
             pr_note = f"Changes made in worktree `{wt_dir}`; git commit skipped: {err_c}"
 
+        alert_id = f"repair-{ts}-{slug}"
         alert_payload = {
-            "id": f"repair-{ts}-{slug}",
+            "id": alert_id,
             "source": "monarr-assistant",
             "title": f"Monarr Repair Ready: {(req.get('label') or slug)[:48]}",
             "message": (
@@ -1033,6 +1034,7 @@ def handle_repair(req):
             "diff_preview": diff_out[:12000],
             "summary": out,
             "tv_alert_sent": tv_status == 200,
+            "tv_alert_id": alert_id,
             "tv_alert": tv_resp,
         }
     finally:
@@ -1142,6 +1144,95 @@ def _update_incident(incident_id, **fields):
         if updated is not None:
             _save_incidents_locked(items)
         return updated
+
+
+_TV_ALERT_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,80}")
+
+
+def _clear_incident_tv_alerts(inc):
+    """Best-effort clear of any TV alerts linked to an incident (call outside _INCIDENTS_LOCK)."""
+    if not isinstance(inc, dict):
+        return []
+    repair = inc.get("repair") if isinstance(inc.get("repair"), dict) else {}
+    tv_alert = repair.get("tv_alert") if isinstance(repair.get("tv_alert"), dict) else {}
+    nested_alert = tv_alert.get("alert") if isinstance(tv_alert.get("alert"), dict) else {}
+    raw_candidates = (
+        inc.get("tv_alert_id"),
+        repair.get("tv_alert_id"),
+        tv_alert.get("id"),
+        nested_alert.get("id"),
+    )
+    seen = set()
+    cleared = []
+    inc_id = inc.get("id")
+    base_url = TV_GATEWAY_URL.rstrip("/")
+    for cand in raw_candidates:
+        if cand is None or cand == "":
+            continue
+        if not isinstance(cand, str):
+            log_event(
+                "warn",
+                "tv_alert_id_rejected",
+                incident_id=inc_id,
+                reason="non_string",
+            )
+            continue
+        if cand in seen:
+            continue
+        seen.add(cand)
+        if cand in (".", "..") or not _TV_ALERT_ID_RE.fullmatch(cand):
+            log_event(
+                "warn",
+                "tv_alert_id_rejected",
+                incident_id=inc_id,
+                candidate=cand[:80],
+            )
+            continue
+        try:
+            tv_status, tv_resp = post_json(
+                f"{base_url}/v1/alerts/{cand}/clear",
+                {},
+                timeout=5,
+            )
+            if tv_status != 200:
+                log_event(
+                    "warn",
+                    "tv_alert_clear_failed",
+                    incident_id=inc_id,
+                    alert_id=cand,
+                    status=tv_status,
+                    error=(tv_resp.get("error") if isinstance(tv_resp, dict) else tv_resp),
+                )
+            else:
+                cleared.append(cand)
+        except Exception as exc:
+            log_event(
+                "warn",
+                "tv_alert_clear_error",
+                incident_id=inc_id,
+                alert_id=cand,
+                error=str(exc),
+            )
+    return cleared
+
+
+def _update_and_maybe_alert_critical(incident_id, inc, verdict, **fields):
+    """Update incident fields and post/persist a critical TV alert when severity is critical."""
+    is_critical = verdict.get("severity") == "critical" or inc.get("severity") == "critical"
+    if is_critical:
+        fields["tv_alert_id"] = f"incident-{incident_id}"
+    _update_incident(incident_id, **fields)
+    if is_critical:
+        post_json(
+            f"{TV_GATEWAY_URL.rstrip('/')}/v1/alerts",
+            {
+                "id": fields["tv_alert_id"],
+                "source": "monarr-assistant",
+                "title": f"Monarr Critical: {str(inc.get('title') or 'Warning')[:42]}",
+                "message": verdict["root_cause"][:200],
+                "severity": "action_required",
+            },
+        )
 
 
 def build_auto_research_prompt(incident):
@@ -1392,22 +1483,13 @@ def _process_incident_inner(incident_id):
             )
             if sync_err:
                 msg = f"{msg} ({sync_err})"
-            _update_incident(
+            _update_and_maybe_alert_critical(
                 incident_id,
+                inc,
+                verdict,
                 status="needs_repo_auth",
                 sync_warning=msg[:1000],
             )
-            if verdict["severity"] == "critical" or inc.get("severity") == "critical":
-                post_json(
-                    f"{TV_GATEWAY_URL}/v1/alerts",
-                    {
-                        "id": f"incident-{incident_id}",
-                        "source": "monarr-assistant",
-                        "title": f"Monarr Critical: {str(inc.get('title') or 'Warning')[:42]}",
-                        "message": verdict["root_cause"][:200],
-                        "severity": "action_required",
-                    },
-                )
             return
 
         _update_incident(incident_id, status="remediating")
@@ -1441,6 +1523,7 @@ def _process_incident_inner(incident_id):
             status=next_status,
             repair_model=rep.get("model") or cfg_now.get("repair_model") or DEFAULT_REPAIR_MODEL,
             repair=rep,
+            tv_alert_id=rep.get("tv_alert_id"),
             pr_number=pr_num_rep,
             pr_url=pr_url_rep,
             branch=rep.get("branch"),
@@ -1457,18 +1540,7 @@ def _process_incident_inner(incident_id):
         _update_incident(incident_id, status="dismissed_benign")
         return
 
-    _update_incident(incident_id, status="diagnosed")
-    if verdict["severity"] == "critical" or inc.get("severity") == "critical":
-        post_json(
-            f"{TV_GATEWAY_URL}/v1/alerts",
-            {
-                "id": f"incident-{incident_id}",
-                "source": "monarr-assistant",
-                "title": f"Monarr Critical: {str(inc.get('title') or 'Warning')[:42]}",
-                "message": verdict["root_cause"][:200],
-                "severity": "action_required",
-            },
-        )
+    _update_and_maybe_alert_critical(incident_id, inc, verdict, status="diagnosed")
 
 
 def _triage_worker_loop():
@@ -1645,18 +1717,24 @@ def handle_dismiss_incident(req):
     if not dismiss_all and not inc_id:
         return 400, {"ok": False, "error": "incident_id or all=true is required"}
 
+    to_clear = []
     with _INCIDENTS_LOCK:
         items = _load_incidents_locked()
         matched = False
         for item in items:
             if dismiss_all or item.get("id") == inc_id:
+                was_dismissed = bool(item.get("dismissed"))
                 item["dismissed"] = True
                 item["updated_at"] = _utc_now_iso()
                 item["updated_at_epoch"] = time.time()
                 matched = True
+                if not was_dismissed:
+                    to_clear.append(copy.deepcopy(item))
         if not matched and not dismiss_all:
             return 404, {"ok": False, "error": f"incident '{inc_id}' not found"}
         _save_incidents_locked(items)
+    for inc_copy in to_clear:
+        _clear_incident_tv_alerts(inc_copy)
     return 200, {"ok": True, "dismissed": True}
 
 
@@ -1666,6 +1744,7 @@ def handle_retry_incident(req):
         return 400, {"ok": False, "error": "incident_id is required"}
 
     stale_pr = None
+    prior_inc = None
     with _INCIDENTS_LOCK:
         items = _load_incidents_locked()
         target = None
@@ -1673,6 +1752,7 @@ def handle_retry_incident(req):
             if item.get("id") == inc_id:
                 if item.get("status") in ("queued", "researching", "remediating"):
                     return 409, {"ok": False, "error": "Incident is already in progress"}
+                prior_inc = copy.deepcopy(item)
                 old_pr = item.get("pr_number") or extract_pr_number(
                     item.get("pr_url") or (item.get("repair") or {}).get("pr_url")
                 )
@@ -1703,6 +1783,8 @@ def handle_retry_incident(req):
                 item["changed_files"] = []
                 item["blast_radius"] = None
                 item["verification"] = None
+                item["repair"] = None
+                item["tv_alert_id"] = None
                 if "auto_repair" in req and req["auto_repair"] is not None:
                     item["auto_repair"] = bool(req["auto_repair"])
                 item["updated_at"] = _utc_now_iso()
@@ -1712,6 +1794,9 @@ def handle_retry_incident(req):
         if target is None:
             return 404, {"ok": False, "error": f"incident '{inc_id}' not found"}
         _save_incidents_locked(items)
+
+    if prior_inc is not None:
+        _clear_incident_tv_alerts(prior_inc)
 
     if stale_pr:
         cwd = REPO_DIR if os.path.isdir(REPO_DIR) else HOME_DIR
@@ -1742,6 +1827,7 @@ def handle_resolve_incident(req):
     now_iso = _utc_now_iso()
     now_epoch = time.time()
     resolved_count = 0
+    to_clear = []
     with _INCIDENTS_LOCK:
         items = _load_incidents_locked()
         for item in items:
@@ -1757,8 +1843,11 @@ def handle_resolve_incident(req):
             item["updated_at"] = now_iso
             item["updated_at_epoch"] = now_epoch
             resolved_count += 1
+            to_clear.append(copy.deepcopy(item))
         if resolved_count > 0:
             _save_incidents_locked(items)
+    for inc_copy in to_clear:
+        _clear_incident_tv_alerts(inc_copy)
     return 200, {"ok": True, "resolved_count": resolved_count}
 
 
@@ -1960,6 +2049,7 @@ def handle_incident_merge(inc_id, req):
         merged_at=merged_at,
         merge_commit_sha=merge_commit_sha,
     )
+    _clear_incident_tv_alerts(updated or inc)
     log_event(
         "info",
         "incident_pr_merged",
@@ -1984,11 +2074,35 @@ def handle_incident_merge(inc_id, req):
     }
 
 
+_GIT_SHA_RE = re.compile(r"[A-Za-z0-9._-]{1,80}")
+
+
+def _git_has_commit(sha):
+    """Return True if commit object `sha` exists in REPO_DIR."""
+    s = str(sha or "").strip()
+    if (
+        not s
+        or s == "unknown"
+        or s.startswith("-")
+        or not _GIT_SHA_RE.fullmatch(s)
+        or not os.path.isdir(os.path.join(REPO_DIR, ".git"))
+    ):
+        return False
+    rc, _, _ = run_cmd(
+        ["git", "cat-file", "-e", f"{s}^{{commit}}"],
+        cwd=REPO_DIR,
+        timeout=5,
+    )
+    return rc == 0
+
+
 def _sha_is_deployed(merge_sha, running_sha):
     if not merge_sha or not running_sha or running_sha == "unknown":
         return False
     ms = merge_sha.strip().lower()
     rs = running_sha.strip().lower()
+    if ms.startswith("-") or rs.startswith("-"):
+        return False
     if ms.startswith(rs) or rs.startswith(ms):
         return True
     if os.path.isdir(os.path.join(REPO_DIR, ".git")):
@@ -2023,6 +2137,15 @@ def reconcile_prs_once():
     cwd = REPO_DIR if os.path.isdir(REPO_DIR) else HOME_DIR
     updates = {}
     need_repo_sync = False
+    if (
+        running_sha
+        and running_sha != "unknown"
+        and os.path.isdir(os.path.join(REPO_DIR, ".git"))
+        and not _git_has_commit(running_sha)
+    ):
+        need_repo_sync = True
+
+    cand_by_id = {c.get("id"): c for c in candidates}
     for cand in candidates:
         inc_id = cand.get("id")
         pr_num = cand.get("pr_number") or extract_pr_number(
@@ -2034,6 +2157,14 @@ def reconcile_prs_once():
             timeout=20,
         )
         if rc != 0 or not out:
+            if (
+                cand.get("status") == "pr_merged"
+                and _sha_is_deployed(cand.get("merge_commit_sha"), running_sha)
+            ):
+                updates[inc_id] = {
+                    "status": "deployed",
+                    "deployed_at": cand.get("deployed_at") or _utc_now_iso(),
+                }
             continue
         try:
             info = json.loads(out)
@@ -2090,7 +2221,20 @@ def reconcile_prs_once():
                     patch.get("merge_commit_sha"), running_sha
                 ):
                     patch["status"] = "deployed"
-                    patch["deployed_at"] = _utc_now_iso()
+                    patch["deployed_at"] = (
+                        cand_by_id.get(inc_id, {}).get("deployed_at") or _utc_now_iso()
+                    )
+            for cand in candidates:
+                inc_id = cand.get("id")
+                if (
+                    inc_id not in updates
+                    and cand.get("status") == "pr_merged"
+                    and _sha_is_deployed(cand.get("merge_commit_sha"), running_sha)
+                ):
+                    updates[inc_id] = {
+                        "status": "deployed",
+                        "deployed_at": cand.get("deployed_at") or _utc_now_iso(),
+                    }
         elif not ok_s:
             log_event("warn", "reconciler_repo_sync_failed", error=err_s)
 
@@ -2099,17 +2243,28 @@ def reconcile_prs_once():
     now_iso = _utc_now_iso()
     now_epoch = time.time()
     applied = 0
+    to_clear = []
     with _INCIDENTS_LOCK:
         items = _load_incidents_locked()
         for item in items:
             patch = updates.get(item.get("id"))
             if patch:
+                old_status = item.get("status")
                 item.update(patch)
                 item["updated_at"] = now_iso
                 item["updated_at_epoch"] = now_epoch
                 applied += 1
+                new_status = item.get("status")
+                if new_status != old_status and new_status in (
+                    "pr_merged",
+                    "deployed",
+                    "pr_closed",
+                ):
+                    to_clear.append(copy.deepcopy(item))
         if applied > 0:
             _save_incidents_locked(items)
+    for inc_copy in to_clear:
+        _clear_incident_tv_alerts(inc_copy)
     return applied
 
 

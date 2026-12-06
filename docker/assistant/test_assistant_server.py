@@ -5,6 +5,8 @@ import io
 import json
 import os
 import queue
+import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -747,6 +749,460 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         self.assertEqual(len(calls_repair), 2)
         self.assertEqual(calls_repair[0][calls_repair[0].index("--model") + 1], "gemini-4-neon-medium")
         self.assertEqual(calls_repair[1][calls_repair[1].index("--model") + 1], "gemini-3-flash")
+
+    def _git(self, cwd, *args):
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    def _create_incident(self, fingerprint, severity="warning", status="queued", **fields):
+        _, payload = assistant_server.handle_auto_remediate(
+            {
+                "fingerprint": fingerprint,
+                "severity": severity,
+                "event_type": "tracing_error",
+                "title": f"Title for {fingerprint}",
+                "async_mode": True,
+            }
+        )
+        inc_id = payload["incident"]["id"]
+        if status != "queued" or fields:
+            assistant_server._update_incident(inc_id, status=status, **fields)
+        return inc_id
+
+    def test_clear_incident_tv_alerts_security_dedupe_and_best_effort(self):
+        post_calls = []
+        logged_events = []
+
+        def fake_post(url, payload, timeout=4.0):
+            post_calls.append((url, payload, timeout))
+            if "fail-alert" in url:
+                return 500, {"error": "gateway error"}
+            if "boom-alert" in url:
+                raise RuntimeError("socket reset")
+            return 200, {"ok": True}
+
+        def capture_log(level, event, **fields):
+            logged_events.append({"level": level, "event": event, **fields})
+
+        invalid_ids = [
+            "../foo",
+            "a/b?x=1",
+            ".",
+            "..",
+            "alert#frag",
+            "bad space",
+            "x" * 81,
+            "ok\n/evil",
+            123,
+        ]
+        with patch.object(assistant_server, "post_json", side_effect=fake_post), \
+             patch.object(assistant_server, "log_event", side_effect=capture_log):
+            for bad_id in invalid_ids:
+                res = assistant_server._clear_incident_tv_alerts({"id": "inc-sec", "tv_alert_id": bad_id})
+                self.assertEqual(res, [])
+                self.assertEqual(post_calls, [], f"Invalid alert ID {bad_id!r} should never call post_json")
+
+            rejected = [e for e in logged_events if e["event"] == "tv_alert_id_rejected"]
+            self.assertEqual(len(rejected), len(invalid_ids))
+
+            # Collects unique IDs across all 4 locations, skips invalid ones, logs non-200/errors best-effort
+            mixed_inc = {
+                "id": "inc-mix",
+                "tv_alert_id": "repair-1",
+                "repair": {
+                    "tv_alert_id": "repair-1",
+                    "tv_alert": {
+                        "id": "fail-alert",
+                        "alert": {"id": "boom-alert"},
+                    },
+                },
+            }
+            cleared = assistant_server._clear_incident_tv_alerts(mixed_inc)
+            self.assertEqual(cleared, ["repair-1"])
+            self.assertEqual(
+                post_calls,
+                [
+                    (f"{assistant_server.TV_GATEWAY_URL}/v1/alerts/repair-1/clear", {}, 5),
+                    (f"{assistant_server.TV_GATEWAY_URL}/v1/alerts/fail-alert/clear", {}, 5),
+                    (f"{assistant_server.TV_GATEWAY_URL}/v1/alerts/boom-alert/clear", {}, 5),
+                ],
+            )
+            self.assertTrue(any(e["event"] == "tv_alert_clear_failed" for e in logged_events))
+            self.assertTrue(any(e["event"] == "tv_alert_clear_error" for e in logged_events))
+
+    def test_reconcile_prs_syncs_when_running_sha_missing_and_clears_tv_alert(self):
+        origin_dir = os.path.join(self.cfg_dir, "origin.git")
+        seed_dir = os.path.join(self.cfg_dir, "seed")
+        repo_dir = os.path.join(self.cfg_dir, "repo")
+        os.makedirs(origin_dir, exist_ok=True)
+        os.makedirs(seed_dir, exist_ok=True)
+        self._git(origin_dir, "init", "--bare")
+        self._git(origin_dir, "symbolic-ref", "HEAD", "refs/heads/main")
+
+        self._git(seed_dir, "init")
+        self._git(seed_dir, "checkout", "-B", "main")
+        self._git(seed_dir, "config", "user.name", "Test")
+        self._git(seed_dir, "config", "user.email", "test@monarr.local")
+        with open(os.path.join(seed_dir, "file.txt"), "w", encoding="utf-8") as fh:
+            fh.write("commit 1\n")
+        self._git(seed_dir, "add", "file.txt")
+        self._git(seed_dir, "commit", "-m", "merge commit")
+        mc_sha = self._git(seed_dir, "rev-parse", "HEAD")
+        self._git(seed_dir, "remote", "add", "origin", origin_dir)
+        self._git(seed_dir, "push", "-u", "origin", "main")
+
+        # Clone while origin main == mc_sha so REPO_DIR HEAD == mc_sha (ancestor check passes)
+        self._git(self.cfg_dir, "clone", origin_dir, repo_dir)
+
+        # Advance origin main to running_sha so REPO_DIR lacks running_sha git object
+        with open(os.path.join(seed_dir, "file.txt"), "w", encoding="utf-8") as fh:
+            fh.write("commit 2\n")
+        self._git(seed_dir, "add", "file.txt")
+        self._git(seed_dir, "commit", "-m", "later commit on main")
+        running_sha = self._git(seed_dir, "rev-parse", "HEAD")
+        self._git(seed_dir, "push", "origin", "main")
+
+        inc_deployed = self._create_incident(
+            "reconcile:stuck-pr-merged",
+            status="pr_merged",
+            pr_number=501,
+            pr_url="https://github.com/getmonarr/monarr/pull/501",
+            merge_commit_sha=mc_sha,
+            tv_alert_id="repair-20261206-sync",
+        )
+        inc_closed = self._create_incident(
+            "reconcile:closed-pr",
+            status="pr_open",
+            pr_number=502,
+            pr_url="https://github.com/getmonarr/monarr/pull/502",
+            tv_alert_id="incident-inc-502",
+        )
+        inc_still_merged = self._create_incident(
+            "reconcile:not-yet-deployed",
+            status="pr_merged",
+            pr_number=503,
+            pr_url="https://github.com/getmonarr/monarr/pull/503",
+            merge_commit_sha=running_sha,
+        )
+
+        orig_run_cmd = assistant_server.run_cmd
+        post_calls = []
+        sync_spy = []
+        orig_sync = assistant_server.sync_repo_locked
+
+        def fake_run_cmd(cmd, cwd=None, timeout=60, extra_env=None):
+            if cmd[:3] == ["gh", "pr", "view"]:
+                pr_arg = cmd[3]
+                if pr_arg == "501":
+                    return (
+                        0,
+                        json.dumps(
+                            {
+                                "state": "MERGED",
+                                "headRefOid": mc_sha,
+                                "mergeCommit": {"oid": mc_sha},
+                                "mergedAt": "2026-12-06T12:00:00Z",
+                                "files": [],
+                            }
+                        ),
+                        "",
+                    )
+                if pr_arg == "502":
+                    return (
+                        0,
+                        json.dumps({"state": "CLOSED", "headRefOid": "sha-502", "files": []}),
+                        "",
+                    )
+                if pr_arg == "503":
+                    return (
+                        0,
+                        json.dumps(
+                            {
+                                "state": "MERGED",
+                                "headRefOid": running_sha,
+                                "mergeCommit": {"oid": "deadbeef" * 5},
+                                "mergedAt": "2026-12-06T12:05:00Z",
+                                "files": [],
+                            }
+                        ),
+                        "",
+                    )
+            return orig_run_cmd(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env)
+
+        def spy_sync():
+            res = orig_sync()
+            sync_spy.append(res)
+            return res
+
+        def fake_post(url, payload, timeout=4.0):
+            self.assertFalse(assistant_server._INCIDENTS_LOCK.locked())
+            post_calls.append((url, payload, timeout))
+            return 200, {"ok": True}
+
+        with patch.object(assistant_server, "REPO_DIR", repo_dir), \
+             patch.object(assistant_server, "get_json", return_value=(200, {"git_sha": running_sha})), \
+             patch.object(assistant_server, "run_cmd", side_effect=fake_run_cmd), \
+             patch.object(assistant_server, "sync_repo_locked", side_effect=spy_sync), \
+             patch.object(assistant_server, "post_json", side_effect=fake_post):
+            self.assertFalse(assistant_server._git_has_commit(running_sha))
+            applied = assistant_server.reconcile_prs_once()
+            self.assertTrue(assistant_server._git_has_commit(running_sha))
+
+        self.assertEqual(applied, 3)
+        self.assertEqual(len(sync_spy), 1)
+        self.assertTrue(sync_spy[0][0])
+
+        updated_dep = assistant_server._get_incident_copy(inc_deployed)
+        self.assertEqual(updated_dep["status"], "deployed")
+        self.assertTrue(updated_dep.get("deployed_at"))
+
+        updated_closed = assistant_server._get_incident_copy(inc_closed)
+        self.assertEqual(updated_closed["status"], "pr_closed")
+
+        updated_merged = assistant_server._get_incident_copy(inc_still_merged)
+        self.assertEqual(updated_merged["status"], "pr_merged")
+
+        self.assertEqual(
+            post_calls,
+            [
+                (f"{assistant_server.TV_GATEWAY_URL}/v1/alerts/incident-inc-502/clear", {}, 5),
+                (f"{assistant_server.TV_GATEWAY_URL}/v1/alerts/repair-20261206-sync/clear", {}, 5),
+            ],
+        )
+
+        # Also verify pr_open -> pr_merged clears its TV alert, while unchanged pr_merged does not re-clear
+        inc_open_merged = self._create_incident(
+            "reconcile:open-to-merged",
+            status="pr_open",
+            pr_number=504,
+            pr_url="https://github.com/getmonarr/monarr/pull/504",
+            tv_alert_id="repair-504",
+        )
+        assistant_server._update_incident(inc_still_merged, tv_alert_id="repair-503-keep")
+        post_calls.clear()
+
+        def fake_run_cmd_round2(cmd, cwd=None, timeout=60, extra_env=None):
+            if cmd[:3] == ["gh", "pr", "view"]:
+                pr_arg = cmd[3]
+                if pr_arg == "503":
+                    return (
+                        0,
+                        json.dumps(
+                            {
+                                "state": "MERGED",
+                                "headRefOid": running_sha,
+                                "mergeCommit": {"oid": "deadbeef" * 5},
+                                "mergedAt": "2026-12-06T12:05:00Z",
+                                "files": [],
+                            }
+                        ),
+                        "",
+                    )
+                if pr_arg == "504":
+                    return (
+                        0,
+                        json.dumps(
+                            {
+                                "state": "MERGED",
+                                "headRefOid": running_sha,
+                                "mergeCommit": {"oid": "cafebabe" * 5},
+                                "mergedAt": "2026-12-06T12:06:00Z",
+                                "files": [],
+                            }
+                        ),
+                        "",
+                    )
+            return orig_run_cmd(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env)
+
+        with patch.object(assistant_server, "REPO_DIR", repo_dir), \
+             patch.object(assistant_server, "get_json", return_value=(200, {"git_sha": running_sha})), \
+             patch.object(assistant_server, "run_cmd", side_effect=fake_run_cmd_round2), \
+             patch.object(assistant_server, "sync_repo_locked", side_effect=spy_sync), \
+             patch.object(assistant_server, "post_json", side_effect=fake_post):
+            applied2 = assistant_server.reconcile_prs_once()
+
+        self.assertEqual(applied2, 2)
+        self.assertEqual(assistant_server._get_incident_copy(inc_open_merged)["status"], "pr_merged")
+        self.assertEqual(assistant_server._get_incident_copy(inc_still_merged)["status"], "pr_merged")
+        self.assertEqual(
+            post_calls,
+            [(f"{assistant_server.TV_GATEWAY_URL}/v1/alerts/repair-504/clear", {}, 5)],
+        )
+
+    def test_tv_alert_id_persisted_and_cleared_across_lifecycle(self):
+        # 1. handle_repair returns tv_alert_id and _process_incident persists it
+        wt_root = os.path.join(self.cfg_dir, "worktrees")
+        repo_dir = os.path.join(self.cfg_dir, "repo-repair")
+        os.makedirs(repo_dir, exist_ok=True)
+        self._git(repo_dir, "init")
+        self._git(repo_dir, "checkout", "-B", "main")
+        self._git(repo_dir, "config", "user.name", "Test")
+        self._git(repo_dir, "config", "user.email", "test@monarr.local")
+        with open(os.path.join(repo_dir, "README.md"), "w", encoding="utf-8") as fh:
+            fh.write("base\n")
+        self._git(repo_dir, "add", "README.md")
+        self._git(repo_dir, "commit", "-m", "init")
+        self._git(repo_dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+        orig_run_cmd = assistant_server.run_cmd
+        posted_alerts = []
+
+        def fake_repair_prompt(prompt, mode="diagnose", cwd=None, timeout=90):
+            if mode == "repair":
+                with open(os.path.join(cwd, "README.md"), "a", encoding="utf-8") as fh:
+                    fh.write("fixed\n")
+                return True, "Updated README", "", False, "agy", "gemini-4-neon-medium"
+            return (
+                True,
+                '{"root_cause":"bug","severity":"warning","remediation_kind":"code_fix","safe_to_auto_repair":true,"confidence":"high","proposed_fix":"edit readme","affected_files":["README.md"],"operator_steps":[]}',
+                "",
+                False,
+                "agy",
+                "gemini-4-hydrogen-medium",
+            )
+
+        def fake_repair_cmd(cmd, cwd=None, timeout=60, extra_env=None):
+            if cmd[:3] == ["gh", "auth", "status"]:
+                return 1, "", "not logged in"
+            return orig_run_cmd(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env)
+
+        def capture_post(url, payload, timeout=4.0):
+            self.assertFalse(assistant_server._INCIDENTS_LOCK.locked())
+            posted_alerts.append((url, payload, timeout))
+            return 200, {"ok": True, "id": payload.get("id")}
+
+        inc_rep = self._create_incident("tv:repair-persist", status="queued")
+        with patch.object(assistant_server, "REPO_DIR", repo_dir), \
+             patch.object(assistant_server, "WORKTREE_ROOT", wt_root), \
+             patch.object(assistant_server, "sync_repo_locked", return_value=(True, "abc", "")), \
+             patch.object(assistant_server, "run_backend_prompt", side_effect=fake_repair_prompt), \
+             patch.object(assistant_server, "run_cmd", side_effect=fake_repair_cmd), \
+             patch.object(assistant_server, "post_json", side_effect=capture_post):
+            assistant_server._process_incident(inc_rep)
+
+        rep_copy = assistant_server._get_incident_copy(inc_rep)
+        self.assertEqual(rep_copy["status"], "remediated")
+        self.assertRegex(rep_copy["tv_alert_id"], r"^repair-\d{8}-\d{6}-")
+        self.assertEqual(rep_copy["repair"]["tv_alert_id"], rep_copy["tv_alert_id"])
+        self.assertEqual(posted_alerts[-1][0], f"{assistant_server.TV_GATEWAY_URL}/v1/alerts")
+        self.assertEqual(posted_alerts[-1][1]["id"], rep_copy["tv_alert_id"])
+
+        # 2. _process_incident persists tv_alert_id=f"incident-{inc_id}" on critical needs_repo_auth & diagnosed
+        inc_crit_auth = self._create_incident("tv:crit-auth", severity="critical", status="queued")
+        crit_fix_json = '{"root_cause":"auth broken","severity":"critical","remediation_kind":"code_fix","safe_to_auto_repair":true,"confidence":"high","proposed_fix":"fix","affected_files":["README.md"],"operator_steps":[]}'
+        with patch.object(assistant_server, "sync_repo_locked", return_value=(False, "", "no gh")), \
+             patch.object(assistant_server, "run_backend_prompt", return_value=(True, crit_fix_json, "", False, "agy", "m")), \
+             patch.object(assistant_server, "post_json", side_effect=capture_post):
+            assistant_server._process_incident(inc_crit_auth)
+        self.assertEqual(
+            assistant_server._get_incident_copy(inc_crit_auth)["tv_alert_id"],
+            f"incident-{inc_crit_auth}",
+        )
+
+        inc_crit_diag = self._create_incident("tv:crit-diag", severity="critical", status="queued")
+        crit_ops_json = '{"root_cause":"disk full","severity":"critical","remediation_kind":"operational_guidance","safe_to_auto_repair":false,"confidence":"high","proposed_fix":"","affected_files":[],"operator_steps":["Free space"]}'
+        with patch.object(assistant_server, "sync_repo_locked", return_value=(True, "abc", "")), \
+             patch.object(assistant_server, "run_backend_prompt", return_value=(True, crit_ops_json, "", False, "agy", "m")), \
+             patch.object(assistant_server, "post_json", side_effect=capture_post):
+            assistant_server._process_incident(inc_crit_diag)
+        self.assertEqual(
+            assistant_server._get_incident_copy(inc_crit_diag)["tv_alert_id"],
+            f"incident-{inc_crit_diag}",
+        )
+
+        # 3. Clear on handle_incident_merge (pr_merged), NOT on blocked merge
+        inc_merge = self._create_incident(
+            "tv:merge-clear",
+            status="verified_pass",
+            pr_number=91,
+            pr_url="https://github.com/getmonarr/monarr/pull/91",
+            head_sha="sha-91",
+            changed_files=["README.md"],
+            blast_radius="low",
+            verification={"status": "pass", "head_sha": "sha-91"},
+            tv_alert_id="repair-91",
+        )
+        clear_urls = []
+
+        def capture_clear(url, payload, timeout=4.0):
+            self.assertFalse(assistant_server._INCIDENTS_LOCK.locked())
+            clear_urls.append(url)
+            return 200, {"ok": True}
+
+        def fake_gh_merge(cmd, cwd=None, timeout=45):
+            if cmd[:3] == ["gh", "pr", "view"] and "state,headRefOid,mergeable" in cmd:
+                return 0, '{"state":"OPEN","headRefOid":"sha-91","mergeable":"MERGEABLE"}', ""
+            if cmd[:3] == ["gh", "pr", "merge"]:
+                return 0, "Merged", ""
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return 0, '{"mergeCommit":{"oid":"merge-91"},"mergedAt":"2026-12-06T12:10:00Z"}', ""
+            return 0, "", ""
+
+        with patch.object(assistant_server, "REPO_DIR", os.path.join(self.cfg_dir, "missing-repo")), \
+             patch.object(assistant_server, "run_cmd", side_effect=fake_gh_merge), \
+             patch.object(assistant_server, "post_json", side_effect=capture_clear):
+            c_bad, _ = assistant_server.handle_incident_merge(inc_merge, {"head_sha": "wrong-sha"})
+            self.assertEqual(c_bad, 412)
+            self.assertEqual(clear_urls, [])
+
+            c_ok, _ = assistant_server.handle_incident_merge(inc_merge, {"head_sha": "sha-91"})
+            self.assertEqual(c_ok, 200)
+        self.assertEqual(clear_urls, [f"{assistant_server.TV_GATEWAY_URL}/v1/alerts/repair-91/clear"])
+
+        # 4. Clear on handle_dismiss_incident (only on transition to dismissed=True)
+        clear_urls.clear()
+        with patch.object(assistant_server, "post_json", side_effect=capture_clear):
+            c_dis, _ = assistant_server.handle_dismiss_incident({"incident_id": inc_crit_auth})
+            self.assertEqual(c_dis, 200)
+            # Re-dismissing already-dismissed incident does not re-clear
+            c_dis2, _ = assistant_server.handle_dismiss_incident({"incident_id": inc_crit_auth})
+            self.assertEqual(c_dis2, 200)
+        self.assertEqual(
+            clear_urls,
+            [f"{assistant_server.TV_GATEWAY_URL}/v1/alerts/incident-{inc_crit_auth}/clear"],
+        )
+
+        # 5. Clear on handle_resolve_incident
+        clear_urls.clear()
+        with patch.object(assistant_server, "post_json", side_effect=capture_clear):
+            c_res, res_body = assistant_server.handle_resolve_incident({"incident_id": inc_crit_diag})
+            self.assertEqual(c_res, 200)
+            self.assertEqual(res_body["resolved_count"], 1)
+        self.assertEqual(
+            clear_urls,
+            [f"{assistant_server.TV_GATEWAY_URL}/v1/alerts/incident-{inc_crit_diag}/clear"],
+        )
+
+        # 6. Clear on handle_retry_incident (superseding prior alert)
+        clear_urls.clear()
+        inc_retry = self._create_incident(
+            "tv:retry-clear",
+            status="pr_open",
+            pr_number=92,
+            pr_url="https://github.com/getmonarr/monarr/pull/92",
+            head_sha="sha-92",
+            tv_alert_id="repair-92",
+            repair={"tv_alert_id": "repair-92", "tv_alert": {"id": "repair-92-nested"}},
+        )
+        with patch.object(assistant_server, "run_cmd", return_value=(0, "Closed", "")), \
+             patch.object(assistant_server, "post_json", side_effect=capture_clear):
+            c_ret, ret_body = assistant_server.handle_retry_incident({"incident_id": inc_retry})
+            self.assertEqual(c_ret, 202)
+        self.assertEqual(
+            clear_urls,
+            [
+                f"{assistant_server.TV_GATEWAY_URL}/v1/alerts/repair-92/clear",
+                f"{assistant_server.TV_GATEWAY_URL}/v1/alerts/repair-92-nested/clear",
+            ],
+        )
+        self.assertIsNone(ret_body["incident"]["tv_alert_id"])
+        self.assertIsNone(ret_body["incident"]["repair"])
 
 
 if __name__ == "__main__":
