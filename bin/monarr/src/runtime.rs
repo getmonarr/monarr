@@ -165,6 +165,196 @@ impl ArtworkEnrichmentCache {
     }
 }
 
+const GLOBE_INPUTS_FRESH_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+const GLOBE_INPUTS_STALE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[derive(Clone)]
+struct GlobeInputsSnapshot {
+    fetched_at: std::time::Instant,
+    batches: Vec<monarr_core::TorrentPeerBatch>,
+    clients: Vec<monarr_core::ClientVersionInfo>,
+}
+
+enum GlobeInputsLookup {
+    Fresh(
+        Vec<monarr_core::TorrentPeerBatch>,
+        Vec<monarr_core::ClientVersionInfo>,
+    ),
+    Stale(
+        Vec<monarr_core::TorrentPeerBatch>,
+        Vec<monarr_core::ClientVersionInfo>,
+    ),
+    Miss,
+}
+
+#[allow(dead_code)]
+struct GlobeRefreshInflightGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for GlobeRefreshInflightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+pub(crate) struct GlobeInputsCache {
+    state: std::sync::Mutex<(u64, Option<GlobeInputsSnapshot>)>,
+    refresh_lock: tokio::sync::Mutex<()>,
+    refresh_inflight: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[allow(dead_code)]
+impl GlobeInputsCache {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new((0, None)),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            refresh_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn invalidate(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1 = None;
+    }
+
+    fn current_gen(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    fn lookup(&self) -> GlobeInputsLookup {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.1.as_ref() {
+            Some(snap) => {
+                let age = snap.fetched_at.elapsed();
+                if age < GLOBE_INPUTS_FRESH_TTL {
+                    GlobeInputsLookup::Fresh(snap.batches.clone(), snap.clients.clone())
+                } else if age < GLOBE_INPUTS_STALE_TTL {
+                    GlobeInputsLookup::Stale(snap.batches.clone(), snap.clients.clone())
+                } else {
+                    GlobeInputsLookup::Miss
+                }
+            }
+            None => GlobeInputsLookup::Miss,
+        }
+    }
+
+    fn store_if_gen(
+        &self,
+        expected_gen: u64,
+        batches: Vec<monarr_core::TorrentPeerBatch>,
+        clients: Vec<monarr_core::ClientVersionInfo>,
+    ) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 == expected_gen {
+            guard.1 = Some(GlobeInputsSnapshot {
+                fetched_at: std::time::Instant::now(),
+                batches,
+                clients,
+            });
+        }
+    }
+
+    fn try_claim_refresh(&self) -> Option<GlobeRefreshInflightGuard> {
+        self.refresh_inflight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .ok()
+            .map(|_| GlobeRefreshInflightGuard(Arc::clone(&self.refresh_inflight)))
+    }
+}
+
+#[cfg(feature = "media-subtitles")]
+const WANTED_SUBTITLES_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[cfg(feature = "media-subtitles")]
+#[derive(Debug, Clone)]
+struct WantedSubtitleRecord {
+    catalog_item_id: String,
+    title: String,
+    kind: MediaKind,
+    media_file_id: String,
+    path: std::path::PathBuf,
+    profile_id: String,
+    missing_slots: Vec<monarr_postprocess::WantedLanguageSlot>,
+    unsynced_track_ids: Vec<String>,
+}
+
+#[cfg(feature = "media-subtitles")]
+impl WantedSubtitleRecord {
+    fn to_json(&self) -> Value {
+        json!({
+            "catalog_item_id": self.catalog_item_id,
+            "title": self.title,
+            "kind": self.kind,
+            "media_file_id": self.media_file_id,
+            "path": self.path,
+            "profile_id": self.profile_id,
+            "missing_slots": self.missing_slots,
+            "unsynced_track_ids": self.unsynced_track_ids,
+        })
+    }
+}
+
+#[cfg(feature = "media-subtitles")]
+type WantedCacheMap = std::collections::HashMap<
+    Option<MediaKind>,
+    (std::time::Instant, Arc<Vec<WantedSubtitleRecord>>),
+>;
+
+#[cfg(feature = "media-subtitles")]
+pub(crate) struct WantedSubtitlesCache {
+    state: std::sync::Mutex<(u64, WantedCacheMap)>,
+    build_lock: tokio::sync::Mutex<()>,
+}
+
+#[cfg(feature = "media-subtitles")]
+impl WantedSubtitlesCache {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new((0, std::collections::HashMap::new())),
+            build_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn invalidate(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1.clear();
+    }
+
+    fn current_gen(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    fn get_fresh(&self, kind: Option<MediaKind>) -> Option<Arc<Vec<WantedSubtitleRecord>>> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1.get(&kind).and_then(|(ts, rows)| {
+            if ts.elapsed() < WANTED_SUBTITLES_CACHE_TTL {
+                Some(Arc::clone(rows))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn store_if_gen(
+        &self,
+        expected_gen: u64,
+        kind: Option<MediaKind>,
+        rows: Arc<Vec<WantedSubtitleRecord>>,
+    ) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 == expected_gen {
+            guard.1.insert(kind, (std::time::Instant::now(), rows));
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ShutdownSummary {
     pub core_tasks_drained: usize,
@@ -199,6 +389,9 @@ pub struct MonarrRuntime {
     pub core_cancel: CancellationToken,
     pub core_tasks: tokio::sync::Mutex<Vec<(&'static str, tokio::task::JoinHandle<()>)>>,
     artwork_enrichment_cache: Arc<ArtworkEnrichmentCache>,
+    globe_inputs_cache: Arc<GlobeInputsCache>,
+    #[cfg(feature = "media-subtitles")]
+    wanted_subtitles_cache: Arc<WantedSubtitlesCache>,
 
     #[cfg(feature = "indexers")]
     pub indexers: IndexerHub,
@@ -1230,6 +1423,9 @@ impl MonarrRuntime {
         let http_client = http_pool.standard().clone();
         let http_client_no_proxy = http_pool.no_proxy().clone();
         let artwork_enrichment_cache = Arc::new(ArtworkEnrichmentCache::new());
+        let globe_inputs_cache = Arc::new(GlobeInputsCache::new());
+        #[cfg(feature = "media-subtitles")]
+        let wanted_subtitles_cache = Arc::new(WantedSubtitlesCache::new());
         let runtime = Arc::new(Self {
             base_config,
             config: shared_cfg,
@@ -1254,6 +1450,9 @@ impl MonarrRuntime {
             core_cancel,
             core_tasks: tokio::sync::Mutex::new(Vec::new()),
             artwork_enrichment_cache,
+            globe_inputs_cache,
+            #[cfg(feature = "media-subtitles")]
+            wanted_subtitles_cache,
             #[cfg(feature = "indexers")]
             indexers,
             #[cfg(feature = "indexers")]
@@ -2105,7 +2304,12 @@ impl MonarrRuntime {
             }
         }
 
-        // Background Swarm Globe privacy-preserving flow history collector (zero IPs stored).
+        // Background Swarm Globe snapshot warmer & privacy-preserving flow history collector (zero IPs stored).
+        #[cfg(not(test))]
+        {
+            let cfg_snap = runtime.config.read().await.clone();
+            trigger_wan_home_if_needed(&runtime.globe, &cfg_snap);
+        }
         #[cfg(any(
             feature = "bt-native",
             feature = "bt-external",
@@ -2118,32 +2322,67 @@ impl MonarrRuntime {
             let g_tel_db = runtime.telemetry_db.clone();
             let g_svc = Arc::clone(&runtime.globe);
             let g_transfers = runtime.transfers.clone();
+            let g_cache = Arc::clone(&runtime.globe_inputs_cache);
             let globe_cancel = runtime.core_cancel.child_token();
             let globe_handle = tokio::spawn(async move {
                 let mut ticks = 0u64;
                 loop {
-                    let (enabled, flush_secs, retain_days) = {
+                    let (globe_enabled, history_enabled, flush_secs, retain_days) = {
                         let c = g_cfg.read().await;
                         (
-                            c.globe.enabled && c.globe.history_enabled,
+                            c.globe.enabled,
+                            c.globe.history_enabled,
                             c.globe.history_flush_secs.clamp(15, 600),
                             c.globe.history_hourly_retention_days.max(1),
                         )
                     };
-                    if enabled {
-                        if let Ok(batches) = g_transfers.list_all_peers().await {
-                            g_svc.flush_history_tick_to_telemetry(&batches, &g_tel_db);
+                    if globe_enabled {
+                        tokio::select! {
+                            biased;
+                            _ = globe_cancel.cancelled() => break,
+                            _ = async {
+                                let _guard = g_cache.refresh_lock.lock().await;
+                                if let GlobeInputsLookup::Fresh(cached_batches, _) = g_cache.lookup()
+                                {
+                                    if history_enabled {
+                                        g_svc.flush_history_tick_to_telemetry(
+                                            &cached_batches,
+                                            &g_tel_db,
+                                        );
+                                    }
+                                    return;
+                                }
+                                let expected_gen = g_cache.current_gen();
+                                let (batches_res, clients) = tokio::join!(
+                                    g_transfers.list_all_peers(),
+                                    g_transfers.client_versions(),
+                                );
+                                if let Ok(batches) = batches_res {
+                                    g_cache.store_if_gen(expected_gen, batches.clone(), clients);
+                                    if history_enabled {
+                                        g_svc.flush_history_tick_to_telemetry(&batches, &g_tel_db);
+                                    }
+                                }
+                            } => {}
                         }
-                        ticks = ticks.wrapping_add(1);
-                        if ticks % 60 == 0 {
-                            if let Err(e) = g_tel_db.prune_older_than(retain_days as i64).await {
-                                warn!(error = %e, "telemetry_db globe hourly prune failed");
+                        if history_enabled {
+                            ticks = ticks.wrapping_add(1);
+                            if ticks % 60 == 0 {
+                                if let Err(e) = g_tel_db.prune_older_than(retain_days as i64).await
+                                {
+                                    warn!(error = %e, "telemetry_db globe hourly prune failed");
+                                }
                             }
                         }
                     }
+                    let sleep_secs = if history_enabled {
+                        flush_secs
+                    } else {
+                        flush_secs.min(60)
+                    };
                     tokio::select! {
                         _ = globe_cancel.cancelled() => break,
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(flush_secs)) => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)) => {}
                     }
                 }
             });
@@ -3312,6 +3551,16 @@ impl ControlPlane for MonarrRuntime {
                 .unwrap_or_else(|| json!({}));
             merge_json_overlay(&mut overlay, &sanitized_patch);
             let _ = self.db.set_kv("runtime:config_overlay", &overlay).await;
+        }
+        if patch.get("clients").is_some() || patch.get("globe").is_some() {
+            self.globe_inputs_cache.invalidate();
+        }
+        #[cfg(feature = "media-subtitles")]
+        if patch.get("subtitles").is_some()
+            || patch.get("arr").is_some()
+            || patch.get("modules").is_some()
+        {
+            self.wanted_subtitles_cache.invalidate();
         }
         Ok(redacted)
     }
@@ -5176,6 +5425,7 @@ impl ControlPlane for MonarrRuntime {
             self.ensure_mutations_allowed("scan_subtitles").await?;
         }
         let rep = self.bazarr.scan_library(dry_run).await?;
+        self.wanted_subtitles_cache.invalidate();
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -9247,10 +9497,7 @@ impl ControlPlane for MonarrRuntime {
             feature = "crossseed",
             feature = "guardian"
         ))]
-        let (batches, clients) = (
-            self.transfers.list_all_peers().await.unwrap_or_default(),
-            self.transfers.client_versions().await,
-        );
+        let (batches, clients) = self.load_globe_inputs_swr().await;
         #[cfg(not(any(
             feature = "bt-native",
             feature = "bt-external",
@@ -9327,6 +9574,7 @@ impl ControlPlane for MonarrRuntime {
         ))]
         {
             self.transfers.ban_peers(&[endpoint]).await?;
+            self.globe_inputs_cache.invalidate();
             Ok(json!({ "ok": true, "peer_token": token }))
         }
         #[cfg(not(any(
@@ -10069,6 +10317,8 @@ impl ControlPlane for MonarrRuntime {
             .media
             .delete_catalog_item_with_files(id, parsed)
             .await?;
+        #[cfg(feature = "media-subtitles")]
+        self.wanted_subtitles_cache.invalidate();
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -10097,6 +10347,8 @@ impl ControlPlane for MonarrRuntime {
             .media
             .bulk_delete_catalog_items(&item_ids, opts)
             .await?;
+        #[cfg(feature = "media-subtitles")]
+        self.wanted_subtitles_cache.invalidate();
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -10111,6 +10363,8 @@ impl ControlPlane for MonarrRuntime {
             .media
             .delete_media_file_and_reset_status(item_id, file_id, parsed)
             .await?;
+        #[cfg(feature = "media-subtitles")]
+        self.wanted_subtitles_cache.invalidate();
         serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -10130,6 +10384,8 @@ impl ControlPlane for MonarrRuntime {
             .media
             .probe_and_cache_mediainfo(&mf.id, &item.id, item.kind, &mf.path, Some(&self.admission))
             .await?;
+        #[cfg(feature = "media-subtitles")]
+        self.wanted_subtitles_cache.invalidate();
         serde_json::to_value(summary).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -11523,6 +11779,7 @@ impl ControlPlane for MonarrRuntime {
         }
         profile.updated_at = chrono::Utc::now();
         monarr_postprocess::providers::upsert_subtitle_language_profile(&self.db, &profile).await?;
+        self.wanted_subtitles_cache.invalidate();
         serde_json::to_value(profile).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -11533,6 +11790,7 @@ impl ControlPlane for MonarrRuntime {
             .await?;
         let deleted =
             monarr_postprocess::providers::delete_subtitle_language_profile(&self.db, id).await?;
+        self.wanted_subtitles_cache.invalidate();
         Ok(json!({ "deleted": deleted, "id": id }))
     }
 
@@ -11585,6 +11843,7 @@ impl ControlPlane for MonarrRuntime {
             disabled,
         )
         .await?;
+        self.wanted_subtitles_cache.invalidate();
         serde_json::to_value(rec).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -11663,6 +11922,7 @@ impl ControlPlane for MonarrRuntime {
             .and_then(|b| b.profile_id.clone())
             .or_else(|| profile.as_ref().map(|p| p.id.clone()));
         let disabled = binding.as_ref().is_some_and(|b| b.disabled);
+        self.wanted_subtitles_cache.invalidate();
         Ok(json!({
             "item_id": item_id,
             "profile_id": profile_id,
@@ -11895,6 +12155,7 @@ impl ControlPlane for MonarrRuntime {
         spec.detail_json = req;
         let job = self.postprocess_worker.enqueue(&spec).await?;
         self.postprocess_worker.notify_wakeup();
+        self.wanted_subtitles_cache.invalidate();
         serde_json::to_value(job).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -11923,6 +12184,7 @@ impl ControlPlane for MonarrRuntime {
             &ffmpeg_bin,
         );
         let outcome = eng.sync_sidecar(&video_path, &sidecar_path, None).await;
+        self.wanted_subtitles_cache.invalidate();
         serde_json::to_value(outcome).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -15471,6 +15733,77 @@ impl monarr_postprocess::PostProcessJobHandler for FeedsPostProcessHandler {
     }
 }
 
+#[cfg(any(
+    feature = "bt-native",
+    feature = "bt-external",
+    feature = "usenet",
+    feature = "crossseed",
+    feature = "guardian"
+))]
+impl MonarrRuntime {
+    async fn load_globe_inputs_swr(
+        &self,
+    ) -> (
+        Vec<monarr_core::TorrentPeerBatch>,
+        Vec<monarr_core::ClientVersionInfo>,
+    ) {
+        match self.globe_inputs_cache.lookup() {
+            GlobeInputsLookup::Fresh(batches, clients) => (batches, clients),
+            GlobeInputsLookup::Stale(batches, clients) => {
+                if let Some(guard) = self.globe_inputs_cache.try_claim_refresh() {
+                    let cache = Arc::clone(&self.globe_inputs_cache);
+                    let transfers = self.transfers.clone();
+                    let cancel = self.core_cancel.child_token();
+                    tokio::spawn(async move {
+                        let _inflight = guard;
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {}
+                            _ = async {
+                                let _refresh = cache.refresh_lock.lock().await;
+                                let expected_gen = cache.current_gen();
+                                let (batches_res, clients) = tokio::join!(
+                                    transfers.list_all_peers(),
+                                    transfers.client_versions(),
+                                );
+                                if let Ok(fresh_batches) = batches_res {
+                                    cache.store_if_gen(expected_gen, fresh_batches, clients);
+                                }
+                            } => {}
+                        }
+                    });
+                }
+                (batches, clients)
+            }
+            GlobeInputsLookup::Miss => {
+                let _refresh = self.globe_inputs_cache.refresh_lock.lock().await;
+                match self.globe_inputs_cache.lookup() {
+                    GlobeInputsLookup::Fresh(batches, clients)
+                    | GlobeInputsLookup::Stale(batches, clients) => (batches, clients),
+                    GlobeInputsLookup::Miss => {
+                        let expected_gen = self.globe_inputs_cache.current_gen();
+                        let (batches_res, clients) = tokio::join!(
+                            self.transfers.list_all_peers(),
+                            self.transfers.client_versions(),
+                        );
+                        match batches_res {
+                            Ok(batches) => {
+                                self.globe_inputs_cache.store_if_gen(
+                                    expected_gen,
+                                    batches.clone(),
+                                    clients.clone(),
+                                );
+                                (batches, clients)
+                            }
+                            Err(_) => (Vec::new(), clients),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(feature = "media-subtitles")]
 impl MonarrRuntime {
     async fn resolve_season_episode_for_file(
@@ -15516,85 +15849,427 @@ impl MonarrRuntime {
         (None, None)
     }
 
-    async fn compute_wanted_subtitle_slots(&self, spec: &str) -> Result<Value> {
-        let kind_filter = spec
-            .split_once(':')
-            .and_then(|(_, k)| MediaKind::parse(k.trim()));
-        let items = self.db.list_catalog_items(kind_filter).await?;
+    async fn compute_wanted_subtitle_records_db(
+        &self,
+        kind_filter: Option<MediaKind>,
+    ) -> Result<Vec<WantedSubtitleRecord>> {
+        struct WantedCatalogInfo {
+            rank: usize,
+            title: String,
+            kind: MediaKind,
+            profile_idx: usize,
+        }
+
+        struct WantedFileRawRow {
+            id: String,
+            catalog_item_id: String,
+            path: String,
+            langs_json: Option<String>,
+            sub_tracks_json: Option<String>,
+            audio_langs_json: Option<String>,
+        }
+
+        fn parse_utc_rfc3339(raw: &str) -> chrono::DateTime<chrono::Utc> {
+            chrono::DateTime::parse_from_rfc3339(raw)
+                .map(|d| d.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| chrono::Utc::now())
+        }
+
+        let loaded = self
+            .db
+            .with_conn(move |conn| {
+                let mut profiles: Vec<monarr_postprocess::SubtitleLanguageProfile> = Vec::new();
+                let mut profiles_by_id: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT id, name, is_default, items_json, cutoff_lang, min_score_episode,
+                                    min_score_movie, upgrade_enabled, upgrade_min_delta, upgrade_days_limit,
+                                    auto_sync_enabled, must_contain_json, must_not_contain_json,
+                                    created_at, updated_at
+                             FROM subtitle_language_profiles
+                             ORDER BY is_default DESC, created_at ASC",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([], |row| {
+                            let items_s: String = row.get(3)?;
+                            let must_c_s: String = row.get(11)?;
+                            let must_nc_s: String = row.get(12)?;
+                            let created_s: String = row.get(13)?;
+                            let updated_s: String = row.get(14)?;
+                            let items: Vec<monarr_postprocess::LanguageProfileItem> =
+                                serde_json::from_str(&items_s).unwrap_or_default();
+                            let only_forced =
+                                !items.is_empty() && items.iter().all(|i| i.forced);
+                            Ok(monarr_postprocess::SubtitleLanguageProfile {
+                                id: row.get(0)?,
+                                name: row.get(1)?,
+                                is_default: row.get::<_, i64>(2)? != 0,
+                                items,
+                                cutoff_lang: row.get(4)?,
+                                only_forced,
+                                min_score_episode: row.get(5)?,
+                                min_score_movie: row.get(6)?,
+                                upgrade_enabled: row.get::<_, i64>(7)? != 0,
+                                upgrade_min_delta: row.get(8)?,
+                                upgrade_days_limit: row.get(9)?,
+                                auto_sync_enabled: row.get::<_, i64>(10)? != 0,
+                                must_contain: serde_json::from_str(&must_c_s).unwrap_or_default(),
+                                must_not_contain: serde_json::from_str(&must_nc_s)
+                                    .unwrap_or_default(),
+                                created_at: parse_utc_rfc3339(&created_s),
+                                updated_at: parse_utc_rfc3339(&updated_s),
+                            })
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for r in rows {
+                        let p = r.map_err(|e| MonarrError::Database(e.to_string()))?;
+                        let idx = profiles.len();
+                        profiles_by_id.insert(p.id.clone(), idx);
+                        profiles.push(p);
+                    }
+                }
+                if profiles.is_empty() {
+                    return Ok(None);
+                }
+                let default_profile_idx = 0usize;
+
+                let mut bindings: std::collections::HashMap<String, (Option<String>, bool)> =
+                    std::collections::HashMap::new();
+                {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT catalog_item_id, profile_id, disabled FROM item_subtitle_profiles",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, Option<String>>(1)?,
+                                r.get::<_, i64>(2)? != 0,
+                            ))
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for r in rows {
+                        let (cid, pid, dis) = r.map_err(|e| MonarrError::Database(e.to_string()))?;
+                        bindings.insert(cid, (pid, dis));
+                    }
+                }
+
+                let mut catalog_map: std::collections::HashMap<String, WantedCatalogInfo> =
+                    std::collections::HashMap::new();
+                {
+                    let sql = if kind_filter.is_some() {
+                        "SELECT id, kind, title FROM catalog_items WHERE kind = ?1 ORDER BY title ASC, id ASC"
+                    } else {
+                        "SELECT id, kind, title FROM catalog_items ORDER BY title ASC, id ASC"
+                    };
+                    let mut stmt = conn
+                        .prepare(sql)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let mapper = |r: &monarr_db::rusqlite::Row<'_>| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    };
+                    let rows = if let Some(k) = kind_filter {
+                        stmt.query_map(monarr_db::rusqlite::params![k.as_str()], mapper)
+                    } else {
+                        stmt.query_map([], mapper)
+                    }
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for (rank, r) in rows.enumerate() {
+                        let (cid, kind_s, title) =
+                            r.map_err(|e| MonarrError::Database(e.to_string()))?;
+                        let profile_idx = match bindings.get(&cid) {
+                            Some((_, true)) => continue,
+                            Some((Some(pid), false)) => profiles_by_id
+                                .get(pid)
+                                .copied()
+                                .unwrap_or(default_profile_idx),
+                            _ => default_profile_idx,
+                        };
+                        let kind = MediaKind::parse(&kind_s).unwrap_or(MediaKind::Movie);
+                        catalog_map.insert(
+                            cid,
+                            WantedCatalogInfo {
+                                rank,
+                                title,
+                                kind,
+                                profile_idx,
+                            },
+                        );
+                    }
+                }
+                if catalog_map.is_empty() {
+                    return Ok(None);
+                }
+
+                let mut tracks_by_file: std::collections::HashMap<
+                    String,
+                    Vec<monarr_postprocess::SubtitleTrackRow>,
+                > = std::collections::HashMap::new();
+                {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT id, media_file_id, catalog_item_id, language, forced,
+                                    hearing_impaired, provider, score, hash_matched, synced, created_at
+                             FROM subtitle_tracks",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([], |r| {
+                            let created_s: String = r.get(10)?;
+                            let created_at = parse_utc_rfc3339(&created_s);
+                            Ok(monarr_postprocess::SubtitleTrackRow {
+                                id: r.get(0)?,
+                                media_file_id: r.get(1)?,
+                                catalog_item_id: r.get(2)?,
+                                path: String::new(),
+                                language: r.get(3)?,
+                                format: String::new(),
+                                forced: r.get::<_, i64>(4)? != 0,
+                                hearing_impaired: r.get::<_, i64>(5)? != 0,
+                                provider: r.get(6)?,
+                                provider_sub_id: None,
+                                release_name: None,
+                                score: r.get(7)?,
+                                hash_matched: r.get::<_, i64>(8)? != 0,
+                                synced: r.get::<_, i64>(9)? != 0,
+                                sync_engine: String::new(),
+                                sync_offset_ms: None,
+                                sync_error: None,
+                                size_bytes: 0,
+                                sha256: None,
+                                created_at,
+                                updated_at: created_at,
+                            })
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for r in rows {
+                        let t = r.map_err(|e| MonarrError::Database(e.to_string()))?;
+                        if catalog_map.contains_key(&t.catalog_item_id) {
+                            tracks_by_file
+                                .entry(t.media_file_id.clone())
+                                .or_default()
+                                .push(t);
+                        }
+                    }
+                }
+
+                let mut files: Vec<WantedFileRawRow> = Vec::new();
+                {
+                    let sql = if kind_filter.is_some() {
+                        "SELECT mf.id, mf.catalog_item_id, mf.path,
+                                NULLIF(NULLIF(mfd.languages_json, ''), '[]'),
+                                CASE
+                                  WHEN mfd.mediainfo_json IS NOT NULL AND json_valid(mfd.mediainfo_json) = 1
+                                  THEN NULLIF(json_extract(mfd.mediainfo_json, '$.subtitle_tracks'), '[]')
+                                  ELSE NULL
+                                END,
+                                CASE
+                                  WHEN (mfd.languages_json IS NULL OR mfd.languages_json IN ('', '[]'))
+                                       AND mfd.mediainfo_json IS NOT NULL AND json_valid(mfd.mediainfo_json) = 1
+                                  THEN NULLIF(json_extract(mfd.mediainfo_json, '$.audio_languages'), '[]')
+                                  ELSE NULL
+                                END
+                         FROM media_files mf
+                         INNER JOIN catalog_items ci ON ci.id = mf.catalog_item_id
+                         LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
+                         WHERE mf.superseded = 0 AND ci.kind = ?1"
+                    } else {
+                        "SELECT mf.id, mf.catalog_item_id, mf.path,
+                                NULLIF(NULLIF(mfd.languages_json, ''), '[]'),
+                                CASE
+                                  WHEN mfd.mediainfo_json IS NOT NULL AND json_valid(mfd.mediainfo_json) = 1
+                                  THEN NULLIF(json_extract(mfd.mediainfo_json, '$.subtitle_tracks'), '[]')
+                                  ELSE NULL
+                                END,
+                                CASE
+                                  WHEN (mfd.languages_json IS NULL OR mfd.languages_json IN ('', '[]'))
+                                       AND mfd.mediainfo_json IS NOT NULL AND json_valid(mfd.mediainfo_json) = 1
+                                  THEN NULLIF(json_extract(mfd.mediainfo_json, '$.audio_languages'), '[]')
+                                  ELSE NULL
+                                END
+                         FROM media_files mf
+                         LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
+                         WHERE mf.superseded = 0"
+                    };
+                    let mut stmt = conn
+                        .prepare(sql)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let mapper = |r: &monarr_db::rusqlite::Row<'_>| {
+                        Ok(WantedFileRawRow {
+                            id: r.get(0)?,
+                            catalog_item_id: r.get(1)?,
+                            path: r.get(2)?,
+                            langs_json: r.get(3)?,
+                            sub_tracks_json: r.get(4)?,
+                            audio_langs_json: r.get(5)?,
+                        })
+                    };
+                    let rows = if let Some(k) = kind_filter {
+                        stmt.query_map(monarr_db::rusqlite::params![k.as_str()], mapper)
+                    } else {
+                        stmt.query_map([], mapper)
+                    }
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for r in rows {
+                        let mf = r.map_err(|e| MonarrError::Database(e.to_string()))?;
+                        if catalog_map.contains_key(&mf.catalog_item_id) {
+                            files.push(mf);
+                        }
+                    }
+                }
+
+                Ok(Some((profiles, catalog_map, tracks_by_file, files)))
+            })
+            .await?;
+
+        let Some((profiles, catalog_map, tracks_by_file, files)) = loaded else {
+            return Ok(Vec::new());
+        };
+
         let now = chrono::Utc::now();
-        let mut wanted_items = Vec::new();
-        for item in items {
-            let Some(profile) = monarr_postprocess::providers::resolve_effective_profile_for_item(
-                &self.db, &item.id,
-            )
-            .await?
-            else {
+        let mut kept: Vec<(usize, WantedSubtitleRecord)> = Vec::new();
+        for mf in files {
+            let Some(cat) = catalog_map.get(&mf.catalog_item_id) else {
                 continue;
             };
-            let files = self.db.list_media_files(Some(item.id.clone())).await?;
-            let is_movie = matches!(item.kind, MediaKind::Movie);
-            for mf in files {
-                let db_tracks =
-                    monarr_postprocess::providers::list_subtitle_tracks_for_file(&self.db, &mf.id)
-                        .await
-                        .unwrap_or_default();
-                let embedded_tracks =
-                    monarr_postprocess::probe_embedded_tracks_cached(&self.db, &mf.id, &mf.path)
-                        .await
-                        .map(|r| r.tracks)
-                        .unwrap_or_default();
-                let audio_langs: Vec<String> = self
-                    .db
-                    .get_media_file_details(&mf.id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|d| {
-                        d.languages_json.as_array().map(|arr| {
-                            arr.iter()
-                                .filter_map(Value::as_str)
-                                .map(ToOwned::to_owned)
-                                .collect::<Vec<_>>()
-                        })
-                    })
-                    .unwrap_or_default();
-                let slots: Vec<monarr_postprocess::WantedLanguageSlot> =
-                    monarr_postprocess::evaluate_profile_for_file(
-                        &profile,
-                        &audio_langs,
-                        &embedded_tracks,
-                        &db_tracks,
-                        is_movie,
-                        now,
-                    )
-                    .into_iter()
-                    .filter(|s| s.needs_download || s.is_upgrade)
-                    .collect();
-                let unsynced_tracks: Vec<String> = db_tracks
-                    .iter()
-                    .filter(|t| !t.synced)
-                    .map(|t| t.id.clone())
-                    .collect();
-                if !slots.is_empty() || !unsynced_tracks.is_empty() {
-                    wanted_items.push(json!({
-                        "catalog_item_id": item.id,
-                        "title": item.title,
-                        "kind": item.kind,
-                        "media_file_id": mf.id,
-                        "path": mf.path,
-                        "profile_id": profile.id,
-                        "missing_slots": slots,
-                        "unsynced_track_ids": unsynced_tracks,
-                    }));
+            let profile = &profiles[cat.profile_idx];
+            let is_movie = matches!(cat.kind, MediaKind::Movie);
+            let db_tracks = tracks_by_file.get(&mf.id).map(Vec::as_slice).unwrap_or(&[]);
+            // Consume DB-cached embedded tracks and audio languages only; never stat/probe disk per-file here.
+            let embedded_tracks = monarr_postprocess::subtitles::parse_cached_embedded_tracks_json(
+                mf.sub_tracks_json.as_deref(),
+            );
+            let audio_langs = monarr_postprocess::subtitles::parse_cached_audio_languages_json(
+                mf.langs_json.as_deref().or(mf.audio_langs_json.as_deref()),
+            );
+            let slots: Vec<monarr_postprocess::WantedLanguageSlot> =
+                monarr_postprocess::evaluate_profile_for_file(
+                    profile,
+                    &audio_langs,
+                    &embedded_tracks,
+                    db_tracks,
+                    is_movie,
+                    now,
+                )
+                .into_iter()
+                .filter(|s| s.needs_download || s.is_upgrade)
+                .collect();
+            let unsynced_tracks: Vec<String> = db_tracks
+                .iter()
+                .filter(|t| !t.synced)
+                .map(|t| t.id.clone())
+                .collect();
+            if !slots.is_empty() || !unsynced_tracks.is_empty() {
+                kept.push((
+                    cat.rank,
+                    WantedSubtitleRecord {
+                        catalog_item_id: mf.catalog_item_id,
+                        title: cat.title.clone(),
+                        kind: cat.kind,
+                        media_file_id: mf.id,
+                        path: std::path::PathBuf::from(mf.path),
+                        profile_id: profile.id.clone(),
+                        missing_slots: slots,
+                        unsynced_track_ids: unsynced_tracks,
+                    },
+                ));
+            }
+        }
+        kept.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path.cmp(&b.1.path)));
+        Ok(kept.into_iter().map(|(_, rec)| rec).collect())
+    }
+
+    async fn compute_wanted_subtitle_slots(&self, spec: &str) -> Result<Value> {
+        let (base_spec, query_spec) = spec.split_once('?').unwrap_or((spec, ""));
+        let kind_filter = base_spec
+            .split_once(':')
+            .and_then(|(_, k)| MediaKind::parse(k.trim()));
+        let mut req_offset: Option<usize> = None;
+        let mut req_limit: Option<usize> = None;
+        if !query_spec.is_empty() {
+            for pair in query_spec.split('&') {
+                let Some((k, v)) = pair.split_once('=') else {
+                    continue;
+                };
+                match k.trim() {
+                    "offset" => {
+                        if let Ok(n) = v.trim().parse::<usize>() {
+                            req_offset = Some(n);
+                        }
+                    }
+                    "limit" => {
+                        if let Ok(n) = v.trim().parse::<usize>() {
+                            req_limit = Some(n.clamp(1, 200));
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-        Ok(json!({
-            "item_id": spec,
-            "wanted": true,
-            "count": wanted_items.len(),
-            "items": wanted_items,
-        }))
+
+        let all_wanted: Arc<Vec<WantedSubtitleRecord>> = if let Some(cached) =
+            self.wanted_subtitles_cache.get_fresh(kind_filter)
+        {
+            cached
+        } else {
+            let _build_guard = self.wanted_subtitles_cache.build_lock.lock().await;
+            if let Some(cached) = self.wanted_subtitles_cache.get_fresh(kind_filter) {
+                cached
+            } else {
+                let expected_gen = self.wanted_subtitles_cache.current_gen();
+                let built = Arc::new(self.compute_wanted_subtitle_records_db(kind_filter).await?);
+                self.wanted_subtitles_cache.store_if_gen(
+                    expected_gen,
+                    kind_filter,
+                    Arc::clone(&built),
+                );
+                built
+            }
+        };
+
+        let total = all_wanted.len();
+        let is_paginated = req_offset.is_some() || req_limit.is_some();
+        if is_paginated {
+            let offset = req_offset.unwrap_or(0);
+            let limit = req_limit.unwrap_or(50);
+            let items: Vec<Value> = all_wanted
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .map(WantedSubtitleRecord::to_json)
+                .collect();
+            Ok(json!({
+                "item_id": spec,
+                "wanted": true,
+                "paginated": true,
+                "total": total,
+                "count": total,
+                "offset": offset,
+                "limit": limit,
+                "items": items,
+            }))
+        } else {
+            let items: Vec<Value> = all_wanted
+                .iter()
+                .map(WantedSubtitleRecord::to_json)
+                .collect();
+            Ok(json!({
+                "item_id": spec,
+                "wanted": true,
+                "total": total,
+                "count": total,
+                "items": items,
+            }))
+        }
     }
 
     async fn subtitles_handle_delete_track(&self, req: &Value) -> Result<Value> {
@@ -15648,6 +16323,7 @@ impl MonarrRuntime {
             },
         )
         .await;
+        self.wanted_subtitles_cache.invalidate();
         Ok(json!({ "deleted": deleted, "track_id": track_id, "file_removed": file_removed }))
     }
 
@@ -15763,6 +16439,7 @@ impl MonarrRuntime {
             },
         )
         .await;
+        self.wanted_subtitles_cache.invalidate();
         serde_json::to_value(row).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -15883,6 +16560,7 @@ impl MonarrRuntime {
             },
         )
         .await;
+        self.wanted_subtitles_cache.invalidate();
         serde_json::to_value(entry).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -19783,5 +20461,300 @@ mod tests {
                 "monarr.db-wal must be truncated to 0 bytes after checkpoint_truncate"
             );
         }
+    }
+
+    #[cfg(feature = "media-subtitles")]
+    #[tokio::test]
+    async fn subtitles_wanted_bulk_pagination_uses_mediainfo_cache_without_disk_stat() {
+        let tmp = TempDirGuard::new("monarr-sub-wanted-fast");
+        let rt = build_test_runtime(&tmp.0).await;
+        rt.toggle_module(ModuleId::MediaSubtitles, true)
+            .await
+            .expect("enable media-subtitles");
+
+        let now_s = chrono::Utc::now().to_rfc3339();
+        // Seed 3,000 media files pointing to non-existent paths in a single SQLite transaction:
+        // - 200 catalog items (100 tv, 100 movie), 15 files each = 3,000 files
+        // - Every 3rd file has DB-cached embedded English subtitle track in `mediainfo_json` -> satisfied!
+        // - 1 movie item has `item_subtitle_profiles.disabled = 1` -> excluded!
+        // - 1 superseded file (`superseded = 1`) -> excluded!
+        rt.db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let embedded_en = serde_json::json!({
+                    "subtitle_tracks": [{
+                        "stream_index": 2,
+                        "codec": "subrip",
+                        "language": "eng",
+                        "forced": false,
+                        "hearing_impaired": false
+                    }]
+                })
+                .to_string();
+                for i in 0..200usize {
+                    let kind = if i % 2 == 0 { "movie" } else { "tv" };
+                    let item_id = format!("item-{i:03}");
+                    let title = format!("Title {i:03}");
+                    tx.execute(
+                        "INSERT INTO catalog_items (id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, 2024, NULL, 1, 'default', '/nonexistent/root', 'available', '{}', ?4, ?4)",
+                        monarr_db::rusqlite::params![item_id, kind, title, now_s],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    if i == 0 {
+                        tx.execute(
+                            "INSERT INTO item_subtitle_profiles (catalog_item_id, profile_id, disabled, updated_at)
+                             VALUES (?1, NULL, 1, ?2)",
+                            monarr_db::rusqlite::params![item_id, now_s],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    }
+                    for f in 0..15usize {
+                        let mf_id = format!("mf-{i:03}-{f:02}");
+                        let path = format!("/nonexistent/media/{item_id}/file-{f:02}.mkv");
+                        tx.execute(
+                            "INSERT INTO media_files (id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at, superseded)
+                             VALUES (?1, ?2, ?3, 1024, 0, 0, '1080p', 100, NULL, ?4, 0)",
+                            monarr_db::rusqlite::params![mf_id, item_id, path, now_s],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        if f % 3 == 0 {
+                            tx.execute(
+                                "INSERT INTO media_file_details (media_file_id, node_ids_json, quality_json, custom_formats_json, languages_json, mediainfo_json, mediainfo_probed_at, mediainfo_fingerprint, updated_at)
+                                 VALUES (?1, '[]', '{}', '[]', '[]', ?2, ?3, '0:0:0:0', ?3)",
+                                monarr_db::rusqlite::params![mf_id, embedded_en, now_s],
+                            )
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        }
+                    }
+                }
+                // Extra superseded file must never appear in wanted.
+                tx.execute(
+                    "INSERT INTO media_files (id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at, superseded)
+                     VALUES ('mf-superseded', 'item-002', '/nonexistent/media/item-002/old.mkv', 1024, 0, 0, '720p', 50, NULL, ?1, 1)",
+                    monarr_db::rusqlite::params![now_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
+            .expect("seed 3000 media files");
+
+        // Item 000 is disabled (15 files), remaining 199 items each have 10 uncached files missing `en` (5/15 have embedded `en`) => 1,990 wanted.
+        let started = std::time::Instant::now();
+        let page1 = rt
+            .subtitles_item_tracks("__wanted__?offset=10&limit=25")
+            .await
+            .expect("paginated wanted");
+        let cold_elapsed = started.elapsed();
+        assert!(
+            cold_elapsed < std::time::Duration::from_millis(500),
+            "cold paginated wanted across 3,000 files took {cold_elapsed:?}"
+        );
+        assert_eq!(page1["wanted"], json!(true));
+        assert_eq!(page1["paginated"], json!(true));
+        assert_eq!(page1["total"], json!(1990));
+        assert_eq!(page1["count"], json!(1990));
+        assert_eq!(page1["offset"], json!(10));
+        assert_eq!(page1["limit"], json!(25));
+        let items = page1["items"].as_array().unwrap();
+        assert_eq!(items.len(), 25);
+        assert_eq!(items[0]["catalog_item_id"], json!("item-002"));
+        assert!(!items
+            .iter()
+            .any(|v| v["media_file_id"] == json!("mf-superseded")));
+
+        // Page 0 starts with item-001 (10 wanted files).
+        let page0 = rt
+            .subtitles_item_tracks("__wanted__?offset=0&limit=5")
+            .await
+            .expect("page0 wanted");
+        assert_eq!(page0["items"][0]["catalog_item_id"], json!("item-001"));
+
+        // Kind-filtered pagination (movies only: 99 active movie items * 10 wanted = 990).
+        let movies_page = rt
+            .subtitles_item_tracks("__wanted__:movie?offset=0&limit=5")
+            .await
+            .expect("movie wanted");
+        assert_eq!(movies_page["total"], json!(990));
+        assert_eq!(movies_page["items"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            movies_page["items"][0]["catalog_item_id"],
+            json!("item-002")
+        );
+
+        // Mutating an item profile invalidates wanted cache immediately.
+        rt.subtitles_set_item_profile("item-001", "__disable__")
+            .await
+            .expect("disable item-001");
+        let after_disable = rt
+            .subtitles_item_tracks("__wanted__?offset=0&limit=5")
+            .await
+            .expect("wanted after disable");
+        assert_eq!(after_disable["total"], json!(1980));
+        assert_eq!(
+            after_disable["items"][0]["catalog_item_id"],
+            json!("item-002")
+        );
+    }
+
+    #[cfg(feature = "bt-external")]
+    #[tokio::test]
+    async fn globe_snapshot_cold_bounded_and_swr_cached() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let info_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let info_calls_srv = Arc::clone(&info_calls);
+        let peer_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peer_calls_srv = Arc::clone(&peer_calls);
+
+        let mut torrents = Vec::new();
+        for i in 0..20 {
+            torrents.push(json!({
+                "hash": format!("dormant{i:033}"),
+                "name": format!("Dormant {i}"),
+                "state": "stalledUP",
+                "dlspeed": 0,
+                "upspeed": 0,
+                "num_seeds": 0,
+                "num_leechs": 0,
+                "connections_count": 0
+            }));
+        }
+        for i in 0..30 {
+            torrents.push(json!({
+                "hash": format!("active{i:034}"),
+                "name": format!("Active {i}"),
+                "state": "uploading",
+                "dlspeed": 0,
+                "upspeed": 1000 + i,
+                "num_seeds": 0,
+                "num_leechs": 1,
+                "connections_count": 1
+            }));
+        }
+        let info_body = Arc::new(serde_json::to_string(&torrents).unwrap());
+        let slow_hash = format!("active{:034}", 29);
+
+        let srv_handle = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let info_calls_c = Arc::clone(&info_calls_srv);
+                let peer_calls_c = Arc::clone(&peer_calls_srv);
+                let info_body_c = Arc::clone(&info_body);
+                let slow_hash_c = slow_hash.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let body = if path.starts_with("/api/v2/torrents/info") {
+                        info_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        (*info_body_c).clone()
+                    } else if path.starts_with("/api/v2/sync/torrentPeers") {
+                        peer_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if path.contains(&slow_hash_c) {
+                            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                        }
+                        json!({
+                            "peers": {
+                                "8.8.8.8:51413": {
+                                    "ip": "8.8.8.8",
+                                    "port": 51413,
+                                    "client": "qBittorrent/5.0.0",
+                                    "progress": 1.0,
+                                    "dl_speed": 0,
+                                    "up_speed": 4096,
+                                    "downloaded": 0,
+                                    "uploaded": 4096,
+                                    "flags": "U",
+                                    "connection": "BT",
+                                    "country_code": "US"
+                                }
+                            }
+                        })
+                        .to_string()
+                    } else if path.starts_with("/api/v2/app/version") {
+                        "v5.0.0".to_string()
+                    } else if path.starts_with("/api/v2/app/webapiVersion") {
+                        "2.11.0".to_string()
+                    } else if path.starts_with("/api/v2/app/buildInfo") {
+                        r#"{"libtorrent":"2.0.10"}"#.to_string()
+                    } else {
+                        "Ok.".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let tmp = TempDirGuard::new("monarr-globe-swr");
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.0.clone();
+        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
+        cfg.clients.qbittorrent = Some(monarr_core::config::QbittorrentConfig {
+            id: None,
+            url: format!("http://{addr}"),
+            username: String::new(),
+            password: SecretString::new(""),
+            default_category: None,
+            read_only: false,
+            allowed_write_categories: Vec::new(),
+            audit_concurrency: 4,
+        });
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+
+        let started = std::time::Instant::now();
+        let snap1 = rt.globe_snapshot(None, None).await.expect("cold snapshot");
+        let cold_elapsed = started.elapsed();
+        assert!(
+            cold_elapsed < std::time::Duration::from_millis(2000),
+            "cold globe_snapshot exceeded budget: {cold_elapsed:?}"
+        );
+        assert!(
+            !snap1["peers"].as_array().unwrap().is_empty(),
+            "expected mapped peers in snapshot"
+        );
+        assert!(!snap1.to_string().contains("8.8.8.8"));
+
+        // Second call within TTL uses cache with zero extra qBittorrent requests.
+        let calls_before_warm = info_calls.load(std::sync::atomic::Ordering::SeqCst);
+        let warm_started = std::time::Instant::now();
+        let _snap2 = rt.globe_snapshot(None, None).await.expect("warm snapshot");
+        assert!(warm_started.elapsed() < std::time::Duration::from_millis(100));
+        assert_eq!(
+            info_calls.load(std::sync::atomic::Ordering::SeqCst),
+            calls_before_warm
+        );
+
+        // Age cached snapshot beyond fresh TTL (3s) into stale-while-revalidate window (<120s).
+        {
+            let mut g = rt.globe_inputs_cache.state.lock().unwrap();
+            if let Some(ref mut cached) = g.1 {
+                cached.fetched_at = std::time::Instant::now() - std::time::Duration::from_secs(10);
+            }
+        }
+        let swr_started = std::time::Instant::now();
+        let snap3 = rt.globe_snapshot(None, None).await.expect("swr snapshot");
+        assert!(
+            swr_started.elapsed() < std::time::Duration::from_millis(100),
+            "SWR globe_snapshot must return immediately without blocking"
+        );
+        assert!(!snap3["peers"].as_array().unwrap().is_empty());
+
+        let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
+        srv_handle.abort();
     }
 }

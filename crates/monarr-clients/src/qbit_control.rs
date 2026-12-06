@@ -11,6 +11,13 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
 
+const QBIT_GLOBE_PEERS_FRESH_TTL: std::time::Duration = std::time::Duration::from_secs(4);
+const QBIT_GLOBE_INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const QBIT_GLOBE_PER_TORRENT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
+const QBIT_GLOBE_FANOUT_BUDGET: std::time::Duration = std::time::Duration::from_millis(1200);
+const MAX_GLOBE_PEER_TORRENTS: usize = 24;
+const GLOBE_PEER_FETCH_CONCURRENCY: usize = 12;
+
 #[derive(Debug, Default, Deserialize)]
 struct QbitPropertiesJson {
     #[serde(default)]
@@ -673,8 +680,9 @@ impl QbittorrentBackend {
         }
         let joined = peers.join("|");
         self.post_form_with_retry("/api/v2/transfer/banPeers", &[("peers", joined.as_str())])
-            .await
-            .map(|_| ())
+            .await?;
+        *self.globe_peers_cache.lock().await = None;
+        Ok(())
     }
 
     pub(crate) async fn get_global_limits_impl(&self) -> Result<GlobalSpeedLimits> {
@@ -744,21 +752,29 @@ impl QbittorrentBackend {
         {
             let guard = self.globe_peers_cache.lock().await;
             if let Some((at, ref cached)) = *guard {
-                if at.elapsed() < std::time::Duration::from_secs(2) {
+                if at.elapsed() < QBIT_GLOBE_PEERS_FRESH_TTL {
                     return Ok(cached.clone());
                 }
             }
         }
 
-        let body = self
-            .get_json_or_text_with_retry("/api/v2/torrents/info")
-            .await?;
+        let body = tokio::time::timeout(QBIT_GLOBE_INFO_TIMEOUT, async {
+            self.ensure_auth().await?;
+            self.get_json_or_text_with_retry("/api/v2/torrents/info")
+                .await
+        })
+        .await
+        .map_err(|_| MonarrError::Transfer {
+            backend: "qbittorrent".into(),
+            message: "timed out fetching /api/v2/torrents/info for globe peers".into(),
+        })??;
         let mut candidates: Vec<QbitPeerCandidateJson> =
             serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
                 backend: "qbittorrent".into(),
                 message: format!("invalid /api/v2/torrents/info response: {e}"),
             })?;
 
+        // Skip dormant/zero-peer torrents so large seeding libraries avoid redundant peer RPCs.
         candidates.retain(|t| {
             t.dlspeed > 0
                 || t.upspeed > 0
@@ -767,70 +783,102 @@ impl QbittorrentBackend {
                 || t.num_leechs > 0
         });
         candidates.sort_by(|a, b| {
+            let active_a = u8::from(a.dlspeed > 0 || a.upspeed > 0);
+            let active_b = u8::from(b.dlspeed > 0 || b.upspeed > 0);
             let ra = a.dlspeed.saturating_add(a.upspeed);
             let rb = b.dlspeed.saturating_add(b.upspeed);
             let swa = a.num_seeds.max(0).saturating_add(a.num_leechs.max(0));
             let swb = b.num_seeds.max(0).saturating_add(b.num_leechs.max(0));
-            rb.cmp(&ra)
+            active_b
+                .cmp(&active_a)
+                .then_with(|| rb.cmp(&ra))
                 .then_with(|| b.connections_count.max(0).cmp(&a.connections_count.max(0)))
                 .then_with(|| swb.cmp(&swa))
                 .then_with(|| b.last_activity.cmp(&a.last_activity))
         });
-        candidates.truncate(80);
+        candidates.truncate(MAX_GLOBE_PEER_TORRENTS);
 
-        let batches: Vec<Option<TorrentPeerBatch>> = stream::iter(candidates)
-            .map(|t| async move {
-                let path = format!("/api/v2/sync/torrentPeers?hash={}&rid=0", t.hash);
-                let body = self.get_json_or_text_with_retry(&path).await.ok()?;
-                let parsed: QbitPeersResponse = serde_json::from_str(&body).ok()?;
-                let peers: Vec<TransferPeerInfo> = parsed
-                    .peers
-                    .into_values()
-                    .map(|p| {
-                        let country = map_qbit_peer_country(&p);
-                        TransferPeerInfo {
-                            ip: p.ip,
-                            port: p.port,
-                            client: p.client,
-                            progress: p.progress,
-                            download_rate_bps: p.dl_speed,
-                            upload_rate_bps: p.up_speed,
-                            downloaded_bytes: p.downloaded,
-                            uploaded_bytes: p.uploaded,
-                            flags: p.flags,
-                            connection: p.connection,
-                            country,
-                            rtt_ms: None,
-                            is_inbound: None,
-                            have_rx_count: 0,
-                        }
+        let mut out = Vec::with_capacity(candidates.len());
+        if !candidates.is_empty() {
+            let mut peer_stream = stream::iter(candidates)
+                .map(|t| async move {
+                    let path = format!("/api/v2/sync/torrentPeers?hash={}&rid=0", t.hash);
+                    let body = tokio::time::timeout(
+                        QBIT_GLOBE_PER_TORRENT_TIMEOUT,
+                        self.get_json_or_text_with_retry(&path),
+                    )
+                    .await
+                    .ok()?
+                    .ok()?;
+                    let parsed: QbitPeersResponse = serde_json::from_str(&body).ok()?;
+                    let peers: Vec<TransferPeerInfo> = parsed
+                        .peers
+                        .into_values()
+                        .map(|p| {
+                            let country = map_qbit_peer_country(&p);
+                            TransferPeerInfo {
+                                ip: p.ip,
+                                port: p.port,
+                                client: p.client,
+                                progress: p.progress,
+                                download_rate_bps: p.dl_speed,
+                                upload_rate_bps: p.up_speed,
+                                downloaded_bytes: p.downloaded,
+                                uploaded_bytes: p.uploaded,
+                                flags: p.flags,
+                                connection: p.connection,
+                                country,
+                                rtt_ms: None,
+                                is_inbound: None,
+                                have_rx_count: 0,
+                            }
+                        })
+                        .collect();
+                    if peers.is_empty() {
+                        return None;
+                    }
+                    let candidate_peers = usize::try_from(
+                        t.num_seeds
+                            .max(0)
+                            .saturating_add(t.num_leechs.max(0))
+                            .max(t.connections_count.max(0)),
+                    )
+                    .unwrap_or(0)
+                    .max(peers.len());
+                    Some(TorrentPeerBatch {
+                        info_hash: t.hash,
+                        name: t.name,
+                        backend: TransferBackendKind::Qbittorrent,
+                        state: Self::map_state(&t.state),
+                        candidate_peers,
+                        peers,
                     })
-                    .collect();
-                if peers.is_empty() {
-                    return None;
-                }
-                let candidate_peers = usize::try_from(
-                    t.num_seeds
-                        .max(0)
-                        .saturating_add(t.num_leechs.max(0))
-                        .max(t.connections_count.max(0)),
-                )
-                .unwrap_or(0)
-                .max(peers.len());
-                Some(TorrentPeerBatch {
-                    info_hash: t.hash,
-                    name: t.name,
-                    backend: TransferBackendKind::Qbittorrent,
-                    state: Self::map_state(&t.state),
-                    candidate_peers,
-                    peers,
                 })
-            })
-            .buffer_unordered(8)
-            .collect()
-            .await;
+                .buffer_unordered(GLOBE_PEER_FETCH_CONCURRENCY);
 
-        let out: Vec<TorrentPeerBatch> = batches.into_iter().flatten().collect();
+            let deadline = tokio::time::Instant::now() + QBIT_GLOBE_FANOUT_BUDGET;
+            loop {
+                tokio::select! {
+                    biased;
+                    next = peer_stream.next() => {
+                        match next {
+                            Some(Some(batch)) => out.push(batch),
+                            Some(None) => {}
+                            None => break,
+                        }
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        tracing::debug!(
+                            collected = out.len(),
+                            budget_ms = QBIT_GLOBE_FANOUT_BUDGET.as_millis() as u64,
+                            "qBittorrent globe peer fan-out hit budget; returning collected batches"
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+
         let mut guard = self.globe_peers_cache.lock().await;
         *guard = Some((std::time::Instant::now(), out.clone()));
         Ok(out)
@@ -968,6 +1016,151 @@ mod tests {
         assert_eq!(
             map_qbit_peer_country(&empty_code).as_deref(),
             Some("Netherlands")
+        );
+    }
+
+    #[tokio::test]
+    async fn list_all_peers_skips_dormant_caps_candidates_and_respects_budget() {
+        use axum::extract::Query;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use monarr_core::config::QbittorrentConfig;
+        use monarr_core::SecretString;
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let queried_hashes = Arc::new(Mutex::new(Vec::<String>::new()));
+        let queried_c = Arc::clone(&queried_hashes);
+
+        let mut torrents = Vec::new();
+        // 30 dormant torrents (must be skipped completely).
+        for i in 0..30 {
+            torrents.push(serde_json::json!({
+                "hash": format!("dormant{i:033}"),
+                "name": format!("Dormant {i}"),
+                "state": "stalledUP",
+                "dlspeed": 0,
+                "upspeed": 0,
+                "num_seeds": 0,
+                "num_leechs": 0,
+                "connections_count": 0,
+                "last_activity": 100
+            }));
+        }
+        // 28 active torrents + 4 idle torrents with connected peers (only top 24 active must run).
+        for i in 0..28 {
+            torrents.push(serde_json::json!({
+                "hash": format!("active{i:034}"),
+                "name": format!("Active {i}"),
+                "state": "uploading",
+                "dlspeed": 0,
+                "upspeed": (1000 + i) as u64,
+                "num_seeds": 0,
+                "num_leechs": 1,
+                "connections_count": 1,
+                "last_activity": 200
+            }));
+        }
+        for i in 0..4 {
+            torrents.push(serde_json::json!({
+                "hash": format!("idlepeer{i:032}"),
+                "name": format!("IdlePeer {i}"),
+                "state": "stalledUP",
+                "dlspeed": 0,
+                "upspeed": 0,
+                "num_seeds": 1,
+                "num_leechs": 0,
+                "connections_count": 1,
+                "last_activity": 150
+            }));
+        }
+        let info_payload = Arc::new(torrents);
+        let slow_hash = format!("active{:034}", 27);
+
+        let app = Router::new()
+            .route(
+                "/api/v2/torrents/info",
+                get({
+                    let info = Arc::clone(&info_payload);
+                    move || {
+                        let info = Arc::clone(&info);
+                        async move { Json((*info).clone()) }
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/sync/torrentPeers",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let queried_c = Arc::clone(&queried_c);
+                    let slow_hash = slow_hash.clone();
+                    async move {
+                        let h = q.get("hash").cloned().unwrap_or_default();
+                        queried_c.lock().unwrap().push(h.clone());
+                        if h == slow_hash {
+                            // Exceeds per-torrent 750ms timeout so it must not stall fan-out.
+                            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                        }
+                        Json(serde_json::json!({
+                            "peers": {
+                                "8.8.8.8:51413": {
+                                    "ip": "8.8.8.8",
+                                    "port": 51413,
+                                    "client": "qBittorrent/5.0.0",
+                                    "progress": 1.0,
+                                    "dl_speed": 0,
+                                    "up_speed": 1000,
+                                    "downloaded": 0,
+                                    "uploaded": 100,
+                                    "flags": "U",
+                                    "connection": "BT",
+                                    "country_code": "US"
+                                }
+                            }
+                        }))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = QbittorrentBackend::new(QbittorrentConfig {
+            id: None,
+            url: format!("http://{addr}"),
+            username: String::new(),
+            password: SecretString::new(""),
+            default_category: None,
+            read_only: false,
+            allowed_write_categories: Vec::new(),
+            audit_concurrency: 4,
+        })
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let batches = client.list_all_peers_impl().await.unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(2000),
+            "list_all_peers_impl took too long: {elapsed:?}"
+        );
+        let queried = queried_hashes.lock().unwrap().clone();
+        assert_eq!(queried.len(), MAX_GLOBE_PEER_TORRENTS);
+        assert!(queried.iter().all(|h| h.starts_with("active")));
+        assert!(!queried.iter().any(|h| h.starts_with("dormant")));
+        assert!(!queried.iter().any(|h| h.starts_with("idlepeer")));
+        // The 23 fast active torrents completed within budget even while one timed out.
+        assert_eq!(batches.len(), MAX_GLOBE_PEER_TORRENTS - 1);
+
+        // Second call within TTL hits cache with zero extra HTTP requests.
+        let cached = client.list_all_peers_impl().await.unwrap();
+        assert_eq!(cached.len(), batches.len());
+        assert_eq!(
+            queried_hashes.lock().unwrap().len(),
+            MAX_GLOBE_PEER_TORRENTS
         );
     }
 }

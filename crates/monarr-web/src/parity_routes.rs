@@ -2512,9 +2512,11 @@ async fn api_subtitles_wanted(
         Ok(k) => k,
         Err(r) => return r,
     };
+    let offset = q.offset.unwrap_or(0);
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
     let wanted_key = match kind {
-        Some(k) => format!("__wanted__:{}", k.as_str()),
-        None => "__wanted__".to_string(),
+        Some(k) => format!("__wanted__:{}?offset={offset}&limit={limit}", k.as_str()),
+        None => format!("__wanted__?offset={offset}&limit={limit}"),
     };
     let res = match st.control.subtitles_item_tracks(&wanted_key).await {
         Ok(v)
@@ -2535,18 +2537,137 @@ async fn api_subtitles_wanted(
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            let already_paginated = v.get("paginated").and_then(Value::as_bool).unwrap_or(false);
             let total = v
                 .get("total")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize)
                 .unwrap_or(items.len());
-            let offset = q.offset.unwrap_or(0);
-            let limit = q.limit.unwrap_or(50).clamp(1, 200);
-            let page: Vec<Value> = items.into_iter().skip(offset).take(limit).collect();
+            let page: Vec<Value> = if already_paginated {
+                items.into_iter().take(limit).collect()
+            } else {
+                items.into_iter().skip(offset).take(limit).collect()
+            };
             Json(json!({ "total": total, "items": page, "offset": offset, "limit": limit }))
                 .into_response()
         }
         Err(e) => monarr_err_response(&e),
+    }
+}
+
+#[cfg(test)]
+mod subtitles_wanted_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use axum::body::to_bytes;
+    use monarr_core::config::WebConfig;
+    use monarr_core::{EventBus, ModuleDescriptor, ModuleId, Result};
+    use monarr_kernel::ControlPlane;
+    use std::sync::Mutex;
+
+    struct WantedTestControl {
+        last_item_id: Mutex<Option<String>>,
+        paginated_response: bool,
+    }
+
+    #[async_trait]
+    impl ControlPlane for WantedTestControl {
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            Vec::new()
+        }
+        async fn toggle_module(&self, _id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+            Err(MonarrError::ModuleUnavailable("test".into()))
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn subtitles_item_tracks(&self, item_id: &str) -> Result<Value> {
+            *self.last_item_id.lock().unwrap() = Some(item_id.to_string());
+            if self.paginated_response {
+                Ok(json!({
+                    "total": 42,
+                    "paginated": true,
+                    "items": [
+                        { "catalog_item_id": "item-10", "lang": "en" },
+                        { "catalog_item_id": "item-11", "lang": "es" },
+                    ]
+                }))
+            } else {
+                Ok(json!({
+                    "total": 3,
+                    "items": [
+                        { "catalog_item_id": "item-0", "lang": "en" },
+                        { "catalog_item_id": "item-1", "lang": "es" },
+                        { "catalog_item_id": "item-2", "lang": "fr" },
+                    ]
+                }))
+            }
+        }
+    }
+
+    fn test_state(paginated_response: bool) -> (WebAppState, Arc<WantedTestControl>) {
+        let ctrl = Arc::new(WantedTestControl {
+            last_item_id: Mutex::new(None),
+            paginated_response,
+        });
+        let st = WebAppState {
+            cfg: WebConfig::default(),
+            control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+            mcp: None,
+            events: EventBus::default(),
+        };
+        (st, ctrl)
+    }
+
+    #[tokio::test]
+    async fn api_subtitles_wanted_forwards_pagination_and_handles_both_modes() {
+        let (st_p, ctrl_p) = test_state(true);
+        let resp = api_subtitles_wanted(
+            State(st_p),
+            HeaderMap::new(),
+            Query(SubtitlesWantedQuery {
+                offset: Some(10),
+                limit: Some(25),
+                kind: Some("tv".into()),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            ctrl_p.last_item_id.lock().unwrap().as_deref(),
+            Some("__wanted__:tv?offset=10&limit=25")
+        );
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(body["total"], 42);
+        assert_eq!(body["offset"], 10);
+        assert_eq!(body["limit"], 25);
+        assert_eq!(body["items"].as_array().unwrap().len(), 2);
+        assert_eq!(body["items"][0]["catalog_item_id"], "item-10");
+
+        let (st_u, _) = test_state(false);
+        let resp_u = api_subtitles_wanted(
+            State(st_u),
+            HeaderMap::new(),
+            Query(SubtitlesWantedQuery {
+                offset: Some(1),
+                limit: Some(1),
+                kind: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp_u.status(), StatusCode::OK);
+        let body_u: Value =
+            serde_json::from_slice(&to_bytes(resp_u.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(body_u["total"], 3);
+        assert_eq!(body_u["items"].as_array().unwrap().len(), 1);
+        assert_eq!(body_u["items"][0]["catalog_item_id"], "item-1");
     }
 }
 

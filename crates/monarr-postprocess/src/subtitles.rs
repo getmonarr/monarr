@@ -985,6 +985,59 @@ pub fn clean_ocr_errors(content: &str) -> String {
     out_lines.join("\n")
 }
 
+/// Lightweight projection of `MediaInfoSummary` for fast DB-only subtitle slot evaluation
+/// without deserializing unrelated video/audio track arrays or touching the filesystem.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct CachedMediaInfoSubProjection {
+    audio_languages: Vec<String>,
+    subtitle_tracks: Vec<MediaSubtitleTrack>,
+}
+
+/// Parse cached embedded subtitle tracks directly from a JSON array string
+/// (for example `json_extract(mediainfo_json, '$.subtitle_tracks')`) without filesystem I/O.
+pub fn parse_cached_embedded_tracks_json(raw_tracks_json: Option<&str>) -> Vec<MediaSubtitleTrack> {
+    let Some(raw) = raw_tracks_json.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<MediaSubtitleTrack>>(raw).unwrap_or_default()
+}
+
+/// Extract cached embedded subtitle tracks and audio languages from `media_file_details.mediainfo_json`
+/// without performing any filesystem `stat()` or container probing.
+pub fn parse_cached_mediainfo_tracks(
+    raw_mediainfo_json: Option<&str>,
+) -> (Vec<MediaSubtitleTrack>, Vec<String>) {
+    let Some(raw) = raw_mediainfo_json.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Ok(proj) = serde_json::from_str::<CachedMediaInfoSubProjection>(raw) else {
+        return (Vec::new(), Vec::new());
+    };
+    (proj.subtitle_tracks, proj.audio_languages)
+}
+
+/// Parse cached `languages_json` (array of language strings) without allocating an intermediate `Value`.
+pub fn parse_cached_audio_languages_json(raw_langs_json: Option<&str>) -> Vec<String> {
+    let Some(raw) = raw_langs_json.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    if let Ok(langs) = serde_json::from_str::<Vec<String>>(raw) {
+        return langs;
+    }
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| {
+            v.as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
+}
+
 /// Compute cheap inode/stat fingerprint (`"{dev}:{ino}:{size}:{mtime_unix}"`).
 pub fn file_mediainfo_fingerprint(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
@@ -1943,5 +1996,33 @@ JOHN: (SIGHS) l'm here , l think | know .
         assert_eq!(removed.len(), 1);
         assert!(!new_sc.exists());
         assert!(renamed_video.exists());
+    }
+
+    #[test]
+    fn parses_db_cached_mediainfo_subtitles_and_audio_without_disk_io() {
+        assert!(parse_cached_embedded_tracks_json(None).is_empty());
+        assert!(parse_cached_embedded_tracks_json(Some("")).is_empty());
+        assert!(parse_cached_embedded_tracks_json(Some("not-json")).is_empty());
+
+        let tracks = parse_cached_embedded_tracks_json(Some(
+            r#"[{"stream_index":2,"codec":"subrip","language":"eng","forced":false,"hearing_impaired":true}]"#,
+        ));
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].language.as_deref(), Some("eng"));
+        assert!(tracks[0].hearing_impaired);
+
+        let (sub_tracks, audio_langs) = parse_cached_mediainfo_tracks(Some(
+            r#"{"video_codec":"hevc","audio_languages":["eng","jpn"],"subtitle_tracks":[{"stream_index":3,"codec":"ass","language":"spa","forced":true,"hearing_impaired":false}]}"#,
+        ));
+        assert_eq!(audio_langs, vec!["eng", "jpn"]);
+        assert_eq!(sub_tracks.len(), 1);
+        assert_eq!(sub_tracks[0].language.as_deref(), Some("spa"));
+        assert!(sub_tracks[0].forced);
+
+        assert_eq!(
+            parse_cached_audio_languages_json(Some(r#"["English","French"]"#)),
+            vec!["English", "French"]
+        );
+        assert!(parse_cached_audio_languages_json(Some("[]")).is_empty());
     }
 }
