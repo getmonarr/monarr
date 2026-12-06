@@ -10,8 +10,9 @@ use crate::arr_compat::{
     ApiKeyQuery, ArrCompatDomain, ManualImportQuery, PagingQuery, QueueDetailsQuery,
 };
 use crate::{bytes_json_response, json_err, monarr_err_response, WebAppState, WebReadCache};
+use axum::body::Body;
 use axum::extract::{Extension, OriginalUri, Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -616,9 +617,20 @@ async fn series_lookup(
     }
 }
 
+fn json_stream_response(rx: tokio::sync::mpsc::Receiver<monarr_core::Result<Vec<u8>>>) -> Response {
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
 async fn episode_list(
     State(st): State<WebAppState>,
-    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<EpisodeQuery>,
 ) -> Response {
@@ -630,21 +642,12 @@ async fn episode_list(
         Err(resp) => return resp,
     };
     let include_episode_file = q.include_episode_file.unwrap_or(false);
-    if q.series_id.is_none() && ep_ids.is_none() && q.episode_file_id.is_none() {
-        return match cache
-            .get_sonarr_episodes_all_json(&st, include_episode_file)
-            .await
-        {
-            Ok(bytes) => bytes_json_response((*bytes).clone()),
-            Err(e) => monarr_err_response(&e),
-        };
-    }
     match st
         .control
-        .sonarr_compat_episodes(q.series_id, ep_ids, q.episode_file_id, include_episode_file)
+        .sonarr_compat_episodes_stream(q.series_id, ep_ids, q.episode_file_id, include_episode_file)
         .await
     {
-        Ok(v) => Json(v).into_response(),
+        Ok(rx) => json_stream_response(rx),
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -729,7 +732,6 @@ async fn episode_monitor(
 
 async fn episode_file_list(
     State(st): State<WebAppState>,
-    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Query(q): Query<EpisodeFileQuery>,
 ) -> Response {
@@ -740,18 +742,12 @@ async fn episode_file_list(
         Ok(ids) => ids,
         Err(resp) => return resp,
     };
-    if q.series_id.is_none() && file_ids.is_none() {
-        return match cache.get_sonarr_episode_files_all_json(&st).await {
-            Ok(bytes) => bytes_json_response((*bytes).clone()),
-            Err(e) => monarr_err_response(&e),
-        };
-    }
     match st
         .control
-        .sonarr_compat_episode_files(q.series_id, file_ids)
+        .sonarr_compat_episode_files_stream(q.series_id, file_ids)
         .await
     {
-        Ok(v) => Json(v).into_response(),
+        Ok(rx) => json_stream_response(rx),
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -3232,5 +3228,159 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::CREATED);
         assert_eq!(ctrl.upserted_qps.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sonarr_compat_episode_and_file_routes_stream_json_and_map_not_found() {
+        struct StreamingSonarrControl;
+
+        #[async_trait]
+        impl ControlPlane for StreamingSonarrControl {
+            async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
+                Ok(())
+            }
+            async fn require_any_module_enabled(&self, _ids: &[ModuleId]) -> Result<()> {
+                Ok(())
+            }
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                Vec::new()
+            }
+            async fn toggle_module(
+                &self,
+                _id: ModuleId,
+                _enabled: bool,
+            ) -> Result<ModuleDescriptor> {
+                Err(MonarrError::ModuleUnavailable("mock".into()))
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn sonarr_compat_episodes(
+                &self,
+                series_id: Option<u64>,
+                _episode_ids: Option<Vec<u64>>,
+                _episode_file_id: Option<u64>,
+                include_episode_file: bool,
+            ) -> Result<Value> {
+                if series_id == Some(999) {
+                    return Err(MonarrError::NotFound("series 999 not found".into()));
+                }
+                Ok(json!([{
+                    "id": 101,
+                    "seriesId": series_id.unwrap_or(10),
+                    "hasFile": include_episode_file,
+                }]))
+            }
+            async fn sonarr_compat_episode_files_stream(
+                &self,
+                series_id: Option<u64>,
+                _file_ids: Option<Vec<u64>>,
+            ) -> Result<tokio::sync::mpsc::Receiver<Result<Vec<u8>>>> {
+                if series_id == Some(999) {
+                    return Err(MonarrError::NotFound("series 999 not found".into()));
+                }
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                tokio::spawn(async move {
+                    let _ = tx.send(Ok(br#"[{"id":501,"#.to_vec())).await;
+                    let _ = tx.send(Ok(br#""seriesId":10}]"#.to_vec())).await;
+                });
+                Ok(rx)
+            }
+        }
+
+        let cfg = WebConfig {
+            sonarr_compat_api_key: Some(SecretString::new("sonarr-test-key")),
+            ..Default::default()
+        };
+        let state = WebAppState {
+            cfg,
+            control: Arc::new(StreamingSonarrControl),
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let cache = Arc::new(WebReadCache::new());
+        let app = router().layer(Extension(cache)).with_state(state);
+
+        // 1. /api/v3/episode uses default ControlPlane stream fallback
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v3/episode?seriesId=10&includeEpisodeFile=true")
+                    .header("X-Api-Key", "sonarr-test-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let eps: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(eps, json!([{ "id": 101, "seriesId": 10, "hasFile": true }]));
+
+        // 2. /api/v3/episodefile streams multi-chunk JSON
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v3/episodefile?seriesId=10")
+                    .header("X-Api-Key", "sonarr-test-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let files: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 64)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(files, json!([{ "id": 501, "seriesId": 10 }]));
+
+        // 3. Invalid seriesId returns HTTP 404 synchronously before streaming
+        for uri in [
+            "/api/v3/episode?seriesId=999",
+            "/api/v3/episodefile?seriesId=999",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(uri)
+                        .header("X-Api-Key", "sonarr-test-key")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "uri={uri}");
+        }
     }
 }

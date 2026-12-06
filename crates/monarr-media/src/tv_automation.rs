@@ -14,8 +14,8 @@ use monarr_core::{
 };
 use monarr_db::{
     rusqlite::{params, CachedStatement, OptionalExtension, Params},
-    BlocklistEntryRow, DelayProfileRow, ImportExclusionRow, MediaFileDetailsRow, MediaFileEntry,
-    ReleaseProfileRow, TvEpisodeFileNodeMeta, TvSeasonAggregate,
+    BlocklistEntryRow, Database, DelayProfileRow, ImportExclusionRow, MediaFileDetailsRow,
+    MediaFileEntry, ReleaseProfileRow, TvEpisodeFileNodeMeta, TvSeasonAggregate,
 };
 use monarr_kernel::{AdmissionKind, SharedAdmissionController};
 use monarr_scoring::{
@@ -3509,6 +3509,31 @@ impl MediaManager {
     }
 
     #[cfg(feature = "tv")]
+    async fn resolve_sonarr_target_series(
+        &self,
+        series_id: Option<u64>,
+    ) -> Result<(Vec<CatalogItem>, HashMap<String, u64>)> {
+        let target_items: Vec<CatalogItem> = if let Some(sid) = series_id {
+            vec![self.resolve_sonarr_series_item(sid).await?]
+        } else {
+            self.db.list_catalog_items(Some(MediaKind::Tv)).await?
+        };
+        if target_items.is_empty() {
+            return Ok((target_items, HashMap::new()));
+        }
+        let compat_entries: Vec<(String, Option<u64>)> = target_items
+            .iter()
+            .map(|it| (it.id.clone(), Some(sonarr_compat_series_id(it))))
+            .collect();
+        let compat_ids = self
+            .db
+            .get_or_assign_compat_ids_batch("sonarr", "item", &compat_entries)
+            .await
+            .unwrap_or_default();
+        Ok((target_items, compat_ids))
+    }
+
+    #[cfg(feature = "tv")]
     pub async fn sonarr_compat_episodes(
         &self,
         series_id: Option<u64>,
@@ -3516,11 +3541,7 @@ impl MediaManager {
         episode_file_id: Option<u64>,
         include_episode_file: bool,
     ) -> Result<Vec<Value>> {
-        let target_items: Vec<CatalogItem> = if let Some(sid) = series_id {
-            vec![self.resolve_sonarr_series_item(sid).await?]
-        } else {
-            self.db.list_catalog_items(Some(MediaKind::Tv)).await?
-        };
+        let (target_items, compat_ids) = self.resolve_sonarr_target_series(series_id).await?;
         if target_items.is_empty() {
             return Ok(Vec::new());
         }
@@ -3538,15 +3559,6 @@ impl MediaManager {
         };
         let files_by_id: HashMap<String, MediaFileEntry> =
             all_files.into_iter().map(|f| (f.id.clone(), f)).collect();
-        let compat_entries: Vec<(String, Option<u64>)> = target_items
-            .iter()
-            .map(|it| (it.id.clone(), Some(sonarr_compat_series_id(it))))
-            .collect();
-        let compat_ids = self
-            .db
-            .get_or_assign_compat_ids_batch("sonarr", "item", &compat_entries)
-            .await
-            .unwrap_or_default();
 
         let (mut nodes_by_item, mut details_by_item, mut links_by_item, batch_mediainfo_map) =
             if series_id.is_some() {
@@ -3638,65 +3650,144 @@ impl MediaManager {
                 }
             }
 
-            for n in nodes {
-                if n.node_kind != CatalogNodeKind::Episode {
+            for n in &nodes {
+                let Some((eid, dto)) = resolve_matching_episode_dto(
+                    &it,
+                    sid,
+                    n,
+                    episode_ids.as_deref(),
+                    episode_file_id,
+                    include_episode_file,
+                    &files_by_id,
+                    &details_by_file_id,
+                    &file_id_by_node_id,
+                    mediainfo_ref,
+                ) else {
                     continue;
-                }
-                let eid = sonarr_compat_episode_id(&n);
-                if let Some(ref wanted_ids) = episode_ids {
-                    if !wanted_ids.contains(&eid) {
-                        continue;
-                    }
-                }
-                let mf_id_str = n
-                    .domain_meta
-                    .get("episode_file_id")
-                    .and_then(Value::as_str)
-                    .or_else(|| file_id_by_node_id.get(n.id.as_str()).copied());
-                let mf_row = mf_id_str.and_then(|id| files_by_id.get(id));
-                let ef_compat_id = mf_row.map(sonarr_compat_episode_file_id).unwrap_or(0);
-                if let Some(wanted_ef) = episode_file_id {
-                    if ef_compat_id != wanted_ef {
-                        continue;
-                    }
-                }
-                let mut ep_json = json!({
-                    "id": eid,
-                    "seriesId": sid,
-                    "tvdbId": n.domain_meta.get("tvdb_id").and_then(Value::as_u64).unwrap_or(0),
-                    "episodeFileId": ef_compat_id,
-                    "seasonNumber": n.index_number.unwrap_or(0),
-                    "episodeNumber": n.secondary_index.unwrap_or(0),
-                    "title": n.title,
-                    "airDate": n.air_or_release_at.map(|d| d.format("%Y-%m-%d").to_string()),
-                    "airDateUtc": n.air_or_release_at.map(|d| d.to_rfc3339()),
-                    "overview": n.domain_meta.get("overview").and_then(Value::as_str),
-                    "hasFile": n.status == NodeStatus::Available || mf_row.is_some(),
-                    "monitored": n.monitored,
-                    "absoluteEpisodeNumber": n.domain_meta.get("absolute_episode_number").and_then(Value::as_i64),
-                    "sceneSeasonNumber": n.domain_meta.get("scene_season_number").and_then(Value::as_i64),
-                    "sceneEpisodeNumber": n.domain_meta.get("scene_episode_number").and_then(Value::as_i64),
-                    "sceneAbsoluteEpisodeNumber": n.domain_meta.get("scene_absolute_episode_number").and_then(Value::as_i64),
-                    "unverifiedSceneNumbering": false,
-                });
-                if include_episode_file {
-                    if let Some(mf) = mf_row {
-                        let det = details_by_file_id.get(mf.id.as_str()).copied();
-                        ep_json["episodeFile"] = episode_file_to_sonarr_json(
-                            &it,
-                            sid,
-                            mf,
-                            det,
-                            n.index_number,
-                            n.cutoff_met,
-                            mediainfo_ref.get(&mf.id),
-                        );
-                    }
-                }
-                out.push(ep_json);
+                };
+                let _ = eid;
+                out.push(serde_json::to_value(dto).unwrap_or(Value::Null));
             }
         }
         Ok(out)
+    }
+
+    #[cfg(feature = "tv")]
+    pub async fn sonarr_compat_episodes_stream(
+        &self,
+        series_id: Option<u64>,
+        episode_ids: Option<Vec<u64>>,
+        episode_file_id: Option<u64>,
+        include_episode_file: bool,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<Vec<u8>>>> {
+        let (target_items, compat_ids) = self.resolve_sonarr_target_series(series_id).await?;
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>>>(4);
+        let db = self.db.clone();
+        tokio::spawn(async move {
+            let mut buf = Vec::with_capacity(SONARR_STREAM_CHUNK_BYTES);
+            buf.push(b'[');
+            let mut first = true;
+            let wanted_ep_set: Option<HashSet<u64>> =
+                episode_ids.map(|ids| ids.into_iter().collect());
+            let mut seen_wanted_eps: HashSet<u64> = HashSet::new();
+
+            if !target_items.is_empty() && !wanted_ep_set.as_ref().is_some_and(HashSet::is_empty) {
+                for it in target_items {
+                    let sid = compat_ids
+                        .get(&it.id)
+                        .copied()
+                        .unwrap_or_else(|| sonarr_compat_series_id(&it));
+                    let nodes = db.list_catalog_nodes(&it.id).await.unwrap_or_default();
+                    let has_matching_node = nodes.iter().any(|n| {
+                        n.node_kind == CatalogNodeKind::Episode
+                            && wanted_ep_set
+                                .as_ref()
+                                .is_none_or(|set| set.contains(&sonarr_compat_episode_id(n)))
+                    });
+                    if !has_matching_node {
+                        continue;
+                    }
+                    let files = db
+                        .list_media_files(Some(it.id.clone()))
+                        .await
+                        .unwrap_or_default();
+                    let files_by_id: HashMap<String, MediaFileEntry> =
+                        files.into_iter().map(|f| (f.id.clone(), f)).collect();
+                    let details = db
+                        .list_media_file_details_for_item(&it.id)
+                        .await
+                        .unwrap_or_default();
+                    let need_mediainfo = include_episode_file
+                        && !files_by_id.is_empty()
+                        && episode_file_id.is_none_or(|wanted_ef| {
+                            wanted_ef > 0
+                                && files_by_id
+                                    .values()
+                                    .any(|f| sonarr_compat_episode_file_id(f) == wanted_ef)
+                        });
+                    let mediainfo_map = if need_mediainfo {
+                        load_mediainfo_map_for_item_db(&db, &it.id)
+                            .await
+                            .unwrap_or_default()
+                    } else {
+                        HashMap::new()
+                    };
+                    let details_by_file_id = index_details_by_file_id(&details);
+                    let file_id_by_node_id = index_node_to_file_ids(&details);
+                    let mut matched_ef_in_series = false;
+
+                    for n in &nodes {
+                        if let Some(ref set) = wanted_ep_set {
+                            if n.node_kind != CatalogNodeKind::Episode
+                                || !set.contains(&sonarr_compat_episode_id(n))
+                            {
+                                continue;
+                            }
+                        }
+                        let Some((eid, dto)) = resolve_matching_episode_dto(
+                            &it,
+                            sid,
+                            n,
+                            None,
+                            episode_file_id,
+                            include_episode_file,
+                            &files_by_id,
+                            &details_by_file_id,
+                            &file_id_by_node_id,
+                            &mediainfo_map,
+                        ) else {
+                            continue;
+                        };
+                        if episode_file_id.is_some() {
+                            matched_ef_in_series = true;
+                        }
+                        if push_stream_json_item(&tx, &mut buf, &mut first, &dto)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        if wanted_ep_set.is_some() {
+                            seen_wanted_eps.insert(eid);
+                        }
+                    }
+
+                    if episode_file_id.is_some_and(|id| id > 0) && matched_ef_in_series {
+                        break;
+                    }
+                    if wanted_ep_set
+                        .as_ref()
+                        .is_some_and(|set| seen_wanted_eps.len() == set.len())
+                    {
+                        break;
+                    }
+                }
+            }
+
+            buf.push(b']');
+            let _ = tx.send(Ok(buf)).await;
+        });
+        Ok(rx)
     }
 
     #[cfg(feature = "tv")]
@@ -3738,24 +3829,10 @@ impl MediaManager {
         series_id: Option<u64>,
         file_ids: Option<Vec<u64>>,
     ) -> Result<Vec<Value>> {
-        let target_items: Vec<CatalogItem> = if let Some(sid) = series_id {
-            vec![self.resolve_sonarr_series_item(sid).await?]
-        } else {
-            self.db.list_catalog_items(Some(MediaKind::Tv)).await?
-        };
+        let (target_items, compat_ids) = self.resolve_sonarr_target_series(series_id).await?;
         if target_items.is_empty() {
             return Ok(Vec::new());
         }
-
-        let compat_entries: Vec<(String, Option<u64>)> = target_items
-            .iter()
-            .map(|it| (it.id.clone(), Some(sonarr_compat_series_id(it))))
-            .collect();
-        let compat_ids = self
-            .db
-            .get_or_assign_compat_ids_batch("sonarr", "item", &compat_entries)
-            .await
-            .unwrap_or_default();
 
         let (mut files_by_item, mut details_by_item, mut node_meta_by_item, batch_mediainfo_map) =
             if series_id.is_some() {
@@ -3861,8 +3938,8 @@ impl MediaManager {
                 }
             }
 
-            for mf in files {
-                let fid = sonarr_compat_episode_file_id(&mf);
+            for mf in &files {
+                let fid = sonarr_compat_episode_file_id(mf);
                 if let Some(ref wanted) = file_ids {
                     if !wanted.contains(&fid) {
                         continue;
@@ -3876,12 +3953,105 @@ impl MediaManager {
                 let season_num = matched_node.and_then(|n| n.season_number);
                 let cutoff_met = matched_node.map(|n| n.cutoff_met).unwrap_or(true);
                 let mi = mediainfo_ref.get(&mf.id);
-                out.push(episode_file_to_sonarr_json(
-                    &it, sid, &mf, det, season_num, cutoff_met, mi,
-                ));
+                let dto =
+                    build_sonarr_episode_file_dto(&it, sid, mf, det, season_num, cutoff_met, mi);
+                out.push(serde_json::to_value(dto).unwrap_or(Value::Null));
             }
         }
         Ok(out)
+    }
+
+    #[cfg(feature = "tv")]
+    pub async fn sonarr_compat_episode_files_stream(
+        &self,
+        series_id: Option<u64>,
+        file_ids: Option<Vec<u64>>,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<Vec<u8>>>> {
+        let (target_items, compat_ids) = self.resolve_sonarr_target_series(series_id).await?;
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>>>(4);
+        let db = self.db.clone();
+        tokio::spawn(async move {
+            let mut buf = Vec::with_capacity(SONARR_STREAM_CHUNK_BYTES);
+            buf.push(b'[');
+            let mut first = true;
+            let wanted_file_set: Option<HashSet<u64>> =
+                file_ids.map(|ids| ids.into_iter().collect());
+            let mut seen_wanted_files: HashSet<u64> = HashSet::new();
+
+            if !target_items.is_empty() && !wanted_file_set.as_ref().is_some_and(HashSet::is_empty)
+            {
+                for it in target_items {
+                    let sid = compat_ids
+                        .get(&it.id)
+                        .copied()
+                        .unwrap_or_else(|| sonarr_compat_series_id(&it));
+                    let files = db
+                        .list_media_files(Some(it.id.clone()))
+                        .await
+                        .unwrap_or_default();
+                    if files.is_empty() {
+                        continue;
+                    }
+                    if let Some(ref set) = wanted_file_set {
+                        if !files
+                            .iter()
+                            .any(|mf| set.contains(&sonarr_compat_episode_file_id(mf)))
+                        {
+                            continue;
+                        }
+                    }
+                    let details = db
+                        .list_media_file_details_for_item(&it.id)
+                        .await
+                        .unwrap_or_default();
+                    let nodes = db.list_catalog_nodes(&it.id).await.unwrap_or_default();
+                    let mediainfo_map = load_mediainfo_map_for_item_db(&db, &it.id)
+                        .await
+                        .unwrap_or_default();
+                    let details_by_file_id = index_details_by_file_id(&details);
+                    let (nodes_by_id, nodes_by_episode_file_id) =
+                        index_nodes_for_episode_files(&nodes);
+
+                    for mf in &files {
+                        let fid = sonarr_compat_episode_file_id(mf);
+                        if let Some(ref set) = wanted_file_set {
+                            if !set.contains(&fid) {
+                                continue;
+                            }
+                        }
+                        let dto = build_episode_file_dto_for_entry(
+                            &it,
+                            sid,
+                            mf,
+                            &details_by_file_id,
+                            &nodes_by_id,
+                            &nodes_by_episode_file_id,
+                            &mediainfo_map,
+                        );
+                        if push_stream_json_item(&tx, &mut buf, &mut first, &dto)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        if wanted_file_set.is_some() {
+                            seen_wanted_files.insert(fid);
+                        }
+                    }
+
+                    if wanted_file_set
+                        .as_ref()
+                        .is_some_and(|set| seen_wanted_files.len() == set.len())
+                    {
+                        break;
+                    }
+                }
+            }
+
+            buf.push(b']');
+            let _ = tx.send(Ok(buf)).await;
+        });
+        Ok(rx)
     }
 
     #[cfg(feature = "tv")]
@@ -4570,7 +4740,114 @@ impl MediaManager {
 }
 
 #[cfg(feature = "tv")]
-fn mediainfo_summary_to_sonarr_json(mi: &MediaInfoSummary) -> Value {
+const SONARR_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+#[cfg(feature = "tv")]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SonarrMediaInfoDto<'a> {
+    audio_bitrate: u64,
+    audio_channels: f64,
+    audio_codec: Option<&'a str>,
+    audio_languages: String,
+    audio_stream_count: usize,
+    video_bit_depth: u8,
+    video_bitrate: u64,
+    video_codec: Option<&'a str>,
+    video_dynamic_range: Option<&'a str>,
+    video_dynamic_range_type: Option<&'a str>,
+    video_fps: f64,
+    resolution: Option<String>,
+    run_time: Option<String>,
+    scan_type: &'static str,
+    subtitles: String,
+}
+
+#[cfg(feature = "tv")]
+#[derive(Serialize)]
+struct SonarrQualityInfoDto {
+    id: u32,
+    name: &'static str,
+}
+
+#[cfg(feature = "tv")]
+#[derive(Serialize)]
+struct SonarrQualityDto {
+    quality: SonarrQualityInfoDto,
+    revision: monarr_scoring::Revision,
+}
+
+#[cfg(feature = "tv")]
+#[derive(Serialize)]
+struct SonarrDefaultLanguageDto {
+    id: u32,
+    name: &'static str,
+}
+
+#[cfg(feature = "tv")]
+static DEFAULT_SONARR_LANGUAGES: [SonarrDefaultLanguageDto; 1] = [SonarrDefaultLanguageDto {
+    id: 1,
+    name: "English",
+}];
+
+#[cfg(feature = "tv")]
+#[derive(Serialize)]
+#[serde(untagged)]
+enum BorrowedJsonArray<'a> {
+    Ref(&'a Value),
+    StaticSlice(&'static [SonarrDefaultLanguageDto]),
+}
+
+#[cfg(feature = "tv")]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SonarrEpisodeFileDto<'a> {
+    id: u64,
+    series_id: u64,
+    season_number: i32,
+    relative_path: String,
+    path: String,
+    size: u64,
+    date_added: String,
+    scene_name: Option<&'a str>,
+    release_group: Option<&'a str>,
+    languages: BorrowedJsonArray<'a>,
+    quality: SonarrQualityDto,
+    custom_formats: BorrowedJsonArray<'a>,
+    custom_format_score: i32,
+    quality_cutoff_not_met: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media_info: Option<SonarrMediaInfoDto<'a>>,
+}
+
+#[cfg(feature = "tv")]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SonarrEpisodeDto<'a> {
+    id: u64,
+    series_id: u64,
+    tvdb_id: u64,
+    episode_file_id: u64,
+    season_number: i32,
+    episode_number: i32,
+    title: &'a str,
+    air_date: Option<String>,
+    air_date_utc: Option<String>,
+    overview: Option<&'a str>,
+    has_file: bool,
+    monitored: bool,
+    absolute_episode_number: Option<i64>,
+    scene_season_number: Option<i64>,
+    scene_episode_number: Option<i64>,
+    scene_absolute_episode_number: Option<i64>,
+    unverified_scene_numbering: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    episode_file: Option<SonarrEpisodeFileDto<'a>>,
+}
+
+/// Build the typed Sonarr `mediaInfo` DTO from a probed `MediaInfoSummary`.
+#[cfg(feature = "tv")]
+fn build_sonarr_mediainfo_dto(mi: &MediaInfoSummary) -> SonarrMediaInfoDto<'_> {
     let resolution = match (mi.video_width, mi.video_height) {
         (Some(w), Some(h)) if w > 0 && h > 0 => Some(format!("{w}x{h}")),
         _ => None,
@@ -4582,23 +4859,23 @@ fn mediainfo_summary_to_sonarr_json(mi: &MediaInfoSummary) -> Value {
         let s = total % 60;
         format!("{h}:{m:02}:{s:02}")
     });
-    json!({
-        "audioBitrate": mi.audio_bitrate_bps.unwrap_or(0),
-        "audioChannels": mi.audio_channels_raw.unwrap_or(0) as f64,
-        "audioCodec": mi.audio_codec,
-        "audioLanguages": mi.audio_languages.join("/"),
-        "audioStreamCount": mi.audio_tracks.len(),
-        "videoBitDepth": mi.video_bit_depth.unwrap_or(8),
-        "videoBitrate": mi.video_bitrate_bps.unwrap_or(0),
-        "videoCodec": mi.video_codec,
-        "videoDynamicRange": mi.video_dynamic_range,
-        "videoDynamicRangeType": mi.video_dynamic_range_type,
-        "videoFps": mi.video_fps.unwrap_or(0.0),
-        "resolution": resolution,
-        "runTime": run_time,
-        "scanType": "Progressive",
-        "subtitles": mi.subtitle_languages.join("/"),
-    })
+    SonarrMediaInfoDto {
+        audio_bitrate: mi.audio_bitrate_bps.unwrap_or(0),
+        audio_channels: mi.audio_channels_raw.unwrap_or(0) as f64,
+        audio_codec: mi.audio_codec.as_deref(),
+        audio_languages: mi.audio_languages.join("/"),
+        audio_stream_count: mi.audio_tracks.len(),
+        video_bit_depth: mi.video_bit_depth.unwrap_or(8),
+        video_bitrate: mi.video_bitrate_bps.unwrap_or(0),
+        video_codec: mi.video_codec.as_deref(),
+        video_dynamic_range: mi.video_dynamic_range.as_deref(),
+        video_dynamic_range_type: mi.video_dynamic_range_type.as_deref(),
+        video_fps: mi.video_fps.unwrap_or(0.0),
+        resolution,
+        run_time,
+        scan_type: "Progressive",
+        subtitles: mi.subtitle_languages.join("/"),
+    }
 }
 
 /// Index `MediaFileDetailsRow` entries by `media_file_id`, preserving first-match order.
@@ -4613,16 +4890,47 @@ fn index_details_by_file_id(
     by_file_id
 }
 
+/// Map episode `node_id` to its first linked `media_file_id` from `MediaFileDetailsRow::node_ids`.
 #[cfg(feature = "tv")]
-fn episode_file_to_sonarr_json(
+fn index_node_to_file_ids(details: &[MediaFileDetailsRow]) -> HashMap<&str, &str> {
+    let mut file_id_by_node_id = HashMap::with_capacity(details.len());
+    for d in details {
+        for nid in &d.node_ids {
+            file_id_by_node_id
+                .entry(nid.as_str())
+                .or_insert(d.media_file_id.as_str());
+        }
+    }
+    file_id_by_node_id
+}
+
+/// Index series nodes by node ID and by `domain_meta["episode_file_id"]` for episodefile mapping.
+#[cfg(feature = "tv")]
+fn index_nodes_for_episode_files(
+    nodes: &[CatalogNode],
+) -> (HashMap<&str, &CatalogNode>, HashMap<&str, &CatalogNode>) {
+    let mut nodes_by_id: HashMap<&str, &CatalogNode> = HashMap::with_capacity(nodes.len());
+    let mut nodes_by_episode_file_id: HashMap<&str, &CatalogNode> = HashMap::new();
+    for n in nodes {
+        nodes_by_id.entry(n.id.as_str()).or_insert(n);
+        if let Some(ef_id) = n.domain_meta.get("episode_file_id").and_then(Value::as_str) {
+            nodes_by_episode_file_id.entry(ef_id).or_insert(n);
+        }
+    }
+    (nodes_by_id, nodes_by_episode_file_id)
+}
+
+/// Build the typed Sonarr `EpisodeFile` DTO shared by DOM and streaming endpoints.
+#[cfg(feature = "tv")]
+fn build_sonarr_episode_file_dto<'a>(
     item: &CatalogItem,
     series_id: u64,
-    mf: &MediaFileEntry,
-    det: Option<&MediaFileDetailsRow>,
+    mf: &'a MediaFileEntry,
+    det: Option<&'a MediaFileDetailsRow>,
     season_number: Option<i32>,
     cutoff_met: bool,
-    mediainfo: Option<&MediaInfoSummary>,
-) -> Value {
+    mediainfo: Option<&'a MediaInfoSummary>,
+) -> SonarrEpisodeFileDto<'a> {
     let fid = sonarr_compat_episode_file_id(mf);
     let path_str = mf.path.to_string_lossy().to_string();
     let rel_path = mf
@@ -4636,39 +4944,186 @@ fn episode_file_to_sonarr_json(
                 .unwrap_or_else(|| path_str.clone())
         });
     let qm = det
-        .and_then(|d| serde_json::from_value::<QualityModel>(d.quality_json.clone()).ok())
+        .and_then(|d| QualityModel::deserialize(&d.quality_json).ok())
         .unwrap_or_else(|| parse_episode_title(&path_str).quality);
-    let cfs = det
-        .map(|d| d.custom_formats_json.clone())
-        .unwrap_or_else(|| json!([]));
-    let langs = det
-        .map(|d| d.languages_json.clone())
-        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-        .unwrap_or_else(|| json!([{ "id": 1, "name": "English" }]));
+    let custom_formats = det
+        .map(|d| BorrowedJsonArray::Ref(&d.custom_formats_json))
+        .unwrap_or(BorrowedJsonArray::StaticSlice(&[]));
+    let languages = det
+        .and_then(|d| {
+            d.languages_json
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+                .then_some(BorrowedJsonArray::Ref(&d.languages_json))
+        })
+        .unwrap_or(BorrowedJsonArray::StaticSlice(&DEFAULT_SONARR_LANGUAGES));
 
-    let mut obj = json!({
-        "id": fid,
-        "seriesId": series_id,
-        "seasonNumber": season_number.unwrap_or(1),
-        "relativePath": rel_path,
-        "path": path_str,
-        "size": mf.size_bytes,
-        "dateAdded": mf.imported_at.to_rfc3339(),
-        "sceneName": det.and_then(|d| d.scene_name.as_deref()),
-        "releaseGroup": det.and_then(|d| d.release_group.as_deref()),
-        "languages": langs,
-        "quality": {
-            "quality": { "id": qm.quality.sonarr_id(), "name": qm.quality.title() },
-            "revision": qm.revision,
+    SonarrEpisodeFileDto {
+        id: fid,
+        series_id,
+        season_number: season_number.unwrap_or(1),
+        relative_path: rel_path,
+        path: path_str,
+        size: mf.size_bytes,
+        date_added: mf.imported_at.to_rfc3339(),
+        scene_name: det.and_then(|d| d.scene_name.as_deref()),
+        release_group: det.and_then(|d| d.release_group.as_deref()),
+        languages,
+        quality: SonarrQualityDto {
+            quality: SonarrQualityInfoDto {
+                id: qm.quality.sonarr_id(),
+                name: qm.quality.title(),
+            },
+            revision: qm.revision,
         },
-        "customFormats": cfs,
-        "customFormatScore": mf.score,
-        "qualityCutoffNotMet": !cutoff_met,
-    });
-    if let Some(mi) = mediainfo {
-        obj["mediaInfo"] = mediainfo_summary_to_sonarr_json(mi);
+        custom_formats,
+        custom_format_score: mf.score,
+        quality_cutoff_not_met: !cutoff_met,
+        media_info: mediainfo.map(build_sonarr_mediainfo_dto),
     }
-    obj
+}
+
+#[cfg(feature = "tv")]
+fn build_episode_file_dto_for_entry<'a>(
+    item: &CatalogItem,
+    sid: u64,
+    mf: &'a MediaFileEntry,
+    details_by_file_id: &HashMap<&str, &'a MediaFileDetailsRow>,
+    nodes_by_id: &HashMap<&str, &'a CatalogNode>,
+    nodes_by_episode_file_id: &HashMap<&str, &'a CatalogNode>,
+    mediainfo_map: &'a HashMap<String, MediaInfoSummary>,
+) -> SonarrEpisodeFileDto<'a> {
+    let det = details_by_file_id.get(mf.id.as_str()).copied();
+    let matched_node = det
+        .and_then(|d| d.node_ids.first())
+        .and_then(|nid| nodes_by_id.get(nid.as_str()).copied())
+        .or_else(|| nodes_by_episode_file_id.get(mf.id.as_str()).copied());
+    let season_num = matched_node.and_then(|n| n.index_number);
+    let cutoff_met = matched_node.map(|n| n.cutoff_met).unwrap_or(true);
+    let mi = mediainfo_map.get(&mf.id);
+    build_sonarr_episode_file_dto(item, sid, mf, det, season_num, cutoff_met, mi)
+}
+
+#[cfg(feature = "tv")]
+#[allow(clippy::too_many_arguments)]
+fn resolve_matching_episode_dto<'a>(
+    item: &CatalogItem,
+    sid: u64,
+    n: &'a CatalogNode,
+    episode_ids: Option<&[u64]>,
+    episode_file_id: Option<u64>,
+    include_episode_file: bool,
+    files_by_id: &'a HashMap<String, MediaFileEntry>,
+    details_by_file_id: &HashMap<&str, &'a MediaFileDetailsRow>,
+    file_id_by_node_id: &HashMap<&str, &str>,
+    mediainfo_map: &'a HashMap<String, MediaInfoSummary>,
+) -> Option<(u64, SonarrEpisodeDto<'a>)> {
+    if n.node_kind != CatalogNodeKind::Episode {
+        return None;
+    }
+    let eid = sonarr_compat_episode_id(n);
+    if let Some(wanted_ids) = episode_ids {
+        if !wanted_ids.contains(&eid) {
+            return None;
+        }
+    }
+    let mf_id_str = n
+        .domain_meta
+        .get("episode_file_id")
+        .and_then(Value::as_str)
+        .or_else(|| file_id_by_node_id.get(n.id.as_str()).copied());
+    let mf_row = mf_id_str.and_then(|id| files_by_id.get(id));
+    let ef_compat_id = mf_row.map(sonarr_compat_episode_file_id).unwrap_or(0);
+    if let Some(wanted_ef) = episode_file_id {
+        if ef_compat_id != wanted_ef {
+            return None;
+        }
+    }
+    let episode_file = if include_episode_file {
+        mf_row.map(|mf| {
+            let det = details_by_file_id.get(mf.id.as_str()).copied();
+            build_sonarr_episode_file_dto(
+                item,
+                sid,
+                mf,
+                det,
+                n.index_number,
+                n.cutoff_met,
+                mediainfo_map.get(&mf.id),
+            )
+        })
+    } else {
+        None
+    };
+    Some((
+        eid,
+        SonarrEpisodeDto {
+            id: eid,
+            series_id: sid,
+            tvdb_id: n
+                .domain_meta
+                .get("tvdb_id")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            episode_file_id: ef_compat_id,
+            season_number: n.index_number.unwrap_or(0),
+            episode_number: n.secondary_index.unwrap_or(0),
+            title: &n.title,
+            air_date: n
+                .air_or_release_at
+                .map(|d| d.format("%Y-%m-%d").to_string()),
+            air_date_utc: n.air_or_release_at.map(|d| d.to_rfc3339()),
+            overview: n.domain_meta.get("overview").and_then(Value::as_str),
+            has_file: n.status == NodeStatus::Available || mf_row.is_some(),
+            monitored: n.monitored,
+            absolute_episode_number: n
+                .domain_meta
+                .get("absolute_episode_number")
+                .and_then(Value::as_i64),
+            scene_season_number: n
+                .domain_meta
+                .get("scene_season_number")
+                .and_then(Value::as_i64),
+            scene_episode_number: n
+                .domain_meta
+                .get("scene_episode_number")
+                .and_then(Value::as_i64),
+            scene_absolute_episode_number: n
+                .domain_meta
+                .get("scene_absolute_episode_number")
+                .and_then(Value::as_i64),
+            unverified_scene_numbering: false,
+            episode_file,
+        },
+    ))
+}
+
+#[cfg(feature = "tv")]
+async fn push_stream_json_item<T: Serialize>(
+    tx: &tokio::sync::mpsc::Sender<Result<Vec<u8>>>,
+    buf: &mut Vec<u8>,
+    first: &mut bool,
+    item: &T,
+) -> std::result::Result<(), ()> {
+    if !*first {
+        buf.push(b',');
+    }
+    *first = false;
+    if let Err(e) = serde_json::to_writer(&mut *buf, item) {
+        let _ = tx
+            .send(Err(MonarrError::Internal(format!(
+                "sonarr stream serialize failed: {e}"
+            ))))
+            .await;
+        return Err(());
+    }
+    if buf.len() >= SONARR_STREAM_CHUNK_BYTES {
+        let chunk = std::mem::take(buf);
+        if tx.send(Ok(chunk)).await.is_err() {
+            return Err(());
+        }
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -6194,6 +6649,30 @@ fn decode_mediainfo_rows(raw: Vec<(String, String)>) -> Vec<(String, MediaInfoSu
     out
 }
 
+/// Load cached `MediaInfoSummary` entries for a single catalog item, decoding JSON payloads
+/// after releasing the SQLite connection mutex.
+pub(crate) async fn load_mediainfo_map_for_item_db(
+    db: &Database,
+    item_id: &str,
+) -> Result<HashMap<String, MediaInfoSummary>> {
+    let iid = item_id.to_string();
+    db.with_conn_map(
+        move |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT mfd.media_file_id, mfd.mediainfo_json
+                     FROM media_file_details mfd
+                     INNER JOIN media_files mf ON mf.id = mfd.media_file_id
+                     WHERE mf.catalog_item_id = ?1 AND mfd.mediainfo_json IS NOT NULL",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            collect_mediainfo_raw_rows(&mut stmt, params![iid])
+        },
+        |raw| Ok(decode_mediainfo_rows(raw).into_iter().collect()),
+    )
+    .await
+}
+
 impl MediaManager {
     // -------------------------------------------------------------------------
     // MediaInfo Probe Cache (Migration 0020)
@@ -6312,23 +6791,7 @@ impl MediaManager {
         &self,
         item_id: &str,
     ) -> Result<HashMap<String, MediaInfoSummary>> {
-        let iid = item_id.to_string();
-        self.db
-            .with_conn_map(
-                move |conn| {
-                    let mut stmt = conn
-                        .prepare_cached(
-                            "SELECT mfd.media_file_id, mfd.mediainfo_json
-                             FROM media_file_details mfd
-                             INNER JOIN media_files mf ON mf.id = mfd.media_file_id
-                             WHERE mf.catalog_item_id = ?1 AND mfd.mediainfo_json IS NOT NULL",
-                        )
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    collect_mediainfo_raw_rows(&mut stmt, params![iid])
-                },
-                |raw| Ok(decode_mediainfo_rows(raw).into_iter().collect()),
-            )
-            .await
+        load_mediainfo_map_for_item_db(&self.db, item_id).await
     }
 
     /// Load all cached `MediaInfoSummary` entries in bounded keyset chunks (`CHUNK = 500`),
@@ -10903,5 +11366,390 @@ mod tests {
             .unwrap();
         assert_eq!(filtered_files.len(), 1);
         assert_eq!(&filtered_files[0], files_by_fid[&ef2_id]);
+    }
+
+    async fn collect_stream_json_array(
+        mut rx: tokio::sync::mpsc::Receiver<Result<Vec<u8>>>,
+    ) -> (Vec<Value>, usize) {
+        let mut raw = Vec::new();
+        let mut chunk_count = 0usize;
+        while let Some(chunk) = rx.recv().await {
+            let bytes = chunk.expect("stream chunk error");
+            chunk_count += 1;
+            raw.extend_from_slice(&bytes);
+        }
+        let parsed: Value = serde_json::from_slice(&raw).expect("stream output must be valid JSON");
+        (
+            parsed.as_array().expect("expected JSON array").clone(),
+            chunk_count,
+        )
+    }
+
+    fn index_by_u64_id(rows: &[Value]) -> HashMap<u64, &Value> {
+        rows.iter()
+            .map(|row| (row["id"].as_u64().expect("numeric id"), row))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn sonarr_compat_episode_and_file_streams_match_dom_json_and_chunk_cleanly() {
+        let dir = tempdir().unwrap();
+        let tv_root = dir.path().join("tv");
+        std::fs::create_dir_all(&tv_root).unwrap();
+        let (db, mgr) = build_test_tv_manager(tv_root.clone());
+
+        let now = Utc::now();
+        let s1_root = tv_root.join("Show Alpha");
+        let s2_root = tv_root.join("Show Beta");
+        for (sid_num, title, root) in [
+            (3001_u64, "Show Alpha", &s1_root),
+            (3002_u64, "Show Beta", &s2_root),
+        ] {
+            db.upsert_catalog_item(&CatalogItem {
+                id: format!("sonarr:{sid_num}"),
+                kind: MediaKind::Tv,
+                title: title.into(),
+                year: Some(2024),
+                external_id: Some(format!("tvdb:{sid_num}")),
+                monitored: true,
+                quality_profile: "HD-1080p".into(),
+                root_path: root.clone(),
+                status: "available".into(),
+                metadata_json: json!({ "sonarr_id": sid_num, "tvdb_id": sid_num }),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        }
+
+        // Seed multi-episode file in series 1 (e1 & e2 share mf-3001-e12), unlinked episode e3,
+        // and >120 episodes across two series with 600-byte overviews so stream crosses 64 KiB chunks.
+        let long_overview = "O".repeat(600);
+        let qm_1080 =
+            serde_json::to_value(parse_episode_title("Show.S01E01.1080p.WEB-DL-NTb").quality)
+                .unwrap();
+
+        let mut s1_e1_id = 0_u64;
+        let mut s1_e2_id = 0_u64;
+        let mut s2_last_ep_id = 0_u64;
+        let mut shared_ef_id = 0_u64;
+        let mut s2_last_ef_id = 0_u64;
+
+        for ep_num in 1..=70_i32 {
+            let mf_id = if ep_num <= 2 {
+                "mf-3001-multi".to_string()
+            } else if ep_num == 3 {
+                String::new()
+            } else {
+                format!("mf-3001-e{ep_num:02}")
+            };
+            let mut domain_meta = json!({
+                "tvdb_id": 50_000 + ep_num,
+                "overview": format!("{long_overview}-{ep_num}"),
+                "absolute_episode_number": ep_num,
+                "scene_season_number": 1,
+                "scene_episode_number": ep_num,
+                "scene_absolute_episode_number": ep_num,
+            });
+            if ep_num == 1 {
+                domain_meta["episode_file_id"] = json!("mf-3001-multi");
+            }
+            let node = CatalogNode {
+                id: format!("sonarr:3001:s01e{ep_num:02}"),
+                catalog_item_id: "sonarr:3001".into(),
+                parent_node_id: None,
+                node_kind: CatalogNodeKind::Episode,
+                index_number: Some(1),
+                secondary_index: Some(ep_num),
+                title: format!("Alpha Ep {ep_num}"),
+                monitored: ep_num % 2 == 1,
+                air_or_release_at: Some(now - Duration::days(i64::from(100 - ep_num))),
+                status: if mf_id.is_empty() {
+                    NodeStatus::Wanted
+                } else {
+                    NodeStatus::Available
+                },
+                cutoff_met: ep_num % 3 == 0,
+                domain_meta,
+                created_at: now,
+                updated_at: now,
+            };
+            db.upsert_catalog_node(&node).await.unwrap();
+            let eid = sonarr_compat_episode_id(&node);
+            if ep_num == 1 {
+                s1_e1_id = eid;
+            } else if ep_num == 2 {
+                s1_e2_id = eid;
+            }
+
+            if ep_num == 1 {
+                let mf = MediaFileEntry {
+                    id: "mf-3001-multi".into(),
+                    catalog_item_id: "sonarr:3001".into(),
+                    path: s1_root.join("Season 01/Show.Alpha.S01E01E02.mkv"),
+                    size_bytes: 2_500_000,
+                    dev: 0,
+                    ino: 0,
+                    quality_label: "WEBDL-1080p".into(),
+                    score: 125,
+                    source_info_hash: None,
+                    imported_at: now,
+                };
+                shared_ef_id = sonarr_compat_episode_file_id(&mf);
+                db.insert_media_file(&mf).await.unwrap();
+                db.upsert_media_file_details(&MediaFileDetailsRow {
+                    media_file_id: mf.id.clone(),
+                    node_ids: vec!["sonarr:3001:s01e01".into(), "sonarr:3001:s01e02".into()],
+                    quality_json: qm_1080.clone(),
+                    custom_formats_json: json!([{ "id": 1, "name": "NTb" }]),
+                    release_group: Some("NTb".into()),
+                    scene_name: Some("Show.Alpha.S01E01E02.1080p.WEB-DL-NTb".into()),
+                    edition: None,
+                    languages_json: json!([{ "id": 1, "name": "English" }]),
+                    original_file_path: None,
+                    updated_at: now,
+                })
+                .await
+                .unwrap();
+                mgr.update_media_file_mediainfo(
+                    &mf.id,
+                    &MediaInfoSummary {
+                        video_codec: Some("x265".into()),
+                        audio_codec: Some("EAC3".into()),
+                        video_width: Some(1920),
+                        video_height: Some(1080),
+                        video_fps: Some(23.976),
+                        duration_secs: Some(2715.0),
+                        audio_channels_raw: Some(6),
+                        audio_languages: vec!["eng".into()],
+                        subtitle_languages: vec!["eng".into(), "spa".into()],
+                        probe_source: "ffprobe".into(),
+                        ..Default::default()
+                    },
+                    "fp-multi",
+                )
+                .await
+                .unwrap();
+            } else if ep_num >= 4 {
+                let mf = MediaFileEntry {
+                    id: mf_id.clone(),
+                    catalog_item_id: "sonarr:3001".into(),
+                    path: s1_root.join(format!("Season 01/Show.Alpha.S01E{ep_num:02}.mkv")),
+                    size_bytes: 1_500_000 + u64::from(ep_num as u32),
+                    dev: 0,
+                    ino: 0,
+                    quality_label: "WEBDL-1080p".into(),
+                    score: 100,
+                    source_info_hash: None,
+                    imported_at: now,
+                };
+                db.insert_media_file(&mf).await.unwrap();
+                db.upsert_media_file_details(&MediaFileDetailsRow {
+                    media_file_id: mf.id.clone(),
+                    node_ids: vec![node.id.clone()],
+                    quality_json: qm_1080.clone(),
+                    custom_formats_json: json!([]),
+                    release_group: None,
+                    scene_name: Some(format!("Show.Alpha.S01E{ep_num:02}.1080p")),
+                    edition: None,
+                    languages_json: json!([]),
+                    original_file_path: None,
+                    updated_at: now,
+                })
+                .await
+                .unwrap();
+            }
+        }
+
+        for ep_num in 1..=60_i32 {
+            let mf_id = format!("mf-3002-e{ep_num:02}");
+            let node = CatalogNode {
+                id: format!("sonarr:3002:s01e{ep_num:02}"),
+                catalog_item_id: "sonarr:3002".into(),
+                parent_node_id: None,
+                node_kind: CatalogNodeKind::Episode,
+                index_number: Some(1),
+                secondary_index: Some(ep_num),
+                title: format!("Beta Ep {ep_num}"),
+                monitored: true,
+                air_or_release_at: None,
+                status: NodeStatus::Available,
+                cutoff_met: true,
+                domain_meta: json!({
+                    "tvdb_id": 60_000 + ep_num,
+                    "episode_file_id": mf_id,
+                    "overview": format!("{long_overview}-beta-{ep_num}"),
+                }),
+                created_at: now,
+                updated_at: now,
+            };
+            db.upsert_catalog_node(&node).await.unwrap();
+            s2_last_ep_id = sonarr_compat_episode_id(&node);
+
+            let mf = MediaFileEntry {
+                id: mf_id,
+                catalog_item_id: "sonarr:3002".into(),
+                path: s2_root.join(format!("Season 01/Show.Beta.S01E{ep_num:02}.mkv")),
+                size_bytes: 1_900_000,
+                dev: 0,
+                ino: 0,
+                quality_label: "WEBDL-1080p".into(),
+                score: 110,
+                source_info_hash: None,
+                imported_at: now,
+            };
+            s2_last_ef_id = sonarr_compat_episode_file_id(&mf);
+            db.insert_media_file(&mf).await.unwrap();
+        }
+
+        // 1. All series, include_episode_file = false (multi-chunk)
+        let dom_all_no_file = mgr
+            .sonarr_compat_episodes(None, None, None, false)
+            .await
+            .unwrap();
+        let (stream_all_no_file, chunks_no_file) = collect_stream_json_array(
+            mgr.sonarr_compat_episodes_stream(None, None, None, false)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            chunks_no_file >= 2,
+            "expected multi-chunk stream (>64 KiB), got {chunks_no_file} chunks"
+        );
+        assert_eq!(stream_all_no_file, dom_all_no_file);
+
+        // 2. All series, include_episode_file = true (multi-chunk, nested episodeFile + mediaInfo)
+        let dom_all_with_file = mgr
+            .sonarr_compat_episodes(None, None, None, true)
+            .await
+            .unwrap();
+        let (stream_all_with_file, chunks_with_file) = collect_stream_json_array(
+            mgr.sonarr_compat_episodes_stream(None, None, None, true)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            chunks_with_file >= 2,
+            "expected multi-chunk stream (>64 KiB), got {chunks_with_file} chunks"
+        );
+        assert_eq!(stream_all_with_file, dom_all_with_file);
+
+        // 3. Single series scope (false & true)
+        for inc in [false, true] {
+            let dom_s1 = mgr
+                .sonarr_compat_episodes(Some(3001), None, None, inc)
+                .await
+                .unwrap();
+            let (stream_s1, _) = collect_stream_json_array(
+                mgr.sonarr_compat_episodes_stream(Some(3001), None, None, inc)
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(stream_s1, dom_s1);
+        }
+
+        // 4. episode_ids filter (including duplicates + early exit on series 1 and cross-series)
+        for ids in [
+            vec![s1_e1_id, s1_e1_id, s1_e2_id],
+            vec![s1_e1_id, s2_last_ep_id],
+            Vec::new(),
+        ] {
+            let dom = mgr
+                .sonarr_compat_episodes(None, Some(ids.clone()), None, true)
+                .await
+                .unwrap();
+            let (streamed, _) = collect_stream_json_array(
+                mgr.sonarr_compat_episodes_stream(None, Some(ids), None, true)
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(streamed, dom);
+        }
+
+        // 5. episode_file_id filter (multi-episode file emits BOTH episodes of series 1)
+        let dom_ef = mgr
+            .sonarr_compat_episodes(None, None, Some(shared_ef_id), true)
+            .await
+            .unwrap();
+        let (stream_ef, _) = collect_stream_json_array(
+            mgr.sonarr_compat_episodes_stream(None, None, Some(shared_ef_id), true)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(dom_ef.len(), 2);
+        assert_eq!(stream_ef, dom_ef);
+
+        // 6. episode_files (series_id = None, Some(3001), Some(3002), and file_ids)
+        let dom_files_all = mgr.sonarr_compat_episode_files(None, None).await.unwrap();
+        let (stream_files_all, chunks_files) = collect_stream_json_array(
+            mgr.sonarr_compat_episode_files_stream(None, None)
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            chunks_files >= 2 || dom_files_all.len() >= 100,
+            "expected multi-chunk or full episode files, got {chunks_files} chunks"
+        );
+        assert_eq!(stream_files_all.len(), dom_files_all.len());
+        let dom_files_by_id = index_by_u64_id(&dom_files_all);
+        let stream_files_by_id = index_by_u64_id(&stream_files_all);
+        assert_eq!(stream_files_by_id.len(), dom_files_by_id.len());
+        for (fid, dom_val) in &dom_files_by_id {
+            assert_eq!(stream_files_by_id[fid], *dom_val);
+        }
+
+        for sid in [3001_u64, 3002_u64] {
+            let dom_s_files = mgr
+                .sonarr_compat_episode_files(Some(sid), None)
+                .await
+                .unwrap();
+            let (stream_s_files, _) = collect_stream_json_array(
+                mgr.sonarr_compat_episode_files_stream(Some(sid), None)
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(stream_s_files, dom_s_files);
+        }
+
+        let dom_filtered_files = mgr
+            .sonarr_compat_episode_files(
+                None,
+                Some(vec![shared_ef_id, shared_ef_id, s2_last_ef_id]),
+            )
+            .await
+            .unwrap();
+        let (stream_filtered_files, _) = collect_stream_json_array(
+            mgr.sonarr_compat_episode_files_stream(
+                None,
+                Some(vec![shared_ef_id, shared_ef_id, s2_last_ef_id]),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(stream_filtered_files.len(), dom_filtered_files.len());
+        let dom_filt_map = index_by_u64_id(&dom_filtered_files);
+        let stream_filt_map = index_by_u64_id(&stream_filtered_files);
+        assert_eq!(stream_filt_map, dom_filt_map);
+
+        // 7. Invalid series_id fails synchronously before spawning -> NotFound
+        assert!(matches!(
+            mgr.sonarr_compat_episodes_stream(Some(999_999), None, None, false)
+                .await,
+            Err(MonarrError::NotFound(_))
+        ));
+        assert!(matches!(
+            mgr.sonarr_compat_episode_files_stream(Some(999_999), None)
+                .await,
+            Err(MonarrError::NotFound(_))
+        ));
     }
 }

@@ -6,6 +6,17 @@ use monarr_core::{
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+fn single_json_chunk_receiver(
+    val: &Value,
+    label: &str,
+) -> Result<tokio::sync::mpsc::Receiver<Result<Vec<u8>>>> {
+    let bytes = serde_json::to_vec(val)
+        .map_err(|e| MonarrError::Internal(format!("{label} serialize failed: {e}")))?;
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let _ = tx.try_send(Ok(bytes));
+    Ok(rx)
+}
+
 /// Decoupled control-plane interface consumed by `monarr-web` and `monarr-mcp`
 /// and implemented by `bin/monarr` according to compiled Cargo features + runtime toggles.
 #[async_trait]
@@ -541,6 +552,23 @@ pub trait ControlPlane: Send + Sync {
     ) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
+    async fn sonarr_compat_episodes_stream(
+        &self,
+        series_id: Option<u64>,
+        episode_ids: Option<Vec<u64>>,
+        episode_file_id: Option<u64>,
+        include_episode_file: bool,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<Vec<u8>>>> {
+        let val = self
+            .sonarr_compat_episodes(
+                series_id,
+                episode_ids,
+                episode_file_id,
+                include_episode_file,
+            )
+            .await?;
+        single_json_chunk_receiver(&val, "sonarr episodes")
+    }
     async fn sonarr_compat_episode_update(&self, _id: u64, _body: Value) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
@@ -550,6 +578,16 @@ pub trait ControlPlane: Send + Sync {
         _file_ids: Option<Vec<u64>>,
     ) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
+    }
+    async fn sonarr_compat_episode_files_stream(
+        &self,
+        series_id: Option<u64>,
+        file_ids: Option<Vec<u64>>,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<Vec<u8>>>> {
+        let val = self
+            .sonarr_compat_episode_files(series_id, file_ids)
+            .await?;
+        single_json_chunk_receiver(&val, "sonarr episode files")
     }
     async fn sonarr_compat_episode_file_delete(&self, _file_id: u64) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))

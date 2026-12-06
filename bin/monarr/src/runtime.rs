@@ -7510,6 +7510,25 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_episodes_stream(
+        &self,
+        series_id: Option<u64>,
+        episode_ids: Option<Vec<u64>>,
+        episode_file_id: Option<u64>,
+        include_episode_file: bool,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<Vec<u8>>>> {
+        self.gate(ModuleId::MediaTv)?;
+        self.media
+            .sonarr_compat_episodes_stream(
+                series_id,
+                episode_ids,
+                episode_file_id,
+                include_episode_file,
+            )
+            .await
+    }
+
+    #[cfg(feature = "media-tv")]
     async fn sonarr_compat_episode_update(&self, id: u64, body: Value) -> Result<Value> {
         self.gate(ModuleId::MediaTv)?;
         self.ensure_tv_mutations_allowed("sonarr_compat_episode_update")
@@ -7529,6 +7548,18 @@ impl ControlPlane for MonarrRuntime {
             .sonarr_compat_episode_files(series_id, file_ids)
             .await?;
         Ok(Value::Array(rows))
+    }
+
+    #[cfg(feature = "media-tv")]
+    async fn sonarr_compat_episode_files_stream(
+        &self,
+        series_id: Option<u64>,
+        file_ids: Option<Vec<u64>>,
+    ) -> Result<tokio::sync::mpsc::Receiver<Result<Vec<u8>>>> {
+        self.gate(ModuleId::MediaTv)?;
+        self.media
+            .sonarr_compat_episode_files_stream(series_id, file_ids)
+            .await
     }
 
     #[cfg(feature = "media-tv")]
@@ -15934,100 +15965,167 @@ impl MonarrRuntime {
                 .unwrap_or_else(|_| chrono::Utc::now())
         }
 
-        let loaded = self
+        const WANTED_CHUNK: i64 = 1_000;
+
+        struct RawSubtitleProfileRow {
+            id: String,
+            name: String,
+            is_default: bool,
+            items_json: String,
+            cutoff_lang: Option<String>,
+            min_score_episode: i32,
+            min_score_movie: i32,
+            upgrade_enabled: bool,
+            upgrade_min_delta: i32,
+            upgrade_days_limit: i32,
+            auto_sync_enabled: bool,
+            must_contain_json: String,
+            must_not_contain_json: String,
+            created_at: String,
+            updated_at: String,
+        }
+
+        struct RawSubtitleTrackRow {
+            rowid: i64,
+            id: String,
+            media_file_id: String,
+            catalog_item_id: String,
+            language: String,
+            forced: bool,
+            hearing_impaired: bool,
+            provider: Option<String>,
+            score: Option<i32>,
+            hash_matched: bool,
+            synced: bool,
+            created_at: String,
+        }
+
+        let (profiles, profiles_by_id, bindings) = self
             .db
-            .with_conn(move |conn| {
-                let mut profiles: Vec<monarr_postprocess::SubtitleLanguageProfile> = Vec::new();
-                let mut profiles_by_id: std::collections::HashMap<String, usize> =
-                    std::collections::HashMap::new();
-                {
-                    let mut stmt = conn
-                        .prepare(
-                            "SELECT id, name, is_default, items_json, cutoff_lang, min_score_episode,
-                                    min_score_movie, upgrade_enabled, upgrade_min_delta, upgrade_days_limit,
-                                    auto_sync_enabled, must_contain_json, must_not_contain_json,
-                                    created_at, updated_at
-                             FROM subtitle_language_profiles
-                             ORDER BY is_default DESC, created_at ASC",
-                        )
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    let rows = stmt
-                        .query_map([], |row| {
-                            let items_s: String = row.get(3)?;
-                            let must_c_s: String = row.get(11)?;
-                            let must_nc_s: String = row.get(12)?;
-                            let created_s: String = row.get(13)?;
-                            let updated_s: String = row.get(14)?;
-                            let items: Vec<monarr_postprocess::LanguageProfileItem> =
-                                serde_json::from_str(&items_s).unwrap_or_default();
-                            let only_forced =
-                                !items.is_empty() && items.iter().all(|i| i.forced);
-                            Ok(monarr_postprocess::SubtitleLanguageProfile {
-                                id: row.get(0)?,
-                                name: row.get(1)?,
-                                is_default: row.get::<_, i64>(2)? != 0,
-                                items,
-                                cutoff_lang: row.get(4)?,
-                                only_forced,
-                                min_score_episode: row.get(5)?,
-                                min_score_movie: row.get(6)?,
-                                upgrade_enabled: row.get::<_, i64>(7)? != 0,
-                                upgrade_min_delta: row.get(8)?,
-                                upgrade_days_limit: row.get(9)?,
-                                auto_sync_enabled: row.get::<_, i64>(10)? != 0,
-                                must_contain: serde_json::from_str(&must_c_s).unwrap_or_default(),
-                                must_not_contain: serde_json::from_str(&must_nc_s)
-                                    .unwrap_or_default(),
-                                created_at: parse_utc_rfc3339(&created_s),
-                                updated_at: parse_utc_rfc3339(&updated_s),
+            .with_conn_map(
+                |conn| {
+                    let mut raw_profiles: Vec<RawSubtitleProfileRow> = Vec::new();
+                    {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT id, name, is_default, items_json, cutoff_lang, min_score_episode,
+                                        min_score_movie, upgrade_enabled, upgrade_min_delta, upgrade_days_limit,
+                                        auto_sync_enabled, must_contain_json, must_not_contain_json,
+                                        created_at, updated_at
+                                 FROM subtitle_language_profiles
+                                 ORDER BY is_default DESC, created_at ASC",
+                            )
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        let rows = stmt
+                            .query_map([], |row| {
+                                Ok(RawSubtitleProfileRow {
+                                    id: row.get(0)?,
+                                    name: row.get(1)?,
+                                    is_default: row.get::<_, i64>(2)? != 0,
+                                    items_json: row.get(3)?,
+                                    cutoff_lang: row.get(4)?,
+                                    min_score_episode: row.get(5)?,
+                                    min_score_movie: row.get(6)?,
+                                    upgrade_enabled: row.get::<_, i64>(7)? != 0,
+                                    upgrade_min_delta: row.get(8)?,
+                                    upgrade_days_limit: row.get(9)?,
+                                    auto_sync_enabled: row.get::<_, i64>(10)? != 0,
+                                    must_contain_json: row.get(11)?,
+                                    must_not_contain_json: row.get(12)?,
+                                    created_at: row.get(13)?,
+                                    updated_at: row.get(14)?,
+                                })
                             })
-                        })
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    for r in rows {
-                        let p = r.map_err(|e| MonarrError::Database(e.to_string()))?;
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        for r in rows {
+                            raw_profiles
+                                .push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                        }
+                    }
+                    if raw_profiles.is_empty() {
+                        return Ok((raw_profiles, Vec::new()));
+                    }
+                    let mut raw_bindings: Vec<(String, Option<String>, bool)> = Vec::new();
+                    {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT catalog_item_id, profile_id, disabled FROM item_subtitle_profiles",
+                            )
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        let rows = stmt
+                            .query_map([], |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, Option<String>>(1)?,
+                                    r.get::<_, i64>(2)? != 0,
+                                ))
+                            })
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        for r in rows {
+                            raw_bindings
+                                .push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                        }
+                    }
+                    Ok((raw_profiles, raw_bindings))
+                },
+                |(raw_profiles, raw_bindings)| {
+                    let mut profiles: Vec<monarr_postprocess::SubtitleLanguageProfile> =
+                        Vec::with_capacity(raw_profiles.len());
+                    let mut profiles_by_id: std::collections::HashMap<String, usize> =
+                        std::collections::HashMap::with_capacity(raw_profiles.len());
+                    for raw in raw_profiles {
+                        let items: Vec<monarr_postprocess::LanguageProfileItem> =
+                            serde_json::from_str(&raw.items_json).unwrap_or_default();
+                        let only_forced = !items.is_empty() && items.iter().all(|i| i.forced);
+                        let p = monarr_postprocess::SubtitleLanguageProfile {
+                            id: raw.id,
+                            name: raw.name,
+                            is_default: raw.is_default,
+                            items,
+                            cutoff_lang: raw.cutoff_lang,
+                            only_forced,
+                            min_score_episode: raw.min_score_episode,
+                            min_score_movie: raw.min_score_movie,
+                            upgrade_enabled: raw.upgrade_enabled,
+                            upgrade_min_delta: raw.upgrade_min_delta,
+                            upgrade_days_limit: raw.upgrade_days_limit,
+                            auto_sync_enabled: raw.auto_sync_enabled,
+                            must_contain: serde_json::from_str(&raw.must_contain_json)
+                                .unwrap_or_default(),
+                            must_not_contain: serde_json::from_str(&raw.must_not_contain_json)
+                                .unwrap_or_default(),
+                            created_at: parse_utc_rfc3339(&raw.created_at),
+                            updated_at: parse_utc_rfc3339(&raw.updated_at),
+                        };
                         let idx = profiles.len();
                         profiles_by_id.insert(p.id.clone(), idx);
                         profiles.push(p);
                     }
-                }
-                if profiles.is_empty() {
-                    return Ok(None);
-                }
-                let default_profile_idx = 0usize;
-
-                let mut bindings: std::collections::HashMap<String, (Option<String>, bool)> =
-                    std::collections::HashMap::new();
-                {
-                    let mut stmt = conn
-                        .prepare(
-                            "SELECT catalog_item_id, profile_id, disabled FROM item_subtitle_profiles",
-                        )
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    let rows = stmt
-                        .query_map([], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, Option<String>>(1)?,
-                                r.get::<_, i64>(2)? != 0,
-                            ))
-                        })
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    for r in rows {
-                        let (cid, pid, dis) = r.map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let mut bindings: std::collections::HashMap<String, (Option<String>, bool)> =
+                        std::collections::HashMap::with_capacity(raw_bindings.len());
+                    for (cid, pid, dis) in raw_bindings {
                         bindings.insert(cid, (pid, dis));
                     }
-                }
+                    Ok((profiles, profiles_by_id, bindings))
+                },
+            )
+            .await?;
+        if profiles.is_empty() {
+            return Ok(Vec::new());
+        }
+        let default_profile_idx = 0usize;
 
-                let mut catalog_map: std::collections::HashMap<String, WantedCatalogInfo> =
-                    std::collections::HashMap::new();
-                {
+        let catalog_map = self
+            .db
+            .with_conn_map(
+                move |conn| {
                     let sql = if kind_filter.is_some() {
                         "SELECT id, kind, title FROM catalog_items WHERE kind = ?1 ORDER BY title ASC, id ASC"
                     } else {
                         "SELECT id, kind, title FROM catalog_items ORDER BY title ASC, id ASC"
                     };
                     let mut stmt = conn
-                        .prepare(sql)
+                        .prepare_cached(sql)
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
                     let mapper = |r: &monarr_db::rusqlite::Row<'_>| {
                         Ok((
@@ -16042,9 +16140,16 @@ impl MonarrRuntime {
                         stmt.query_map([], mapper)
                     }
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    for (rank, r) in rows.enumerate() {
-                        let (cid, kind_s, title) =
-                            r.map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let mut raw = Vec::new();
+                    for r in rows {
+                        raw.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                    }
+                    Ok(raw)
+                },
+                move |raw_catalog| {
+                    let mut catalog_map: std::collections::HashMap<String, WantedCatalogInfo> =
+                        std::collections::HashMap::with_capacity(raw_catalog.len());
+                    for (rank, (cid, kind_s, title)) in raw_catalog.into_iter().enumerate() {
                         let profile_idx = match bindings.get(&cid) {
                             Some((_, true)) => continue,
                             Some((Some(pid), false)) => profiles_by_id
@@ -16064,42 +16169,96 @@ impl MonarrRuntime {
                             },
                         );
                     }
-                }
-                if catalog_map.is_empty() {
-                    return Ok(None);
-                }
+                    Ok(catalog_map)
+                },
+            )
+            .await?;
+        if catalog_map.is_empty() {
+            return Ok(Vec::new());
+        }
 
-                let mut tracks_by_file: std::collections::HashMap<
-                    String,
-                    Vec<monarr_postprocess::SubtitleTrackRow>,
-                > = std::collections::HashMap::new();
-                {
-                    let mut stmt = conn
-                        .prepare(
-                            "SELECT id, media_file_id, catalog_item_id, language, forced,
-                                    hearing_impaired, provider, score, hash_matched, synced, created_at
-                             FROM subtitle_tracks",
-                        )
+        let mut tracks_by_file: std::collections::HashMap<
+            String,
+            Vec<monarr_postprocess::SubtitleTrackRow>,
+        > = std::collections::HashMap::new();
+        let mut track_cursor: Option<i64> = None;
+        loop {
+            let cur = track_cursor;
+            let (batch_len, last_rowid, decoded) = self
+                .db
+                .with_conn_map(
+                    move |conn| {
+                        let mut stmt = if cur.is_some() {
+                            conn.prepare_cached(
+                                "SELECT rowid, id, media_file_id, catalog_item_id, language, forced,
+                                        hearing_impaired, provider, score, hash_matched, synced, created_at
+                                 FROM subtitle_tracks
+                                 WHERE rowid > ?1
+                                 ORDER BY rowid ASC
+                                 LIMIT ?2",
+                            )
+                        } else {
+                            conn.prepare_cached(
+                                "SELECT rowid, id, media_file_id, catalog_item_id, language, forced,
+                                        hearing_impaired, provider, score, hash_matched, synced, created_at
+                                 FROM subtitle_tracks
+                                 ORDER BY rowid ASC
+                                 LIMIT ?1",
+                            )
+                        }
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    let rows = stmt
-                        .query_map([], |r| {
-                            let created_s: String = r.get(10)?;
-                            let created_at = parse_utc_rfc3339(&created_s);
-                            Ok(monarr_postprocess::SubtitleTrackRow {
-                                id: r.get(0)?,
-                                media_file_id: r.get(1)?,
-                                catalog_item_id: r.get(2)?,
+                        let mapper = |r: &monarr_db::rusqlite::Row<'_>| {
+                            Ok(RawSubtitleTrackRow {
+                                rowid: r.get(0)?,
+                                id: r.get(1)?,
+                                media_file_id: r.get(2)?,
+                                catalog_item_id: r.get(3)?,
+                                language: r.get(4)?,
+                                forced: r.get::<_, i64>(5)? != 0,
+                                hearing_impaired: r.get::<_, i64>(6)? != 0,
+                                provider: r.get(7)?,
+                                score: r.get(8)?,
+                                hash_matched: r.get::<_, i64>(9)? != 0,
+                                synced: r.get::<_, i64>(10)? != 0,
+                                created_at: r.get(11)?,
+                            })
+                        };
+                        let rows = if let Some(last_rowid) = cur {
+                            stmt.query_map(
+                                monarr_db::rusqlite::params![last_rowid, WANTED_CHUNK],
+                                mapper,
+                            )
+                        } else {
+                            stmt.query_map(monarr_db::rusqlite::params![WANTED_CHUNK], mapper)
+                        }
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        let mut raw = Vec::new();
+                        for r in rows {
+                            raw.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                        }
+                        Ok(raw)
+                    },
+                    |raw| {
+                        let batch_len = raw.len();
+                        let last_rowid = raw.last().map(|r| r.rowid);
+                        let mut out = Vec::with_capacity(batch_len);
+                        for r in raw {
+                            let created_at = parse_utc_rfc3339(&r.created_at);
+                            out.push(monarr_postprocess::SubtitleTrackRow {
+                                id: r.id,
+                                media_file_id: r.media_file_id,
+                                catalog_item_id: r.catalog_item_id,
                                 path: String::new(),
-                                language: r.get(3)?,
+                                language: r.language,
                                 format: String::new(),
-                                forced: r.get::<_, i64>(4)? != 0,
-                                hearing_impaired: r.get::<_, i64>(5)? != 0,
-                                provider: r.get(6)?,
+                                forced: r.forced,
+                                hearing_impaired: r.hearing_impaired,
+                                provider: r.provider,
                                 provider_sub_id: None,
                                 release_name: None,
-                                score: r.get(7)?,
-                                hash_matched: r.get::<_, i64>(8)? != 0,
-                                synced: r.get::<_, i64>(9)? != 0,
+                                score: r.score,
+                                hash_matched: r.hash_matched,
+                                synced: r.synced,
                                 sync_engine: String::new(),
                                 sync_offset_ms: None,
                                 sync_error: None,
@@ -16107,60 +16266,89 @@ impl MonarrRuntime {
                                 sha256: None,
                                 created_at,
                                 updated_at: created_at,
-                            })
-                        })
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    for r in rows {
-                        let t = r.map_err(|e| MonarrError::Database(e.to_string()))?;
-                        if catalog_map.contains_key(&t.catalog_item_id) {
-                            tracks_by_file
-                                .entry(t.media_file_id.clone())
-                                .or_default()
-                                .push(t);
+                            });
                         }
-                    }
+                        Ok((batch_len, last_rowid, out))
+                    },
+                )
+                .await?;
+            for t in decoded {
+                if catalog_map.contains_key(&t.catalog_item_id) {
+                    tracks_by_file
+                        .entry(t.media_file_id.clone())
+                        .or_default()
+                        .push(t);
                 }
+            }
+            if batch_len < WANTED_CHUNK as usize {
+                break;
+            }
+            track_cursor = last_rowid;
+        }
 
-                let mut files: Vec<WantedFileRawRow> = Vec::new();
-                {
-                    let sql = if kind_filter.is_some() {
-                        "SELECT mf.id, mf.catalog_item_id, mf.path,
-                                NULLIF(NULLIF(mfd.languages_json, ''), '[]'),
-                                CASE
-                                  WHEN mfd.mediainfo_json IS NOT NULL AND json_valid(mfd.mediainfo_json) = 1
-                                  THEN NULLIF(json_extract(mfd.mediainfo_json, '$.subtitle_tracks'), '[]')
-                                  ELSE NULL
-                                END,
-                                CASE
-                                  WHEN (mfd.languages_json IS NULL OR mfd.languages_json IN ('', '[]'))
-                                       AND mfd.mediainfo_json IS NOT NULL AND json_valid(mfd.mediainfo_json) = 1
-                                  THEN NULLIF(json_extract(mfd.mediainfo_json, '$.audio_languages'), '[]')
-                                  ELSE NULL
-                                END
-                         FROM media_files mf
-                         INNER JOIN catalog_items ci ON ci.id = mf.catalog_item_id
-                         LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
-                         WHERE mf.superseded = 0 AND ci.kind = ?1"
-                    } else {
-                        "SELECT mf.id, mf.catalog_item_id, mf.path,
-                                NULLIF(NULLIF(mfd.languages_json, ''), '[]'),
-                                CASE
-                                  WHEN mfd.mediainfo_json IS NOT NULL AND json_valid(mfd.mediainfo_json) = 1
-                                  THEN NULLIF(json_extract(mfd.mediainfo_json, '$.subtitle_tracks'), '[]')
-                                  ELSE NULL
-                                END,
-                                CASE
-                                  WHEN (mfd.languages_json IS NULL OR mfd.languages_json IN ('', '[]'))
-                                       AND mfd.mediainfo_json IS NOT NULL AND json_valid(mfd.mediainfo_json) = 1
-                                  THEN NULLIF(json_extract(mfd.mediainfo_json, '$.audio_languages'), '[]')
-                                  ELSE NULL
-                                END
-                         FROM media_files mf
-                         LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
-                         WHERE mf.superseded = 0"
+        macro_rules! wanted_media_files_sql {
+            ($tail:literal) => {
+                concat!(
+                    "SELECT mf.id, mf.catalog_item_id, mf.path,
+                            NULLIF(NULLIF(mfd.languages_json, ''), '[]'),
+                            CASE
+                              WHEN mfd.mediainfo_json IS NOT NULL AND json_valid(mfd.mediainfo_json) = 1
+                              THEN NULLIF(json_extract(mfd.mediainfo_json, '$.subtitle_tracks'), '[]')
+                              ELSE NULL
+                            END,
+                            CASE
+                              WHEN (mfd.languages_json IS NULL OR mfd.languages_json IN ('', '[]'))
+                                   AND mfd.mediainfo_json IS NOT NULL AND json_valid(mfd.mediainfo_json) = 1
+                              THEN NULLIF(json_extract(mfd.mediainfo_json, '$.audio_languages'), '[]')
+                              ELSE NULL
+                            END
+                     ",
+                    $tail
+                )
+            };
+        }
+
+        let mut files: Vec<WantedFileRawRow> = Vec::new();
+        let mut file_cursor: Option<String> = None;
+        loop {
+            let cur = file_cursor.clone();
+            let batch = self
+                .db
+                .with_conn(move |conn| {
+                    let sql = match (kind_filter.is_some(), cur.is_some()) {
+                        (true, true) => wanted_media_files_sql!(
+                            "FROM media_files mf
+                             INNER JOIN catalog_items ci ON ci.id = mf.catalog_item_id
+                             LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
+                             WHERE mf.superseded = 0 AND ci.kind = ?1 AND mf.id > ?2
+                             ORDER BY mf.id ASC
+                             LIMIT ?3"
+                        ),
+                        (true, false) => wanted_media_files_sql!(
+                            "FROM media_files mf
+                             INNER JOIN catalog_items ci ON ci.id = mf.catalog_item_id
+                             LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
+                             WHERE mf.superseded = 0 AND ci.kind = ?1
+                             ORDER BY mf.id ASC
+                             LIMIT ?2"
+                        ),
+                        (false, true) => wanted_media_files_sql!(
+                            "FROM media_files mf
+                             LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
+                             WHERE mf.superseded = 0 AND mf.id > ?1
+                             ORDER BY mf.id ASC
+                             LIMIT ?2"
+                        ),
+                        (false, false) => wanted_media_files_sql!(
+                            "FROM media_files mf
+                             LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
+                             WHERE mf.superseded = 0
+                             ORDER BY mf.id ASC
+                             LIMIT ?1"
+                        ),
                     };
                     let mut stmt = conn
-                        .prepare(sql)
+                        .prepare_cached(sql)
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
                     let mapper = |r: &monarr_db::rusqlite::Row<'_>| {
                         Ok(WantedFileRawRow {
@@ -16172,27 +16360,42 @@ impl MonarrRuntime {
                             audio_langs_json: r.get(5)?,
                         })
                     };
-                    let rows = if let Some(k) = kind_filter {
-                        stmt.query_map(monarr_db::rusqlite::params![k.as_str()], mapper)
-                    } else {
-                        stmt.query_map([], mapper)
-                    }
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    for r in rows {
-                        let mf = r.map_err(|e| MonarrError::Database(e.to_string()))?;
-                        if catalog_map.contains_key(&mf.catalog_item_id) {
-                            files.push(mf);
+                    let rows = match (kind_filter, cur) {
+                        (Some(k), Some(last_id)) => stmt.query_map(
+                            monarr_db::rusqlite::params![k.as_str(), last_id, WANTED_CHUNK],
+                            mapper,
+                        ),
+                        (Some(k), None) => stmt.query_map(
+                            monarr_db::rusqlite::params![k.as_str(), WANTED_CHUNK],
+                            mapper,
+                        ),
+                        (None, Some(last_id)) => stmt
+                            .query_map(monarr_db::rusqlite::params![last_id, WANTED_CHUNK], mapper),
+                        (None, None) => {
+                            stmt.query_map(monarr_db::rusqlite::params![WANTED_CHUNK], mapper)
                         }
                     }
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let mut out = Vec::new();
+                    for r in rows {
+                        out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                    }
+                    Ok(out)
+                })
+                .await?;
+
+            let batch_len = batch.len();
+            let last_id = batch.last().map(|r| r.id.clone());
+            for mf in batch {
+                if catalog_map.contains_key(&mf.catalog_item_id) {
+                    files.push(mf);
                 }
-
-                Ok(Some((profiles, catalog_map, tracks_by_file, files)))
-            })
-            .await?;
-
-        let Some((profiles, catalog_map, tracks_by_file, files)) = loaded else {
-            return Ok(Vec::new());
-        };
+            }
+            if batch_len < WANTED_CHUNK as usize {
+                break;
+            }
+            file_cursor = last_id;
+        }
 
         let now = chrono::Utc::now();
         let mut kept: Vec<(usize, WantedSubtitleRecord)> = Vec::new();
@@ -20815,5 +21018,165 @@ mod tests {
 
         let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
         srv_handle.abort();
+    }
+
+    #[cfg(feature = "media-subtitles")]
+    #[tokio::test]
+    async fn compute_wanted_subtitle_records_db_handles_chunked_boundaries_and_filters() {
+        let tmp = TempDirGuard::new("monarr-wanted-subs-chunk");
+        let rt = build_test_runtime(&tmp.0).await;
+        let now = chrono::Utc::now();
+        let now_s = now.to_rfc3339();
+
+        for (id, kind, title) in [
+            ("tv-a", MediaKind::Tv, "Alpha Show"),
+            ("tv-disabled", MediaKind::Tv, "Disabled Show"),
+            ("mv-b", MediaKind::Movie, "Beta Movie"),
+        ] {
+            rt.db
+                .upsert_catalog_item(&CatalogItem {
+                    id: id.into(),
+                    kind,
+                    title: title.into(),
+                    year: Some(2024),
+                    external_id: None,
+                    monitored: true,
+                    quality_profile: "HD-1080p".into(),
+                    root_path: tmp.0.join(id),
+                    status: "available".into(),
+                    metadata_json: json!({}),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+                .unwrap();
+        }
+
+        // Seed >1,000 media_files and >1,000 subtitle_tracks across two keyset pages each.
+        rt.db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .unchecked_transaction()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.execute(
+                    "INSERT INTO item_subtitle_profiles (catalog_item_id, profile_id, disabled, updated_at)
+                     VALUES ('tv-disabled', NULL, 1, ?1)",
+                    monarr_db::rusqlite::params![now_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+                {
+                    let mut ins_mf = tx
+                        .prepare(
+                            "INSERT INTO media_files (id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, imported_at, superseded)
+                             VALUES (?1, ?2, ?3, 1000, 0, 0, '1080p', 0, ?4, 0)",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let mut ins_tr = tx
+                        .prepare(
+                            "INSERT INTO subtitle_tracks (id, media_file_id, catalog_item_id, path, language, format, forced, hearing_impaired, synced, sync_engine, size_bytes, created_at, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, 'srt', 0, 0, ?6, 'none', 100, ?7, ?7)",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+                    for i in 0..600_usize {
+                        let mf_id = format!("mf-tv-{i:04}");
+                        let path = format!("/tv/alpha/ep-{i:04}.mkv");
+                        ins_mf
+                            .execute(monarr_db::rusqlite::params![mf_id, "tv-a", path, now_s])
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        if i != 599 {
+                            // First 599 files have synced English tracks; file 599 is missing subs.
+                            let tr_id = format!("tr-tv-en-{i:04}");
+                            let tr_path = format!("/tv/alpha/ep-{i:04}.en.srt");
+                            ins_tr
+                                .execute(monarr_db::rusqlite::params![
+                                    tr_id, mf_id, "tv-a", tr_path, "en", 1, now_s
+                                ])
+                                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        }
+                        if i < 250 {
+                            // Extra synced French tracks to push subtitle_tracks > 1000 rows.
+                            let tr_id = format!("tr-tv-fr-{i:04}");
+                            let tr_path = format!("/tv/alpha/ep-{i:04}.fr.srt");
+                            ins_tr
+                                .execute(monarr_db::rusqlite::params![
+                                    tr_id, mf_id, "tv-a", tr_path, "fr", 1, now_s
+                                ])
+                                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        }
+                    }
+
+                    for i in 0..200_usize {
+                        let mf_id = format!("mf-dis-{i:04}");
+                        let path = format!("/tv/disabled/ep-{i:04}.mkv");
+                        ins_mf
+                            .execute(monarr_db::rusqlite::params![
+                                mf_id,
+                                "tv-disabled",
+                                path,
+                                now_s
+                            ])
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    }
+
+                    for i in 0..210_usize {
+                        let mf_id = format!("mf-mv-{i:04}");
+                        let path = format!("/movies/beta/part-{i:04}.mkv");
+                        ins_mf
+                            .execute(monarr_db::rusqlite::params![mf_id, "mv-b", path, now_s])
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        let tr_id = format!("tr-mv-{i:04}");
+                        let tr_path = format!("/movies/beta/part-{i:04}.en.srt");
+                        let synced = i64::from(i != 209);
+                        ins_tr
+                            .execute(monarr_db::rusqlite::params![
+                                tr_id, mf_id, "mv-b", tr_path, "en", synced, now_s
+                            ])
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    }
+                }
+
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let all = rt.compute_wanted_subtitle_records_db(None).await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].catalog_item_id, "tv-a");
+        assert_eq!(all[0].media_file_id, "mf-tv-0599");
+        assert!(!all[0].missing_slots.is_empty());
+        assert!(all[0].unsynced_track_ids.is_empty());
+
+        assert_eq!(all[1].catalog_item_id, "mv-b");
+        assert_eq!(all[1].media_file_id, "mf-mv-0209");
+        assert!(all[1].missing_slots.is_empty());
+        assert_eq!(all[1].unsynced_track_ids, vec!["tr-mv-0209"]);
+
+        let tv_only = rt
+            .compute_wanted_subtitle_records_db(Some(MediaKind::Tv))
+            .await
+            .unwrap();
+        assert_eq!(tv_only.len(), 1);
+        assert_eq!(tv_only[0].media_file_id, "mf-tv-0599");
+
+        let mv_only = rt
+            .compute_wanted_subtitle_records_db(Some(MediaKind::Movie))
+            .await
+            .unwrap();
+        assert_eq!(mv_only.len(), 1);
+        assert_eq!(mv_only[0].media_file_id, "mf-mv-0209");
+
+        let slots = rt
+            .compute_wanted_subtitle_slots("subtitles:wanted?offset=0&limit=10")
+            .await
+            .unwrap();
+        assert_eq!(slots["total"], 2);
+        assert_eq!(slots["items"].as_array().unwrap().len(), 2);
+
+        let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
     }
 }

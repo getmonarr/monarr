@@ -19809,7 +19809,8 @@ mod tests {
         }
         assert_eq!(control.drift_calls.load(Ordering::Relaxed), 1);
 
-        // Unfiltered Sonarr episode & episodefile routes share WebReadCache keyed by includeEpisodeFile.
+        // Unfiltered Sonarr episode & episodefile routes stream directly without WebReadCache
+        // (avoiding 150-220 MiB DOM + cache OOM pressure on 256 MiB containers).
         for path in [
             "/sonarr/api/v3/episode",
             "/sonarr/api/v3/episode",
@@ -19831,10 +19832,10 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "{path}");
         }
-        assert_eq!(control.episode_calls.load(Ordering::Relaxed), 2);
-        assert_eq!(control.episode_file_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(control.episode_calls.load(Ordering::Relaxed), 4);
+        assert_eq!(control.episode_file_calls.load(Ordering::Relaxed), 2);
 
-        // POST /api/v1/plex/sync invalidates both library/arr compat and plex drift caches.
+        // POST /api/v1/plex/sync invalidates plex drift and library/arr compat caches.
         let sync_resp = app
             .clone()
             .oneshot(
@@ -19874,7 +19875,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ep_after.status(), StatusCode::OK);
-        assert_eq!(control.episode_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(control.episode_calls.load(Ordering::Relaxed), 5);
     }
 }
 
