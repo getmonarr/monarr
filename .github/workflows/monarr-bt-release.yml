@@ -538,7 +538,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
 
       - name: Install Cosign
-        uses: sigstore/cosign-installer@d58896d6a1865668819e1d91763c7751a165e159 # v3.9.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign multi-arch OCI manifest with Cosign
         run: cosign sign --yes "ghcr.io/getmonarr/monarr-bt@${{ steps.build.outputs.digest }}"
@@ -586,7 +586,7 @@ jobs:
           sha256sum -c SHA256SUMS.txt
 
       - name: Install Cosign
-        uses: sigstore/cosign-installer@d58896d6a1865668819e1d91763c7751a165e159 # v3.9.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign SHA256SUMS.txt with Cosign blob bundle
         run: |
