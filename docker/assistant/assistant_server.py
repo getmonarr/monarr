@@ -5,6 +5,7 @@ from collections import deque
 import copy
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import os
 import pty
@@ -43,6 +44,13 @@ INCIDENTS_FILE = os.path.join(CONFIG_DIR, "incidents.json")
 MAX_INCIDENTS = 50
 DEFAULT_TRIAGE_COOLDOWN_SECS = int(os.environ.get("TRIAGE_COOLDOWN_SECS", "1800") or "1800")
 DEFAULT_AUTO_MERGE_ENABLED = os.environ.get("AUTO_MERGE_ENABLED", "0").strip().lower() in ("1", "true", "yes")
+DEFAULT_TV_ALERTS_ENABLED = os.environ.get("TV_ALERTS_ENABLED", "0").strip().lower() in ("1", "true", "yes")
+VALID_ALERT_ROUTE_MODES = ("none", "webhook", "homeassistant", "discord", "ntfy")
+_RAW_ALERT_ROUTE_MODE = os.environ.get("ALERT_ROUTE_MODE", "webhook").strip().lower()
+DEFAULT_ALERT_ROUTE_MODE = (
+    _RAW_ALERT_ROUTE_MODE if _RAW_ALERT_ROUTE_MODE in VALID_ALERT_ROUTE_MODES else "webhook"
+)
+DEFAULT_ALERT_WEBHOOK_URL = os.environ.get("ALERT_WEBHOOK_URL", "").strip()
 _LOG_LOCK = threading.Lock()
 
 
@@ -232,6 +240,9 @@ def load_config():
             "auto_triage_enabled": True,
             "auto_repair_enabled": True,
             "auto_merge_enabled": DEFAULT_AUTO_MERGE_ENABLED,
+            "tv_alerts_enabled": DEFAULT_TV_ALERTS_ENABLED,
+            "alert_route_mode": DEFAULT_ALERT_ROUTE_MODE,
+            "alert_webhook_url": DEFAULT_ALERT_WEBHOOK_URL,
         }
         if os.path.isfile(CONFIG_FILE):
             try:
@@ -243,6 +254,12 @@ def load_config():
                 pass
         if cfg.get("backend") not in BACKEND_DEFAULTS:
             cfg["backend"] = "agy"
+        route_mode = str(cfg.get("alert_route_mode") or "").strip().lower()
+        cfg["alert_route_mode"] = (
+            route_mode if route_mode in VALID_ALERT_ROUTE_MODES else DEFAULT_ALERT_ROUTE_MODE
+        )
+        cfg["tv_alerts_enabled"] = bool(cfg.get("tv_alerts_enabled", DEFAULT_TV_ALERTS_ENABLED))
+        cfg["alert_webhook_url"] = str(cfg.get("alert_webhook_url") or "").strip()
         return cfg
 
 
@@ -309,19 +326,120 @@ def run_cmd(cmd, cwd=None, timeout=60, extra_env=None):
         return 127, "", str(exc)
 
 
-def post_json(url, payload, timeout=4.0):
-    data = json.dumps(payload).encode("utf-8")
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "169.254.169.254",
+        "fd00:ec2::254",
+        "metadata.google.internal",
+    }
+)
+
+
+def _sanitize_header_value(val):
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(val or "")).strip()
+
+
+def _alert_webhook_url_error(url):
+    if not isinstance(url, str) or not url:
+        return "alert_webhook_url must be a non-empty string"
+    if len(url) > 500:
+        return "alert_webhook_url exceeds 500 character limit"
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        return "alert_webhook_url must not contain whitespace or control characters"
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        _ = parsed.port
+    except ValueError as exc:
+        return f"invalid alert_webhook_url: {exc}"
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return "alert_webhook_url must use http:// or https://"
+    host = (parsed.hostname or "").strip().rstrip(".").lower()
+    if not host or not parsed.netloc:
+        return "alert_webhook_url must include a host"
+    if host in _BLOCKED_METADATA_HOSTS or host.endswith(".metadata.google.internal"):
+        return "alert_webhook_url host is blocked"
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+            ip_obj = ip_obj.ipv4_mapped
+        if str(ip_obj) in _BLOCKED_METADATA_HOSTS:
+            return "alert_webhook_url host is blocked"
+    except ValueError:
+        pass
+    return None
+
+
+def _validate_alert_webhook_url(url):
+    """Allow http(s) LAN/remote URLs up to 500 chars without CRLF/whitespace or cloud metadata hosts."""
+    return _alert_webhook_url_error(url) is None
+
+
+def _redact_alert_webhook_url(url):
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        host = parsed.hostname or ""
+        if not host:
+            return ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = parsed.port
+        netloc = f"{host}:{port}" if port is not None else host
+        return urllib.parse.urlunsplit((parsed.scheme.lower(), netloc, parsed.path, "", ""))
+    except Exception:
+        return ""
+
+
+def _get_alert_webhook_token():
+    secrets = load_secrets()
+    tok = str(secrets.get("alert_webhook_token") or "").strip()
+    if tok:
+        return tok
+    return os.environ.get("ALERT_WEBHOOK_TOKEN", "").strip()
+
+
+def _post_alert_request(url, body_bytes, content_type, timeout=5.0, headers=None, parse_json=False):
+    req_headers = {"Content-Type": _sanitize_header_value(content_type)}
+    if headers:
+        for k, v in headers.items():
+            if v is not None:
+                clean_k = _sanitize_header_value(k)
+                if clean_k:
+                    req_headers[clean_k] = _sanitize_header_value(v)
     req = urllib.request.Request(
         url,
-        data=data,
-        headers={"Content-Type": "application/json"},
+        data=body_bytes,
+        headers=req_headers,
         method="POST",
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, json.loads(resp.read().decode("utf-8", "replace"))
+            raw = resp.read().decode("utf-8", "replace")
+            if parse_json:
+                try:
+                    return resp.status, (json.loads(raw) if raw else {})
+                except Exception:
+                    return resp.status, {"ok": 200 <= resp.status < 300, "raw": raw[:500]}
+            return resp.status, {"ok": 200 <= resp.status < 300, "raw": raw[:500]}
+    except urllib.error.HTTPError as exc:
+        return exc.code, {"ok": False, "error": str(exc)}
     except Exception as exc:
         return 0, {"ok": False, "error": str(exc)}
+
+
+def post_json(url, payload, timeout=4.0, headers=None):
+    data = json.dumps(payload).encode("utf-8")
+    return _post_alert_request(
+        url,
+        data,
+        content_type="application/json",
+        timeout=timeout,
+        headers=headers,
+        parse_json=True,
+    )
 
 
 def get_json(url, timeout=2.5):
@@ -566,6 +684,10 @@ def config_payload():
         "auto_triage_enabled": bool(cfg.get("auto_triage_enabled", True)),
         "auto_repair_enabled": bool(cfg.get("auto_repair_enabled", True)),
         "auto_merge_enabled": bool(cfg.get("auto_merge_enabled", DEFAULT_AUTO_MERGE_ENABLED)),
+        "tv_alerts_enabled": bool(cfg.get("tv_alerts_enabled", DEFAULT_TV_ALERTS_ENABLED)),
+        "alert_route_mode": cfg.get("alert_route_mode", DEFAULT_ALERT_ROUTE_MODE),
+        "alert_webhook_url": _redact_alert_webhook_url(cfg.get("alert_webhook_url", "")),
+        "alert_webhook_token_configured": bool(_get_alert_webhook_token()),
         "active_ready": bool(active.get("installed") and active.get("authenticated")),
         "backends": backends,
         "install_job": install_status_payload(),
@@ -604,6 +726,10 @@ def health_payload():
         "auto_triage_enabled": bool(cfg.get("auto_triage_enabled", True)),
         "auto_repair_enabled": bool(cfg.get("auto_repair_enabled", True)),
         "auto_merge_enabled": bool(cfg.get("auto_merge_enabled", DEFAULT_AUTO_MERGE_ENABLED)),
+        "tv_alerts_enabled": bool(cfg.get("tv_alerts_enabled", DEFAULT_TV_ALERTS_ENABLED)),
+        "alert_route_mode": cfg.get("alert_route_mode", DEFAULT_ALERT_ROUTE_MODE),
+        "alert_webhook_url": _redact_alert_webhook_url(cfg.get("alert_webhook_url", "")),
+        "alert_webhook_token_configured": bool(_get_alert_webhook_token()),
         "ssh_auth_hint": os.environ.get("MONARR_ASSISTANT_SSH_AUTH_HINT", "docker exec -it monarr-assistant agy"),
         "ssh_gh_hint": os.environ.get("MONARR_ASSISTANT_SSH_GH_HINT", "docker exec -it monarr-assistant gh auth login"),
     }
@@ -856,8 +982,7 @@ def handle_diagnose(req):
 def handle_repair(req):
     slug = safe_slug(req.get("element_id") or req.get("label") or "repair")
     ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-    branch = f"agent/fix-{ts}-{slug}"
-    wt_dir = os.path.join(WORKTREE_ROOT, f"fix-{ts}-{slug}")
+    tag = f"{ts}-{slug}"
     os.makedirs(WORKTREE_ROOT, exist_ok=True)
 
     with _REPO_LOCK:
@@ -867,6 +992,17 @@ def handle_repair(req):
                 "ok": False,
                 "error": f"Failed syncing {MONARR_REPO_URL}: {sync_err}",
             }
+        branch = f"agent/fix-{tag}"
+        wt_dir = os.path.join(WORKTREE_ROOT, f"fix-{tag}")
+        rc_ref, _, _ = run_cmd(
+            ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+            cwd=REPO_DIR,
+            timeout=5,
+        )
+        if rc_ref == 0 or os.path.exists(wt_dir):
+            tag = f"{tag}-{uuid.uuid4().hex[:4]}"
+            branch = f"agent/fix-{tag}"
+            wt_dir = os.path.join(WORKTREE_ROOT, f"fix-{tag}")
         rc_wt, _, err_wt = run_cmd(
             ["git", "worktree", "add", "-b", branch, wt_dir, "origin/main"],
             cwd=REPO_DIR,
@@ -1002,7 +1138,7 @@ def handle_repair(req):
         else:
             pr_note = f"Changes made in worktree `{wt_dir}`; git commit skipped: {err_c}"
 
-        alert_id = f"repair-{ts}-{slug}"
+        alert_id = f"repair-{tag}"
         alert_payload = {
             "id": alert_id,
             "source": "monarr-assistant",
@@ -1015,7 +1151,8 @@ def handle_repair(req):
             "action_url": pr_url,
             "severity": "action_required",
         }
-        tv_status, tv_resp = post_json(f"{TV_GATEWAY_URL}/v1/alerts", alert_payload)
+        alert_dispatch = _dispatch_alert(alert_payload)
+        tv_sent = bool(alert_dispatch.get("tv_sent"))
 
         return {
             "ok": True,
@@ -1033,9 +1170,10 @@ def handle_repair(req):
             "diff_stat": stat_out,
             "diff_preview": diff_out[:12000],
             "summary": out,
-            "tv_alert_sent": tv_status == 200,
-            "tv_alert_id": alert_id,
-            "tv_alert": tv_resp,
+            "tv_alert_sent": tv_sent,
+            "tv_alert_id": alert_id if tv_sent else None,
+            "tv_alert": alert_dispatch.get("tv_resp"),
+            "alert_dispatch": alert_dispatch,
         }
     finally:
         with _REPO_LOCK:
@@ -1216,23 +1354,146 @@ def _clear_incident_tv_alerts(inc):
     return cleared
 
 
+def _dispatch_alert(alert_payload):
+    """Best-effort alert delivery to TV gateway (when opted-in) and configured route sink."""
+    cfg = load_config()
+    tv_enabled = bool(cfg.get("tv_alerts_enabled", DEFAULT_TV_ALERTS_ENABLED))
+    route_mode = cfg.get("alert_route_mode", DEFAULT_ALERT_ROUTE_MODE)
+    route_url = str(cfg.get("alert_webhook_url") or "").strip()
+    token = _get_alert_webhook_token()
+
+    tv_sent = False
+    tv_status = 0
+    tv_resp = None
+    if tv_enabled:
+        try:
+            tv_status, tv_resp = post_json(
+                f"{TV_GATEWAY_URL.rstrip('/')}/v1/alerts",
+                alert_payload,
+            )
+            tv_sent = 200 <= int(tv_status or 0) < 300
+            if not tv_sent:
+                log_event(
+                    "warn",
+                    "tv_alert_post_failed",
+                    alert_id=alert_payload.get("id"),
+                    status=tv_status,
+                )
+        except Exception as exc:
+            tv_status = 0
+            tv_resp = {"ok": False, "error": str(exc)}
+            log_event(
+                "warn",
+                "tv_alert_post_error",
+                alert_id=alert_payload.get("id"),
+                error=str(exc),
+            )
+
+    routed = False
+    route_status = None
+    route_error = None
+    if route_mode != "none" and route_url and _validate_alert_webhook_url(route_url):
+        title = str(alert_payload.get("title") or "Monarr Alert")
+        message = str(alert_payload.get("message") or "")
+        action_url = str(alert_payload.get("action_url") or "")
+        alert_id = str(alert_payload.get("id") or "")
+        auth_headers = {"Authorization": f"Bearer {_sanitize_header_value(token)}"} if token else {}
+        try:
+            if route_mode == "webhook":
+                kw = {"headers": auth_headers} if auth_headers else {}
+                r_st, r_resp = post_json(route_url, alert_payload, timeout=5.0, **kw)
+            elif route_mode == "homeassistant":
+                ha_payload = {
+                    "title": title,
+                    "message": message,
+                    "data": {
+                        "url": action_url,
+                        "clickAction": action_url,
+                        "tag": alert_id,
+                    },
+                }
+                kw = {"headers": auth_headers} if auth_headers else {}
+                r_st, r_resp = post_json(route_url, ha_payload, timeout=5.0, **kw)
+            elif route_mode == "discord":
+                content = f"**{title}**\n{message}" + (f"\n{action_url}" if action_url else "")
+                r_st, r_resp = post_json(route_url, {"content": content}, timeout=5.0)
+            elif route_mode == "ntfy":
+                ntfy_headers = {
+                    "Title": _sanitize_header_value(title) or "Monarr Alert",
+                    "Tags": "warning",
+                }
+                if action_url:
+                    ntfy_headers["Click"] = _sanitize_header_value(action_url)
+                if auth_headers:
+                    ntfy_headers.update(auth_headers)
+                r_st, r_resp = _post_alert_request(
+                    route_url,
+                    message.encode("utf-8"),
+                    content_type="text/plain; charset=utf-8",
+                    timeout=5.0,
+                    headers=ntfy_headers,
+                )
+            else:
+                r_st, r_resp = 0, {"error": f"unsupported alert_route_mode: {route_mode}"}
+            route_status = r_st
+            if 200 <= int(r_st or 0) < 300:
+                routed = True
+            else:
+                route_error = (
+                    r_resp.get("error") if isinstance(r_resp, dict) else None
+                ) or f"HTTP {r_st}"
+                log_event(
+                    "warn",
+                    "alert_route_failed",
+                    route_mode=route_mode,
+                    alert_id=alert_id,
+                    status=r_st,
+                    error=route_error,
+                )
+        except Exception as exc:
+            route_status = 0
+            route_error = str(exc)
+            log_event(
+                "warn",
+                "alert_route_error",
+                route_mode=route_mode,
+                alert_id=alert_id,
+                error=str(exc),
+            )
+
+    dispatch = {
+        "tv_alerts_enabled": tv_enabled,
+        "tv_sent": tv_sent,
+        "tv_status": tv_status,
+        "tv_resp": tv_resp,
+        "routed": routed,
+        "route_mode": route_mode,
+    }
+    if route_status is not None:
+        dispatch["route_status"] = route_status
+    if route_error:
+        dispatch["route_error"] = redact_text(str(route_error))[:300]
+    return dispatch
+
+
 def _update_and_maybe_alert_critical(incident_id, inc, verdict, **fields):
-    """Update incident fields and post/persist a critical TV alert when severity is critical."""
-    is_critical = verdict.get("severity") == "critical" or inc.get("severity") == "critical"
-    if is_critical:
-        fields["tv_alert_id"] = f"incident-{incident_id}"
+    """Update incident fields and dispatch/persist a critical alert when severity is critical."""
     _update_incident(incident_id, **fields)
-    if is_critical:
-        post_json(
-            f"{TV_GATEWAY_URL.rstrip('/')}/v1/alerts",
-            {
-                "id": fields["tv_alert_id"],
-                "source": "monarr-assistant",
-                "title": f"Monarr Critical: {str(inc.get('title') or 'Warning')[:42]}",
-                "message": verdict["root_cause"][:200],
-                "severity": "action_required",
-            },
-        )
+    if verdict.get("severity") != "critical" and inc.get("severity") != "critical":
+        return None
+    alert_id = f"incident-{incident_id}"
+    dispatch = _dispatch_alert(
+        {
+            "id": alert_id,
+            "source": "monarr-assistant",
+            "title": f"Monarr Critical: {str(inc.get('title') or 'Warning')[:42]}",
+            "message": verdict["root_cause"][:200],
+            "severity": "action_required",
+        }
+    )
+    if dispatch.get("tv_sent"):
+        _update_incident(incident_id, tv_alert_id=alert_id)
+    return dispatch
 
 
 def build_auto_research_prompt(incident):
@@ -1518,12 +1779,10 @@ def _process_incident_inner(incident_id):
             next_status = "diagnosed"
         else:
             next_status = "failed"
-        _update_incident(
-            incident_id,
+        update_fields = dict(
             status=next_status,
             repair_model=rep.get("model") or cfg_now.get("repair_model") or DEFAULT_REPAIR_MODEL,
             repair=rep,
-            tv_alert_id=rep.get("tv_alert_id"),
             pr_number=pr_num_rep,
             pr_url=pr_url_rep,
             branch=rep.get("branch"),
@@ -1534,6 +1793,9 @@ def _process_incident_inner(incident_id):
             verification=None,
             error=rep.get("error") if not rep.get("ok") else None,
         )
+        if rep.get("tv_alert_id"):
+            update_fields["tv_alert_id"] = rep.get("tv_alert_id")
+        _update_incident(incident_id, **update_fields)
         return
 
     if verdict["remediation_kind"] == "no_action" or verdict["severity"] == "benign_noise":
@@ -2978,12 +3240,38 @@ def handle_update_config(req):
         cfg["auto_repair_enabled"] = bool(req["auto_repair_enabled"])
     if "auto_merge_enabled" in req and req["auto_merge_enabled"] is not None:
         cfg["auto_merge_enabled"] = bool(req["auto_merge_enabled"])
+    if "tv_alerts_enabled" in req and req["tv_alerts_enabled"] is not None:
+        cfg["tv_alerts_enabled"] = bool(req["tv_alerts_enabled"])
+    if "alert_route_mode" in req and req["alert_route_mode"] is not None:
+        mode = str(req["alert_route_mode"]).strip().lower()
+        if mode not in VALID_ALERT_ROUTE_MODES:
+            return 400, {
+                "ok": False,
+                "error": f"alert_route_mode must be one of: {', '.join(VALID_ALERT_ROUTE_MODES)}",
+            }
+        cfg["alert_route_mode"] = mode
+    if "alert_webhook_url" in req and req["alert_webhook_url"] is not None:
+        raw_url = req["alert_webhook_url"]
+        if not isinstance(raw_url, str):
+            return 400, {"ok": False, "error": "alert_webhook_url must be a string"}
+        if raw_url == "":
+            cfg["alert_webhook_url"] = ""
+        else:
+            url_err = _alert_webhook_url_error(raw_url)
+            if url_err:
+                return 400, {"ok": False, "error": url_err}
+            cfg["alert_webhook_url"] = raw_url
 
     secret_updates = {}
     if "anthropic_api_key" in req and req["anthropic_api_key"] is not None:
         secret_updates["anthropic_api_key"] = str(req["anthropic_api_key"])
     if "openai_api_key" in req and req["openai_api_key"] is not None:
         secret_updates["openai_api_key"] = str(req["openai_api_key"])
+    if "alert_webhook_token" in req and req["alert_webhook_token"] is not None:
+        raw_tok = req["alert_webhook_token"]
+        if not isinstance(raw_tok, str) or "\r" in raw_tok or "\n" in raw_tok:
+            return 400, {"ok": False, "error": "invalid alert_webhook_token"}
+        secret_updates["alert_webhook_token"] = raw_tok
     if secret_updates:
         update_secrets(secret_updates)
 

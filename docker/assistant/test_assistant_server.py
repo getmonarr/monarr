@@ -37,6 +37,10 @@ class AssistantAutoRemediateTests(unittest.TestCase):
             patch.object(assistant_server, "_INCIDENT_DONE_EVENTS", {}),
             patch.object(assistant_server, "_TRIAGE_QUEUE", queue.Queue(maxsize=16)),
             patch.object(assistant_server, "_WORKER_STARTED", True),
+            patch.object(assistant_server, "DEFAULT_TV_ALERTS_ENABLED", False),
+            patch.object(assistant_server, "DEFAULT_ALERT_ROUTE_MODE", "webhook"),
+            patch.object(assistant_server, "DEFAULT_ALERT_WEBHOOK_URL", ""),
+            patch.dict(os.environ, {"ALERT_WEBHOOK_TOKEN": ""}),
         ]
         for p in self.patches:
             p.start()
@@ -142,7 +146,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         self.assertEqual(inc1["pr_number"], 99)
         self.assertEqual(inc1["repair"]["pr_url"], "https://github.com/getmonarr/monarr/pull/99")
 
-        # 2. code_fix + safe_to_auto_repair + ok_sync=False -> needs_repo_auth
+        # 2. code_fix + safe_to_auto_repair + ok_sync=False -> needs_repo_auth (default off -> no TV alert; opt in -> TV alert posted)
         _, p2 = assistant_server.handle_auto_remediate(
             {
                 "fingerprint": "module_failed:racer",
@@ -155,12 +159,23 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         id2 = p2["incident"]["id"]
         with patch.object(assistant_server, "sync_repo_locked", return_value=(False, "", "no gh creds")), \
              patch.object(assistant_server, "run_backend_prompt", return_value=(True, verdict_json, "", False, "agy", "gemini-4-hydrogen-medium")), \
-             patch.object(assistant_server, "post_json", return_value=(200, {"ok": True})) as mock_tv:
+             patch.object(assistant_server, "post_json", return_value=(200, {"ok": True})) as mock_tv_off:
             assistant_server._process_incident(id2)
         inc2 = assistant_server._get_incident_copy(id2)
         self.assertEqual(inc2["status"], "needs_repo_auth")
         self.assertIn("gh auth login", inc2["sync_warning"])
+        mock_tv_off.assert_not_called()
+
+        assistant_server.handle_update_config({"tv_alerts_enabled": True})
+        with patch.object(assistant_server, "sync_repo_locked", return_value=(False, "", "no gh creds")), \
+             patch.object(assistant_server, "run_backend_prompt", return_value=(True, verdict_json, "", False, "agy", "gemini-4-hydrogen-medium")), \
+             patch.object(assistant_server, "post_json", return_value=(200, {"ok": True})) as mock_tv:
+            assistant_server._process_incident(id2)
+        inc2_on = assistant_server._get_incident_copy(id2)
+        self.assertEqual(inc2_on["status"], "needs_repo_auth")
+        self.assertEqual(inc2_on["tv_alert_id"], f"incident-{id2}")
         mock_tv.assert_called_once()
+        assistant_server.handle_update_config({"tv_alerts_enabled": False})
 
         # 3. no_action -> dismissed_benign
         _, p3 = assistant_server.handle_auto_remediate(
@@ -760,12 +775,19 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         )
         return proc.stdout.strip()
 
-    def _create_incident(self, fingerprint, severity="warning", status="queued", **fields):
+    def _create_incident(
+        self,
+        fingerprint,
+        severity="warning",
+        status="queued",
+        event_type="tracing_error",
+        **fields,
+    ):
         _, payload = assistant_server.handle_auto_remediate(
             {
                 "fingerprint": fingerprint,
                 "severity": severity,
-                "event_type": "tracing_error",
+                "event_type": event_type,
                 "title": f"Title for {fingerprint}",
                 "async_mode": True,
             }
@@ -1036,7 +1058,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         )
 
     def test_tv_alert_id_persisted_and_cleared_across_lifecycle(self):
-        # 1. handle_repair returns tv_alert_id and _process_incident persists it
+        # 1. Default tv_alerts_enabled=False skips TV gateway; opt-in tv_alerts_enabled=True posts and persists tv_alert_id
         wt_root = os.path.join(self.cfg_dir, "worktrees")
         repo_dir = os.path.join(self.cfg_dir, "repo-repair")
         os.makedirs(repo_dir, exist_ok=True)
@@ -1077,7 +1099,34 @@ class AssistantAutoRemediateTests(unittest.TestCase):
             posted_alerts.append((url, payload, timeout))
             return 200, {"ok": True, "id": payload.get("id")}
 
-        inc_rep = self._create_incident("tv:repair-persist", status="queued")
+        # Default off: handle_repair does not post to TV_GATEWAY_URL and tv_alert_id stays None
+        inc_off = self._create_incident(
+            "tv:repair-default-off",
+            status="queued",
+            event_type="repair_default_off",
+        )
+        with patch.object(assistant_server, "REPO_DIR", repo_dir), \
+             patch.object(assistant_server, "WORKTREE_ROOT", wt_root), \
+             patch.object(assistant_server, "sync_repo_locked", return_value=(True, "abc", "")), \
+             patch.object(assistant_server, "run_backend_prompt", side_effect=fake_repair_prompt), \
+             patch.object(assistant_server, "run_cmd", side_effect=fake_repair_cmd), \
+             patch.object(assistant_server, "post_json", side_effect=capture_post):
+            assistant_server._process_incident(inc_off)
+        off_copy = assistant_server._get_incident_copy(inc_off)
+        self.assertEqual(off_copy["status"], "remediated")
+        self.assertIsNone(off_copy.get("tv_alert_id"))
+        self.assertFalse(off_copy["repair"]["tv_alert_sent"])
+        self.assertIsNone(off_copy["repair"]["tv_alert_id"])
+        self.assertEqual(off_copy["repair"]["alert_dispatch"]["tv_alerts_enabled"], False)
+        self.assertEqual(posted_alerts, [])
+
+        # Opt in: tv_alerts_enabled=True posts to TV gateway and persists tv_alert_id (even on same-second same-slug runs)
+        assistant_server.handle_update_config({"tv_alerts_enabled": True})
+        inc_rep = self._create_incident(
+            "tv:repair-persist",
+            status="queued",
+            event_type="repair_default_off",
+        )
         with patch.object(assistant_server, "REPO_DIR", repo_dir), \
              patch.object(assistant_server, "WORKTREE_ROOT", wt_root), \
              patch.object(assistant_server, "sync_repo_locked", return_value=(True, "abc", "")), \
@@ -1088,6 +1137,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
 
         rep_copy = assistant_server._get_incident_copy(inc_rep)
         self.assertEqual(rep_copy["status"], "remediated")
+        self.assertTrue(rep_copy["repair"]["tv_alert_sent"])
         self.assertRegex(rep_copy["tv_alert_id"], r"^repair-\d{8}-\d{6}-")
         self.assertEqual(rep_copy["repair"]["tv_alert_id"], rep_copy["tv_alert_id"])
         self.assertEqual(posted_alerts[-1][0], f"{assistant_server.TV_GATEWAY_URL}/v1/alerts")
@@ -1203,6 +1253,236 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         )
         self.assertIsNone(ret_body["incident"]["tv_alert_id"])
         self.assertIsNone(ret_body["incident"]["repair"])
+
+    def test_tv_alerts_default_off_and_critical_preserves_existing_alert_id(self):
+        with patch.object(assistant_server, "find_agy_bin", return_value=None), \
+             patch.object(assistant_server, "find_bin", return_value=None), \
+             patch.object(assistant_server, "probe_ollama", return_value=(False, [], False)):
+            cfg_p = assistant_server.config_payload()
+            hlth_p = assistant_server.health_payload()
+
+        self.assertFalse(cfg_p["tv_alerts_enabled"])
+        self.assertFalse(hlth_p["tv_alerts_enabled"])
+        self.assertEqual(cfg_p["alert_route_mode"], "webhook")
+        self.assertEqual(hlth_p["alert_route_mode"], "webhook")
+        self.assertEqual(cfg_p["alert_webhook_url"], "")
+        self.assertFalse(cfg_p["alert_webhook_token_configured"])
+        self.assertFalse(hlth_p["alert_webhook_token_configured"])
+
+        # Critical alert under default-off does not post to TV_GATEWAY_URL and does not overwrite prior tv_alert_id
+        inc_id = self._create_incident(
+            "tv:preserve-prior",
+            severity="critical",
+            status="queued",
+            tv_alert_id="repair-historical-1",
+        )
+        crit_json = '{"root_cause":"disk full","severity":"critical","remediation_kind":"operational_guidance","safe_to_auto_repair":false,"confidence":"high","proposed_fix":"","affected_files":[],"operator_steps":[]}'
+        with patch.object(assistant_server, "sync_repo_locked", return_value=(True, "abc", "")), \
+             patch.object(assistant_server, "run_backend_prompt", return_value=(True, crit_json, "", False, "agy", "m")), \
+             patch.object(assistant_server, "post_json") as mock_post:
+            assistant_server._process_incident(inc_id)
+        mock_post.assert_not_called()
+        self.assertEqual(
+            assistant_server._get_incident_copy(inc_id)["tv_alert_id"],
+            "repair-historical-1",
+        )
+
+    def test_alert_rerouting_sinks_and_ntfy_crlf_sanitization(self):
+        requests_seen = []
+
+        class FakeResponse:
+            def __init__(self, status=200, body=b'{"ok":true}'):
+                self.status = status
+                self._body = body
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        def fake_urlopen(req, timeout=5.0):
+            requests_seen.append(
+                {
+                    "url": req.full_url,
+                    "headers": {k.lower(): v for k, v in req.header_items()},
+                    "body": req.data,
+                    "timeout": timeout,
+                }
+            )
+            return FakeResponse(200, b'{"ok":true}')
+
+        payload = {
+            "id": "repair-1",
+            "source": "monarr-assistant",
+            "title": "Monarr Repair\r\nX-Injected: evil",
+            "message": "Check PR #12",
+            "action_url": "https://github.com/getmonarr/monarr/pull/12\nEvil: 1",
+            "severity": "action_required",
+        }
+
+        with patch.object(assistant_server, "find_agy_bin", return_value=None), \
+             patch.object(assistant_server, "find_bin", return_value=None), \
+             patch.object(assistant_server, "probe_ollama", return_value=(False, [], False)), \
+             patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            # 1. webhook with Bearer token
+            c1, _ = assistant_server.handle_update_config(
+                {
+                    "alert_route_mode": "webhook",
+                    "alert_webhook_url": "http://127.0.0.1:9000/hook",
+                    "alert_webhook_token": "tok-webhook-123",
+                }
+            )
+            self.assertEqual(c1, 200)
+            d1 = assistant_server._dispatch_alert(payload)
+            self.assertFalse(d1["tv_sent"])
+            self.assertTrue(d1["routed"])
+            self.assertEqual(d1["route_mode"], "webhook")
+            self.assertEqual(d1["route_status"], 200)
+            self.assertEqual(requests_seen[-1]["url"], "http://127.0.0.1:9000/hook")
+            self.assertEqual(requests_seen[-1]["headers"]["authorization"], "Bearer tok-webhook-123")
+            self.assertEqual(json.loads(requests_seen[-1]["body"].decode("utf-8")), payload)
+
+            # 2. homeassistant with env token fallback after clearing stored secret
+            c2, _ = assistant_server.handle_update_config(
+                {
+                    "alert_route_mode": "homeassistant",
+                    "alert_webhook_url": "http://192.168.1.25:8123/api/services/notify/mobile",
+                    "alert_webhook_token": "",
+                }
+            )
+            self.assertEqual(c2, 200)
+            with patch.dict(os.environ, {"ALERT_WEBHOOK_TOKEN": "ha-env-jwt"}):
+                d2 = assistant_server._dispatch_alert(payload)
+            self.assertTrue(d2["routed"])
+            self.assertEqual(requests_seen[-1]["headers"]["authorization"], "Bearer ha-env-jwt")
+            ha_body = json.loads(requests_seen[-1]["body"].decode("utf-8"))
+            self.assertEqual(ha_body["title"], payload["title"])
+            self.assertEqual(ha_body["message"], payload["message"])
+            self.assertEqual(
+                ha_body["data"],
+                {
+                    "url": payload["action_url"],
+                    "clickAction": payload["action_url"],
+                    "tag": "repair-1",
+                },
+            )
+
+            # 3. discord (no auth header)
+            c3, _ = assistant_server.handle_update_config(
+                {
+                    "alert_route_mode": "discord",
+                    "alert_webhook_url": "https://discord.com/api/webhooks/1/abc",
+                }
+            )
+            self.assertEqual(c3, 200)
+            d3 = assistant_server._dispatch_alert(payload)
+            self.assertTrue(d3["routed"])
+            self.assertNotIn("authorization", requests_seen[-1]["headers"])
+            disc_body = json.loads(requests_seen[-1]["body"].decode("utf-8"))
+            self.assertEqual(
+                disc_body["content"],
+                f"**{payload['title']}**\n{payload['message']}\n{payload['action_url']}",
+            )
+
+            # 4. ntfy (UTF-8 text body + CRLF-stripped Title/Click/Tags/Authorization)
+            c4, _ = assistant_server.handle_update_config(
+                {
+                    "alert_route_mode": "ntfy",
+                    "alert_webhook_url": "https://ntfy.sh/monarr-alerts",
+                    "alert_webhook_token": "ntfy-secret-99",
+                }
+            )
+            self.assertEqual(c4, 200)
+            d4 = assistant_server._dispatch_alert(payload)
+            self.assertTrue(d4["routed"])
+            ntfy_req = requests_seen[-1]
+            self.assertEqual(ntfy_req["body"], b"Check PR #12")
+            self.assertEqual(ntfy_req["headers"]["content-type"], "text/plain; charset=utf-8")
+            self.assertEqual(ntfy_req["headers"]["tags"], "warning")
+            self.assertEqual(ntfy_req["headers"]["authorization"], "Bearer ntfy-secret-99")
+            self.assertNotIn("\r", ntfy_req["headers"]["title"])
+            self.assertNotIn("\n", ntfy_req["headers"]["title"])
+            self.assertNotIn("\r", ntfy_req["headers"]["click"])
+            self.assertNotIn("\n", ntfy_req["headers"]["click"])
+
+            # 5. none mode suppresses webhook routing
+            count_before = len(requests_seen)
+            c5, _ = assistant_server.handle_update_config({"alert_route_mode": "none"})
+            self.assertEqual(c5, 200)
+            d5 = assistant_server._dispatch_alert(payload)
+            self.assertFalse(d5["routed"])
+            self.assertEqual(len(requests_seen), count_before)
+
+    def test_alert_config_validation_and_token_redaction(self):
+        with patch.object(assistant_server, "find_agy_bin", return_value=None), \
+             patch.object(assistant_server, "find_bin", return_value=None), \
+             patch.object(assistant_server, "probe_ollama", return_value=(False, [], False)):
+            # Invalid route mode -> 400
+            c_mode, _ = assistant_server.handle_update_config({"alert_route_mode": "slack"})
+            self.assertEqual(c_mode, 400)
+
+            # Invalid / SSRF metadata / CRLF URLs -> 400
+            bad_urls = [
+                "ftp://example.com/hook",
+                "file:///etc/passwd",
+                "javascript:alert(1)",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://[fd00:ec2::254]/latest/meta-data/",
+                "http://[::ffff:169.254.169.254]/latest",
+                "https://metadata.google.internal/computeMetadata/v1/",
+                "https://example.com/hook\r\nX-Injected: 1",
+                "https://example.com/hook\n",
+                "https://example.com/has space",
+                "https://example.com/" + ("a" * 490),
+            ]
+            for bad_url in bad_urls:
+                c_url, _ = assistant_server.handle_update_config({"alert_webhook_url": bad_url})
+                self.assertEqual(c_url, 400, f"Expected 400 for invalid URL {bad_url!r}")
+                self.assertFalse(assistant_server._validate_alert_webhook_url(bad_url))
+
+            # CRLF in token -> 400
+            c_tok, _ = assistant_server.handle_update_config({"alert_webhook_token": "abc\r\ndef"})
+            self.assertEqual(c_tok, 400)
+
+            # LAN/loopback allowed, userinfo/query redacted, token write-only
+            c_lan, _ = assistant_server.handle_update_config(
+                {
+                    "alert_route_mode": "homeassistant",
+                    "alert_webhook_url": "http://127.0.0.1:8123/api/services/notify/app",
+                }
+            )
+            self.assertEqual(c_lan, 200)
+
+            secret_tok = "super-write-only-webhook-token-999"
+            c_ok, cfg_resp = assistant_server.handle_update_config(
+                {
+                    "alert_route_mode": "webhook",
+                    "alert_webhook_url": "https://user:pass@192.168.1.44:8443/hook?token=urlleak#frag",
+                    "alert_webhook_token": secret_tok,
+                }
+            )
+            self.assertEqual(c_ok, 200)
+            hlth_resp = assistant_server.health_payload()
+            for snap in (cfg_resp, hlth_resp):
+                self.assertEqual(snap["alert_webhook_url"], "https://192.168.1.44:8443/hook")
+                self.assertTrue(snap["alert_webhook_token_configured"])
+                self.assertNotIn("alert_webhook_token", snap)
+                serialized = json.dumps(snap)
+                self.assertNotIn(secret_tok, serialized)
+                self.assertNotIn("pass", serialized)
+                self.assertNotIn("urlleak", serialized)
+
+            # Clearing URL and token via empty string
+            c_clr, clr_resp = assistant_server.handle_update_config(
+                {"alert_webhook_url": "", "alert_webhook_token": ""}
+            )
+            self.assertEqual(c_clr, 200)
+            self.assertEqual(clr_resp["alert_webhook_url"], "")
+            self.assertFalse(clr_resp["alert_webhook_token_configured"])
 
 
 if __name__ == "__main__":
