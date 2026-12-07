@@ -289,6 +289,10 @@ fn restore_redacted_secrets(updated: &mut MonarrConfig, prev: &MonarrConfig) {
         &mut updated.web.radarr_compat_api_key,
         &prev.web.radarr_compat_api_key,
     );
+    keep_if_redacted(
+        &mut updated.web.seerr_compat_api_key,
+        &prev.web.seerr_compat_api_key,
+    );
     keep_if_redacted(&mut updated.web.torznab_api_key, &prev.web.torznab_api_key);
     keep_if_redacted(
         &mut updated.crossseed.webhook_secret,
@@ -691,6 +695,12 @@ pub struct WebConfig {
     /// Expose the isolated `/requests` portal UI.
     #[serde(default = "default_true")]
     pub enable_requests_portal: bool,
+    /// Overseerr / Jellyseerr v1 API compatibility shim mounted at `/seerr/api/v1/...`.
+    #[serde(default = "default_true")]
+    pub enable_seerr_compat: bool,
+    /// Optional dedicated API key for `/seerr/api/v1/*` (falls back to `web.auth_token` if unset).
+    #[serde(default)]
+    pub seerr_compat_api_key: Option<SecretString>,
 }
 
 fn default_web_session_ttl_days() -> u32 {
@@ -742,6 +752,8 @@ impl Default for WebConfig {
             session_ttl_days: default_web_session_ttl_days(),
             cookie_secure: false,
             enable_requests_portal: true,
+            enable_seerr_compat: true,
+            seerr_compat_api_key: None,
         }
     }
 }
@@ -2918,6 +2930,7 @@ mod tests {
         cfg.web.auth_token = Some(SecretString::new("web-tok-1"));
         cfg.web.sonarr_compat_api_key = Some(SecretString::new("sonarr-key-1"));
         cfg.web.radarr_compat_api_key = Some(SecretString::new("radarr-key-1"));
+        cfg.web.seerr_compat_api_key = Some(SecretString::new("seerr-key-1"));
         cfg.mcp.auth_token = Some(SecretString::new("mcp-tok-1"));
         cfg.media.tmdb_api_key = Some(SecretString::new("tmdb-key-1"));
         cfg.media.tvdb_api_key = Some(SecretString::new("tvdb-key-1"));
@@ -3024,6 +3037,7 @@ mod tests {
             "web-tok-1",
             "sonarr-key-1",
             "radarr-key-1",
+            "seerr-key-1",
             "mcp-tok-1",
             "tmdb-key-1",
             "tvdb-key-1",
@@ -3080,6 +3094,14 @@ mod tests {
                 .unwrap()
                 .expose_secret(),
             "radarr-key-1"
+        );
+        assert_eq!(
+            cfg.web
+                .seerr_compat_api_key
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "seerr-key-1"
         );
         assert_eq!(
             cfg.mcp.auth_token.as_ref().unwrap().expose_secret(),

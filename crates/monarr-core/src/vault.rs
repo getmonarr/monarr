@@ -143,6 +143,13 @@ pub const KNOWN_SECRETS: &[KnownSecretSpec] = &[
         verifies_live: false,
     },
     KnownSecretSpec {
+        key: "web.seerr_compat_api_key",
+        label: "Seerr Compat API Key",
+        description: "Optional dedicated X-Api-Key protecting `/seerr/api/v1/*` (falls back to `web.auth_token`).",
+        setup_hint: "Configure in external Seerr/Overseerr clients such as Living Room Gateway.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
         key: "mcp.auth_token",
         label: "Monarr MCP HTTP Bearer Token",
         description: "Dedicated bearer token required by `/mcp` when set (isolated from `web.auth_token`).",

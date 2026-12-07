@@ -3253,6 +3253,7 @@ impl ControlPlane for MonarrRuntime {
                 json!({
                     "sonarr": cfg.web.enable_sonarr_compat,
                     "radarr": cfg.web.enable_radarr_compat,
+                    "seerr": cfg.web.enable_seerr_compat,
                     "qbit": cfg.web.enable_qbit_compat,
                     "torznab": cfg.web.enable_torznab_proxy,
                     "prowlarr": true,
@@ -5807,6 +5808,11 @@ impl ControlPlane for MonarrRuntime {
                     let deleted = self.seerr.delete_request(id).await?;
                     return Ok(json!({ "deleted": deleted, "id": id }));
                 }
+                "seerr_compat_request" => {
+                    self.ensure_mutations_allowed("seerr_compat_request")
+                        .await?;
+                    return self.seerr_compat_request_impl(&req).await;
+                }
                 _ => {}
             }
         }
@@ -5827,7 +5833,15 @@ impl ControlPlane for MonarrRuntime {
         let external_id = req
             .get("external_id")
             .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned);
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                req.get("tmdb_id")
+                    .and_then(Value::as_u64)
+                    .filter(|&id| id > 0)
+                    .map(|id| format!("tmdb:{id}"))
+            });
         let rec = self
             .seerr
             .submit_request(SubmitRequestInput {
@@ -9212,6 +9226,12 @@ impl ControlPlane for MonarrRuntime {
                 Some(monarr_core::SecretString::new(raw_value.to_string()));
             *self.live_web_cfg.write().await = cfg.web.clone();
             true
+        } else if key == "web.seerr_compat_api_key" {
+            let mut cfg = self.config.write().await;
+            cfg.web.seerr_compat_api_key =
+                Some(monarr_core::SecretString::new(raw_value.to_string()));
+            *self.live_web_cfg.write().await = cfg.web.clone();
+            true
         } else {
             false
         };
@@ -9278,6 +9298,10 @@ impl ControlPlane for MonarrRuntime {
         } else if key == "web.radarr_compat_api_key" {
             let mut cfg = self.config.write().await;
             cfg.web.radarr_compat_api_key = None;
+            *self.live_web_cfg.write().await = cfg.web.clone();
+        } else if key == "web.seerr_compat_api_key" {
+            let mut cfg = self.config.write().await;
+            cfg.web.seerr_compat_api_key = None;
             *self.live_web_cfg.write().await = cfg.web.clone();
         }
         Ok(json!({
@@ -15385,6 +15409,11 @@ async fn fetch_tmdb_json_with_config(
             retry_after_ms: 5_000,
         });
     }
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(MonarrError::NotFound(format!(
+            "TMDB returned HTTP 404 for '{path_clean}'"
+        )));
+    }
     if !resp.status().is_success() {
         return Err(MonarrError::Network(format!(
             "TMDB returned HTTP {} for '{path_clean}'",
@@ -17422,6 +17451,11 @@ impl MonarrRuntime {
 
     async fn seerr_discover_impl(&self, req: &Value) -> Result<Value> {
         let params = req.get("__discover").unwrap_or(req);
+        let mode = params
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
         let kind_s = params
             .get("kind")
             .and_then(Value::as_str)
@@ -17432,44 +17466,342 @@ impl MonarrRuntime {
             .get("page")
             .and_then(Value::as_u64)
             .unwrap_or(1)
-            .max(1);
-        let query_str = params
-            .get("query")
-            .or_else(|| params.get("q"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .clamp(1, 500);
         let (api_key, base) = resolve_tmdb_api_key_and_base(&self.config, &self.db, &self.vault)
             .await
             .ok_or_else(|| {
                 MonarrError::Config("TMDB API key is not configured for discovery".into())
             })?;
-        let mut q_pairs = vec![("page".to_string(), page.to_string())];
-        let endpoint = if let Some(q) = query_str {
+
+        let (endpoint, q_pairs, kind_scope) =
+            build_discover_tmdb_endpoint(params, &mode, kind, mt, page)?;
+
+        let raw = fetch_tmdb_json_with_config(
+            &self.http_pool,
+            &api_key,
+            &base,
+            &endpoint,
+            &q_pairs,
+            false,
+        )
+        .await?;
+
+        if mode == "genres" {
+            return Ok(raw);
+        }
+
+        let catalog = self
+            .db
+            .list_catalog_items(kind_scope)
+            .await
+            .unwrap_or_default();
+        let plex_items = self.db.list_plex_items(None).await.unwrap_or_default();
+        let requests = self.seerr.list_requests().await.unwrap_or_default();
+        let index = DiscoverEnrichIndex::build(&catalog, &plex_items, &requests);
+
+        if mode == "detail" {
+            let mut detail = raw;
+            let cat_id_opt = index.enrich_item(&mut detail, kind);
+            if kind == MediaKind::Tv {
+                if let Some(cid) = cat_id_opt.as_deref() {
+                    if let Ok(nodes) = self.db.list_catalog_nodes(cid).await {
+                        attach_tv_season_media_info(&mut detail, &nodes);
+                    }
+                }
+            }
+            return Ok(detail);
+        }
+
+        let mut results = Vec::new();
+        for mut item in raw
+            .get("results")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+        {
+            if item.get("media_type").and_then(Value::as_str) == Some("person") {
+                continue;
+            }
+            let item_kind = match item.get("media_type").and_then(Value::as_str) {
+                Some("tv") => MediaKind::Tv,
+                Some("movie") => MediaKind::Movie,
+                _ => kind,
+            };
+            index.enrich_item(&mut item, item_kind);
+            results.push(item);
+        }
+        Ok(json!({
+            "kind": kind.as_str(),
+            "page": raw.get("page").and_then(Value::as_u64).unwrap_or(page),
+            "total_pages": raw.get("total_pages").and_then(Value::as_u64).unwrap_or(1),
+            "total_results": raw.get("total_results").and_then(Value::as_u64).unwrap_or(results.len() as u64),
+            "results": results,
+        }))
+    }
+
+    async fn seerr_compat_request_impl(&self, req: &Value) -> Result<Value> {
+        let media_type = req
+            .get("mediaType")
+            .or_else(|| req.get("media_type"))
+            .or_else(|| req.get("kind"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let kind = match media_type.as_str() {
+            "movie" => MediaKind::Movie,
+            "tv" => MediaKind::Tv,
+            _ => {
+                return Err(MonarrError::Parse(format!(
+                    "invalid mediaType '{media_type}'; expected 'movie' or 'tv'"
+                )))
+            }
+        };
+        let tmdb_id = req
+            .get("mediaId")
+            .or_else(|| req.get("tmdb_id"))
+            .or_else(|| req.get("tmdbId"))
+            .and_then(Value::as_u64)
+            .filter(|&id| id > 0)
+            .ok_or_else(|| MonarrError::Parse("missing positive 'mediaId'".into()))?;
+        let is_4k = req
+            .get("is4k")
+            .or_else(|| req.get("is_4k"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let detail = self
+            .seerr_discover_impl(&json!({
+                "mode": "detail",
+                "kind": kind.as_str(),
+                "tmdb_id": tmdb_id,
+            }))
+            .await?;
+
+        let title = detail
+            .get("title")
+            .or_else(|| detail.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("TMDB #{tmdb_id}"));
+        let year = detail
+            .get("release_date")
+            .or_else(|| detail.get("first_air_date"))
+            .and_then(Value::as_str)
+            .and_then(|s| s.get(..4))
+            .and_then(|y| y.parse::<u16>().ok());
+        let tvdb_id = detail
+            .pointer("/external_ids/tvdb_id")
+            .and_then(Value::as_u64)
+            .filter(|&id| id > 0);
+        let poster_url = detail
+            .get("poster_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|p| format!("https://image.tmdb.org/t/p/w342{p}"));
+
+        let season_numbers = if kind == MediaKind::Tv {
+            let parsed = parse_compat_seasons(req.get("seasons"));
+            if let Some(list) = parsed {
+                Some(list)
+            } else {
+                let all_tmdb: Vec<i32> = detail
+                    .get("seasons")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|s| s.get("season_number").and_then(Value::as_i64))
+                            .filter_map(|n| i32::try_from(n).ok())
+                            .filter(|&n| n > 0)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if all_tmdb.is_empty() {
+                    None
+                } else {
+                    Some(all_tmdb)
+                }
+            }
+        } else {
+            None
+        };
+
+        let users = self.auth_service.list_users().await.unwrap_or_default();
+        let actor = users
+            .iter()
+            .find(|u| u.enabled && u.is_admin())
+            .or_else(|| users.iter().find(|u| u.enabled));
+
+        let mut rec = if let Some(user) = actor {
+            let input = monarr_arr::ops::seerr::SubmitRichRequestInput {
+                kind,
+                title: title.clone(),
+                year,
+                tmdb_id: Some(tmdb_id),
+                tvdb_id,
+                external_id: Some(format!("tmdb:{tmdb_id}")),
+                season_numbers,
+                quality_profile: None,
+                root_path: None,
+                is_4k,
+                note: None,
+                poster_url,
+            };
+            self.seerr.submit_user_request(user, input).await?
+        } else {
+            self.seerr
+                .submit_request(SubmitRequestInput {
+                    kind,
+                    title: title.clone(),
+                    external_id: Some(format!("tmdb:{tmdb_id}")),
+                    requested_by: "seerr-compat".to_string(),
+                })
+                .await?
+        };
+
+        if rec.status == "pending" {
+            let approver = actor.map(|u| u.username.clone());
+            rec = self
+                .seerr
+                .approve_request_with_options(
+                    &rec.id,
+                    monarr_arr::ops::seerr::ApproveRequestOptions {
+                        approved_by: approver,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+        serde_json::to_value(rec).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+}
+
+#[cfg(feature = "requests")]
+fn map_discover_genre_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .split(',')
+            .all(|part| !part.trim().is_empty() && part.trim().chars().all(|c| c.is_ascii_digit()))
+    {
+        return trimmed.to_string();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "action" => "28",
+        "adventure" => "12",
+        "animation" => "16",
+        "comedy" => "35",
+        "crime" => "80",
+        "documentary" => "99",
+        "drama" => "18",
+        "family" => "10751",
+        "fantasy" => "14",
+        "history" => "36",
+        "horror" => "27",
+        "music" => "10402",
+        "mystery" => "9648",
+        "romance" => "10749",
+        "science fiction" | "sci-fi" => "878",
+        "thriller" => "53",
+        "war" => "10752",
+        "western" => "37",
+        _ => "",
+    }
+    .to_string()
+}
+
+#[cfg(feature = "requests")]
+type DiscoverEndpointPlan = (String, Vec<(String, String)>, Option<MediaKind>);
+
+#[cfg(feature = "requests")]
+fn build_discover_tmdb_endpoint(
+    params: &Value,
+    mode: &str,
+    kind: MediaKind,
+    mt: &str,
+    page: u64,
+) -> Result<DiscoverEndpointPlan> {
+    let query_str = params
+        .get("query")
+        .or_else(|| params.get("q"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut q_pairs = vec![("page".to_string(), page.to_string())];
+    match mode {
+        "genres" => Ok((
+            format!("genre/{mt}/list"),
+            vec![("language".to_string(), "en-US".to_string())],
+            Some(kind),
+        )),
+        "detail" => {
+            let tid = params
+                .get("tmdb_id")
+                .or_else(|| params.get("id"))
+                .and_then(Value::as_u64)
+                .filter(|&id| id > 0)
+                .ok_or_else(|| MonarrError::Parse("missing positive 'tmdb_id'".into()))?;
+            Ok((
+                format!("{mt}/{tid}"),
+                vec![
+                    ("language".to_string(), "en-US".to_string()),
+                    ("append_to_response".to_string(), "external_ids".to_string()),
+                ],
+                Some(kind),
+            ))
+        }
+        "recommendations" | "similar" => {
+            let tid = params
+                .get("tmdb_id")
+                .or_else(|| params.get("id"))
+                .and_then(Value::as_u64)
+                .filter(|&id| id > 0)
+                .ok_or_else(|| MonarrError::Parse("missing positive 'tmdb_id'".into()))?;
+            Ok((format!("{mt}/{tid}/{mode}"), q_pairs, Some(kind)))
+        }
+        "trending_all" => Ok(("trending/all/week".to_string(), q_pairs, None)),
+        "trending" => Ok((format!("trending/{mt}/week"), q_pairs, Some(kind))),
+        "upcoming_movies" => Ok((
+            "movie/upcoming".to_string(),
+            q_pairs,
+            Some(MediaKind::Movie),
+        )),
+        "upcoming_tv" => Ok(("tv/on_the_air".to_string(), q_pairs, Some(MediaKind::Tv))),
+        "search_multi" => {
+            let q = query_str.ok_or_else(|| MonarrError::Parse("missing search query".into()))?;
             q_pairs.push(("query".to_string(), q.to_string()));
             q_pairs.push(("include_adult".to_string(), "false".to_string()));
-            if let Some(yr) = params.get("year").and_then(Value::as_u64) {
-                let yk = if kind == MediaKind::Tv {
-                    "first_air_date_year"
-                } else {
-                    "primary_release_year"
-                };
-                q_pairs.push((yk.to_string(), yr.to_string()));
+            Ok(("search/multi".to_string(), q_pairs, None))
+        }
+        _ => {
+            if let Some(q) = query_str {
+                q_pairs.push(("query".to_string(), q.to_string()));
+                q_pairs.push(("include_adult".to_string(), "false".to_string()));
+                if let Some(yr) = params.get("year").and_then(Value::as_u64) {
+                    let yk = if kind == MediaKind::Tv {
+                        "first_air_date_year"
+                    } else {
+                        "primary_release_year"
+                    };
+                    q_pairs.push((yk.to_string(), yr.to_string()));
+                }
+                return Ok((format!("search/{mt}"), q_pairs, Some(kind)));
             }
-            format!("search/{mt}")
-        } else if params
-            .get("trending")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
-            format!("trending/{mt}/week")
-        } else {
+            if params
+                .get("trending")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return Ok((format!("trending/{mt}/week"), q_pairs, Some(kind)));
+            }
             if let Some(genre) = params
                 .get("genre")
                 .or_else(|| params.get("with_genres"))
                 .and_then(|v| {
                     v.as_str()
-                        .map(ToOwned::to_owned)
+                        .map(map_discover_genre_token)
                         .or_else(|| v.as_u64().map(|n| n.to_string()))
                 })
                 .filter(|s| !s.trim().is_empty())
@@ -17493,76 +17825,316 @@ impl MonarrRuntime {
             {
                 q_pairs.push(("sort_by".to_string(), sort.to_string()));
             }
-            format!("discover/{mt}")
+            Ok((format!("discover/{mt}"), q_pairs, Some(kind)))
+        }
+    }
+}
+
+#[cfg(feature = "requests")]
+fn parse_compat_seasons(raw: Option<&Value>) -> Option<Vec<i32>> {
+    let v = raw?;
+    if let Some(arr) = v.as_array() {
+        let list: Vec<i32> = arr
+            .iter()
+            .filter_map(Value::as_i64)
+            .filter_map(|n| i32::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .collect();
+        return if list.is_empty() { None } else { Some(list) };
+    }
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("all") {
+            return None;
+        }
+        let list: Vec<i32> = t
+            .split(',')
+            .filter_map(|p| p.trim().parse::<i32>().ok())
+            .filter(|&n| n > 0)
+            .collect();
+        return if list.is_empty() { None } else { Some(list) };
+    }
+    None
+}
+
+#[cfg(feature = "requests")]
+struct DiscoverEnrichIndex<'a> {
+    cat_by_tmdb: std::collections::HashMap<(MediaKind, u64), &'a CatalogItem>,
+    cat_by_tvdb: std::collections::HashMap<(MediaKind, u64), &'a CatalogItem>,
+    plex_by_cat: std::collections::HashMap<&'a str, &'a monarr_db::plex::PlexItemRow>,
+    plex_by_tmdb: std::collections::HashMap<(MediaKind, u64), &'a monarr_db::plex::PlexItemRow>,
+    plex_by_tvdb: std::collections::HashMap<(MediaKind, u64), &'a monarr_db::plex::PlexItemRow>,
+    req_by_tmdb:
+        std::collections::HashMap<(MediaKind, u64), Vec<&'a monarr_core::MediaRequestRecord>>,
+}
+
+#[cfg(feature = "requests")]
+impl<'a> DiscoverEnrichIndex<'a> {
+    fn build(
+        catalog: &'a [CatalogItem],
+        plex_items: &'a [monarr_db::plex::PlexItemRow],
+        requests: &'a [monarr_core::MediaRequestRecord],
+    ) -> Self {
+        let mut cat_by_tmdb = std::collections::HashMap::new();
+        let mut cat_by_tvdb = std::collections::HashMap::new();
+        for c in catalog {
+            if let Some(tid) = c
+                .metadata_json
+                .get("tmdb_id")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    c.external_id
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("tmdb:"))
+                        .and_then(|s| s.parse::<u64>().ok())
+                })
+            {
+                cat_by_tmdb.entry((c.kind, tid)).or_insert(c);
+            }
+            if let Some(tid) = c
+                .metadata_json
+                .get("tvdb_id")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    c.external_id
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("tvdb:"))
+                        .and_then(|s| s.parse::<u64>().ok())
+                })
+            {
+                cat_by_tvdb.entry((c.kind, tid)).or_insert(c);
+            }
+        }
+
+        let mut plex_by_cat = std::collections::HashMap::new();
+        let mut plex_by_tmdb = std::collections::HashMap::new();
+        let mut plex_by_tvdb = std::collections::HashMap::new();
+        for p in plex_items {
+            if !matches!(p.item_type.as_str(), "movie" | "show") {
+                continue;
+            }
+            let pkind = if p.item_type == "show" {
+                MediaKind::Tv
+            } else {
+                MediaKind::Movie
+            };
+            if let Some(cid) = p.catalog_item_id.as_deref() {
+                plex_by_cat.entry(cid).or_insert(p);
+            }
+            for g in &p.guids {
+                let lower = g.trim().to_ascii_lowercase();
+                if let Some(rest) = lower.strip_prefix("tmdb://") {
+                    if let Some(id) = rest
+                        .split(['?', '/'])
+                        .next()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                    {
+                        plex_by_tmdb.entry((pkind, id)).or_insert(p);
+                    }
+                } else if let Some(rest) = lower.strip_prefix("tvdb://") {
+                    if let Some(id) = rest
+                        .split(['?', '/'])
+                        .next()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                    {
+                        plex_by_tvdb.entry((pkind, id)).or_insert(p);
+                    }
+                }
+            }
+        }
+
+        let mut req_by_tmdb: std::collections::HashMap<
+            (MediaKind, u64),
+            Vec<&'a monarr_core::MediaRequestRecord>,
+        > = std::collections::HashMap::new();
+        for r in requests {
+            if let Some(tid) = r.tmdb_id {
+                req_by_tmdb.entry((r.kind, tid)).or_default().push(r);
+            }
+        }
+
+        Self {
+            cat_by_tmdb,
+            cat_by_tvdb,
+            plex_by_cat,
+            plex_by_tmdb,
+            plex_by_tvdb,
+            req_by_tmdb,
+        }
+    }
+
+    fn enrich_item(&self, item: &mut Value, kind: MediaKind) -> Option<String> {
+        let tid = item.get("id").and_then(Value::as_u64);
+        let tvdb = item
+            .pointer("/external_ids/tvdb_id")
+            .and_then(Value::as_u64);
+
+        let cat_match = tid
+            .and_then(|id| self.cat_by_tmdb.get(&(kind, id)).copied())
+            .or_else(|| tvdb.and_then(|id| self.cat_by_tvdb.get(&(kind, id)).copied()));
+
+        let plex_match = cat_match
+            .and_then(|c| self.plex_by_cat.get(c.id.as_str()).copied())
+            .or_else(|| tid.and_then(|id| self.plex_by_tmdb.get(&(kind, id)).copied()))
+            .or_else(|| tvdb.and_then(|id| self.plex_by_tvdb.get(&(kind, id)).copied()));
+
+        let reqs = tid
+            .and_then(|id| self.req_by_tmdb.get(&(kind, id)))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let active_req = reqs
+            .iter()
+            .copied()
+            .find(|r| !matches!(r.status.as_str(), "declined" | "failed"))
+            .or_else(|| reqs.first().copied());
+
+        let plex_rk = plex_match
+            .map(|p| p.rating_key.clone())
+            .or_else(|| active_req.and_then(|r| r.plex_rating_key.clone()));
+
+        let tv_has_some_files = cat_match.is_some_and(|c| {
+            kind == MediaKind::Tv
+                && c.metadata_json
+                    .get("episode_file_count")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|f| f > 0)
+        });
+
+        let (availability, media_status_code) = if let Some(c) = cat_match {
+            if c.status == "available" {
+                ("available", 5i64)
+            } else if c.status == "partial" || tv_has_some_files {
+                ("partially_available", 4i64)
+            } else if plex_match.is_some() && c.status != "wanted" {
+                ("available", 5i64)
+            } else {
+                ("processing", 3i64)
+            }
+        } else if plex_match.is_some() {
+            ("available", 5i64)
+        } else if let Some(r) = active_req {
+            match r.media_status.as_str() {
+                "available" => ("available", 5),
+                "partially_available" => ("partially_available", 4),
+                "processing" => ("processing", 3),
+                "pending" => ("pending", 2),
+                _ => match r.status.as_str() {
+                    "available" => ("available", 5),
+                    "partially_available" => ("partially_available", 4),
+                    "approved" | "processing" => ("processing", 3),
+                    "pending" => ("pending", 2),
+                    _ => ("not_requested", 1),
+                },
+            }
+        } else {
+            ("not_requested", 1)
         };
 
-        let raw = fetch_tmdb_json_with_config(
-            &self.http_pool,
-            &api_key,
-            &base,
-            &endpoint,
-            &q_pairs,
-            false,
-        )
-        .await?;
-        let catalog = self
-            .db
-            .list_catalog_items(Some(kind))
-            .await
-            .unwrap_or_default();
-        let requests = self.seerr.list_requests().await.unwrap_or_default();
-        let mut results = Vec::new();
-        for mut item in raw
-            .get("results")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-        {
-            let tid = item.get("id").and_then(Value::as_u64);
-            let cat_match = tid.and_then(|id| {
-                catalog.iter().find(|c| {
-                    c.metadata_json.get("tmdb_id").and_then(Value::as_u64) == Some(id)
-                        || c.external_id.as_deref() == Some(format!("tmdb:{id}").as_str())
-                })
-            });
-            let req_match = tid.and_then(|id| {
-                requests
+        let media_requests_json: Vec<Value> = reqs
+            .iter()
+            .filter(|r| matches!(r.status.as_str(), "pending" | "approved" | "processing"))
+            .map(|r| {
+                let st_code = if r.status == "pending" { 1 } else { 2 };
+                let r_seasons: Vec<Value> = r
+                    .season_numbers
+                    .as_deref()
+                    .unwrap_or(&[])
                     .iter()
-                    .find(|r| r.kind == kind && r.tmdb_id == Some(id))
-            });
-            let availability = if let Some(c) = cat_match {
-                if c.status == "available" {
-                    "available"
-                } else {
-                    "processing"
-                }
-            } else if let Some(r) = req_match {
-                r.media_status.as_str()
-            } else {
-                "unknown"
-            };
-            if let Some(obj) = item.as_object_mut() {
-                obj.insert("media_type".into(), json!(mt));
-                obj.insert("availability_status".into(), json!(availability));
-                obj.insert(
-                    "catalog_item_id".into(),
-                    json!(cat_match.map(|c| c.id.clone())),
-                );
-                obj.insert("request_id".into(), json!(req_match.map(|r| r.id.clone())));
-                obj.insert(
-                    "request_status".into(),
-                    json!(req_match.map(|r| r.status.clone())),
-                );
-            }
-            results.push(item);
+                    .map(|&sn| json!({ "seasonNumber": sn }))
+                    .collect();
+                json!({
+                    "id": r.id,
+                    "status": st_code,
+                    "seasons": r_seasons,
+                })
+            })
+            .collect();
+
+        let mut media_info = json!({
+            "status": media_status_code,
+            "requests": media_requests_json,
+        });
+        if let Some(ref rk) = plex_rk {
+            media_info["ratingKey"] = json!(rk);
         }
-        Ok(json!({
-            "kind": kind.as_str(),
-            "page": raw.get("page").and_then(Value::as_u64).unwrap_or(page),
-            "total_pages": raw.get("total_pages").and_then(Value::as_u64).unwrap_or(1),
-            "total_results": raw.get("total_results").and_then(Value::as_u64).unwrap_or(results.len() as u64),
-            "results": results,
-        }))
+
+        let mt = if kind == MediaKind::Tv { "tv" } else { "movie" };
+        if let Some(obj) = item.as_object_mut() {
+            obj.entry("media_type".to_string())
+                .or_insert_with(|| json!(mt));
+            if let Some(id) = tid {
+                obj.entry("tmdb_id".to_string())
+                    .or_insert_with(|| json!(id));
+            }
+            obj.insert("in_library".into(), json!(cat_match.is_some()));
+            obj.insert("available_on_plex".into(), json!(plex_match.is_some()));
+            obj.insert("availability_status".into(), json!(availability));
+            if availability != "not_requested" {
+                obj.insert("monarr_status".into(), json!(availability));
+                obj.insert("availability".into(), json!(availability));
+            }
+            obj.insert(
+                "catalog_item_id".into(),
+                json!(cat_match.map(|c| c.id.clone())),
+            );
+            obj.insert("request_id".into(), json!(active_req.map(|r| r.id.clone())));
+            obj.insert(
+                "request_status".into(),
+                json!(active_req.map(|r| r.status.clone())),
+            );
+            obj.insert("plex_rating_key".into(), json!(plex_rk));
+            obj.insert("mediaInfo".into(), media_info);
+        }
+        cat_match.map(|c| c.id.clone())
+    }
+}
+
+#[cfg(feature = "requests")]
+fn attach_tv_season_media_info(detail: &mut Value, nodes: &[monarr_core::CatalogNode]) {
+    let mut by_season: std::collections::BTreeMap<i32, (usize, usize, usize)> =
+        std::collections::BTreeMap::new();
+    for n in nodes {
+        if n.node_kind != monarr_core::CatalogNodeKind::Episode {
+            continue;
+        }
+        let Some(sn) = n.index_number.filter(|&s| s > 0) else {
+            continue;
+        };
+        let entry = by_season.entry(sn).or_insert((0, 0, 0));
+        entry.0 += 1;
+        match n.status {
+            monarr_core::NodeStatus::Available | monarr_core::NodeStatus::Upgradeable => {
+                entry.1 += 1;
+            }
+            monarr_core::NodeStatus::Wanted
+            | monarr_core::NodeStatus::Snatched
+            | monarr_core::NodeStatus::Downloading
+            | monarr_core::NodeStatus::Importing => {
+                entry.2 += 1;
+            }
+            _ => {}
+        }
+    }
+    let seasons_json: Vec<Value> = by_season
+        .into_iter()
+        .map(|(sn, (total, avail, wanted))| {
+            let status_code = if total > 0 && avail >= total {
+                5
+            } else if avail > 0 {
+                4
+            } else if wanted > 0 {
+                3
+            } else {
+                1
+            };
+            json!({
+                "seasonNumber": sn,
+                "status": status_code,
+            })
+        })
+        .collect();
+    if let Some(mi) = detail.get_mut("mediaInfo").and_then(Value::as_object_mut) {
+        mi.insert("seasons".to_string(), Value::Array(seasons_json));
     }
 }
 
@@ -17869,6 +18441,7 @@ fn is_secret_config_key(key: &str) -> bool {
             | "invite_command"
             | "sonarr_compat_api_key"
             | "radarr_compat_api_key"
+            | "seerr_compat_api_key"
             | "tmdb_api_key"
             | "tvdb_api_key"
             | "opensubtitles_api_key"

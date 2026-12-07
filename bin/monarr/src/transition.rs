@@ -88,7 +88,10 @@ fn is_allowed_transition_secret_key(key: &str) -> bool {
     // Explicitly allow only compat-shim / Torznab keys under `web.*` while blocking auth/admin tokens.
     if matches!(
         low.as_str(),
-        "web.sonarr_compat_api_key" | "web.radarr_compat_api_key" | "web.torznab_api_key"
+        "web.sonarr_compat_api_key"
+            | "web.radarr_compat_api_key"
+            | "web.seerr_compat_api_key"
+            | "web.torznab_api_key"
     ) {
         return validated == low;
     }
@@ -382,6 +385,13 @@ pub(crate) async fn rehydrate_vault_secrets_with_keys(
     {
         if let Some(s) = open_vault_secret(db, vault, "web.radarr_compat_api_key").await {
             cfg.web.radarr_compat_api_key = Some(s);
+        }
+    }
+    if is_empty_opt_secret(&cfg.web.seerr_compat_api_key)
+        || should_force_key(force_keys, &["web.seerr_compat_api_key"])
+    {
+        if let Some(s) = open_vault_secret(db, vault, "web.seerr_compat_api_key").await {
+            cfg.web.seerr_compat_api_key = Some(s);
         }
     }
     if is_empty_opt_secret(&cfg.web.torznab_api_key)

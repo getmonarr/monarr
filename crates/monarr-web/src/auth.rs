@@ -393,6 +393,14 @@ fn is_self_authed_external_route(cfg: &crate::WebConfig, path: &str) -> bool {
     {
         return true;
     }
+    if (path == "/seerr" || path.starts_with("/seerr/"))
+        && cfg
+            .seerr_compat_api_key
+            .as_ref()
+            .is_some_and(|k| !k.is_empty())
+    {
+        return true;
+    }
     false
 }
 
@@ -1220,25 +1228,60 @@ async fn enrich_discover_value(
         let req_status = matched_req
             .and_then(|r| r.get("status").and_then(Value::as_str))
             .map(ToOwned::to_owned);
+        let req_media_status = matched_req
+            .and_then(|r| r.get("media_status").and_then(Value::as_str))
+            .filter(|s| matches!(*s, "available" | "partially_available"));
         let req_id = matched_req
             .and_then(|r| r.get("id").and_then(Value::as_str))
             .map(ToOwned::to_owned);
-        let availability_status = if in_library || available_on_plex {
+        let existing_avail = obj_val
+            .get("availability_status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "unknown");
+        let availability_status = if let Some(av) = existing_avail {
+            if av == "not_requested" {
+                if in_library || available_on_plex {
+                    "available"
+                } else if let Some(ms) = req_media_status {
+                    ms
+                } else if let Some(ref rs) = req_status {
+                    rs.as_str()
+                } else {
+                    "not_requested"
+                }
+            } else {
+                av
+            }
+        } else if in_library || available_on_plex {
             "available"
+        } else if let Some(ms) = req_media_status {
+            ms
         } else if let Some(ref rs) = req_status {
             rs.as_str()
         } else {
             "not_requested"
-        };
+        }
+        .to_string();
 
-        obj.insert("in_library".to_string(), json!(in_library));
-        obj.insert("available_on_plex".to_string(), json!(available_on_plex));
-        obj.insert("request_status".to_string(), json!(req_status));
-        obj.insert("request_id".to_string(), json!(req_id));
+        obj.entry("in_library".to_string())
+            .or_insert_with(|| json!(in_library));
+        obj.entry("available_on_plex".to_string())
+            .or_insert_with(|| json!(available_on_plex));
+        if obj.get("request_status").is_none_or(Value::is_null) && req_status.is_some() {
+            obj.insert("request_status".to_string(), json!(req_status));
+        }
+        if obj.get("request_id").is_none_or(Value::is_null) && req_id.is_some() {
+            obj.insert("request_id".to_string(), json!(req_id));
+        }
         obj.insert(
             "availability_status".to_string(),
             json!(availability_status),
         );
+        if availability_status != "not_requested" {
+            obj.insert("monarr_status".to_string(), json!(availability_status));
+            obj.insert("availability".to_string(), json!(availability_status));
+        }
     };
 
     let list_key = if val.get("results").and_then(Value::as_array).is_some() {
@@ -1379,6 +1422,22 @@ async fn api_discover_genres(
     .into_response()
 }
 
+async fn try_seerr_discover(st: &WebAppState, payload: Value) -> Option<Value> {
+    let v = st
+        .control
+        .submit_request(json!({ "__discover": payload }))
+        .await
+        .ok()?;
+    if v.get("results")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        Some(v)
+    } else {
+        None
+    }
+}
+
 async fn api_requests_discover(
     State(st): State<WebAppState>,
     Extension(principal): Extension<Option<AuthPrincipal>>,
@@ -1398,27 +1457,22 @@ async fn api_requests_discover(
             Err(e) => monarr_err_response(&e),
         };
     }
-    if q.genre.is_some() || q.year.is_some() || q.page.is_some() || q.sort.is_some() {
-        let filter_query = json!({
-            "__discover": true,
-            "kind": q.kind,
+    if q.genre.is_some()
+        || q.year.is_some()
+        || q.page.is_some()
+        || q.sort.is_some()
+        || q.kind.is_some()
+    {
+        let payload = json!({
+            "mode": "discover",
+            "kind": q.kind.as_deref().unwrap_or("movie"),
             "genre": q.genre,
             "year": q.year,
             "page": q.page.unwrap_or(1),
             "sort": q.sort,
-        })
-        .to_string();
-        if let Ok(v) = st
-            .control
-            .metadata_lookup(q.kind.as_deref().unwrap_or("movie"), &filter_query, q.year)
-            .await
-        {
-            if v.get("results")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty())
-            {
-                return Json(enrich_discover_value(&st, v, &q, false).await).into_response();
-            }
+        });
+        if let Some(v) = try_seerr_discover(&st, payload).await {
+            return Json(enrich_discover_value(&st, v, &q, false).await).into_response();
         }
     }
     match st.control.movie_discover_recommendations().await {
@@ -1453,36 +1507,43 @@ async fn api_discover_category(
         return r;
     }
     let cat = category.trim().to_ascii_lowercase();
-    if q.genre.is_some() || q.year.is_some() || q.page.is_some() || q.sort.is_some() {
-        let filter_query = json!({
-            "__discover": true,
-            "category": cat,
-            "kind": q.kind,
+    let has_filters = q.genre.is_some() || q.year.is_some() || q.sort.is_some();
+    let discover_payload = match cat.as_str() {
+        "trending" if !has_filters => Some(json!({
+            "mode": "trending_all",
+            "kind": q.kind.as_deref().unwrap_or("movie"),
+            "page": q.page.unwrap_or(1),
+        })),
+        "trending" | "popular" | "movies" => Some(json!({
+            "mode": "discover",
+            "kind": q.kind.as_deref().unwrap_or("movie"),
             "genre": q.genre,
             "year": q.year,
             "page": q.page.unwrap_or(1),
             "sort": q.sort,
-        })
-        .to_string();
-        if let Ok(v) = st
-            .control
-            .metadata_lookup(
-                if cat == "tv" {
-                    "tv"
-                } else {
-                    q.kind.as_deref().unwrap_or("movie")
-                },
-                &filter_query,
-                q.year,
-            )
-            .await
-        {
-            if v.get("results")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty())
-            {
-                return Json(enrich_discover_value(&st, v, &q, false).await).into_response();
-            }
+        })),
+        "tv" => Some(json!({
+            "mode": "discover",
+            "kind": "tv",
+            "genre": q.genre,
+            "year": q.year,
+            "page": q.page.unwrap_or(1),
+            "sort": q.sort,
+        })),
+        "upcoming" => Some(json!({
+            "mode": if q.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("tv")) {
+                "upcoming_tv"
+            } else {
+                "upcoming_movies"
+            },
+            "kind": q.kind.as_deref().unwrap_or("movie"),
+            "page": q.page.unwrap_or(1),
+        })),
+        _ => None,
+    };
+    if let Some(payload) = discover_payload {
+        if let Some(v) = try_seerr_discover(&st, payload).await {
+            return Json(enrich_discover_value(&st, v, &q, false).await).into_response();
         }
     }
     let res = match cat.as_str() {

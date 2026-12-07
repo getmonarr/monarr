@@ -10,6 +10,7 @@ pub mod prowlarr_routes;
 pub mod qbit_bridge;
 pub mod qbit_compat;
 pub mod radarr_compat;
+pub mod seerr_compat;
 pub mod sonarr_compat;
 
 use async_trait::async_trait;
@@ -1420,8 +1421,14 @@ fn is_request_authenticated_for_telemetry(cfg: &WebConfig, req: &axum::extract::
             .radarr_compat_api_key
             .as_ref()
             .is_some_and(|s| !s.expose_secret().trim().is_empty());
+        let has_seerr_auth = cfg
+            .seerr_compat_api_key
+            .as_ref()
+            .or(cfg.auth_token.as_ref())
+            .is_some_and(|s| !s.expose_secret().trim().is_empty());
         if !((path.starts_with("/sonarr") && has_sonarr_key)
-            || (path.starts_with("/radarr") && has_radarr_key))
+            || (path.starts_with("/radarr") && has_radarr_key)
+            || ((path == "/seerr" || path.starts_with("/seerr/")) && has_seerr_auth))
         {
             return true;
         }
@@ -1429,6 +1436,12 @@ fn is_request_authenticated_for_telemetry(cfg: &WebConfig, req: &axum::extract::
 
     let query_str = req.uri().query().unwrap_or("");
     let path = req.uri().path();
+    if path == "/seerr" || path.starts_with("/seerr/") {
+        let q_apikey = url::form_urlencoded::parse(query_str.as_bytes())
+            .find(|(k, _)| k == "apikey")
+            .map(|(_, v)| v.into_owned());
+        return seerr_compat::check_seerr_auth(cfg, req.headers(), q_apikey.as_deref());
+    }
     if path.starts_with("/sonarr") || path.starts_with("/radarr") {
         let domain = if path.starts_with("/sonarr") {
             arr_compat::ArrCompatDomain::Sonarr
@@ -2494,6 +2507,13 @@ impl CompatRouterGateState {
                 if let Some(v) = shims.get("enable_torznab_proxy").and_then(Value::as_bool) {
                     cfg.enable_torznab_proxy = v;
                 }
+                if let Some(v) = shims
+                    .get("seerr")
+                    .or_else(|| shims.get("enable_seerr_compat"))
+                    .and_then(Value::as_bool)
+                {
+                    cfg.enable_seerr_compat = v;
+                }
             }
         }
         cfg
@@ -2619,6 +2639,26 @@ async fn arr_compat_gate_middleware(
                 req.headers_mut().insert(header::AUTHORIZATION, hv);
             }
         }
+    }
+    next.run(req).await
+}
+
+async fn seerr_compat_gate_middleware(
+    State(gate): State<CompatRouterGateState>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let live_cfg = gate.resolve_web_config().await;
+    if !live_cfg.enable_seerr_compat {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let q_apikey = req.uri().query().and_then(|q| {
+        url::form_urlencoded::parse(q.as_bytes())
+            .find(|(k, _)| k == "apikey")
+            .map(|(_, v)| v.into_owned())
+    });
+    if !seerr_compat::check_seerr_auth(&live_cfg, req.headers(), q_apikey.as_deref()) {
+        return seerr_compat::unauth_response();
     }
     next.run(req).await
 }
@@ -3276,8 +3316,21 @@ fn build_router_with_telemetry_live_config_and_livetv(
                     require_module_middleware,
                 ))
                 .layer(middleware::from_fn_with_state(
-                    (compat_gate, arr_compat::ArrCompatDomain::Radarr),
+                    (compat_gate.clone(), arr_compat::ArrCompatDomain::Radarr),
                     arr_compat_gate_middleware,
+                )),
+        )
+        .nest(
+            "/seerr",
+            seerr_compat::router()
+                .with_state(state.clone())
+                .layer(middleware::from_fn_with_state(
+                    (Arc::clone(&state.control), ModuleId::Requests),
+                    require_module_middleware,
+                ))
+                .layer(middleware::from_fn_with_state(
+                    compat_gate,
+                    seerr_compat_gate_middleware,
                 )),
         );
 
