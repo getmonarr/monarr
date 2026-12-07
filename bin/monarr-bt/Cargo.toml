@@ -12,6 +12,10 @@ workspace = true
 name = "monarr-bt"
 path = "src/main.rs"
 
+[features]
+default = []
+bt-public-bench = ["monarr-bt/bt-public-discovery"]
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true

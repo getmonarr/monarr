@@ -407,7 +407,10 @@ async fn healthz_handler(State(st): State<HttpState>) -> Response {
     let db_ok = st.control.db.journal_mode().await.is_ok();
     let bt_enabled = st.control.registry.is_enabled_sync(ModuleId::BtNative);
     let summary = st.control.bt.engine_summary_metrics().await;
+    #[cfg(not(feature = "bt-public-bench"))]
     let engine_ok = bt_enabled && !monarr_bt::PUBLIC_DISCOVERY_COMPILED;
+    #[cfg(feature = "bt-public-bench")]
+    let engine_ok = bt_enabled;
     let healthy = db_ok && engine_ok;
 
     let status_code = if healthy {
@@ -805,13 +808,35 @@ async fn api_doctor_handler(State(st): State<HttpState>, headers: HeaderMap) -> 
 
     // 1. Compile-time public discovery removal
     let pub_ok = !monarr_bt::PUBLIC_DISCOVERY_COMPILED;
+    #[cfg(not(feature = "bt-public-bench"))]
     if !pub_ok {
         has_error = true;
     }
+    #[cfg(feature = "bt-public-bench")]
+    if !pub_ok {
+        has_warn = true;
+    }
+    let pub_status = if pub_ok {
+        "ok"
+    } else if cfg!(feature = "bt-public-bench") {
+        "warn"
+    } else {
+        "error"
+    };
     checks.push(json!({
         "name": "compile_time_zero_discovery",
-        "status": if pub_ok { "ok" } else { "error" },
-        "detail": format!("public_discovery_compiled={}", monarr_bt::PUBLIC_DISCOVERY_COMPILED),
+        "status": pub_status,
+        "detail": if cfg!(feature = "bt-public-bench") {
+            format!(
+                "public_discovery_compiled={}, public_bench_soak_mode=true",
+                monarr_bt::PUBLIC_DISCOVERY_COMPILED
+            )
+        } else {
+            format!(
+                "public_discovery_compiled={}",
+                monarr_bt::PUBLIC_DISCOVERY_COMPILED
+            )
+        },
     }));
 
     // 2. Strict private-tracker enforcement
