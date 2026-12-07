@@ -25,6 +25,12 @@
   }
 }
 
+@media (max-width: 1120px) {
+  .epg-track-head > span:first-child:nth-last-child(n+10) ~ span:nth-child(even) {
+    display: none;
+  }
+}
+
 @media (max-width: 1024px) {
   .ops-split-grid {
     grid-template-columns: minmax(0, 1fr);
@@ -83,6 +89,18 @@
   }
   .epg-axis, .epg-row {
     grid-template-columns: 124px minmax(0, 1fr);
+  }
+  .epg-track-head {
+    gap: 6px;
+  }
+  .epg-track-head > span {
+    font-size: 0.6875rem;
+  }
+  .epg-track-head > span:first-child:nth-last-child(n+5) ~ span:nth-child(even) {
+    display: none;
+  }
+  .epg-track-head > span:first-child:nth-last-child(n+10) ~ span:not(:nth-child(4n+1)) {
+    display: none;
   }
   .globe-stage {
     display: flex;
@@ -743,5 +761,11 @@
   }
   .stepper-rail {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 375px) {
+  .epg-axis, .epg-row {
+    grid-template-columns: 96px minmax(0, 1fr);
   }
 }
