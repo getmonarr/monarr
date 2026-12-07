@@ -1,5 +1,5 @@
 use crate::capmail::{inspect_key_file_permissions, CapMailRuntime};
-use crate::config::{StandaloneBtConfig, MIN_NON_LOOPBACK_TOKEN_LEN};
+use crate::config::{DeploymentMode, StandaloneBtConfig, MIN_NON_LOOPBACK_TOKEN_LEN};
 use crate::control::StandaloneBtControlPlane;
 use crate::qbit::{build_qbit_compat_config, StandaloneQbitBackend, StandaloneQbitBridge};
 use axum::body::Bytes;
@@ -93,25 +93,27 @@ pub fn build_router(mut state: HttpState, cfg: &StandaloneBtConfig) -> Router {
         .route("/metrics", get(metrics_handler))
         .route("/mcp", post(mcp_handler))
         .route("/api/v1/status", get(api_status_handler))
-        .route("/api/v1/doctor", get(api_doctor_handler))
-        .route("/api/v1/capmail/status", get(api_capmail_status_handler));
+        .route("/api/v1/doctor", get(api_doctor_handler));
 
     if normalized_mcp_path != "/mcp" {
         base_router = base_router.route(&normalized_mcp_path, post(mcp_handler));
     }
 
-    let capmail_post_router = Router::new()
-        .route("/api/v1/capmail/revoke", post(api_capmail_revoke_handler))
-        .route(
-            "/api/v1/capmail/approvals/decision",
-            post(api_capmail_approval_decision_handler),
-        )
-        .layer(DefaultBodyLimit::max(CAPMAIL_BODY_LIMIT_BYTES));
+    let mut app = base_router.layer(DefaultBodyLimit::max(MAX_MCP_MESSAGE_BYTES));
 
-    let mut app = base_router
-        .layer(DefaultBodyLimit::max(MAX_MCP_MESSAGE_BYTES))
-        .merge(capmail_post_router)
-        .with_state(state);
+    if cfg.capmail_active() {
+        let capmail_router = Router::new()
+            .route("/api/v1/capmail/status", get(api_capmail_status_handler))
+            .route("/api/v1/capmail/revoke", post(api_capmail_revoke_handler))
+            .route(
+                "/api/v1/capmail/approvals/decision",
+                post(api_capmail_approval_decision_handler),
+            )
+            .layer(DefaultBodyLimit::max(CAPMAIL_BODY_LIMIT_BYTES));
+        app = app.merge(capmail_router);
+    }
+
+    let mut app = app.with_state(state);
 
     if let Some(qbit_r) = qbit_router {
         if cfg.qbit.url_base.is_empty() {
@@ -191,6 +193,17 @@ async fn authenticate_http_request(
             return Err(json_error(StatusCode::UNAUTHORIZED, "unauthorized"));
         };
         if presented.starts_with(CAP_TOKEN_PREFIX) {
+            if !st.capmail.is_active() {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": "capmail_disabled",
+                        "message": "CAPMail capability tokens are disabled on local installs (requires [daemon].deployment_mode = \"remote\" and [capmail].enabled = true)",
+                        "status": 403,
+                    })),
+                )
+                    .into_response());
+            }
             match st
                 .capmail
                 .verify_bearer_capability(presented, required_http_scope)
@@ -581,6 +594,10 @@ async fn api_status_handler(State(st): State<HttpState>, headers: HeaderMap) -> 
                     "approved_private_trackers".to_string(),
                     json!(cfg.bt.approved_private_trackers),
                 );
+                obj.insert(
+                    "deployment_mode".to_string(),
+                    json!(cfg.daemon.deployment_mode.as_str()),
+                );
                 obj.insert("mcp_toolsets".to_string(), json!(cfg.mcp.toolsets));
                 obj.insert("mcp_read_only".to_string(), json!(cfg.mcp.read_only));
                 obj.insert("http_bind".to_string(), json!(cfg.daemon.http_bind));
@@ -834,29 +851,50 @@ async fn api_doctor_handler(State(st): State<HttpState>, headers: HeaderMap) -> 
         "detail": id_detail,
     }));
 
-    // 11. CAPMail Ed25519 key permissions check (.capmail.key 0600 on Unix)
-    let (key_perms_ok, key_mode) = inspect_key_file_permissions(st.capmail.key_path());
-    if !key_perms_ok {
-        has_warn = true;
+    // 11. CAPMail Ed25519 key permissions check (.capmail.key 0600 on Unix; absent on local/disabled)
+    if !cfg.capmail_active() && !st.capmail.key_path().exists() {
+        checks.push(json!({
+            "name": "capmail_key_permissions",
+            "status": "ok",
+            "detail": format!(
+                "inactive (deployment_mode={}; .capmail.key not created)",
+                cfg.daemon.deployment_mode.as_str()
+            ),
+        }));
+    } else {
+        let (key_perms_ok, key_mode) = inspect_key_file_permissions(st.capmail.key_path());
+        if !key_perms_ok {
+            has_warn = true;
+        }
+        checks.push(json!({
+            "name": "capmail_key_permissions",
+            "status": if key_perms_ok { "ok" } else { "warn" },
+            "detail": format!(
+                "path={}, mode={}, public_key_b64={}",
+                st.capmail.key_path().display(),
+                key_mode.unwrap_or_else(|| "n/a".to_string()),
+                st.capmail.public_key_b64()
+            ),
+        }));
     }
-    checks.push(json!({
-        "name": "capmail_key_permissions",
-        "status": if key_perms_ok { "ok" } else { "warn" },
-        "detail": format!(
-            "path={}, mode={}, public_key_b64={}",
-            st.capmail.key_path().display(),
-            key_mode.unwrap_or_else(|| "n/a".to_string()),
-            st.capmail.public_key_b64()
-        ),
-    }));
 
-    // 12. CAPMail policy & federation boundary check
+    // 12. CAPMail remote-only policy & federation boundary check
     let cap_snap = st.capmail.status_snapshot().await;
-    if !cfg.capmail.enabled {
+    if cfg.capmail.enabled && cfg.daemon.deployment_mode != DeploymentMode::Remote {
+        has_error = true;
+        checks.push(json!({
+            "name": "capmail_boundary",
+            "status": "error",
+            "detail": "policy violation: capmail.enabled=true requires daemon.deployment_mode=remote",
+        }));
+    } else if !cfg.capmail_active() {
         checks.push(json!({
             "name": "capmail_boundary",
             "status": "ok",
-            "detail": "enabled=false (CAPMail control-plane capabilities & alerts disabled)",
+            "detail": format!(
+                "deployment_mode={}, enabled=false (CAPMail control-plane capabilities & alerts disabled)",
+                cfg.daemon.deployment_mode.as_str()
+            ),
         }));
     } else {
         let keys_ok = cfg

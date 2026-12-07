@@ -150,6 +150,17 @@ fn validate_config_patch_policy(
     candidate: &StandaloneBtConfig,
     patch: &Value,
 ) -> Result<()> {
+    if current.daemon.deployment_mode != candidate.daemon.deployment_mode
+        || patch.pointer("/daemon/deployment_mode").is_some_and(|v| {
+            v.as_str()
+                .is_none_or(|s| s != current.daemon.deployment_mode.as_str())
+        })
+    {
+        return Err(MonarrError::Policy(
+            "cannot change daemon.deployment_mode via runtime config patch; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
     if current.mcp.read_only && !candidate.mcp.read_only {
         return Err(MonarrError::Policy(
             "cannot weaken mcp.read_only from true to false via runtime config patch; edit monarr-bt.toml directly and restart"

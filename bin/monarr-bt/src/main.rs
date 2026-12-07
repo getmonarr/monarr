@@ -18,7 +18,7 @@ use capmail::{
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
-use config::{render_annotated_example_toml_with_options, StandaloneBtConfig};
+use config::{render_annotated_example_toml_with_topology, DeploymentMode, StandaloneBtConfig};
 use control::StandaloneBtControlPlane;
 use http::{build_router, HttpState};
 use monarr_capmail::{
@@ -88,6 +88,9 @@ enum Commands {
         /// Optional URL base prefix for the qBittorrent WebAPI v2 server (e.g. "/qbit")
         #[arg(long, default_value = "")]
         qbit_url_base: String,
+        /// Initialize for a remote torrent install (sets deployment_mode = "remote", required to enable [capmail])
+        #[arg(long)]
+        remote: bool,
     },
     /// Validate monarr-bt.toml configuration and security boundaries
     VerifyConfig {
@@ -361,7 +364,8 @@ async fn main() -> Result<()> {
             force,
             qbit,
             qbit_url_base,
-        } => cmd_init(&dir, force, qbit, &qbit_url_base),
+            remote,
+        } => cmd_init_with_topology(&dir, force, qbit, &qbit_url_base, remote),
         Commands::VerifyConfig { config } => cmd_verify_config(&config),
         Commands::Serve {
             config,
@@ -471,7 +475,18 @@ fn generate_hex_token_32() -> String {
     hex::encode(raw)
 }
 
+#[cfg(test)]
 fn cmd_init(dir: &Path, force: bool, qbit: bool, qbit_url_base: &str) -> Result<()> {
+    cmd_init_with_topology(dir, force, qbit, qbit_url_base, false)
+}
+
+fn cmd_init_with_topology(
+    dir: &Path,
+    force: bool,
+    qbit: bool,
+    qbit_url_base: &str,
+    remote_mode: bool,
+) -> Result<()> {
     if monarr_bt::PUBLIC_DISCOVERY_COMPILED {
         bail!("refusing init: binary was compiled with bt-public-discovery enabled");
     }
@@ -503,8 +518,13 @@ fn cmd_init(dir: &Path, force: bool, qbit: bool, qbit_url_base: &str) -> Result<
     ensure_dir_0700(&abs_dir.join("bt-resume"))?;
 
     let token = generate_hex_token_32();
-    let rendered =
-        render_annotated_example_toml_with_options(&token, &abs_dir, qbit, qbit_url_base);
+    let rendered = render_annotated_example_toml_with_topology(
+        &token,
+        &abs_dir,
+        qbit,
+        qbit_url_base,
+        remote_mode,
+    );
     // Self-verify generated TOML before writing to disk.
     let parsed_cfg = StandaloneBtConfig::from_toml_str(&rendered)
         .context("generated config failed validation")?;
@@ -635,20 +655,25 @@ async fn boot_standalone_bundle(
         StandaloneBtControlPlane::new(cfg.clone(), db.clone(), storage, events, root_cancel)
             .await?;
 
+    let capmail_active = cfg.capmail_active();
     let capmail = CapMailRuntime::new(
         Arc::clone(&control.capmail_cfg),
         cfg.capmail_key_path(),
         db.clone(),
+        capmail_active,
     )
     .await?;
     let alert_cancel = CancellationToken::new();
     let alert_bridge_task =
         capmail.spawn_event_alert_bridge(control.events.subscribe(), alert_cancel.clone());
 
-    let mcp = Arc::new(
-        McpServer::with_config_and_db(control.clone(), cfg.mcp.clone(), db.clone())
-            .with_remote_approval_gate(Arc::clone(&capmail) as Arc<dyn RemoteApprovalGate>),
-    );
+    let mut mcp_server =
+        McpServer::with_config_and_db(control.clone(), cfg.mcp.clone(), db.clone());
+    if capmail_active {
+        mcp_server = mcp_server
+            .with_remote_approval_gate(Arc::clone(&capmail) as Arc<dyn RemoteApprovalGate>);
+    }
+    let mcp = Arc::new(mcp_server);
     control.registry.start_enabled().await;
 
     Ok(StandaloneEngineBundle {
@@ -1113,8 +1138,19 @@ async fn cmd_add(
     Ok(())
 }
 
+fn ensure_remote_capmail_topology(cfg: &StandaloneBtConfig) -> Result<()> {
+    if cfg.daemon.deployment_mode != DeploymentMode::Remote {
+        bail!(
+            "CAPMail is strictly restricted to remote torrent client installs ([daemon].deployment_mode = \"remote\"). Current config uses deployment_mode = \"{}\".",
+            cfg.daemon.deployment_mode.as_str()
+        );
+    }
+    Ok(())
+}
+
 fn execute_capmail_identity(config_path: &Path) -> Result<Value> {
     let cfg = StandaloneBtConfig::load(config_path)?;
+    ensure_remote_capmail_topology(&cfg)?;
     ensure_dir_0700(&cfg.daemon.data_dir)?;
     let key_path = cfg.capmail_key_path();
     let key = load_or_create_key_0600(&key_path)?;
@@ -1140,6 +1176,7 @@ fn execute_capmail_mint(
     require_remote_hitl: bool,
 ) -> Result<Value> {
     let cfg = StandaloneBtConfig::load(config_path)?;
+    ensure_remote_capmail_topology(&cfg)?;
     ensure_dir_0700(&cfg.daemon.data_dir)?;
     let key = load_or_create_key_0600(&cfg.capmail_key_path())?;
     let tid = token_id
@@ -1200,6 +1237,7 @@ fn execute_capmail_attenuate(
     ttl_secs: Option<u64>,
 ) -> Result<Value> {
     let cfg = StandaloneBtConfig::load(config_path)?;
+    ensure_remote_capmail_topology(&cfg)?;
     let key = load_or_create_key_0600(&cfg.capmail_key_path())?;
     let token = decode_cap_token(raw_token)?;
     let expires_at = match ttl_secs {
@@ -1249,6 +1287,10 @@ async fn execute_capmail_revoke(
     let trimmed = token_or_id.trim();
     if trimmed.is_empty() {
         bail!("token_id must not be empty");
+    }
+    if config_path.exists() || offline || url_override.is_none() {
+        let cfg = StandaloneBtConfig::load(config_path)?;
+        ensure_remote_capmail_topology(&cfg)?;
     }
     let tid = if trimmed.starts_with(CAP_TOKEN_PREFIX) {
         decode_cap_token(trimmed)?.claims.token_id
@@ -1322,11 +1364,15 @@ async fn execute_capmail_probe(
     allow_private_override: bool,
 ) -> Result<Value> {
     let cfg = if config_path.exists() {
-        StandaloneBtConfig::load(config_path)?
+        let loaded = StandaloneBtConfig::load(config_path)?;
+        ensure_remote_capmail_topology(&loaded)?;
+        loaded
     } else if url_override.is_some() || domain_override.is_some() {
         StandaloneBtConfig::default()
     } else {
-        StandaloneBtConfig::load(config_path)?
+        let loaded = StandaloneBtConfig::load(config_path)?;
+        ensure_remote_capmail_topology(&loaded)?;
+        loaded
     };
 
     let discovered = probe_muddle_peer_with_config(
@@ -1576,17 +1622,21 @@ mod tests {
             StandaloneBtControlPlane::new(cfg.clone(), db.clone(), storage, events, cancel)
                 .await
                 .expect("build control plane");
+        let capmail_active = cfg.capmail_active();
         let capmail = CapMailRuntime::new(
             Arc::clone(&control.capmail_cfg),
             cfg.capmail_key_path(),
             db.clone(),
+            capmail_active,
         )
         .await
         .expect("build capmail runtime");
-        let mcp = Arc::new(
-            McpServer::with_config_and_db(control.clone(), cfg.mcp.clone(), db)
-                .with_remote_approval_gate(Arc::clone(&capmail) as Arc<dyn RemoteApprovalGate>),
-        );
+        let mut mcp_builder = McpServer::with_config_and_db(control.clone(), cfg.mcp.clone(), db);
+        if capmail_active {
+            mcp_builder = mcp_builder
+                .with_remote_approval_gate(Arc::clone(&capmail) as Arc<dyn RemoteApprovalGate>);
+        }
+        let mcp = Arc::new(mcp_builder);
         let router = build_router(
             HttpState::new(Arc::clone(&control), Arc::clone(&mcp), capmail, None),
             &cfg,
@@ -2643,6 +2693,7 @@ mod tests {
         let toml_raw = format!(
             r#"
 [daemon]
+deployment_mode = "remote"
 data_dir = "{}"
 download_roots = ["{}"]
 
@@ -2824,6 +2875,7 @@ resume_dir = "{}"
         axum::Router,
     ) {
         let mut cfg = StandaloneBtConfig::default();
+        cfg.daemon.deployment_mode = DeploymentMode::Remote;
         cfg.daemon.data_dir = tmp.path.join("data");
         cfg.bt.download_dir = tmp.path.join("downloads");
         cfg.bt.resume_dir = tmp.path.join("resume");
@@ -2851,6 +2903,7 @@ resume_dir = "{}"
             Arc::clone(&control.capmail_cfg),
             cfg.capmail_key_path(),
             db.clone(),
+            cfg.capmail_active(),
         )
         .await
         .expect("build capmail runtime");
@@ -3908,6 +3961,7 @@ resume_dir = "{}"
         let toml_raw = format!(
             r#"
 [daemon]
+deployment_mode = "remote"
 data_dir = "{}"
 download_roots = ["{}"]
 http_bind = "{}"
@@ -4165,10 +4219,57 @@ allow_private_endpoints = true
             .expect("deploy/monarr-bt/monarr-bt.example.toml must parse and validate");
         assert!(!example_cfg.capmail.enabled);
 
-        // 2. When capmail.enabled = false, cap1 bearer auth, approval decision, and HITL gate fail closed.
+        // 2. When local (capmail inactive), no .capmail.key is created, capmail HTTP routes return 404,
+        // cap1 bearer auth returns 403 capmail_disabled, config_patch blocks deployment_mode changes,
+        // and CLI capmail commands refuse local configs fail-closed.
         let tmp = TempDirGuard::new("capmail-disabled");
         let flat_tok = generate_hex_token_32();
-        let (_control, _mcp, router) = build_test_harness(&tmp, Some(&flat_tok)).await;
+        let (control, _mcp, router) = build_test_harness(&tmp, Some(&flat_tok)).await;
+        assert!(
+            !tmp.path.join("data/.capmail.key").exists(),
+            "local install must never create .capmail.key on disk"
+        );
+        assert!(
+            control
+                .patch_config(json!({ "daemon": { "deployment_mode": "remote" } }))
+                .await
+                .is_err(),
+            "patch_config must reject flipping daemon.deployment_mode"
+        );
+
+        let local_toml_path = tmp.path.join("local-monarr-bt.toml");
+        std::fs::write(
+            &local_toml_path,
+            render_annotated_example_toml_with_topology(
+                &flat_tok,
+                &tmp.path.join("data"),
+                false,
+                "",
+                false,
+            ),
+        )
+        .unwrap();
+        assert!(
+            execute_capmail_identity(&local_toml_path).is_err(),
+            "capmail identity CLI must reject local deployment_mode configs"
+        );
+        assert!(
+            execute_capmail_mint(
+                &local_toml_path,
+                CapabilityPreset::ReadOnly,
+                "agent@local",
+                None,
+                None,
+                300,
+                vec![],
+                vec![],
+                vec![],
+                None,
+                false,
+            )
+            .is_err(),
+            "capmail mint CLI must reject local deployment_mode configs"
+        );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -4177,7 +4278,7 @@ allow_private_endpoints = true
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-        let key = load_or_create_key_0600(&tmp.path.join("data/.capmail.key")).unwrap();
+        let key = DaemonEd25519Key::generate().unwrap();
         let cap_claims = build_preset_claims(PresetClaimOptions {
             preset: CapabilityPreset::Operator,
             token_id: "tok-disabled-1".into(),
@@ -4205,6 +4306,8 @@ allow_private_endpoints = true
             denied_when_disabled.status(),
             reqwest::StatusCode::FORBIDDEN
         );
+        let denied_body: Value = denied_when_disabled.json().await.unwrap();
+        assert_eq!(denied_body["error"], "capmail_disabled");
 
         let decision_card = sign_approval_decision(
             &key,
@@ -4225,7 +4328,34 @@ allow_private_endpoints = true
             .send()
             .await
             .unwrap();
-        assert_eq!(dec_disabled.status(), reqwest::StatusCode::FORBIDDEN);
+        assert_eq!(dec_disabled.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let status_cap_route = client
+            .get(format!("{base_url}/api/v1/capmail/status"))
+            .bearer_auth(&flat_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status_cap_route.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let revoke_cap_route = client
+            .post(format!("{base_url}/api/v1/capmail/revoke"))
+            .bearer_auth(&flat_tok)
+            .json(&json!({ "token_id": "tok-disabled-1" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoke_cap_route.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let st_local = get_authed_json(&format!("{base_url}/api/v1/status"), Some(&flat_tok))
+            .await
+            .unwrap();
+        assert_eq!(st_local["deployment_mode"], "local");
+        assert_eq!(st_local["capmail"]["enabled"], false);
+        assert!(
+            !tmp.path.join("data/.capmail.key").exists(),
+            "local install status/doctor must not create .capmail.key"
+        );
 
         // 3. Doctor, status, and metrics reflect CAPMail key permissions and zero leaked secrets.
         let doctor = get_authed_json(&format!("{base_url}/api/v1/doctor"), Some(&flat_tok))
