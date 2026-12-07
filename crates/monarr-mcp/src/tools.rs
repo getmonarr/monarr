@@ -291,6 +291,86 @@ pub fn is_tool_allowed_for_sets(name: &str, toolsets: &[String]) -> bool {
     wanted.iter().any(|w| w == set)
 }
 
+/// Returns `true` when `name` is destructive in its default/unconditional invocation mode
+/// (used to exclude unconditionally-destructive tools from `tools/list` when `allow_destructive == false`).
+pub fn is_unconditionally_destructive_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "monarr_config_patch"
+            | "monarr_module_toggle"
+            | "monarr_transfer_blocklist"
+            | "monarr_bt_peers_ban"
+            | "monarr_bt_strict_mode"
+            | "monarr_bt_dials_tune"
+            | "monarr_bt_dials_canary"
+            | "monarr_delete_catalog_item"
+            | "monarr_transfer_tune"
+            | "monarr_transfer_queue_priority"
+            | "monarr_transfer_bind"
+            | "monarr_collections_overlay_reset"
+            | "monarr_livetv_session_control"
+            | "monarr_livetv_client_revoke"
+            | "monarr_livetv_channel_streams_set"
+            | "monarr_livetv_rules_apply"
+            | "monarr_livetv_epg_automatch"
+            | "monarr_email_configure"
+            | "monarr_email_provision_muddlemail"
+            | "monarr_secret_extract_passkey"
+            | "monarr_subtitles_sync"
+            | "monarr_horizon_resolve"
+            | "monarr_node_priority"
+    )
+}
+
+/// Returns `true` when invoking `name` with `args` performs a destructive, deleting,
+/// configuration-mutating, or high-impact control-plane state change.
+pub fn is_destructive_tool(name: &str, args: &Value) -> bool {
+    match name {
+        "monarr_delete_catalog_item" => {
+            // Live deletion unless explicitly called with dry_run=true.
+            args.get("dry_run").and_then(Value::as_bool) != Some(true)
+        }
+        _ if is_unconditionally_destructive_tool(name) => true,
+        "monarr_transfer_control" => args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|a| a.eq_ignore_ascii_case("remove") || a.eq_ignore_ascii_case("delete")),
+        "monarr_bt_rl_control" => args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|a| a != "status"),
+        "monarr_transfer_limits" => {
+            args.get("download_limit_bps").is_some()
+                || args.get("upload_limit_bps").is_some()
+                || args.get("alt_speed_enabled").is_some()
+        }
+        "monarr_transfer_route" => {
+            args.get("tracker").is_some()
+                || args.get("remove_tracker").is_some()
+                || args.get("default_backend").is_some()
+        }
+        "monarr_guardian_prune"
+        | "monarr_retention_evaluate"
+        | "monarr_cleanuperr_execute"
+        | "monarr_queue_hygiene"
+        | "monarr_transfer_migrate"
+        | "monarr_import_recyclarr_yaml"
+        | "monarr_policy_sync"
+        | "monarr_crossseed_plan_season_pack"
+        | "monarr_guardian_run_automation"
+        | "monarr_collections_sync"
+        | "monarr_collections_overlay_apply"
+        | "monarr_transition_shadow"
+        | "monarr_transition_cutover"
+        | "monarr_transition_rollback" => {
+            args.get("dry_run").and_then(Value::as_bool) == Some(false)
+        }
+        _ => false,
+    }
+}
+
 pub fn tool_definitions_for_sets(toolsets: &[String]) -> Value {
     let mut all = match all_tool_definitions() {
         Value::Array(arr) => arr,

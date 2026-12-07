@@ -5,8 +5,10 @@ use monarr_core::{Module, ModuleId, MonarrError, Result};
 use monarr_db::Database;
 use monarr_kernel::{ControlPlane, McpHttpBridge};
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
@@ -16,6 +18,8 @@ mod dispatch;
 mod prompts;
 mod resources;
 mod tools;
+
+pub use tools::{is_destructive_tool, is_unconditionally_destructive_tool};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const MAX_MCP_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -32,6 +36,95 @@ struct PendingConfirm {
     expires_at: DateTime<Utc>,
 }
 
+/// Additive per-caller capability and policy constraints attached to an MCP request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpCallerPolicy {
+    pub actor_id: String,
+    pub token_id: String,
+    /// `["*"]` permits all tools enabled by `[mcp].toolsets`; otherwise exact match against tool name.
+    pub allowed_tools: Vec<String>,
+    pub allow_destructive: bool,
+    pub require_remote_hitl: bool,
+    pub allowed_download_roots: Vec<PathBuf>,
+    /// Pre-approved action/argument fingerprints (`"{tool}:{action_desc}"`).
+    pub approved_args_fingerprints: HashSet<String>,
+}
+
+impl McpCallerPolicy {
+    /// Returns `true` when `tool` is allowed by `self.allowed_tools` (`"*"` or exact name match).
+    pub fn permits_tool(&self, tool: &str) -> bool {
+        let trimmed = tool.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.allowed_tools
+            .iter()
+            .any(|allowed| allowed == "*" || allowed == trimmed)
+    }
+
+    /// Enforce canonical path containment inside `self.allowed_download_roots`, rejecting
+    /// empty paths, control/null characters, `..` traversal segments, broken symlinks, and
+    /// symlink escapes outside `self.allowed_download_roots`.
+    /// When `self.allowed_download_roots` is empty, returns `Ok(target.to_path_buf())`.
+    pub fn check_download_path(&self, target: &Path) -> Result<PathBuf> {
+        if self.allowed_download_roots.is_empty() {
+            return Ok(target.to_path_buf());
+        }
+        validate_download_path_against_roots(target, &self.allowed_download_roots)
+    }
+
+    /// Returns `true` if `target` resolves inside `self.allowed_download_roots`.
+    pub fn is_download_path_allowed(&self, target: &Path) -> bool {
+        self.check_download_path(target).is_ok()
+    }
+}
+
+/// Request context passed to a [`RemoteApprovalGate`] for out-of-band HITL approval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteApprovalCheck {
+    pub token_id: String,
+    pub actor_id: String,
+    pub tool: String,
+    pub action_desc: String,
+    pub args: Value,
+    pub message: String,
+}
+
+/// Outcome returned by [`RemoteApprovalGate::request_or_verify_approval`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RemoteApprovalVerdict {
+    Approved {
+        approver_email: String,
+        webauthn_verified: bool,
+    },
+    Pending {
+        payload: Value,
+    },
+}
+
+/// Optional external human-in-the-loop approval hook for destructive/confirm-gated MCP calls.
+#[async_trait]
+pub trait RemoteApprovalGate: Send + Sync {
+    /// Whether callers without an explicit `McpCallerPolicy` (or with `require_remote_hitl = false`)
+    /// should also route through this remote gate by default when attached.
+    fn requires_remote_approval_by_default(&self) -> bool {
+        true
+    }
+
+    async fn request_or_verify_approval(
+        &self,
+        req: RemoteApprovalCheck,
+    ) -> Result<RemoteApprovalVerdict>;
+}
+
+tokio::task_local! {
+    static ACTIVE_CALLER_POLICY: Option<McpCallerPolicy>;
+}
+
+fn active_caller_policy() -> Option<McpCallerPolicy> {
+    ACTIVE_CALLER_POLICY.try_with(Clone::clone).ok().flatten()
+}
+
 /// Native Model Context Protocol (MCP) JSON-RPC 2.0 server for agentic control,
 /// configuration, diagnostics, and private-tracker maintenance of Monarr.
 #[derive(Clone)]
@@ -40,6 +133,7 @@ pub struct McpServer {
     pub(crate) cfg: McpConfig,
     pub(crate) db: Option<Database>,
     confirm_tokens: Arc<Mutex<HashMap<String, PendingConfirm>>>,
+    remote_approval_gate: Option<Arc<dyn RemoteApprovalGate>>,
 }
 
 fn map_monarr_err_to_jsonrpc(e: MonarrError) -> (i64, String, Option<Value>) {
@@ -77,6 +171,7 @@ impl McpServer {
             cfg: McpConfig::default(),
             db: None,
             confirm_tokens: Arc::new(Mutex::new(HashMap::new())),
+            remote_approval_gate: None,
         }
     }
 
@@ -86,6 +181,7 @@ impl McpServer {
             cfg,
             db: None,
             confirm_tokens: Arc::new(Mutex::new(HashMap::new())),
+            remote_approval_gate: None,
         }
     }
 
@@ -99,7 +195,15 @@ impl McpServer {
             cfg,
             db: Some(db),
             confirm_tokens: Arc::new(Mutex::new(HashMap::new())),
+            remote_approval_gate: None,
         }
+    }
+
+    /// Attach a [`RemoteApprovalGate`] for out-of-band human-in-the-loop verification
+    /// inside [`McpServer::enforce_confirm_or_preview`].
+    pub fn with_remote_approval_gate(mut self, gate: Arc<dyn RemoteApprovalGate>) -> Self {
+        self.remote_approval_gate = Some(gate);
+        self
     }
 
     pub fn auth_token(&self) -> Option<&monarr_core::SecretString> {
@@ -113,6 +217,25 @@ impl McpServer {
     /// Handle a single JSON-RPC 2.0 MCP message (used by both stdio and HTTP `/mcp`).
     /// Returns `None` for JSON-RPC notifications (messages without an `id`).
     pub async fn handle_jsonrpc(&self, msg: Value) -> Option<Value> {
+        self.handle_jsonrpc_with_policy(msg, None).await
+    }
+
+    /// Handle a single JSON-RPC 2.0 MCP message with an optional [`McpCallerPolicy`].
+    pub async fn handle_jsonrpc_with_policy(
+        &self,
+        msg: Value,
+        policy: Option<&McpCallerPolicy>,
+    ) -> Option<Value> {
+        ACTIVE_CALLER_POLICY
+            .scope(policy.cloned(), self.handle_jsonrpc_inner(msg, policy))
+            .await
+    }
+
+    async fn handle_jsonrpc_inner(
+        &self,
+        msg: Value,
+        policy: Option<&McpCallerPolicy>,
+    ) -> Option<Value> {
         if !msg.is_object() {
             return Some(Self::jsonrpc_error_response(
                 Value::Null,
@@ -161,9 +284,19 @@ impl McpServer {
                 "instructions": MCP_SERVER_INSTRUCTIONS
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({
-                "tools": tools::tool_definitions_for_sets(&self.cfg.toolsets)
-            })),
+            "tools/list" => {
+                let mut defs = tools::tool_definitions_for_sets(&self.cfg.toolsets);
+                if let (Some(p), Value::Array(arr)) = (policy, &mut defs) {
+                    arr.retain(|t| {
+                        t.get("name").and_then(Value::as_str).is_some_and(|name| {
+                            p.permits_tool(name)
+                                && (p.allow_destructive
+                                    || !tools::is_unconditionally_destructive_tool(name))
+                        })
+                    });
+                }
+                Ok(json!({ "tools": defs }))
+            }
             "resources/list" => Ok(resources::resources_list()),
             "resources/read" => {
                 let uri_opt = params
@@ -257,6 +390,11 @@ impl McpServer {
                                 },
                                 "isError": true
                             }))
+                        } else if let Some(denied) = self
+                            .enforce_caller_policy_for_call(name, &args, policy)
+                            .await
+                        {
+                            Ok(denied)
                         } else {
                             match self.dispatch_tool(name, args).await {
                                 Ok(mut result_val) => {
@@ -317,6 +455,102 @@ impl McpServer {
         }
     }
 
+    async fn enforce_caller_policy_for_call(
+        &self,
+        name: &str,
+        args: &Value,
+        policy: Option<&McpCallerPolicy>,
+    ) -> Option<Value> {
+        let p = policy?;
+
+        if !p.permits_tool(name) {
+            let detail = format!(
+                "actor '{}' denied tool '{name}' by capability scope",
+                p.actor_id
+            );
+            self.audit(name, "capability_scope", false, false, "denied", &detail)
+                .await;
+            let msg = format!("tool '{name}' is not permitted by caller capability scope");
+            return Some(json!({
+                "content": [{
+                    "type": "text",
+                    "text": format!("error: {msg}")
+                }],
+                "structuredContent": {
+                    "code": "CAPABILITY_SCOPE_DENIED",
+                    "category": "policy",
+                    "retryable": false,
+                    "actor_id": p.actor_id,
+                    "token_id": p.token_id,
+                    "message": msg,
+                    "suggested_action": "Request a capability token whose allowed_tools permits this tool."
+                },
+                "isError": true
+            }));
+        }
+
+        if tools::is_destructive_tool(name, args) && !p.allow_destructive {
+            let detail = format!(
+                "actor '{}' denied destructive action on '{name}' (allow_destructive=false)",
+                p.actor_id
+            );
+            self.audit(
+                name,
+                "capability_destructive",
+                false,
+                false,
+                "denied",
+                &detail,
+            )
+            .await;
+            let msg = format!(
+                "destructive action on '{name}' is denied by caller capability policy (allow_destructive=false)"
+            );
+            return Some(json!({
+                "content": [{
+                    "type": "text",
+                    "text": format!("error: {msg}")
+                }],
+                "structuredContent": {
+                    "code": "CAPABILITY_DESTRUCTIVE_DENIED",
+                    "category": "policy",
+                    "retryable": false,
+                    "actor_id": p.actor_id,
+                    "token_id": p.token_id,
+                    "message": msg,
+                    "suggested_action": "Use a dry-run/read-only action or request a capability with allow_destructive=true."
+                },
+                "isError": true
+            }));
+        }
+
+        if !p.allowed_download_roots.is_empty() {
+            if let Err(err) = validate_args_download_paths(p, args) {
+                let safe_err = monarr_core::secret::redact_embedded_urls(&err.to_string());
+                self.audit(
+                    name,
+                    "download_root_policy",
+                    false,
+                    false,
+                    "denied",
+                    &safe_err,
+                )
+                .await;
+                let structured_err = structured_error_taxonomy(&err, &safe_err);
+                return Some(json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("error: {safe_err}")
+                    }],
+                    "structuredContent": structured_err,
+                    "isError": true
+                }));
+            }
+        }
+
+        None
+    }
+
     pub(crate) async fn audit(
         &self,
         tool: &str,
@@ -327,8 +561,14 @@ impl McpServer {
         detail: &str,
     ) {
         if let Some(ref db) = self.db {
+            let effective_detail = match active_caller_policy() {
+                Some(p) if !p.actor_id.is_empty() || !p.token_id.is_empty() => {
+                    format!("[actor={} token={}] {detail}", p.actor_id, p.token_id)
+                }
+                _ => detail.to_string(),
+            };
             let _ = db
-                .record_mcp_audit(tool, action, dry_run, confirmed, outcome, detail)
+                .record_mcp_audit(tool, action, dry_run, confirmed, outcome, &effective_detail)
                 .await;
         }
     }
@@ -367,6 +607,15 @@ impl McpServer {
     /// `-32700` Parse error (`{"jsonrpc":"2.0","id":null,"error":{"code":-32700,...}}`)
     /// if the JSON body is malformed, or `-32600` if it exceeds `MAX_MCP_MESSAGE_BYTES`.
     pub async fn handle_jsonrpc_str(&self, raw: &str) -> Option<Value> {
+        self.handle_jsonrpc_str_with_policy(raw, None).await
+    }
+
+    /// Parse and handle a raw UTF-8 JSON-RPC 2.0 request string with an optional [`McpCallerPolicy`].
+    pub async fn handle_jsonrpc_str_with_policy(
+        &self,
+        raw: &str,
+        policy: Option<&McpCallerPolicy>,
+    ) -> Option<Value> {
         if raw.len() > MAX_MCP_MESSAGE_BYTES {
             return Some(Self::jsonrpc_error_response(
                 Value::Null,
@@ -382,12 +631,21 @@ impl McpServer {
                 return Some(Self::parse_error_response(&e.to_string()));
             }
         };
-        self.handle_jsonrpc(parsed).await
+        self.handle_jsonrpc_with_policy(parsed, policy).await
     }
 
     /// Parse and handle raw JSON-RPC 2.0 request bytes, returning JSON-RPC `-32700`
     /// Parse error on invalid UTF-8 or malformed JSON, or `-32600` if oversized.
     pub async fn handle_jsonrpc_bytes(&self, raw: &[u8]) -> Option<Value> {
+        self.handle_jsonrpc_bytes_with_policy(raw, None).await
+    }
+
+    /// Parse and handle raw JSON-RPC 2.0 request bytes with an optional [`McpCallerPolicy`].
+    pub async fn handle_jsonrpc_bytes_with_policy(
+        &self,
+        raw: &[u8],
+        policy: Option<&McpCallerPolicy>,
+    ) -> Option<Value> {
         if raw.len() > MAX_MCP_MESSAGE_BYTES {
             return Some(Self::jsonrpc_error_response(
                 Value::Null,
@@ -396,7 +654,7 @@ impl McpServer {
             ));
         }
         match std::str::from_utf8(raw) {
-            Ok(s) => self.handle_jsonrpc_str(s).await,
+            Ok(s) => self.handle_jsonrpc_str_with_policy(s, policy).await,
             Err(e) => {
                 debug!(error = %e, "non-UTF-8 MCP JSON-RPC input");
                 Some(Self::parse_error_response(&e.to_string()))
@@ -406,7 +664,10 @@ impl McpServer {
 
     /// Two-phase confirmation validator for destructive/mutating MCP tools.
     ///
-    /// - When `require_explicit_confirm_for_destructive` is false, returns `Ok(None)`.
+    /// - When a [`RemoteApprovalGate`] is attached and required by the active [`McpCallerPolicy`]
+    ///   (or by default), checks pre-approved fingerprints or consults the gate first.
+    /// - When `require_explicit_confirm_for_destructive` is false (and remote HITL is not required),
+    ///   returns `Ok(None)`.
     /// - When `confirm_token` is absent/null, issues a single-use token bound to
     ///   `"{tool}:{action_desc}"` and returns `Ok(Some(preview_payload))`.
     /// - When `confirm_token` is present, validates type, non-empty value, expiration,
@@ -419,6 +680,90 @@ impl McpServer {
         args: &Value,
         message: &str,
     ) -> Result<Option<Value>> {
+        let policy = active_caller_policy();
+        let fingerprint = format!("{tool}:{action_desc}");
+
+        if policy
+            .as_ref()
+            .is_some_and(|p| p.approved_args_fingerprints.contains(&fingerprint))
+        {
+            return Ok(None);
+        }
+
+        let policy_requires_remote = policy.as_ref().is_some_and(|p| p.require_remote_hitl);
+        if let Some(ref gate) = self.remote_approval_gate {
+            if policy_requires_remote || gate.requires_remote_approval_by_default() {
+                let (token_id, actor_id) = match policy.as_ref() {
+                    Some(p) => (p.token_id.clone(), p.actor_id.clone()),
+                    None => (String::new(), String::new()),
+                };
+                let check = RemoteApprovalCheck {
+                    token_id,
+                    actor_id,
+                    tool: tool.to_string(),
+                    action_desc: action_desc.to_string(),
+                    args: args.clone(),
+                    message: message.to_string(),
+                };
+                match gate.request_or_verify_approval(check).await {
+                    Ok(RemoteApprovalVerdict::Approved {
+                        approver_email,
+                        webauthn_verified,
+                    }) => {
+                        self.audit(
+                            tool,
+                            action_desc,
+                            false,
+                            true,
+                            "remote_approval_approved",
+                            &format!(
+                                "approver={approver_email} webauthn_verified={webauthn_verified}"
+                            ),
+                        )
+                        .await;
+                        return Ok(None);
+                    }
+                    Ok(RemoteApprovalVerdict::Pending { payload }) => {
+                        self.audit(
+                            tool,
+                            action_desc,
+                            true,
+                            false,
+                            "remote_approval_required",
+                            action_desc,
+                        )
+                        .await;
+                        return Ok(Some(payload));
+                    }
+                    Err(e) => {
+                        self.audit(
+                            tool,
+                            action_desc,
+                            false,
+                            false,
+                            "rejected_remote_approval",
+                            &e.to_string(),
+                        )
+                        .await;
+                        return Err(e);
+                    }
+                }
+            }
+        } else if policy_requires_remote {
+            self.audit(
+                tool,
+                action_desc,
+                false,
+                false,
+                "rejected_remote_approval",
+                "remote HITL approval required, but no RemoteApprovalGate is configured",
+            )
+            .await;
+            return Err(MonarrError::Policy(
+                "remote HITL approval required, but no RemoteApprovalGate is configured".into(),
+            ));
+        }
+
         if !self.cfg.require_explicit_confirm_for_destructive {
             return Ok(None);
         }
@@ -930,6 +1275,188 @@ impl Module for McpServer {
         debug!("native MCP server module active");
         cancel.cancelled().await;
         Ok(())
+    }
+}
+
+fn validate_args_download_paths(policy: &McpCallerPolicy, args: &Value) -> Result<()> {
+    match args {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "save_path" | "location" | "download_dir" | "target_path"
+                ) {
+                    validate_download_path_value(policy, k, v)?;
+                } else {
+                    validate_args_download_paths(policy, v)?;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                validate_args_download_paths(policy, item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_download_path_value(policy: &McpCallerPolicy, key: &str, val: &Value) -> Result<()> {
+    match val {
+        Value::Null => Ok(()),
+        Value::String(raw) => {
+            policy.check_download_path(Path::new(raw))?;
+            Ok(())
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                match item {
+                    Value::String(raw) => {
+                        policy.check_download_path(Path::new(raw))?;
+                    }
+                    _ => {
+                        return Err(MonarrError::Policy(format!(
+                            "target path '{key}' array elements must be string paths inside allowed_download_roots"
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(MonarrError::Policy(format!(
+            "target path '{key}' must be a string path inside allowed_download_roots"
+        ))),
+    }
+}
+
+fn lexical_normalize_download_path(path: &Path, reject_parent_dir: bool) -> Result<PathBuf> {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if reject_parent_dir {
+                    return Err(MonarrError::Policy(
+                        "target download path must not contain '..' traversal segments".into(),
+                    ));
+                }
+                if !out.pop() && !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    Ok(out)
+}
+
+fn canonicalize_with_existing_ancestor(path: &Path, reject_parent_dir: bool) -> Result<PathBuf> {
+    let normalized = lexical_normalize_download_path(path, reject_parent_dir)?;
+    let abs = if normalized.is_absolute() {
+        normalized
+    } else {
+        std::env::current_dir()
+            .map_err(|_| MonarrError::Policy("failed to resolve working directory".into()))?
+            .join(&normalized)
+    };
+    let mut existing = abs.as_path();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(existing) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let target = std::fs::canonicalize(existing).map_err(|_| {
+                        MonarrError::Policy(
+                            "target download path traverses a broken or unresolvable symlink"
+                                .into(),
+                        )
+                    })?;
+                    let mut resolved = target;
+                    for seg in suffix.into_iter().rev() {
+                        resolved.push(seg);
+                    }
+                    return Ok(resolved);
+                }
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name() else {
+                    break;
+                };
+                suffix.push(name.to_os_string());
+                let Some(parent) = existing.parent() else {
+                    break;
+                };
+                existing = parent;
+            }
+            Err(_) => {
+                return Err(MonarrError::Policy(
+                    "target download path traverses an inaccessible filesystem entry".into(),
+                ));
+            }
+        }
+    }
+    let mut resolved = match std::fs::symlink_metadata(existing) {
+        Ok(_) => std::fs::canonicalize(existing).map_err(|_| {
+            MonarrError::Policy(
+                "target download path traverses a broken or unresolvable symlink".into(),
+            )
+        })?,
+        Err(_) => existing.to_path_buf(),
+    };
+    for seg in suffix.into_iter().rev() {
+        resolved.push(seg);
+    }
+    Ok(resolved)
+}
+
+fn validate_download_path_against_roots(target: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
+    let Some(raw_str) = target.to_str() else {
+        return Err(MonarrError::Policy(
+            "target download path must be valid UTF-8".into(),
+        ));
+    };
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return Err(MonarrError::Policy(
+            "target download path must not be empty".into(),
+        ));
+    }
+    if trimmed.bytes().any(|b| b == 0 || b < 0x20) {
+        return Err(MonarrError::Policy(
+            "target download path contains invalid control or null characters".into(),
+        ));
+    }
+    let candidate = canonicalize_with_existing_ancestor(Path::new(trimmed), true)?;
+
+    let mut resolved_roots = Vec::with_capacity(roots.len());
+    for root in roots {
+        if root.as_os_str().is_empty() {
+            continue;
+        }
+        if let Ok(canon_root) = canonicalize_with_existing_ancestor(root, false) {
+            resolved_roots.push(canon_root);
+        }
+    }
+    if resolved_roots.is_empty() {
+        return Err(MonarrError::Policy(
+            "no valid allowed_download_roots configured".into(),
+        ));
+    }
+
+    if resolved_roots
+        .iter()
+        .any(|root| candidate.starts_with(root))
+    {
+        Ok(candidate)
+    } else {
+        Err(MonarrError::Policy(format!(
+            "target download path '{}' is outside allowed_download_roots",
+            candidate.display()
+        )))
     }
 }
 
@@ -4100,5 +4627,676 @@ mod tests {
             .unwrap()
             .iter()
             .any(|f| f.as_str().is_some_and(|s| s.contains("all_peers_choked"))));
+    }
+
+    #[tokio::test]
+    async fn mcp_caller_policy_scopes_tools_list_and_denies_out_of_scope_calls() {
+        let db = Database::open_in_memory().unwrap();
+        let ctrl = Arc::new(DummyControl::new(MonarrConfig::default()));
+        let mcp = McpServer::with_config_and_db(
+            ctrl.clone(),
+            McpConfig {
+                read_only: false,
+                toolsets: vec!["core".into(), "transfers".into()],
+                ..Default::default()
+            },
+            db.clone(),
+        );
+
+        let policy = McpCallerPolicy {
+            actor_id: "agent-alice".into(),
+            token_id: "tok-1".into(),
+            allowed_tools: vec![
+                "monarr_status".into(),
+                "monarr_transfers_list".into(),
+                "monarr_transfer_control".into(),
+                "monarr_config_patch".into(),
+            ],
+            allow_destructive: false,
+            ..Default::default()
+        };
+
+        // 1. tools/list intersects allowed_tools, [mcp].toolsets, and excludes unconditionally-destructive tools.
+        let listed = mcp
+            .handle_jsonrpc_with_policy(
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+                Some(&policy),
+            )
+            .await
+            .unwrap();
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "monarr_status",
+                "monarr_transfers_list",
+                "monarr_transfer_control"
+            ],
+            "monarr_config_patch must be excluded when allow_destructive=false, while conditional monarr_transfer_control remains"
+        );
+
+        // 2. Wildcard ["*"] respects [mcp].toolsets and still excludes unconditionally-destructive tools when !allow_destructive.
+        let wildcard_policy = McpCallerPolicy {
+            actor_id: "agent-wildcard".into(),
+            token_id: "tok-2".into(),
+            allowed_tools: vec!["*".into()],
+            allow_destructive: false,
+            ..Default::default()
+        };
+        let wild_list = mcp
+            .handle_jsonrpc_with_policy(
+                json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+                Some(&wildcard_policy),
+            )
+            .await
+            .unwrap();
+        let wild_names: Vec<&str> = wild_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(wild_names.contains(&"monarr_status"));
+        assert!(wild_names.contains(&"monarr_transfer_control"));
+        assert!(wild_names.contains(&"monarr_queue_hygiene"));
+        assert!(!wild_names.contains(&"monarr_config_patch"));
+        assert!(!wild_names.contains(&"monarr_module_toggle"));
+        assert!(!wild_names.contains(&"monarr_bt_diagnose"));
+
+        // 3. Out-of-scope call returns CAPABILITY_SCOPE_DENIED before dispatch and audits actor_id.
+        let denied = mcp
+            .handle_jsonrpc_with_policy(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": { "name": "monarr_config_get", "arguments": {} }
+                }),
+                Some(&policy),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied["result"]["isError"], true);
+        assert_eq!(
+            denied["result"]["structuredContent"]["code"],
+            "CAPABILITY_SCOPE_DENIED"
+        );
+
+        let rows = db.list_mcp_audit(10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, "capability_scope");
+        assert_eq!(rows[0].outcome, "denied");
+        assert!(rows[0].detail.contains("agent-alice"));
+    }
+
+    #[tokio::test]
+    async fn mcp_caller_policy_enforces_destructive_gate_across_unconditional_and_conditional_tools(
+    ) {
+        let db = Database::open_in_memory().unwrap();
+        let ctrl = Arc::new(DummyControl::new(MonarrConfig::default()));
+        let mcp = McpServer::with_config_and_db(
+            ctrl.clone(),
+            McpConfig {
+                read_only: false,
+                require_explicit_confirm_for_destructive: false,
+                ..Default::default()
+            },
+            db.clone(),
+        );
+
+        let policy = McpCallerPolicy {
+            actor_id: "agent-bob".into(),
+            token_id: "tok-bob".into(),
+            allowed_tools: vec!["*".into()],
+            allow_destructive: false,
+            ..Default::default()
+        };
+
+        // Non-destructive variants must succeed even with allow_destructive=false.
+        let pause_ok = mcp
+            .handle_jsonrpc_with_policy(
+                json!({
+                    "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                    "params": {
+                        "name": "monarr_transfer_control",
+                        "arguments": { "info_hash": "abcd", "action": "pause" }
+                    }
+                }),
+                Some(&policy),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pause_ok["result"]["isError"], false);
+
+        let rl_status_ok = mcp
+            .handle_jsonrpc_with_policy(
+                json!({
+                    "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                    "params": {
+                        "name": "monarr_bt_rl_control",
+                        "arguments": { "action": "status" }
+                    }
+                }),
+                Some(&policy),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rl_status_ok["result"]["isError"], false);
+
+        let calls_before_denials = ctrl.control_calls.load(Ordering::SeqCst);
+
+        // Destructive tools / modes must fail with CAPABILITY_DESTRUCTIVE_DENIED before dispatch.
+        for (idx, (tool, args)) in [
+            (
+                "monarr_config_patch",
+                json!({ "patch": { "general": { "log_level": "debug" } } }),
+            ),
+            (
+                "monarr_module_toggle",
+                json!({ "module": "bt-native", "enabled": false }),
+            ),
+            (
+                "monarr_transfer_control",
+                json!({ "info_hash": "abcd", "action": "remove" }),
+            ),
+            (
+                "monarr_transfer_blocklist",
+                json!({ "info_hash": "abcd", "reason": "bad" }),
+            ),
+            (
+                "monarr_bt_peers_ban",
+                json!({ "peers": ["198.51.100.1:51413"] }),
+            ),
+            ("monarr_bt_strict_mode", json!({ "enabled": false })),
+            (
+                "monarr_bt_dials_tune",
+                json!({ "patch": { "connection_speed_per_sec": 10 } }),
+            ),
+            ("monarr_bt_dials_canary", json!({ "action": "commit" })),
+            ("monarr_bt_rl_control", json!({ "action": "reset_all" })),
+            (
+                "monarr_transfer_migrate",
+                json!({ "source_backend": "qbittorrent", "target_backend": "native_bt", "dry_run": false }),
+            ),
+            ("monarr_queue_hygiene", json!({ "dry_run": false })),
+            ("monarr_delete_catalog_item", json!({ "item_id": "tv-1" })),
+            (
+                "monarr_transfer_route",
+                json!({ "tracker": "tracker.test", "backend": "native_bt" }),
+            ),
+            (
+                "monarr_transfer_limits",
+                json!({ "download_limit_bps": 1000 }),
+            ),
+            (
+                "monarr_transfer_tune",
+                json!({ "info_hash": "abcd", "category": "tv" }),
+            ),
+            (
+                "monarr_transfer_queue_priority",
+                json!({ "info_hash": "abcd", "action": "top" }),
+            ),
+            (
+                "monarr_transfer_bind",
+                json!({ "info_hash": "abcd", "catalog_item_id": "tv-1" }),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                is_destructive_tool(tool, &args),
+                "expected is_destructive_tool({tool}, {args}) == true"
+            );
+            let resp = mcp
+                .handle_jsonrpc_with_policy(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 20 + idx,
+                        "method": "tools/call",
+                        "params": { "name": tool, "arguments": args }
+                    }),
+                    Some(&policy),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp["result"]["isError"], true, "{tool}: {resp}");
+            assert_eq!(
+                resp["result"]["structuredContent"]["code"], "CAPABILITY_DESTRUCTIVE_DENIED",
+                "{tool}: {resp}"
+            );
+        }
+
+        assert_eq!(
+            ctrl.control_calls.load(Ordering::SeqCst),
+            calls_before_denials
+        );
+        assert_eq!(ctrl.rl_resets.load(Ordering::SeqCst), 0);
+
+        let rows = db.list_mcp_audit(30).await.unwrap();
+        assert!(rows
+            .iter()
+            .any(|r| r.action == "capability_destructive" && r.detail.contains("agent-bob")));
+    }
+
+    #[tokio::test]
+    async fn mcp_caller_policy_confines_download_roots_and_blocks_traversal_and_symlinks() {
+        struct TempTestDir(PathBuf);
+        impl TempTestDir {
+            fn new() -> Self {
+                let mut r = [0u8; 8];
+                rand::thread_rng().fill_bytes(&mut r);
+                let dir = std::env::temp_dir().join(format!(
+                    "monarr_mcp_policy_test_{}_{}",
+                    std::process::id(),
+                    hex::encode(r)
+                ));
+                std::fs::create_dir_all(&dir).unwrap();
+                Self(dir)
+            }
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+        impl Drop for TempTestDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let tmp = TempTestDir::new();
+        let allowed_root = tmp.path().join("downloads");
+        let outside_dir = tmp.path().join("outside");
+        std::fs::create_dir_all(&allowed_root).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_dir, allowed_root.join("escape_link")).unwrap();
+            std::os::unix::fs::symlink(
+                tmp.path().join("missing_target"),
+                allowed_root.join("broken_link"),
+            )
+            .unwrap();
+        }
+
+        let db = Database::open_in_memory().unwrap();
+        let ctrl = Arc::new(DummyControl::new(MonarrConfig::default()));
+        let mcp = McpServer::with_config_and_db(
+            ctrl.clone(),
+            McpConfig {
+                read_only: false,
+                require_explicit_confirm_for_destructive: false,
+                ..Default::default()
+            },
+            db.clone(),
+        );
+
+        let policy = McpCallerPolicy {
+            actor_id: "agent-path".into(),
+            token_id: "tok-path".into(),
+            allowed_tools: vec!["*".into()],
+            allow_destructive: true,
+            allowed_download_roots: vec![allowed_root.clone()],
+            ..Default::default()
+        };
+
+        // 1. Valid path inside allowed_download_roots (including non-existent subdir) succeeds.
+        let valid_loc = allowed_root.join("tv").join("season1");
+        let ok_resp = mcp
+            .handle_jsonrpc_with_policy(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "monarr_transfer_tune",
+                        "arguments": {
+                            "info_hash": "deadbeef",
+                            "location": valid_loc.to_string_lossy()
+                        }
+                    }
+                }),
+                Some(&policy),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp["result"]["isError"], false, "{ok_resp}");
+        assert_eq!(ctrl.control_calls.load(Ordering::SeqCst), 2);
+
+        // 2. Outside path, sibling prefix, '..' traversal, and symlink escape must all fail closed.
+        let sibling_evil = tmp.path().join("downloads_evil").join("file");
+        let traversal = format!("{}/../outside", allowed_root.display());
+        let mut bad_targets: Vec<(&str, String)> = vec![
+            (
+                "location",
+                outside_dir.join("pwn").to_string_lossy().into_owned(),
+            ),
+            ("save_path", sibling_evil.to_string_lossy().into_owned()),
+            ("download_dir", traversal),
+            ("target_path", "../outside/evil".into()),
+        ];
+        #[cfg(unix)]
+        {
+            bad_targets.push((
+                "location",
+                allowed_root
+                    .join("escape_link")
+                    .join("nested")
+                    .to_string_lossy()
+                    .into_owned(),
+            ));
+            bad_targets.push((
+                "save_path",
+                allowed_root
+                    .join("broken_link")
+                    .join("file")
+                    .to_string_lossy()
+                    .into_owned(),
+            ));
+        }
+
+        for (idx, (key, bad_val)) in bad_targets.into_iter().enumerate() {
+            assert!(
+                !policy.is_download_path_allowed(Path::new(&bad_val)),
+                "path should be rejected: {bad_val}"
+            );
+            let mut args = json!({
+                "magnet": "magnet:?xt=urn:btih:1111222233334444555566667777888899990000"
+            });
+            args[key] = json!(bad_val);
+            let req_bytes = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 100 + idx,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_transfer_add",
+                    "arguments": args
+                }
+            }))
+            .unwrap();
+            let resp = mcp
+                .handle_jsonrpc_bytes_with_policy(&req_bytes, Some(&policy))
+                .await
+                .unwrap();
+            assert_eq!(resp["result"]["isError"], true, "{key}={bad_val}: {resp}");
+            assert_eq!(
+                resp["result"]["structuredContent"]["code"], "POLICY_BLOCKED",
+                "{key}={bad_val}: {resp}"
+            );
+        }
+
+        // Control calls must not have incremented on rejected calls.
+        assert_eq!(ctrl.control_calls.load(Ordering::SeqCst), 2);
+        let rows = db.list_mcp_audit(20).await.unwrap();
+        assert!(rows
+            .iter()
+            .any(|r| r.action == "download_root_policy" && r.detail.contains("agent-path")));
+    }
+
+    #[tokio::test]
+    async fn mcp_remote_approval_gate_pending_to_approved_and_preapproved_fingerprints() {
+        struct MockGate {
+            approved: AtomicBool,
+            by_default: bool,
+            calls: AtomicUsize,
+            last_req: Mutex<Option<RemoteApprovalCheck>>,
+        }
+
+        #[async_trait]
+        impl RemoteApprovalGate for MockGate {
+            fn requires_remote_approval_by_default(&self) -> bool {
+                self.by_default
+            }
+
+            async fn request_or_verify_approval(
+                &self,
+                req: RemoteApprovalCheck,
+            ) -> Result<RemoteApprovalVerdict> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                *self.last_req.lock().unwrap() = Some(req);
+                if self.approved.load(Ordering::SeqCst) {
+                    Ok(RemoteApprovalVerdict::Approved {
+                        approver_email: "admin@example.com".into(),
+                        webauthn_verified: true,
+                    })
+                } else {
+                    Ok(RemoteApprovalVerdict::Pending {
+                        payload: json!({
+                            "status": "pending_approval",
+                            "remote_approval_required": true,
+                            "approval_id": "apr-123"
+                        }),
+                    })
+                }
+            }
+        }
+
+        let db = Database::open_in_memory().unwrap();
+        let ctrl = Arc::new(DummyControl::new(MonarrConfig::default()));
+        let gate = Arc::new(MockGate {
+            approved: AtomicBool::new(false),
+            by_default: true,
+            calls: AtomicUsize::new(0),
+            last_req: Mutex::new(None),
+        });
+        let mcp = McpServer::with_config_and_db(
+            ctrl.clone(),
+            McpConfig {
+                read_only: false,
+                require_explicit_confirm_for_destructive: true,
+                ..Default::default()
+            },
+            db.clone(),
+        )
+        .with_remote_approval_gate(gate.clone());
+
+        let policy = McpCallerPolicy {
+            actor_id: "remote-agent".into(),
+            token_id: "cap-tok-99".into(),
+            allowed_tools: vec!["*".into()],
+            allow_destructive: true,
+            require_remote_hitl: true,
+            ..Default::default()
+        };
+
+        // 1. First call returns Pending payload without executing mutation, and audits remote_approval_required.
+        let pending_resp = mcp
+            .handle_jsonrpc_with_policy(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "monarr_transfer_control",
+                        "arguments": {
+                            "info_hash": "hash_remote_1",
+                            "action": "remove",
+                            "delete_policy": "force_delete"
+                        }
+                    }
+                }),
+                Some(&policy),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pending_resp["result"]["isError"], false);
+        assert_eq!(
+            pending_resp["result"]["structuredContent"]["approval_id"],
+            "apr-123"
+        );
+        assert_eq!(
+            pending_resp["result"]["structuredContent"]["remote_approval_required"],
+            true
+        );
+        assert_eq!(
+            pending_resp["result"]["structuredContent"]["delete_policy"],
+            "force_delete"
+        );
+        assert_eq!(ctrl.control_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+        {
+            let recorded = gate.last_req.lock().unwrap().clone().unwrap();
+            assert_eq!(recorded.actor_id, "remote-agent");
+            assert_eq!(recorded.token_id, "cap-tok-99");
+            assert_eq!(recorded.tool, "monarr_transfer_control");
+        }
+
+        // 2. Once gate flips to Approved, re-invoking executes the mutation and audits approval.
+        gate.approved.store(true, Ordering::SeqCst);
+        let approved_resp = mcp
+            .handle_jsonrpc_str_with_policy(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "monarr_transfer_control",
+                        "arguments": {
+                            "info_hash": "hash_remote_1",
+                            "action": "remove",
+                            "delete_policy": "force_delete"
+                        }
+                    }
+                })
+                .to_string(),
+                Some(&policy),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approved_resp["result"]["isError"], false);
+        assert_eq!(approved_resp["result"]["structuredContent"]["ok"], true);
+        assert_eq!(ctrl.control_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 2);
+
+        let rows = db.list_mcp_audit(10).await.unwrap();
+        assert!(rows
+            .iter()
+            .any(|r| r.outcome == "remote_approval_required" && r.detail.contains("remote-agent")));
+        assert!(rows.iter().any(|r| {
+            r.outcome == "remote_approval_approved" && r.detail.contains("admin@example.com")
+        }));
+
+        // 3. approved_args_fingerprints bypasses Pending gate for matching exact action fingerprint.
+        gate.approved.store(false, Ordering::SeqCst);
+        let mut preapproved = policy.clone();
+        preapproved
+            .approved_args_fingerprints
+            .insert("monarr_transfer_control:remove:hash_remote_1:ForceDelete".into());
+        let pre_resp = mcp
+            .handle_jsonrpc_with_policy(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "monarr_transfer_control",
+                        "arguments": {
+                            "info_hash": "hash_remote_1",
+                            "action": "remove",
+                            "delete_policy": "force_delete"
+                        }
+                    }
+                }),
+                Some(&preapproved),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pre_resp["result"]["isError"], false);
+        assert_eq!(pre_resp["result"]["structuredContent"]["ok"], true);
+        assert_eq!(ctrl.control_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 2);
+
+        // 4. Gate with requires_remote_approval_by_default() == false preserves local confirm_token when policy=None.
+        let opt_gate = Arc::new(MockGate {
+            approved: AtomicBool::new(false),
+            by_default: false,
+            calls: AtomicUsize::new(0),
+            last_req: Mutex::new(None),
+        });
+        let opt_mcp = McpServer::with_config(
+            ctrl.clone(),
+            McpConfig {
+                read_only: false,
+                require_explicit_confirm_for_destructive: true,
+                ..Default::default()
+            },
+        )
+        .with_remote_approval_gate(opt_gate.clone());
+        let local_prev = opt_mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_transfer_control",
+                    "arguments": { "info_hash": "hash_local", "action": "remove" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            local_prev["result"]["structuredContent"]["confirmation_required"],
+            true
+        );
+        assert!(local_prev["result"]["structuredContent"]["confirm_token"].is_string());
+        assert_eq!(opt_gate.calls.load(Ordering::SeqCst), 0);
+
+        // With require_remote_hitl=true, the optional gate IS invoked.
+        let remote_prev = opt_mcp
+            .handle_jsonrpc_with_policy(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "monarr_transfer_control",
+                        "arguments": { "info_hash": "hash_local", "action": "remove" }
+                    }
+                }),
+                Some(&policy),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            remote_prev["result"]["structuredContent"]["approval_id"],
+            "apr-123"
+        );
+        assert_eq!(opt_gate.calls.load(Ordering::SeqCst), 1);
+
+        // 5. require_remote_hitl=true with no RemoteApprovalGate fails closed.
+        let no_gate_mcp = McpServer::with_config(
+            ctrl,
+            McpConfig {
+                read_only: false,
+                require_explicit_confirm_for_destructive: true,
+                ..Default::default()
+            },
+        );
+        let fail_closed = no_gate_mcp
+            .handle_jsonrpc_with_policy(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "monarr_transfer_control",
+                        "arguments": { "info_hash": "hash_local", "action": "remove" }
+                    }
+                }),
+                Some(&policy),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fail_closed["result"]["isError"], true);
+        assert_eq!(
+            fail_closed["result"]["structuredContent"]["code"],
+            "POLICY_BLOCKED"
+        );
     }
 }
