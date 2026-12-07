@@ -1,0 +1,56 @@
+name: Feature Request
+description: Propose a new capability, Cargo feature, MCP tool, or UX enhancement
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Redaction Warning:** Never include private tracker passkeys, private tracker URLs, API tokens, LAN IPs, or personal filesystem paths in feature requests. Use generic examples such as `https://tracker.example/announce?passkey=<REDACTED>`.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Target Area
+      options:
+        - Core / Media (*arr, indexers, scoring, library)
+        - monarr-bt / Private-Tracker Ops
+        - Web UI / UX (Leptos WASM)
+        - MCP / REST API / Headless Agents
+        - Packaging / Docker / Deployment
+        - Documentation
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What workflow gap, performance bottleneck, or missing integration does this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design
+      description: Describe the desired CLI flags, config fields, UI behavior, or API/MCP endpoints.
+    validations:
+      required: true
+
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Feature-Gate, Security & Compliance Considerations
+      description: Note any Cargo feature gating (`bin/monarr/Cargo.toml`), WASM `<= 1 MiB` budget impact, BEP-27 private-tracker constraints, or additive `/api/v1/*` compatibility concerns.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: privacy_checklist
+    attributes:
+      label: Privacy & Scope Check
+      options:
+        - label: I have excluded all passkeys, private tracker URLs, API tokens, and personal filesystem paths from this request.
+          required: true

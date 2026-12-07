@@ -1,0 +1,93 @@
+name: Bug Report
+description: Report a reproducible bug in monarr, monarr-bt, the Web UI, or MCP/REST APIs
+title: "[Bug]: "
+labels:
+  - bug
+  - triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Redaction Warning:** Public issues are visible to everyone.
+        > **Redact all private tracker passkeys (`?passkey=`, `?authkey=`, `?torrent_pass=`), full tracker URLs, API tokens, session cookies, LAN IP addresses, and personal filesystem paths** before submitting.
+        > If you are reporting a security vulnerability, close this form and submit a private [Security Advisory](https://github.com/getmonarr/monarr/security/advisories/new) instead.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of Monarr is affected?
+      options:
+        - monarr (unified daemon / CLI)
+        - monarr-bt (standalone BitTorrent engine)
+        - monarr-ui (Leptos WASM Web UI)
+        - monarr-web (REST / *arr / qBit compat API)
+        - monarr-mcp (MCP server)
+        - Docker / Packaging / Build
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version or Commit SHA
+      description: Output of `monarr --version` or `monarr-bt --version` (or git commit SHA).
+      placeholder: "e.g., 0.1.0 (monarr-bt-v0.1.0)"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS, Architecture & Deployment Mode
+      description: Include host OS/arch, container image/native binary, and reverse proxy if applicable.
+      placeholder: "e.g., Linux x86_64 musl Docker container / macOS arm64"
+    validations:
+      required: true
+
+  - type: input
+    id: features
+    attributes:
+      label: Cargo Feature Profile (if built from source)
+      placeholder: "e.g., full (default), nas-mediacenter, bt-native,mcp"
+    validations:
+      required: false
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened? (Actual vs Expected Behavior)
+      description: Describe the defect clearly, including any error codes or HTTP/MCP statuses.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal commands, redacted TOML config excerpts, or API/MCP calls to reproduce the issue.
+      value: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Logs or Diagnostic Output
+      description: Replace passkeys, tracker URLs, API tokens, and personal home/mount paths with `<REDACTED>` before pasting.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: privacy_checklist
+    attributes:
+      label: Privacy & Redaction Confirmation
+      options:
+        - label: I have redacted all passkeys, private tracker URLs, API tokens, auth headers, LAN IPs, and personal filesystem paths.
+          required: true
+        - label: I confirm this report is not a security vulnerability (security issues must be submitted privately via Security Advisories).
+          required: true

@@ -1,0 +1,14 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Disclosure)
+    url: https://github.com/getmonarr/monarr/security/advisories/new
+    about: >
+      Report security issues, credential leaks, or SSRF/isolation bypasses privately
+      via GitHub Security Advisories (fallback: security@getmonarr.com). Never open a
+      public issue for vulnerabilities, and always redact passkeys, tracker URLs, API
+      tokens, and personal paths.
+  - name: Private-Tracker Compliance & Security Docs
+    url: https://github.com/getmonarr/monarr/blob/main/docs/monarr-bt/TRACKER_COMPLIANCE.md
+    about: >
+      Review monarr-bt's BEP-27 isolation, immutable -MNxxxx- wire identity, and
+      whitelist compliance specification before filing a tracker compliance report.
