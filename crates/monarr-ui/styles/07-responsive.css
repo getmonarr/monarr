@@ -13,6 +13,13 @@
   .cal-layout {
     grid-template-columns: minmax(0, 1fr);
   }
+  .cal-inspector {
+    position: static;
+    max-height: none;
+  }
+  .cal-week-grid {
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  }
   .two-col, .livetv-studio-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -280,6 +287,78 @@
     overflow-y: auto;
     z-index: 20;
   }
+  .cal-dow {
+    padding: 6px 2px;
+    font-size: 11px;
+    letter-spacing: 0.02em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .cal-cell,
+  :root[data-density="compact"] .cal-cell {
+    min-height: 54px;
+    padding: 5px 3px;
+    align-items: center;
+    justify-content: flex-start;
+  }
+  .cal-cell-head {
+    width: 100%;
+    justify-content: center;
+  }
+  .cal-cell-pills,
+  .cal-day-count,
+  .cal-day-month-tag {
+    display: none;
+  }
+  .cal-cell-dots {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px;
+    justify-content: center;
+    margin-top: auto;
+  }
+  .cal-week-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .cal-week-col-body,
+  :root[data-density="compact"] .cal-week-col-body {
+    min-height: 0;
+  }
+  .cal-agenda-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .cal-agenda-time,
+  .cal-agenda-kind {
+    min-width: 0;
+  }
+  .cal-agenda-main {
+    flex: 0 1 auto;
+  }
+  .cal-filter-actions {
+    margin-left: 0;
+    width: 100%;
+  }
+  .cal-filter-strip input[type="search"],
+  .cal-filter-strip .cal-search {
+    flex: 1 1 100%;
+    max-width: 100%;
+  }
+  .cal-nav-btn,
+  .cal-today-btn,
+  .cal-weekstart-toggle,
+  .cal-filter-strip .btn,
+  .cal-filter-strip .seg-btn,
+  .cal-filter-strip .chip,
+  .cal-insp-actions .btn,
+  .cal-agenda-actions .btn,
+  .cal-premiere-actions .btn {
+    min-height: 44px;
+  }
+  .cal-nav-btn {
+    min-width: 44px;
+  }
 }
 
 @media (max-width: 900px), (pointer: coarse) {
@@ -306,7 +385,10 @@
   .epg-prog,
   .priority-row,
   .globe-rank-row,
-  .globe-search-item {
+  .globe-search-item,
+  .cal-nav-btn,
+  .cal-today-btn,
+  .cal-weekstart-toggle {
     min-height: 44px;
     height: auto;
   }
@@ -328,7 +410,8 @@
   .globe-icon-close,
   .cmd-trigger,
   .chip,
-  .seg-btn {
+  .seg-btn,
+  .cal-nav-btn {
     min-width: 44px;
     justify-content: center;
   }
@@ -439,6 +522,18 @@
   :root {
     --pad-page: 12px;
     --pad-card: 12px;
+  }
+  .cal-toolbar {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+  .cal-period-title {
+    font-size: var(--text-md);
+    min-width: 0;
+  }
+  .cal-legend-bar {
+    gap: 6px 10px;
+    padding: 6px 10px;
   }
   .app-topbar {
     padding: 0 8px;
