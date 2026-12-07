@@ -6,9 +6,7 @@
 
 use async_trait::async_trait;
 use axum::body::Bytes;
-use axum::extract::{
-    ConnectInfo, DefaultBodyLimit, Extension, Query, Request as AxumRequest, State,
-};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Request as AxumRequest, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -43,12 +41,45 @@ const MAX_TRACKED_LOGIN_IPS: usize = 4096;
 const MAX_OVERLAY_PREFERENCES: usize = 256;
 const MAX_CONNEC_PER_TORRENT: u64 = 500;
 const MAX_TORRENT_URL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TORRENT_URLS_PER_ADD: usize = 32;
+const MAX_TOTAL_FETCHED_ADD_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TORRENT_URL_REDIRECTS: usize = 5;
 const DISK_SPACE_CACHE_TTL: Duration = Duration::from_secs(15);
 const MAX_DISK_SPACE_CACHE_ENTRIES: usize = 64;
 const MAX_INSPECT_ENRICH_COUNT: usize = 32;
 const QBIT_ETA_INFINITY: u64 = 8_640_000;
 const BTN_BLOCKED_DOMAINS: &[&str] = &["broadcasthe.net", "landof.tv"];
+
+const QUEUE_PREF_KEYS: &[&str] = &[
+    "queueing_enabled",
+    "max_active_downloads",
+    "max_active_uploads",
+    "max_active_torrents",
+    "dont_count_slow_torrents",
+    "max_ratio_enabled",
+    "max_ratio",
+    "max_seeding_time_enabled",
+    "max_seeding_time",
+    "max_inactive_seeding_time_enabled",
+    "max_inactive_seeding_time",
+    "auto_tmm_enabled",
+    "torrent_content_layout",
+];
+
+const BACKEND_MANAGED_PREF_KEYS: &[&str] = &[
+    "save_path",
+    "dl_limit",
+    "up_limit",
+    "dht",
+    "pex",
+    "lsd",
+    "max_connec_per_torrent",
+    "listen_port",
+];
+
+fn is_backend_managed_pref_key(key: &str) -> bool {
+    BACKEND_MANAGED_PREF_KEYS.contains(&key) || QUEUE_PREF_KEYS.contains(&key)
+}
 
 /// Authentication and cookie configuration for the qBittorrent WebAPI v2 router.
 #[derive(Debug, Clone)]
@@ -148,6 +179,28 @@ pub trait QbitCompatBackend: Send + Sync {
     /// (invoked prior to the initial request and before each 3xx redirect hop).
     async fn check_download_url_policy(&self, _url: &str) -> Result<()> {
         Ok(())
+    }
+
+    /// Number of trusted reverse-proxy hops immediately in front of this server when reading
+    /// `X-Forwarded-For` on loopback sockets. Defaults to `0` (ignore forwarded IP headers).
+    fn trusted_proxy_hops(&self) -> usize {
+        0
+    }
+
+    /// Return the live active password for `/api/v2/auth/login` and SID session invalidation,
+    /// overriding static [`QbitCompatConfig::password`] when `Some`.
+    async fn effective_password(&self) -> Option<SecretString> {
+        None
+    }
+
+    /// Optional backend-delegated remote `.torrent` URL fetcher. When `None` is returned,
+    /// the router falls back to its built-in SSRF-guarded HTTP fetcher.
+    async fn fetch_remote_torrent_url(
+        &self,
+        _url: &str,
+        _max_bytes: usize,
+    ) -> Option<std::result::Result<Vec<u8>, (StatusCode, String)>> {
+        None
     }
 
     async fn list_transfers_cached(&self) -> Result<Arc<Vec<TransferInfo>>>;
@@ -1047,7 +1100,9 @@ async fn fetch_torrent_url_bytes(
     raw_url: &str,
     policy: &TorrentFetchPolicy,
     backend: &dyn QbitCompatBackend,
+    max_bytes: usize,
 ) -> std::result::Result<Vec<u8>, (StatusCode, String)> {
+    let effective_max_bytes = max_bytes.min(MAX_TORRENT_URL_BYTES);
     // Manual redirect handling guarantees both SSRF checks and async tracker/daemon URL
     // policy enforcement execute before every hop without blocking the runtime.
     let client = reqwest::Client::builder()
@@ -1145,10 +1200,10 @@ async fn fetch_torrent_url_bytes(
     }
 
     if let Some(len) = resp.content_length() {
-        if len > MAX_TORRENT_URL_BYTES as u64 {
+        if len > effective_max_bytes as u64 {
             return Err((
                 StatusCode::PAYLOAD_TOO_LARGE,
-                format!("torrent payload exceeds {MAX_TORRENT_URL_BYTES} byte limit"),
+                format!("torrent payload exceeds {effective_max_bytes} byte limit"),
             ));
         }
     }
@@ -1163,10 +1218,10 @@ async fn fetch_torrent_url_bytes(
             ),
         )
     })? {
-        if buf.len().saturating_add(chunk.len()) > MAX_TORRENT_URL_BYTES {
+        if buf.len().saturating_add(chunk.len()) > effective_max_bytes {
             return Err((
                 StatusCode::PAYLOAD_TOO_LARGE,
-                format!("torrent payload exceeds {MAX_TORRENT_URL_BYTES} byte limit"),
+                format!("torrent payload exceeds {effective_max_bytes} byte limit"),
             ));
         }
         buf.extend_from_slice(&chunk);
@@ -1182,9 +1237,14 @@ async fn fetch_torrent_url_bytes(
     Ok(buf)
 }
 
+struct QbitSessionEntry {
+    expires_at: Instant,
+    secret_digest: [u8; 32],
+}
+
 #[derive(Default)]
 struct QbitSessionStore {
-    sessions: Mutex<HashMap<String, Instant>>,
+    sessions: Mutex<HashMap<String, QbitSessionEntry>>,
 }
 
 impl QbitSessionStore {
@@ -1192,15 +1252,15 @@ impl QbitSessionStore {
         Self::default()
     }
 
-    fn mint(&self) -> String {
+    fn mint(&self, secret_digest: [u8; 32]) -> String {
         let now = Instant::now();
         let sid = format!("qbit-{}", uuid::Uuid::new_v4().simple());
         let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, exp| *exp > now);
+        guard.retain(|_, entry| entry.expires_at > now);
         while guard.len() >= MAX_QBIT_SESSIONS {
             if let Some(oldest) = guard
                 .iter()
-                .min_by_key(|(_, exp)| *exp)
+                .min_by_key(|(_, entry)| entry.expires_at)
                 .map(|(k, _)| k.clone())
             {
                 guard.remove(&oldest);
@@ -1208,15 +1268,28 @@ impl QbitSessionStore {
                 break;
             }
         }
-        guard.insert(sid.clone(), now + QBIT_SESSION_TTL);
+        guard.insert(
+            sid.clone(),
+            QbitSessionEntry {
+                expires_at: now + QBIT_SESSION_TTL,
+                secret_digest,
+            },
+        );
         sid
     }
 
-    fn validate(&self, sid: &str) -> bool {
+    fn validate(&self, sid: &str, expected_secret_digest: &[u8; 32]) -> bool {
         let now = Instant::now();
         let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(exp) = guard.get(sid).copied() {
-            if exp > now {
+        if let Some(entry) = guard.get(sid) {
+            let not_expired = entry.expires_at > now;
+            #[allow(deprecated)]
+            let digest_ok = ring::constant_time::verify_slices_are_equal(
+                &entry.secret_digest,
+                expected_secret_digest,
+            )
+            .is_ok();
+            if not_expired && digest_ok {
                 return true;
             }
             guard.remove(sid);
@@ -1232,12 +1305,12 @@ impl QbitSessionStore {
     fn active_count(&self) -> usize {
         let now = Instant::now();
         let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, exp| *exp > now);
+        guard.retain(|_, entry| entry.expires_at > now);
         guard.len()
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct QbitInfoQuery {
     category: Option<String>,
     tag: Option<String>,
@@ -1246,29 +1319,22 @@ struct QbitInfoQuery {
     sort: Option<String>,
     reverse: Option<bool>,
     limit: Option<usize>,
-    offset: Option<usize>,
+    offset: Option<i64>,
 }
 
-#[derive(Debug, Deserialize)]
-struct QbitHashQuery {
-    hash: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct QbitFilesQuery {
-    hash: Option<String>,
-    indexes: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct QbitMaindataQuery {
-    rid: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct QbitTorrentPeersQuery {
-    hash: Option<String>,
-    rid: Option<u64>,
+impl QbitInfoQuery {
+    fn from_params(map: &HashMap<String, String>) -> std::result::Result<Self, Response> {
+        Ok(Self {
+            category: map.get("category").cloned(),
+            tag: map.get("tag").cloned(),
+            hashes: map.get("hashes").cloned(),
+            filter: map.get("filter").cloned(),
+            sort: map.get("sort").cloned(),
+            reverse: parse_opt_bool_param(map, "reverse")?,
+            limit: parse_opt_int_param(map, "limit")?,
+            offset: parse_opt_int_param(map, "offset")?,
+        })
+    }
 }
 
 /// Build the qBittorrent WebAPI v2 router with an explicit body limit for `/api/v2/torrents/add`.
@@ -1319,32 +1385,51 @@ fn build_router_inner(
         fetch_policy: Arc::new(fetch_policy),
     };
 
-    let router = Router::new()
-        .route("/api/v2/auth/login", post(qbit_login))
-        .route("/api/v2/auth/logout", post(qbit_logout).get(qbit_logout))
-        .route("/api/v2/app/version", get(qbit_app_version))
-        .route("/api/v2/app/webapiVersion", get(qbit_webapi_version))
-        .route("/api/v2/app/buildInfo", get(qbit_app_build_info))
+    let protected = Router::new()
+        .route(
+            "/api/v2/app/version",
+            get(qbit_app_version).post(qbit_app_version),
+        )
+        .route(
+            "/api/v2/app/webapiVersion",
+            get(qbit_webapi_version).post(qbit_webapi_version),
+        )
+        .route(
+            "/api/v2/app/buildInfo",
+            get(qbit_app_build_info).post(qbit_app_build_info),
+        )
         .route(
             "/api/v2/app/defaultSavePath",
-            get(qbit_app_default_save_path),
+            get(qbit_app_default_save_path).post(qbit_app_default_save_path),
         )
-        .route("/api/v2/app/preferences", get(qbit_app_preferences))
+        .route(
+            "/api/v2/app/preferences",
+            get(qbit_app_preferences).post(qbit_app_preferences),
+        )
         .route("/api/v2/app/setPreferences", post(qbit_app_set_preferences))
-        .route("/api/v2/sync/maindata", get(qbit_sync_maindata))
-        .route("/api/v2/sync/torrentPeers", get(qbit_sync_torrent_peers))
-        .route("/api/v2/transfer/info", get(qbit_transfer_info))
+        .route(
+            "/api/v2/sync/maindata",
+            get(qbit_sync_maindata).post(qbit_sync_maindata),
+        )
+        .route(
+            "/api/v2/sync/torrentPeers",
+            get(qbit_sync_torrent_peers).post(qbit_sync_torrent_peers),
+        )
+        .route(
+            "/api/v2/transfer/info",
+            get(qbit_transfer_info).post(qbit_transfer_info),
+        )
         .route(
             "/api/v2/transfer/downloadLimit",
-            get(qbit_transfer_download_limit),
+            get(qbit_transfer_download_limit).post(qbit_transfer_download_limit),
         )
         .route(
             "/api/v2/transfer/uploadLimit",
-            get(qbit_transfer_upload_limit),
+            get(qbit_transfer_upload_limit).post(qbit_transfer_upload_limit),
         )
         .route(
             "/api/v2/transfer/speedLimitsMode",
-            get(qbit_transfer_speed_limits_mode),
+            get(qbit_transfer_speed_limits_mode).post(qbit_transfer_speed_limits_mode),
         )
         .route(
             "/api/v2/transfer/setDownloadLimit",
@@ -1359,16 +1444,34 @@ fn build_router_inner(
             post(qbit_transfer_toggle_speed_limits_mode),
         )
         .route("/api/v2/transfer/banPeers", post(qbit_transfer_ban_peers))
-        .route("/api/v2/torrents/info", get(qbit_torrents_info))
-        .route("/api/v2/torrents/files", get(qbit_torrents_files))
-        .route("/api/v2/torrents/trackers", get(qbit_torrents_trackers))
-        .route("/api/v2/torrents/webseeds", get(qbit_torrents_webseeds))
-        .route("/api/v2/torrents/properties", get(qbit_torrents_properties))
+        .route(
+            "/api/v2/torrents/info",
+            get(qbit_torrents_info).post(qbit_torrents_info),
+        )
+        .route(
+            "/api/v2/torrents/files",
+            get(qbit_torrents_files).post(qbit_torrents_files),
+        )
+        .route(
+            "/api/v2/torrents/trackers",
+            get(qbit_torrents_trackers).post(qbit_torrents_trackers),
+        )
+        .route(
+            "/api/v2/torrents/webseeds",
+            get(qbit_torrents_webseeds).post(qbit_torrents_webseeds),
+        )
+        .route(
+            "/api/v2/torrents/properties",
+            get(qbit_torrents_properties).post(qbit_torrents_properties),
+        )
         .route(
             "/api/v2/torrents/pieceStates",
-            get(qbit_torrents_piece_states),
+            get(qbit_torrents_piece_states).post(qbit_torrents_piece_states),
         )
-        .route("/api/v2/torrents/export", get(qbit_torrents_export))
+        .route(
+            "/api/v2/torrents/export",
+            get(qbit_torrents_export).post(qbit_torrents_export),
+        )
         .route(
             "/api/v2/torrents/add",
             post(qbit_torrents_add).layer(DefaultBodyLimit::max(add_body_limit)),
@@ -1392,7 +1495,10 @@ fn build_router_inner(
             "/api/v2/torrents/removeTags",
             post(qbit_torrents_remove_tags),
         )
-        .route("/api/v2/torrents/categories", get(qbit_torrents_categories))
+        .route(
+            "/api/v2/torrents/categories",
+            get(qbit_torrents_categories).post(qbit_torrents_categories),
+        )
         .route(
             "/api/v2/torrents/createCategory",
             post(qbit_torrents_create_category),
@@ -1405,7 +1511,10 @@ fn build_router_inner(
             "/api/v2/torrents/removeCategories",
             post(qbit_torrents_remove_categories),
         )
-        .route("/api/v2/torrents/tags", get(qbit_torrents_tags))
+        .route(
+            "/api/v2/torrents/tags",
+            get(qbit_torrents_tags).post(qbit_torrents_tags),
+        )
         .route(
             "/api/v2/torrents/createTags",
             post(qbit_torrents_create_tags),
@@ -1484,6 +1593,15 @@ fn build_router_inner(
             "/api/v2/torrents/renameFolder",
             post(qbit_torrents_rename_folder),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            qbit_auth_middleware,
+        ));
+
+    let router = Router::new()
+        .route("/api/v2/auth/login", post(qbit_login))
+        .route("/api/v2/auth/logout", post(qbit_logout).get(qbit_logout))
+        .merge(protected)
         .layer(middleware::from_fn(qbit_csrf_middleware))
         .with_state(state);
 
@@ -1605,32 +1723,36 @@ fn is_request_secure(headers: &HeaderMap, cfg: &QbitCompatConfig) -> bool {
             .is_some_and(|f| f.to_ascii_lowercase().contains("proto=https"))
 }
 
+fn parse_xff_right_to_left(headers: &HeaderMap, trusted_proxy_hops: usize) -> Option<IpAddr> {
+    let target_idx = trusted_proxy_hops.checked_sub(1)?;
+    let mut idx = 0usize;
+    for hv in headers.get_all("x-forwarded-for").iter().rev() {
+        let raw = hv.to_str().ok()?;
+        for part in raw.rsplit(',') {
+            if idx == target_idx {
+                return part.trim().parse::<IpAddr>().ok().map(canonical_ip);
+            }
+            idx += 1;
+        }
+    }
+    None
+}
+
 fn extract_client_ip_key(
     connect_info: Option<ConnectInfo<SocketAddr>>,
     headers: &HeaderMap,
+    trusted_proxy_hops: usize,
 ) -> String {
-    let forwarded_ip = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| raw.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
-    if let Some(ConnectInfo(sa)) = connect_info {
-        if sa.ip().is_loopback() {
-            if let Some(fwd) = forwarded_ip {
-                return fwd.to_string();
-            }
+    let Some(ConnectInfo(sa)) = connect_info else {
+        return "loopback".to_string();
+    };
+    let peer_ip = canonical_ip(sa.ip());
+    if trusted_proxy_hops > 0 && peer_ip.is_loopback() {
+        if let Some(fwd) = parse_xff_right_to_left(headers, trusted_proxy_hops) {
+            return fwd.to_string();
         }
-        return sa.ip().to_string();
     }
-    forwarded_ip.unwrap_or("unknown").to_string()
+    peer_ip.to_string()
 }
 
 fn extract_sid_cookie(headers: &HeaderMap) -> Option<String> {
@@ -1648,17 +1770,91 @@ fn extract_sid_cookie(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-async fn check_qbit_auth(st: &QbitRouterState, headers: &HeaderMap) -> bool {
-    if st.backend.check_preauthenticated_request(headers).await {
-        return true;
+async fn resolve_expected_password(st: &QbitRouterState) -> Option<SecretString> {
+    let raw = match st.backend.effective_password().await {
+        Some(pw) => Some(pw),
+        None => st.cfg.password.clone(),
+    };
+    raw.filter(|t| !t.expose_secret().trim().is_empty())
+}
+
+fn password_generation_digest(expected: Option<&SecretString>) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    match expected {
+        Some(pw) => {
+            hasher.update(b"pw:");
+            hasher.update(pw.expose_secret().as_bytes());
+        }
+        None => {
+            hasher.update(b"anon:");
+        }
     }
-    if st.cfg.allow_anonymous {
-        return true;
+    hasher.finalize().into()
+}
+
+fn too_many_requests_response(retry_after: u64) -> Response {
+    let mut resp_headers = HeaderMap::new();
+    if let Ok(val) = retry_after.to_string().parse() {
+        resp_headers.insert(header::RETRY_AFTER, val);
+    }
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        resp_headers,
+        "Too many failed login attempts. Try again later.",
+    )
+        .into_response()
+}
+
+async fn check_qbit_auth(
+    st: &QbitRouterState,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: &HeaderMap,
+) -> std::result::Result<(), Response> {
+    let expected_pw = resolve_expected_password(st).await;
+    let auth_enabled = !st.cfg.allow_anonymous || expected_pw.is_some();
+
+    if has_explicit_token_auth(headers) {
+        if !auth_enabled {
+            return Ok(());
+        }
+        let client_ip =
+            extract_client_ip_key(connect_info, headers, st.backend.trusted_proxy_hops());
+        if let Some(retry_after) = st.login_throttle.check_locked(&client_ip) {
+            return Err(too_many_requests_response(retry_after));
+        }
+        if st.backend.check_preauthenticated_request(headers).await {
+            st.login_throttle.record_success(&client_ip);
+            return Ok(());
+        }
+        st.login_throttle.record_failure(&client_ip);
+        return Err((StatusCode::FORBIDDEN, "Forbidden").into_response());
+    }
+
+    if st.backend.check_preauthenticated_request(headers).await {
+        return Ok(());
+    }
+    if expected_pw.is_none() && st.cfg.allow_anonymous {
+        return Ok(());
     }
     if let Some(sid) = extract_sid_cookie(headers) {
-        return st.sessions.validate(&sid);
+        let digest = password_generation_digest(expected_pw.as_ref());
+        if st.sessions.validate(&sid, &digest) {
+            return Ok(());
+        }
     }
-    false
+    Err((StatusCode::FORBIDDEN, "Forbidden").into_response())
+}
+
+async fn qbit_auth_middleware(
+    State(st): State<QbitRouterState>,
+    req: AxumRequest,
+    next: Next,
+) -> Response {
+    let connect_info = req.extensions().get::<ConnectInfo<SocketAddr>>().cloned();
+    if let Err(resp) = check_qbit_auth(&st, connect_info, req.headers()).await {
+        return resp;
+    }
+    next.run(req).await
 }
 
 fn effective_cookie_path(cfg: &QbitCompatConfig) -> &str {
@@ -1686,30 +1882,21 @@ async fn qbit_login(
         }
     }
 
-    let expected_pw = st
-        .cfg
-        .password
-        .as_ref()
-        .filter(|t| !t.expose_secret().trim().is_empty());
+    let expected_pw = resolve_expected_password(&st).await;
     let auth_enabled = !st.cfg.allow_anonymous || expected_pw.is_some();
-    let client_ip = extract_client_ip_key(connect_info.map(|Extension(ci)| ci), &headers);
+    let client_ip = extract_client_ip_key(
+        connect_info.map(|Extension(ci)| ci),
+        &headers,
+        st.backend.trusted_proxy_hops(),
+    );
 
     if auth_enabled {
         if let Some(retry_after) = st.login_throttle.check_locked(&client_ip) {
-            let mut resp_headers = HeaderMap::new();
-            if let Ok(val) = retry_after.to_string().parse() {
-                resp_headers.insert(header::RETRY_AFTER, val);
-            }
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                resp_headers,
-                "Too many failed login attempts. Try again later.",
-            )
-                .into_response();
+            return too_many_requests_response(retry_after);
         }
     }
 
-    if let Some(expected) = expected_pw {
+    if let Some(ref expected) = expected_pw {
         let user_ok = verify_username(&username, &st.cfg);
         let pass_ok = constant_time_secret_eq(&password, expected.expose_secret());
         if !(user_ok & pass_ok) {
@@ -1725,7 +1912,8 @@ async fn qbit_login(
         st.login_throttle.record_success(&client_ip);
     }
 
-    let sid = st.sessions.mint();
+    let digest = password_generation_digest(expected_pw.as_ref());
+    let sid = st.sessions.mint(digest);
     let secure_attr = if is_request_secure(&headers, &st.cfg) {
         "; Secure"
     } else {
@@ -1762,24 +1950,15 @@ async fn qbit_logout(State(st): State<QbitRouterState>, headers: HeaderMap) -> R
     (StatusCode::OK, resp_headers, "Ok.").into_response()
 }
 
-async fn qbit_app_version(State(st): State<QbitRouterState>, headers: HeaderMap) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_app_version() -> Response {
     (StatusCode::OK, "v5.0.0").into_response()
 }
 
-async fn qbit_webapi_version(State(st): State<QbitRouterState>, headers: HeaderMap) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_webapi_version() -> Response {
     (StatusCode::OK, "2.11.2").into_response()
 }
 
-async fn qbit_app_build_info(State(st): State<QbitRouterState>, headers: HeaderMap) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_app_build_info() -> Response {
     Json(json!({
         "qt": "6.7.0",
         "libtorrent": "2.0.11.0",
@@ -1792,13 +1971,7 @@ async fn qbit_app_build_info(State(st): State<QbitRouterState>, headers: HeaderM
     .into_response()
 }
 
-async fn qbit_app_default_save_path(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_app_default_save_path(State(st): State<QbitRouterState>) -> Response {
     let settings = st.backend.runtime_settings().await.unwrap_or_default();
     (StatusCode::OK, settings.download_dir).into_response()
 }
@@ -2170,12 +2343,18 @@ fn to_qbit_torrent_json_enriched(
 
 async fn qbit_torrents_info(
     State(st): State<QbitRouterState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
-    Query(q): Query<QbitInfoQuery>,
+    body: Bytes,
 ) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+    let params = match parse_read_params_map(&uri, &headers, &body) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let q = match QbitInfoQuery::from_params(&params) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
     let cached = match st.backend.list_transfers_cached().await {
         Ok(v) => v,
         Err(e) => return monarr_err_response(&e),
@@ -2201,17 +2380,29 @@ async fn qbit_torrents_info(
         .iter()
         .filter(|t| {
             if let Some(ref cat) = q.category {
-                if !cat.is_empty()
-                    && !t
+                if cat.is_empty() {
+                    if !t
                         .category
                         .as_deref()
-                        .is_some_and(|c| c.eq_ignore_ascii_case(cat))
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                    {
+                        return false;
+                    }
+                } else if !t
+                    .category
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(cat))
                 {
                     return false;
                 }
             }
             if let Some(ref tag) = q.tag {
-                if !tag.is_empty() && !t.tags.iter().any(|tg| tg.eq_ignore_ascii_case(tag)) {
+                if tag.is_empty() {
+                    if !t.tags.is_empty() {
+                        return false;
+                    }
+                } else if !t.tags.iter().any(|tg| tg.eq_ignore_ascii_case(tag)) {
                     return false;
                 }
             }
@@ -2261,10 +2452,18 @@ async fn qbit_torrents_info(
         filtered.reverse();
     }
 
-    let offset = q.offset.unwrap_or(0);
+    let total = filtered.len();
+    let start = match q.offset {
+        Some(off) if off < 0 => {
+            let abs = usize::try_from(off.unsigned_abs()).unwrap_or(usize::MAX);
+            total.saturating_sub(abs)
+        }
+        Some(off) => usize::try_from(off).unwrap_or(usize::MAX),
+        None => 0,
+    };
     let paged: Vec<TransferInfo> = match q.limit {
-        Some(limit) => filtered.into_iter().skip(offset).take(limit).collect(),
-        None => filtered.into_iter().skip(offset).collect(),
+        Some(limit) if limit > 0 => filtered.into_iter().skip(start).take(limit).collect(),
+        _ => filtered.into_iter().skip(start).collect(),
     };
     let telem_val = st.backend.bt_native_telemetry().await.ok();
     let telem_map = extract_telemetry_torrents_map(telem_val.as_ref());
@@ -2772,9 +2971,6 @@ async fn qbit_torrents_add(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -2798,6 +2994,12 @@ async fn qbit_torrents_add(
 
     if parsed.torrent_files.is_empty() && parsed.urls.is_empty() {
         return (StatusCode::BAD_REQUEST, "No torrents or urls provided").into_response();
+    }
+    if parsed.urls.len() > MAX_TORRENT_URLS_PER_ADD {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!("too many torrent URLs (max {MAX_TORRENT_URLS_PER_ADD})"),
+        );
     }
 
     let settings = match st.backend.runtime_settings().await {
@@ -2863,11 +3065,49 @@ async fn qbit_torrents_add(
         .map(TransferSource::TorrentBytes)
         .collect();
 
+    let mut total_fetched_bytes: usize = 0;
     for raw_url in parsed.urls {
         let lower = raw_url.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
-            match fetch_torrent_url_bytes(&raw_url, &st.fetch_policy, st.backend.as_ref()).await {
-                Ok(bytes) => sources.push(TransferSource::TorrentBytes(bytes)),
+            let remaining = MAX_TOTAL_FETCHED_ADD_BYTES.saturating_sub(total_fetched_bytes);
+            if remaining == 0 {
+                return json_err(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("total fetched torrent payload exceeds {MAX_TOTAL_FETCHED_ADD_BYTES} byte limit"),
+                );
+            }
+            let fetched = match st
+                .backend
+                .fetch_remote_torrent_url(&raw_url, MAX_TORRENT_URL_BYTES)
+                .await
+            {
+                Some(res) => res,
+                None => {
+                    fetch_torrent_url_bytes(
+                        &raw_url,
+                        &st.fetch_policy,
+                        st.backend.as_ref(),
+                        remaining.min(MAX_TORRENT_URL_BYTES),
+                    )
+                    .await
+                }
+            };
+            match fetched {
+                Ok(bytes) => {
+                    if bytes.len() > MAX_TORRENT_URL_BYTES
+                        || total_fetched_bytes.saturating_add(bytes.len())
+                            > MAX_TOTAL_FETCHED_ADD_BYTES
+                    {
+                        return json_err(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            format!(
+                                "total fetched torrent payload exceeds {MAX_TOTAL_FETCHED_ADD_BYTES} byte limit"
+                            ),
+                        );
+                    }
+                    total_fetched_bytes = total_fetched_bytes.saturating_add(bytes.len());
+                    sources.push(TransferSource::TorrentBytes(bytes));
+                }
                 Err((status, msg)) => return json_err(status, msg),
             }
         } else if lower.starts_with("magnet:") {
@@ -2931,6 +3171,71 @@ fn parse_form_map(body: &[u8]) -> HashMap<String, String> {
     map
 }
 
+fn parse_read_params_map(
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> std::result::Result<HashMap<String, String>, Response> {
+    let mut map = HashMap::new();
+    if let Some(q) = uri.query() {
+        for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+            map.insert(k.into_owned(), v.into_owned());
+        }
+    }
+    if !body.is_empty() {
+        let content_type_ok = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| {
+                ct.split(';').next().is_some_and(|m| {
+                    m.trim()
+                        .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+                })
+            })
+            .unwrap_or(true);
+        if !content_type_ok {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                "unsupported Content-Type; expected application/x-www-form-urlencoded",
+            ));
+        }
+        for (k, v) in url::form_urlencoded::parse(body) {
+            map.insert(k.into_owned(), v.into_owned());
+        }
+    }
+    Ok(map)
+}
+
+fn parse_opt_bool_param(
+    map: &HashMap<String, String>,
+    key: &str,
+) -> std::result::Result<Option<bool>, Response> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(raw) => parse_bool_flag(raw)
+            .map(Some)
+            .ok_or_else(|| json_err(StatusCode::BAD_REQUEST, format!("invalid '{key}' boolean"))),
+    }
+}
+
+fn parse_opt_int_param<T: std::str::FromStr>(
+    map: &HashMap<String, String>,
+    key: &str,
+) -> std::result::Result<Option<T>, Response> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(raw) => raw
+            .trim()
+            .parse::<T>()
+            .map(Some)
+            .map_err(|_| json_err(StatusCode::BAD_REQUEST, format!("invalid '{key}' integer"))),
+    }
+}
+
+fn is_valid_info_hash_hex(h: &str) -> bool {
+    (h.len() == 40 || h.len() == 64) && h.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 async fn resolve_hashes_spec(
     backend: &dyn QbitCompatBackend,
     raw: &str,
@@ -2954,6 +3259,14 @@ async fn resolve_hashes_spec(
     if hashes.is_empty() {
         return Err(json_err(StatusCode::BAD_REQUEST, "missing 'hashes'"));
     }
+    for h in &hashes {
+        if !is_valid_info_hash_hex(h) {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                "invalid 'hashes' parameter; expected 40 or 64 hex characters",
+            ));
+        }
+    }
     Ok(hashes)
 }
 
@@ -2970,15 +3283,7 @@ fn parse_hashes_and_delete_flag(body: &[u8]) -> (String, bool) {
     (hashes_raw, delete_files)
 }
 
-async fn apply_qbit_control(
-    st: &QbitRouterState,
-    headers: &HeaderMap,
-    body: &[u8],
-    action: TransferAction,
-) -> Response {
-    if !check_qbit_auth(st, headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn apply_qbit_control(st: &QbitRouterState, body: &[u8], action: TransferAction) -> Response {
     let (hashes_raw, delete_files) = parse_hashes_and_delete_flag(body);
     let hashes = match resolve_hashes_spec(st.backend.as_ref(), &hashes_raw).await {
         Ok(h) => h,
@@ -2999,45 +3304,34 @@ async fn apply_qbit_control(
     (StatusCode::OK, "Ok.").into_response()
 }
 
-async fn qbit_torrents_pause(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    apply_qbit_control(&st, &headers, &body, TransferAction::Pause).await
+async fn qbit_torrents_pause(State(st): State<QbitRouterState>, body: Bytes) -> Response {
+    apply_qbit_control(&st, &body, TransferAction::Pause).await
 }
 
-async fn qbit_torrents_resume(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    apply_qbit_control(&st, &headers, &body, TransferAction::Resume).await
+async fn qbit_torrents_resume(State(st): State<QbitRouterState>, body: Bytes) -> Response {
+    apply_qbit_control(&st, &body, TransferAction::Resume).await
 }
 
-async fn qbit_torrents_recheck(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    apply_qbit_control(&st, &headers, &body, TransferAction::Recheck).await
+async fn qbit_torrents_recheck(State(st): State<QbitRouterState>, body: Bytes) -> Response {
+    apply_qbit_control(&st, &body, TransferAction::Recheck).await
 }
 
-async fn qbit_torrents_delete(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    apply_qbit_control(&st, &headers, &body, TransferAction::Remove).await
+async fn qbit_torrents_delete(State(st): State<QbitRouterState>, body: Bytes) -> Response {
+    apply_qbit_control(&st, &body, TransferAction::Remove).await
 }
 
-fn require_hash_param(q: &QbitHashQuery) -> std::result::Result<String, Response> {
-    q.hash
-        .as_deref()
+fn require_hash_param(raw: Option<&str>) -> std::result::Result<String, Response> {
+    let hash = raw
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| json_err(StatusCode::BAD_REQUEST, "missing 'hash' query parameter"))
+        .ok_or_else(|| json_err(StatusCode::BAD_REQUEST, "missing 'hash' parameter"))?;
+    if !is_valid_info_hash_hex(hash) {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "invalid 'hash' parameter; expected 40 or 64 hex characters",
+        ));
+    }
+    Ok(hash.to_string())
 }
 
 fn map_qbit_tracker_status(raw: &str) -> i64 {
@@ -3138,22 +3432,19 @@ fn compute_file_piece_range(
 
 async fn qbit_torrents_files(
     State(st): State<QbitRouterState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
-    Query(q): Query<QbitFilesQuery>,
+    body: Bytes,
 ) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
-    let Some(hash) = q
-        .hash
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-    else {
-        return json_err(StatusCode::BAD_REQUEST, "missing 'hash' query parameter");
+    let params = match parse_read_params_map(&uri, &headers, &body) {
+        Ok(m) => m,
+        Err(r) => return r,
     };
-    let index_filter: Option<BTreeSet<usize>> = q.indexes.as_ref().and_then(|raw| {
+    let hash = match require_hash_param(params.get("hash").map(String::as_str)) {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    let index_filter: Option<BTreeSet<usize>> = params.get("indexes").and_then(|raw| {
         let set: BTreeSet<usize> = raw
             .split('|')
             .filter_map(|s| s.trim().parse::<usize>().ok())
@@ -3275,13 +3566,15 @@ async fn qbit_torrents_files(
 
 async fn qbit_torrents_webseeds(
     State(st): State<QbitRouterState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
-    Query(q): Query<QbitHashQuery>,
+    body: Bytes,
 ) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
-    let hash = match require_hash_param(&q) {
+    let params = match parse_read_params_map(&uri, &headers, &body) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let hash = match require_hash_param(params.get("hash").map(String::as_str)) {
         Ok(h) => h,
         Err(r) => return r,
     };
@@ -3297,13 +3590,15 @@ async fn qbit_torrents_webseeds(
 
 async fn qbit_torrents_piece_states(
     State(st): State<QbitRouterState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
-    Query(q): Query<QbitHashQuery>,
+    body: Bytes,
 ) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
-    let hash = match require_hash_param(&q) {
+    let params = match parse_read_params_map(&uri, &headers, &body) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let hash = match require_hash_param(params.get("hash").map(String::as_str)) {
         Ok(h) => h,
         Err(r) => return r,
     };
@@ -3326,13 +3621,15 @@ async fn qbit_torrents_piece_states(
 
 async fn qbit_torrents_export(
     State(st): State<QbitRouterState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
-    Query(q): Query<QbitHashQuery>,
+    body: Bytes,
 ) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
-    let hash = match require_hash_param(&q) {
+    let params = match parse_read_params_map(&uri, &headers, &body) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let hash = match require_hash_param(params.get("hash").map(String::as_str)) {
         Ok(h) => h,
         Err(r) => return r,
     };
@@ -3363,13 +3660,15 @@ async fn qbit_torrents_export(
 
 async fn qbit_torrents_trackers(
     State(st): State<QbitRouterState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
-    Query(q): Query<QbitHashQuery>,
+    body: Bytes,
 ) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
-    let hash = match require_hash_param(&q) {
+    let params = match parse_read_params_map(&uri, &headers, &body) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let hash = match require_hash_param(params.get("hash").map(String::as_str)) {
         Ok(h) => h,
         Err(r) => return r,
     };
@@ -3437,13 +3736,15 @@ async fn qbit_torrents_trackers(
 
 async fn qbit_torrents_properties(
     State(st): State<QbitRouterState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
-    Query(q): Query<QbitHashQuery>,
+    body: Bytes,
 ) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
-    let hash = match require_hash_param(&q) {
+    let params = match parse_read_params_map(&uri, &headers, &body) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let hash = match require_hash_param(params.get("hash").map(String::as_str)) {
         Ok(h) => h,
         Err(r) => return r,
     };
@@ -3651,14 +3952,7 @@ async fn tune_hashes_with_patch(
     (StatusCode::OK, "Ok.").into_response()
 }
 
-async fn qbit_torrents_reannounce(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_torrents_reannounce(State(st): State<QbitRouterState>, body: Bytes) -> Response {
     let form = parse_form_map(&body);
     let raw = form.get("hashes").map(String::as_str).unwrap_or("");
     let hashes = match resolve_hashes_spec(st.backend.as_ref(), raw).await {
@@ -3687,14 +3981,7 @@ async fn qbit_torrents_reannounce(
     (StatusCode::OK, "Ok.").into_response()
 }
 
-async fn qbit_torrents_set_category(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_torrents_set_category(State(st): State<QbitRouterState>, body: Bytes) -> Response {
     let form = parse_form_map(&body);
     let raw = form.get("hashes").map(String::as_str).unwrap_or("");
     let hashes = match resolve_hashes_spec(st.backend.as_ref(), raw).await {
@@ -3710,14 +3997,7 @@ async fn qbit_torrents_set_category(
     .await
 }
 
-async fn qbit_torrents_add_tags(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_torrents_add_tags(State(st): State<QbitRouterState>, body: Bytes) -> Response {
     let form = parse_form_map(&body);
     let raw = form.get("hashes").map(String::as_str).unwrap_or("");
     let hashes = match resolve_hashes_spec(st.backend.as_ref(), raw).await {
@@ -3747,14 +4027,7 @@ async fn qbit_torrents_add_tags(
     tune_hashes_with_patch(st.backend.as_ref(), &hashes, json!({ "add_tags": tags })).await
 }
 
-async fn qbit_torrents_remove_tags(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_torrents_remove_tags(State(st): State<QbitRouterState>, body: Bytes) -> Response {
     let form = parse_form_map(&body);
     let raw = form.get("hashes").map(String::as_str).unwrap_or("");
     let hashes = match resolve_hashes_spec(st.backend.as_ref(), raw).await {
@@ -3847,26 +4120,13 @@ async fn collect_tags_set(
     set
 }
 
-async fn qbit_torrents_categories(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_torrents_categories(State(st): State<QbitRouterState>) -> Response {
     let transfers = st.backend.list_transfers_cached().await.unwrap_or_default();
     let cats = collect_categories_map(&transfers, &st.overlay, &st.bridge).await;
     Json(cats).into_response()
 }
 
-async fn upsert_category_common(
-    st: &QbitRouterState,
-    headers: &HeaderMap,
-    body: &[u8],
-) -> Response {
-    if !check_qbit_auth(st, headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn upsert_category_common(st: &QbitRouterState, body: &[u8]) -> Response {
     let form = parse_form_map(body);
     let name = form
         .get("category")
@@ -3922,30 +4182,18 @@ async fn upsert_category_common(
     (StatusCode::OK, "Ok.").into_response()
 }
 
-async fn qbit_torrents_create_category(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    upsert_category_common(&st, &headers, &body).await
+async fn qbit_torrents_create_category(State(st): State<QbitRouterState>, body: Bytes) -> Response {
+    upsert_category_common(&st, &body).await
 }
 
-async fn qbit_torrents_edit_category(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    upsert_category_common(&st, &headers, &body).await
+async fn qbit_torrents_edit_category(State(st): State<QbitRouterState>, body: Bytes) -> Response {
+    upsert_category_common(&st, &body).await
 }
 
 async fn qbit_torrents_remove_categories(
     State(st): State<QbitRouterState>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
     let form = parse_form_map(&body);
     let names: Vec<String> = form
         .get("categories")
@@ -3978,23 +4226,13 @@ async fn qbit_torrents_remove_categories(
     (StatusCode::OK, "Ok.").into_response()
 }
 
-async fn qbit_torrents_tags(State(st): State<QbitRouterState>, headers: HeaderMap) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_torrents_tags(State(st): State<QbitRouterState>) -> Response {
     let transfers = st.backend.list_transfers_cached().await.unwrap_or_default();
     let tags = collect_tags_set(&transfers, &st.overlay, &st.bridge).await;
     Json(tags.into_iter().collect::<Vec<_>>()).into_response()
 }
 
-async fn qbit_torrents_create_tags(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_torrents_create_tags(State(st): State<QbitRouterState>, body: Bytes) -> Response {
     let form = parse_form_map(&body);
     let tags: Vec<String> = form
         .get("tags")
@@ -4023,14 +4261,7 @@ async fn qbit_torrents_create_tags(
     (StatusCode::OK, "Ok.").into_response()
 }
 
-async fn qbit_torrents_delete_tags(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_torrents_delete_tags(State(st): State<QbitRouterState>, body: Bytes) -> Response {
     let form = parse_form_map(&body);
     let tags: Vec<String> = form
         .get("tags")
@@ -4070,21 +4301,11 @@ async fn qbit_torrents_delete_tags(
     (StatusCode::OK, "Ok.").into_response()
 }
 
-async fn qbit_torrents_file_prio(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_torrents_file_prio(State(st): State<QbitRouterState>, body: Bytes) -> Response {
     let form = parse_form_map(&body);
-    let hash = form
-        .get("hash")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let Some(hash) = hash else {
-        return json_err(StatusCode::BAD_REQUEST, "missing 'hash'");
+    let hash = match require_hash_param(form.get("hash").map(String::as_str)) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     let ids: Vec<usize> = form
         .get("id")
@@ -4122,15 +4343,7 @@ async fn qbit_torrents_file_prio(
     }
 }
 
-async fn toggle_bool_field(
-    st: &QbitRouterState,
-    headers: &HeaderMap,
-    body: &[u8],
-    field_key: &str,
-) -> Response {
-    if !check_qbit_auth(st, headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn toggle_bool_field(st: &QbitRouterState, body: &[u8], field_key: &str) -> Response {
     let form = parse_form_map(body);
     let raw = form.get("hashes").map(String::as_str).unwrap_or("");
     let hashes = match resolve_hashes_spec(st.backend.as_ref(), raw).await {
@@ -4157,30 +4370,24 @@ async fn toggle_bool_field(
 
 async fn qbit_torrents_toggle_sequential(
     State(st): State<QbitRouterState>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    toggle_bool_field(&st, &headers, &body, "sequential_download").await
+    toggle_bool_field(&st, &body, "sequential_download").await
 }
 
 async fn qbit_torrents_toggle_first_last(
     State(st): State<QbitRouterState>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    toggle_bool_field(&st, &headers, &body, "first_last_piece_prio").await
+    toggle_bool_field(&st, &body, "first_last_piece_prio").await
 }
 
 async fn set_bool_field(
     st: &QbitRouterState,
-    headers: &HeaderMap,
     body: &[u8],
     form_key: &str,
     patch_key: &str,
 ) -> Response {
-    if !check_qbit_auth(st, headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
     let form = parse_form_map(body);
     let raw = form.get("hashes").map(String::as_str).unwrap_or("");
     let hashes = match resolve_hashes_spec(st.backend.as_ref(), raw).await {
@@ -4195,38 +4402,25 @@ async fn set_bool_field(
     tune_hashes_with_patch(st.backend.as_ref(), &hashes, Value::Object(obj)).await
 }
 
-async fn qbit_torrents_set_force_start(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    set_bool_field(&st, &headers, &body, "value", "force_start").await
+async fn qbit_torrents_set_force_start(State(st): State<QbitRouterState>, body: Bytes) -> Response {
+    set_bool_field(&st, &body, "value", "force_start").await
 }
 
 async fn qbit_torrents_set_super_seeding(
     State(st): State<QbitRouterState>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    set_bool_field(&st, &headers, &body, "value", "super_seeding").await
+    set_bool_field(&st, &body, "value", "super_seeding").await
 }
 
 async fn qbit_torrents_set_auto_management(
     State(st): State<QbitRouterState>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    set_bool_field(&st, &headers, &body, "enable", "auto_tmm").await
+    set_bool_field(&st, &body, "enable", "auto_tmm").await
 }
 
-async fn qbit_torrents_set_location(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_torrents_set_location(State(st): State<QbitRouterState>, body: Bytes) -> Response {
     let form = parse_form_map(&body);
     let raw = form.get("hashes").map(String::as_str).unwrap_or("");
     let hashes = match resolve_hashes_spec(st.backend.as_ref(), raw).await {
@@ -4259,12 +4453,8 @@ async fn qbit_torrents_set_location(
 
 async fn qbit_torrents_set_share_limits(
     State(st): State<QbitRouterState>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
     let form = parse_form_map(&body);
     let raw = form.get("hashes").map(String::as_str).unwrap_or("");
     let hashes = match resolve_hashes_spec(st.backend.as_ref(), raw).await {
@@ -4298,13 +4488,9 @@ async fn qbit_torrents_set_share_limits(
 
 async fn qbit_torrents_set_rate_limit(
     st: &QbitRouterState,
-    headers: &HeaderMap,
     body: &[u8],
     patch_key: &str,
 ) -> Response {
-    if !check_qbit_auth(st, headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
     let form = parse_form_map(body);
     let raw = form.get("hashes").map(String::as_str).unwrap_or("");
     let hashes = match resolve_hashes_spec(st.backend.as_ref(), raw).await {
@@ -4321,35 +4507,23 @@ async fn qbit_torrents_set_rate_limit(
 
 async fn qbit_torrents_set_download_limit(
     State(st): State<QbitRouterState>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    qbit_torrents_set_rate_limit(&st, &headers, &body, "download_limit_bps").await
+    qbit_torrents_set_rate_limit(&st, &body, "download_limit_bps").await
 }
 
 async fn qbit_torrents_set_upload_limit(
     State(st): State<QbitRouterState>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    qbit_torrents_set_rate_limit(&st, &headers, &body, "upload_limit_bps").await
+    qbit_torrents_set_rate_limit(&st, &body, "upload_limit_bps").await
 }
 
-async fn qbit_torrents_add_trackers(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_torrents_add_trackers(State(st): State<QbitRouterState>, body: Bytes) -> Response {
     let form = parse_form_map(&body);
-    let Some(hash) = form
-        .get("hash")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    else {
-        return json_err(StatusCode::BAD_REQUEST, "missing 'hash'");
+    let hash = match require_hash_param(form.get("hash").map(String::as_str)) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     let urls: Vec<String> = form
         .get("urls")
@@ -4375,21 +4549,11 @@ async fn qbit_torrents_add_trackers(
     }
 }
 
-async fn qbit_torrents_remove_trackers(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_torrents_remove_trackers(State(st): State<QbitRouterState>, body: Bytes) -> Response {
     let form = parse_form_map(&body);
-    let Some(hash) = form
-        .get("hash")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    else {
-        return json_err(StatusCode::BAD_REQUEST, "missing 'hash'");
+    let hash = match require_hash_param(form.get("hash").map(String::as_str)) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     let urls: Vec<String> = form
         .get("urls")
@@ -4415,21 +4579,11 @@ async fn qbit_torrents_remove_trackers(
     }
 }
 
-async fn qbit_torrents_edit_tracker(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_torrents_edit_tracker(State(st): State<QbitRouterState>, body: Bytes) -> Response {
     let form = parse_form_map(&body);
-    let Some(hash) = form
-        .get("hash")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    else {
-        return json_err(StatusCode::BAD_REQUEST, "missing 'hash'");
+    let hash = match require_hash_param(form.get("hash").map(String::as_str)) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     let orig = form
         .get("origUrl")
@@ -4455,15 +4609,7 @@ async fn qbit_torrents_edit_tracker(
     }
 }
 
-async fn apply_queue_op(
-    st: &QbitRouterState,
-    headers: &HeaderMap,
-    body: &[u8],
-    op: QbitQueueOp,
-) -> Response {
-    if !check_qbit_auth(st, headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn apply_queue_op(st: &QbitRouterState, body: &[u8], op: QbitQueueOp) -> Response {
     let form = parse_form_map(body);
     let raw = form.get("hashes").map(String::as_str).unwrap_or("");
     let hashes = match resolve_hashes_spec(st.backend.as_ref(), raw).await {
@@ -4481,36 +4627,20 @@ async fn apply_queue_op(
     (StatusCode::OK, "Ok.").into_response()
 }
 
-async fn qbit_torrents_top_prio(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    apply_queue_op(&st, &headers, &body, QbitQueueOp::Top).await
+async fn qbit_torrents_top_prio(State(st): State<QbitRouterState>, body: Bytes) -> Response {
+    apply_queue_op(&st, &body, QbitQueueOp::Top).await
 }
 
-async fn qbit_torrents_bottom_prio(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    apply_queue_op(&st, &headers, &body, QbitQueueOp::Bottom).await
+async fn qbit_torrents_bottom_prio(State(st): State<QbitRouterState>, body: Bytes) -> Response {
+    apply_queue_op(&st, &body, QbitQueueOp::Bottom).await
 }
 
-async fn qbit_torrents_increase_prio(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    apply_queue_op(&st, &headers, &body, QbitQueueOp::Increase).await
+async fn qbit_torrents_increase_prio(State(st): State<QbitRouterState>, body: Bytes) -> Response {
+    apply_queue_op(&st, &body, QbitQueueOp::Increase).await
 }
 
-async fn qbit_torrents_decrease_prio(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    apply_queue_op(&st, &headers, &body, QbitQueueOp::Decrease).await
+async fn qbit_torrents_decrease_prio(State(st): State<QbitRouterState>, body: Bytes) -> Response {
+    apply_queue_op(&st, &body, QbitQueueOp::Decrease).await
 }
 
 fn validate_rel_rename_path(raw: &str) -> std::result::Result<String, &'static str> {
@@ -4539,22 +4669,11 @@ fn validate_rel_rename_path(raw: &str) -> std::result::Result<String, &'static s
     Ok(normalized.to_string_lossy().to_string())
 }
 
-async fn rename_entry_common(
-    st: &QbitRouterState,
-    headers: &HeaderMap,
-    body: &[u8],
-    is_folder: bool,
-) -> Response {
-    if !check_qbit_auth(st, headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn rename_entry_common(st: &QbitRouterState, body: &[u8], is_folder: bool) -> Response {
     let form = parse_form_map(body);
-    let Some(hash) = form
-        .get("hash")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    else {
-        return json_err(StatusCode::BAD_REQUEST, "missing 'hash'");
+    let hash = match require_hash_param(form.get("hash").map(String::as_str)) {
+        Ok(h) => h,
+        Err(r) => return r,
     };
     let old_path = match form
         .get("oldPath")
@@ -4590,30 +4709,28 @@ async fn rename_entry_common(
     (StatusCode::OK, "Ok.").into_response()
 }
 
-async fn qbit_torrents_rename_file(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    rename_entry_common(&st, &headers, &body, false).await
+async fn qbit_torrents_rename_file(State(st): State<QbitRouterState>, body: Bytes) -> Response {
+    rename_entry_common(&st, &body, false).await
 }
 
-async fn qbit_torrents_rename_folder(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    rename_entry_common(&st, &headers, &body, true).await
+async fn qbit_torrents_rename_folder(State(st): State<QbitRouterState>, body: Bytes) -> Response {
+    rename_entry_common(&st, &body, true).await
 }
 
 async fn qbit_sync_maindata(
     State(st): State<QbitRouterState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
-    Query(q): Query<QbitMaindataQuery>,
+    body: Bytes,
 ) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+    let params = match parse_read_params_map(&uri, &headers, &body) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let req_rid = match parse_opt_int_param::<u64>(&params, "rid") {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
     let list = match st.backend.list_transfers_cached().await {
         Ok(v) => v,
         Err(e) => return monarr_err_response(&e),
@@ -4667,7 +4784,7 @@ async fn qbit_sync_maindata(
     let session_key = maindata_session_key(&headers);
     let payload = st.maindata.compute(
         &session_key,
-        q.rid,
+        req_rid,
         torrents_map,
         categories_map,
         tags_set,
@@ -4678,20 +4795,21 @@ async fn qbit_sync_maindata(
 
 async fn qbit_sync_torrent_peers(
     State(st): State<QbitRouterState>,
+    uri: axum::http::Uri,
     headers: HeaderMap,
-    Query(q): Query<QbitTorrentPeersQuery>,
+    body: Bytes,
 ) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
-    let Some(hash) = q
-        .hash
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-    else {
-        return json_err(StatusCode::BAD_REQUEST, "missing 'hash'");
+    let params = match parse_read_params_map(&uri, &headers, &body) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let hash = match require_hash_param(params.get("hash").map(String::as_str)) {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    let req_rid = match parse_opt_int_param::<u64>(&params, "rid") {
+        Ok(r) => r,
+        Err(r) => return r,
     };
     let mut peers_map = serde_json::Map::new();
     match st.backend.inspect_transfer(&hash).await {
@@ -4712,7 +4830,7 @@ async fn qbit_sync_torrent_peers(
         Err(e) if e.is_module_unavailable() => {}
         Err(e) => return monarr_err_response(&e),
     }
-    let rid = q.rid.unwrap_or(0).saturating_add(1);
+    let rid = req_rid.unwrap_or(0).saturating_add(1);
     Json(json!({
         "full_update": true,
         "peers": peers_map,
@@ -4722,10 +4840,7 @@ async fn qbit_sync_torrent_peers(
     .into_response()
 }
 
-async fn qbit_transfer_info(State(st): State<QbitRouterState>, headers: HeaderMap) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_transfer_info(State(st): State<QbitRouterState>) -> Response {
     let limits = st
         .backend
         .transfer_global_limits(None)
@@ -4749,13 +4864,7 @@ async fn qbit_transfer_info(State(st): State<QbitRouterState>, headers: HeaderMa
     .into_response()
 }
 
-async fn qbit_transfer_download_limit(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_transfer_download_limit(State(st): State<QbitRouterState>) -> Response {
     let limits = st
         .backend
         .transfer_global_limits(None)
@@ -4768,13 +4877,7 @@ async fn qbit_transfer_download_limit(
     (StatusCode::OK, v.to_string()).into_response()
 }
 
-async fn qbit_transfer_upload_limit(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_transfer_upload_limit(State(st): State<QbitRouterState>) -> Response {
     let limits = st
         .backend
         .transfer_global_limits(None)
@@ -4787,13 +4890,7 @@ async fn qbit_transfer_upload_limit(
     (StatusCode::OK, v.to_string()).into_response()
 }
 
-async fn qbit_transfer_speed_limits_mode(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_transfer_speed_limits_mode(State(st): State<QbitRouterState>) -> Response {
     let limits = st
         .backend
         .transfer_global_limits(None)
@@ -4808,12 +4905,8 @@ async fn qbit_transfer_speed_limits_mode(
 
 async fn qbit_transfer_set_download_limit(
     State(st): State<QbitRouterState>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
     let form = parse_form_map(&body);
     let Some(limit) = form.get("limit").and_then(|v| v.trim().parse::<u64>().ok()) else {
         return json_err(StatusCode::BAD_REQUEST, "missing or invalid 'limit'");
@@ -4831,12 +4924,8 @@ async fn qbit_transfer_set_download_limit(
 
 async fn qbit_transfer_set_upload_limit(
     State(st): State<QbitRouterState>,
-    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
     let form = parse_form_map(&body);
     let Some(limit) = form.get("limit").and_then(|v| v.trim().parse::<u64>().ok()) else {
         return json_err(StatusCode::BAD_REQUEST, "missing or invalid 'limit'");
@@ -4852,13 +4941,7 @@ async fn qbit_transfer_set_upload_limit(
     }
 }
 
-async fn qbit_transfer_toggle_speed_limits_mode(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_transfer_toggle_speed_limits_mode(State(st): State<QbitRouterState>) -> Response {
     let cur = st
         .backend
         .transfer_global_limits(None)
@@ -4877,14 +4960,7 @@ async fn qbit_transfer_toggle_speed_limits_mode(
     }
 }
 
-async fn qbit_transfer_ban_peers(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_transfer_ban_peers(State(st): State<QbitRouterState>, body: Bytes) -> Response {
     let form = parse_form_map(&body);
     let peers: Vec<String> = form
         .get("peers")
@@ -4912,10 +4988,7 @@ fn content_layout_to_qbit(raw: Option<&str>) -> &'static str {
     }
 }
 
-async fn qbit_app_preferences(State(st): State<QbitRouterState>, headers: HeaderMap) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_app_preferences(State(st): State<QbitRouterState>) -> Response {
     let settings = st.backend.runtime_settings().await.unwrap_or_default();
     let limits = st
         .backend
@@ -5083,21 +5156,16 @@ async fn qbit_app_preferences(State(st): State<QbitRouterState>, headers: Header
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for (k, v) in ov.iter() {
-            obj.insert(k.clone(), v.clone());
+            if !is_backend_managed_pref_key(k) {
+                obj.insert(k.clone(), v.clone());
+            }
         }
     }
 
     Json(Value::Object(obj)).into_response()
 }
 
-async fn qbit_app_set_preferences(
-    State(st): State<QbitRouterState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !check_qbit_auth(&st, &headers).await {
-        return (StatusCode::FORBIDDEN, "Forbidden").into_response();
-    }
+async fn qbit_app_set_preferences(State(st): State<QbitRouterState>, body: Bytes) -> Response {
     let parsed_json: Value = if let Ok(v) = serde_json::from_slice::<Value>(&body) {
         v
     } else {
@@ -5122,7 +5190,7 @@ async fn qbit_app_set_preferences(
             .unwrap_or_else(|e| e.into_inner());
         let new_keys = obj
             .keys()
-            .filter(|k| !guard.contains_key(k.as_str()))
+            .filter(|k| !is_backend_managed_pref_key(k) && !guard.contains_key(k.as_str()))
             .count();
         if guard.len().saturating_add(new_keys) > MAX_OVERLAY_PREFERENCES {
             return json_err(
@@ -5139,7 +5207,6 @@ async fn qbit_app_set_preferences(
     let roots = settings.download_roots;
     let mut bt_patch = QbitBtPrefsPatch::default();
     let mut limit_patch = serde_json::Map::new();
-    let mut clamped_max_connec_per_torrent: Option<u64> = None;
 
     if let Some(sp) = obj.get("save_path").and_then(Value::as_str) {
         match validate_and_resolve_savepath(sp, &roots) {
@@ -5149,19 +5216,23 @@ async fn qbit_app_set_preferences(
             Err(msg) => return json_err(StatusCode::BAD_REQUEST, msg),
         }
     }
-    if let Some(b) = obj.get("dht").and_then(Value::as_bool) {
-        bt_patch.enable_dht_public = Some(b);
-    }
-    if let Some(b) = obj.get("pex").and_then(Value::as_bool) {
-        bt_patch.enable_pex_public = Some(b);
-    }
-    if let Some(b) = obj.get("lsd").and_then(Value::as_bool) {
-        bt_patch.enable_lsd_public = Some(b);
+    for (key, slot) in [
+        ("dht", &mut bt_patch.enable_dht_public),
+        ("pex", &mut bt_patch.enable_pex_public),
+        ("lsd", &mut bt_patch.enable_lsd_public),
+    ] {
+        if let Some(val) = obj.get(key) {
+            let Some(b) = val.as_bool() else {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("preference '{key}' must be a boolean"),
+                );
+            };
+            *slot = Some(b);
+        }
     }
     if let Some(n) = obj.get("max_connec_per_torrent").and_then(Value::as_u64) {
-        let clamped = n.clamp(1, MAX_CONNEC_PER_TORRENT);
-        clamped_max_connec_per_torrent = Some(clamped);
-        bt_patch.max_peers_per_torrent = Some(clamped);
+        bt_patch.max_peers_per_torrent = Some(n.clamp(1, MAX_CONNEC_PER_TORRENT));
     }
     if !bt_patch.is_empty() {
         if let Err(e) = st.backend.patch_bt_preferences(bt_patch).await {
@@ -5187,21 +5258,6 @@ async fn qbit_app_set_preferences(
         }
     }
 
-    const QUEUE_PREF_KEYS: &[&str] = &[
-        "queueing_enabled",
-        "max_active_downloads",
-        "max_active_uploads",
-        "max_active_torrents",
-        "dont_count_slow_torrents",
-        "max_ratio_enabled",
-        "max_ratio",
-        "max_seeding_time_enabled",
-        "max_seeding_time",
-        "max_inactive_seeding_time_enabled",
-        "max_inactive_seeding_time",
-        "auto_tmm_enabled",
-        "torrent_content_layout",
-    ];
     if QUEUE_PREF_KEYS.iter().any(|k| obj.contains_key(*k)) {
         if let Ok(mut live_q) = st.backend.bt_queue_prefs_get().await {
             if let Some(q_obj) = live_q.as_object_mut() {
@@ -5235,17 +5291,14 @@ async fn qbit_app_set_preferences(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for (k, v) in obj {
+            if is_backend_managed_pref_key(k) {
+                continue;
+            }
             if !guard.contains_key(k) && guard.len() >= MAX_OVERLAY_PREFERENCES {
                 return json_err(
                     StatusCode::BAD_REQUEST,
                     format!("preferences overlay exceeds {MAX_OVERLAY_PREFERENCES} key limit"),
                 );
-            }
-            if k == "max_connec_per_torrent" {
-                if let Some(clamped) = clamped_max_connec_per_torrent {
-                    guard.insert(k.clone(), json!(clamped));
-                    continue;
-                }
             }
             guard.insert(k.clone(), v.clone());
         }
@@ -5361,9 +5414,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    type RemoteFetchFn = Box<
+        dyn Fn(&str, usize) -> Option<std::result::Result<Vec<u8>, (StatusCode, String)>> + Send,
+    >;
+
     struct MockQbitBackend {
         root_dir: PathBuf,
         expected_password: Option<SecretString>,
+        live_password: Mutex<Option<SecretString>>,
+        trusted_proxy_hops: std::sync::atomic::AtomicUsize,
+        remote_fetch_handler: Mutex<Option<RemoteFetchFn>>,
+        remote_fetch_calls: Mutex<Vec<(String, usize)>>,
+        runtime_settings_override: Mutex<Option<QbitRuntimeSettings>>,
         transfers: Mutex<Vec<TransferInfo>>,
         last_add: Mutex<Option<AddTransferRequest>>,
         last_delete: Mutex<Option<(String, DeletePolicy)>>,
@@ -5422,6 +5484,11 @@ mod tests {
                 }]),
                 root_dir,
                 expected_password: password.map(SecretString::new),
+                live_password: Mutex::new(None),
+                trusted_proxy_hops: std::sync::atomic::AtomicUsize::new(0),
+                remote_fetch_handler: Mutex::new(None),
+                remote_fetch_calls: Mutex::new(Vec::new()),
+                runtime_settings_override: Mutex::new(None),
                 last_add: Mutex::new(None),
                 last_delete: Mutex::new(None),
                 last_location: Mutex::new(None),
@@ -5465,8 +5532,30 @@ mod tests {
 
     #[async_trait]
     impl QbitCompatBackend for MockQbitBackend {
+        fn trusted_proxy_hops(&self) -> usize {
+            self.trusted_proxy_hops.load(Ordering::SeqCst)
+        }
+
+        async fn effective_password(&self) -> Option<SecretString> {
+            self.live_password.lock().unwrap().clone()
+        }
+
+        async fn fetch_remote_torrent_url(
+            &self,
+            url: &str,
+            max_bytes: usize,
+        ) -> Option<std::result::Result<Vec<u8>, (StatusCode, String)>> {
+            self.remote_fetch_calls
+                .lock()
+                .unwrap()
+                .push((url.to_string(), max_bytes));
+            let guard = self.remote_fetch_handler.lock().unwrap();
+            guard.as_ref().and_then(|f| f(url, max_bytes))
+        }
+
         async fn check_preauthenticated_request(&self, headers: &HeaderMap) -> bool {
-            let Some(ref expected) = self.expected_password else {
+            let live = self.live_password.lock().unwrap().clone();
+            let Some(expected) = live.or_else(|| self.expected_password.clone()) else {
                 return false;
             };
             let Some(auth) = headers
@@ -5480,6 +5569,9 @@ mod tests {
         }
 
         async fn runtime_settings(&self) -> Result<QbitRuntimeSettings> {
+            if let Some(ov) = self.runtime_settings_override.lock().unwrap().clone() {
+                return Ok(ov);
+            }
             Ok(QbitRuntimeSettings {
                 download_dir: self.root_dir.to_string_lossy().to_string(),
                 download_roots: vec![self.root_dir.clone()],
@@ -6968,6 +7060,950 @@ mod tests {
         .unwrap();
         assert_eq!(b1["full_update"], false);
         assert_eq!(b1["rid"].as_u64().unwrap(), b_rid1 + 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn qbit_bearer_and_api_key_lockout_and_trusted_proxy_hops() {
+        let base = std::env::temp_dir().join(format!("monarr-qbit-lock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let backend = Arc::new(MockQbitBackend::new(base.clone(), Some("secret-pw")));
+        let (app, _) = build_test_app(Arc::clone(&backend), None);
+
+        // #4: When trusted_proxy_hops == 0 (default), X-Forwarded-For / X-Real-Ip are NEVER
+        // trusted even on loopback sockets, so rotating spoofed headers still hits 127.0.0.1.
+        let loopback_addr = SocketAddr::from(([127, 0, 0, 1], 45001));
+        for attempt in 1..=MAX_LOGIN_FAILURES {
+            let mut req = Request::builder()
+                .uri("/api/v2/app/version")
+                .header(header::AUTHORIZATION, "Bearer wrong-pw")
+                .header("x-forwarded-for", format!("198.51.100.{attempt}"))
+                .header("x-real-ip", format!("203.0.113.{attempt}"))
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback_addr));
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        }
+        // #3: Even with valid Bearer token and a brand new spoofed X-Forwarded-For, 127.0.0.1 is locked (429).
+        let mut locked_bearer = Request::builder()
+            .uri("/api/v2/app/version")
+            .header(header::AUTHORIZATION, "Bearer secret-pw")
+            .header("x-forwarded-for", "198.51.100.250")
+            .body(Body::empty())
+            .unwrap();
+        locked_bearer
+            .extensions_mut()
+            .insert(ConnectInfo(loopback_addr));
+        let locked_res = app.clone().oneshot(locked_bearer).await.unwrap();
+        assert_eq!(locked_res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(locked_res.headers().get(header::RETRY_AFTER).is_some());
+
+        // Missing ConnectInfo falls back to "loopback" and ignores X-Forwarded-For / X-Real-Ip.
+        for attempt in 1..=MAX_LOGIN_FAILURES {
+            let req = Request::builder()
+                .uri("/api/v2/app/version")
+                .header("x-api-key", format!("wrong-key-{attempt}"))
+                .header("x-forwarded-for", format!("192.0.2.{attempt}"))
+                .header("x-real-ip", format!("192.0.2.{}", attempt + 100))
+                .body(Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        }
+        let locked_apikey = Request::builder()
+            .uri("/api/v2/app/version")
+            .header("x-api-key", "still-wrong")
+            .header("x-forwarded-for", "192.0.2.250")
+            .body(Body::empty())
+            .unwrap();
+        let locked_apikey_res = app.clone().oneshot(locked_apikey).await.unwrap();
+        assert_eq!(locked_apikey_res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(locked_apikey_res
+            .headers()
+            .get(header::RETRY_AFTER)
+            .is_some());
+
+        // Valid Bearer resets failure count on an unthrottled IP.
+        let good_ip = SocketAddr::from(([198, 51, 100, 33], 55555));
+        for _ in 0..(MAX_LOGIN_FAILURES - 1) {
+            let mut req = Request::builder()
+                .uri("/api/v2/app/version")
+                .header(header::AUTHORIZATION, "Bearer bad")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(good_ip));
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let mut ok_req = Request::builder()
+            .uri("/api/v2/app/version")
+            .header(header::AUTHORIZATION, "Bearer secret-pw")
+            .body(Body::empty())
+            .unwrap();
+        ok_req.extensions_mut().insert(ConnectInfo(good_ip));
+        assert_eq!(
+            app.clone().oneshot(ok_req).await.unwrap().status(),
+            StatusCode::OK
+        );
+        // Should take another full MAX_LOGIN_FAILURES failures to lock out.
+        let mut post_reset = Request::builder()
+            .uri("/api/v2/app/version")
+            .header(header::AUTHORIZATION, "Bearer bad")
+            .body(Body::empty())
+            .unwrap();
+        post_reset.extensions_mut().insert(ConnectInfo(good_ip));
+        assert_eq!(
+            app.clone().oneshot(post_reset).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // With trusted_proxy_hops = 1 on loopback, right-to-left X-Forwarded-For extracts real client
+        // IP and ignores spoofed leftmost entries.
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("9.9.9.9, 198.51.100.10"),
+        );
+        assert_eq!(
+            extract_client_ip_key(Some(ConnectInfo(loopback_addr)), &hdrs, 0),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            extract_client_ip_key(Some(ConnectInfo(loopback_addr)), &hdrs, 1),
+            "198.51.100.10"
+        );
+        assert_eq!(
+            extract_client_ip_key(Some(ConnectInfo(loopback_addr)), &hdrs, 2),
+            "9.9.9.9"
+        );
+        assert_eq!(
+            extract_client_ip_key(Some(ConnectInfo(loopback_addr)), &hdrs, 3),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            extract_client_ip_key(Some(ConnectInfo(good_ip)), &hdrs, 1),
+            "198.51.100.33"
+        );
+        let mut invalid_hdrs = HeaderMap::new();
+        invalid_hdrs.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("not-an-ip, 10.0.0.2"),
+        );
+        assert_eq!(
+            extract_client_ip_key(Some(ConnectInfo(loopback_addr)), &invalid_hdrs, 2),
+            "127.0.0.1"
+        );
+
+        // End-to-end trusted_proxy_hops = 1 lockout via router.
+        let proxied_backend = Arc::new(MockQbitBackend::new(base.clone(), Some("secret-pw")));
+        proxied_backend
+            .trusted_proxy_hops
+            .store(1, Ordering::SeqCst);
+        let (proxied_app, _) = build_test_app(Arc::clone(&proxied_backend), None);
+        for attempt in 1..=MAX_LOGIN_FAILURES {
+            let mut req = Request::builder()
+                .uri("/api/v2/app/version")
+                .header(header::AUTHORIZATION, "Bearer wrong")
+                .header(
+                    "x-forwarded-for",
+                    format!("192.0.2.{attempt}, 203.0.113.55"),
+                )
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(ConnectInfo(loopback_addr));
+            assert_eq!(
+                proxied_app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let mut locked_proxied = Request::builder()
+            .uri("/api/v2/app/version")
+            .header(header::AUTHORIZATION, "Bearer secret-pw")
+            .header("x-forwarded-for", "192.0.2.200, 203.0.113.55")
+            .body(Body::empty())
+            .unwrap();
+        locked_proxied
+            .extensions_mut()
+            .insert(ConnectInfo(loopback_addr));
+        assert_eq!(
+            proxied_app
+                .clone()
+                .oneshot(locked_proxied)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let mut other_proxied = Request::builder()
+            .uri("/api/v2/app/version")
+            .header(header::AUTHORIZATION, "Bearer secret-pw")
+            .header("x-forwarded-for", "192.0.2.200, 203.0.113.56")
+            .body(Body::empty())
+            .unwrap();
+        other_proxied
+            .extensions_mut()
+            .insert(ConnectInfo(loopback_addr));
+        assert_eq!(
+            proxied_app
+                .clone()
+                .oneshot(other_proxied)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn qbit_live_password_rotation_invalidates_and_evicts_existing_sids() {
+        let base = std::env::temp_dir().join(format!("monarr-qbit-rot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let backend = Arc::new(MockQbitBackend::new(base.clone(), Some("pw-v1")));
+        *backend.live_password.lock().unwrap() = Some(SecretString::new("pw-v1"));
+        let (app, stats) = build_test_app(Arc::clone(&backend), None);
+
+        let login1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/auth/login")
+                    .body(Body::from("username=admin&password=pw-v1"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login1.status(), StatusCode::OK);
+        let sid1 = login1
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(stats.active_sessions(), 1);
+
+        let ok1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/app/version")
+                    .header(header::COOKIE, &sid1)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok1.status(), StatusCode::OK);
+
+        // Rotate live password -> old SID is rejected (403) and evicted immediately.
+        *backend.live_password.lock().unwrap() = Some(SecretString::new("pw-v2"));
+        let stale = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/app/version")
+                    .header(header::COOKIE, &sid1)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::FORBIDDEN);
+        assert_eq!(stats.active_sessions(), 0);
+
+        // Even if rotated back, evicted SID cannot be reused.
+        *backend.live_password.lock().unwrap() = Some(SecretString::new("pw-v1"));
+        let replay = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/app/version")
+                    .header(header::COOKIE, &sid1)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+
+        // Rotate to pw-v2: old password fails login, new password succeeds.
+        *backend.live_password.lock().unwrap() = Some(SecretString::new("pw-v2"));
+        let old_login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/auth/login")
+                    .body(Body::from("username=admin&password=pw-v1"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            axum::body::to_bytes(old_login.into_body(), 1024)
+                .await
+                .unwrap(),
+            &b"Fails."[..]
+        );
+
+        let login2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/auth/login")
+                    .body(Body::from("username=admin&password=pw-v2"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let sid2 = login2
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        assert_eq!(stats.active_sessions(), 1);
+        let ok2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/app/version")
+                    .header(header::COOKIE, &sid2)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok2.status(), StatusCode::OK);
+
+        // Anonymous-to-password live rotation disables unauthenticated access immediately.
+        let anon_backend = Arc::new(MockQbitBackend::new(base.clone(), None));
+        let anon_cfg = QbitCompatConfig {
+            accepted_usernames: vec!["admin".to_string()],
+            case_insensitive_username: false,
+            password: None,
+            allow_anonymous: true,
+            cookie_secure: false,
+            cookie_path: "/".to_string(),
+        };
+        let anon_app = router(Arc::clone(&anon_backend) as _, anon_cfg, None, 1024 * 1024);
+        let anon_ok = anon_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/app/version")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(anon_ok.status(), StatusCode::OK);
+
+        *anon_backend.live_password.lock().unwrap() = Some(SecretString::new("pw-v3"));
+        let now_locked = anon_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/app/version")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(now_locked.status(), StatusCode::FORBIDDEN);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn qbit_strict_hex_hash_validation_rejects_traversal_and_accepts_v1_v2() {
+        let base = std::env::temp_dir().join(format!("monarr-qbit-hex-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let backend = Arc::new(MockQbitBackend::new(base.clone(), Some("secret-pw")));
+        let v2_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        backend.transfers.lock().unwrap().push(TransferInfo {
+            id: v2_hash.to_string(),
+            info_hash: v2_hash.to_string(),
+            name: "V2.Release".to_string(),
+            backend: TransferBackendKind::NativeBt,
+            state: TransferState::Seeding,
+            is_private: true,
+            tracker_domain: None,
+            tracker_status: None,
+            category: None,
+            tags: Vec::new(),
+            save_path: base.clone(),
+            total_bytes: 1024,
+            downloaded_bytes: 1024,
+            uploaded_bytes: 0,
+            download_rate_bps: 0,
+            upload_rate_bps: 0,
+            progress: 1.0,
+            ratio: 0.0,
+            seed_time_secs: 0,
+            added_at: Utc::now(),
+            completed_at: Some(Utc::now()),
+            files: Vec::new(),
+            last_activity_at: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+            inactive_seeding_time_limit_mins: None,
+            client_state: None,
+        });
+        let bridge = Arc::new(MockQbitBridge {
+            reannounced: Arc::new(Mutex::new(Vec::new())),
+            renamed: Arc::new(Mutex::new(Vec::new())),
+            cats: Mutex::new(Vec::new()),
+            tags: Mutex::new(Vec::new()),
+        });
+        let (app, _) = build_test_app(Arc::clone(&backend), Some(bridge));
+
+        for bad in [
+            "../../etc/passwd",
+            "/etc/passwd",
+            "short",
+            "0123456789abcdef0123456789abcdef0123456g",
+            "0123456789abcdef0123456789abcdef012345678",
+        ] {
+            let encoded = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("hash", bad)
+                .finish();
+            for ep in [
+                "/api/v2/torrents/export",
+                "/api/v2/torrents/properties",
+                "/api/v2/torrents/files",
+                "/api/v2/torrents/trackers",
+                "/api/v2/torrents/webseeds",
+                "/api/v2/torrents/pieceStates",
+                "/api/v2/sync/torrentPeers",
+            ] {
+                let res = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("{ep}?{encoded}"))
+                            .header(header::AUTHORIZATION, "Bearer secret-pw")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    res.status(),
+                    StatusCode::BAD_REQUEST,
+                    "expected 400 on {ep} for hash '{bad}'"
+                );
+            }
+
+            let multi_body = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair(
+                    "hashes",
+                    &format!("0123456789abcdef0123456789abcdef01234567|{bad}"),
+                )
+                .finish();
+            let pause_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v2/torrents/pause")
+                        .header(header::AUTHORIZATION, "Bearer secret-pw")
+                        .body(Body::from(multi_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(pause_res.status(), StatusCode::BAD_REQUEST);
+
+            for (post_ep, extra) in [
+                ("/api/v2/torrents/filePrio", "&id=0&priority=1"),
+                (
+                    "/api/v2/torrents/addTrackers",
+                    "&urls=https://t.example/ann",
+                ),
+                (
+                    "/api/v2/torrents/removeTrackers",
+                    "&urls=https://t.example/ann",
+                ),
+                (
+                    "/api/v2/torrents/editTracker",
+                    "&origUrl=https://a.test/ann&newUrl=https://b.test/ann",
+                ),
+                ("/api/v2/torrents/renameFile", "&oldPath=a&newPath=b"),
+                ("/api/v2/torrents/renameFolder", "&oldPath=a&newPath=b"),
+            ] {
+                let res = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(post_ep)
+                            .header(header::AUTHORIZATION, "Bearer secret-pw")
+                            .body(Body::from(format!("{encoded}{extra}")))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    res.status(),
+                    StatusCode::BAD_REQUEST,
+                    "expected 400 on {post_ep} for hash '{bad}'"
+                );
+            }
+        }
+
+        // Valid 64-char v2 hex hash works on export/properties/pause.
+        let v2_export = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v2/torrents/export?hash={v2_hash}"))
+                    .header(header::AUTHORIZATION, "Bearer secret-pw")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(v2_export.status(), StatusCode::OK);
+        let v2_pause = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/torrents/pause")
+                    .header(header::AUTHORIZATION, "Bearer secret-pw")
+                    .body(Body::from(format!("hashes={v2_hash}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(v2_pause.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn qbit_post_supported_on_all_read_endpoints_with_urlencoded_bodies() {
+        let base = std::env::temp_dir().join(format!("monarr-qbit-post-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let backend = Arc::new(MockQbitBackend::new(base.clone(), Some("secret-pw")));
+        let bridge = Arc::new(MockQbitBridge {
+            reannounced: Arc::new(Mutex::new(Vec::new())),
+            renamed: Arc::new(Mutex::new(Vec::new())),
+            cats: Mutex::new(Vec::new()),
+            tags: Mutex::new(Vec::new()),
+        });
+        let (app, _) = build_test_app(Arc::clone(&backend), Some(bridge));
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+
+        for no_param_read in [
+            "/api/v2/app/version",
+            "/api/v2/app/webapiVersion",
+            "/api/v2/app/buildInfo",
+            "/api/v2/app/defaultSavePath",
+            "/api/v2/app/preferences",
+            "/api/v2/transfer/info",
+            "/api/v2/transfer/downloadLimit",
+            "/api/v2/transfer/uploadLimit",
+            "/api/v2/transfer/speedLimitsMode",
+            "/api/v2/torrents/categories",
+            "/api/v2/torrents/tags",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(no_param_read)
+                        .header(header::AUTHORIZATION, "Bearer secret-pw")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::OK,
+                "POST failed on {no_param_read}"
+            );
+        }
+
+        for (ep, body_str) in [
+            ("/api/v2/sync/maindata", "rid=0".to_string()),
+            ("/api/v2/sync/torrentPeers", format!("hash={hash}&rid=1")),
+            ("/api/v2/torrents/info", "category=tv&limit=1".to_string()),
+            ("/api/v2/torrents/files", format!("hash={hash}&indexes=0")),
+            ("/api/v2/torrents/trackers", format!("hash={hash}")),
+            ("/api/v2/torrents/webseeds", format!("hash={hash}")),
+            ("/api/v2/torrents/properties", format!("hash={hash}")),
+            ("/api/v2/torrents/pieceStates", format!("hash={hash}")),
+            ("/api/v2/torrents/export", format!("hash={hash}")),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(ep)
+                        .header(header::AUTHORIZATION, "Bearer secret-pw")
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(body_str))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "POST form failed on {ep}");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn qbit_torrents_add_bounds_and_delegated_remote_fetch() {
+        let base =
+            std::env::temp_dir().join(format!("monarr-qbit-addlim-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let backend = Arc::new(MockQbitBackend::new(base.clone(), Some("secret-pw")));
+        let (app, _) = build_test_app(Arc::clone(&backend), None);
+
+        // 1. Exceeding MAX_TORRENT_URLS_PER_ADD (32) fails with 400.
+        let too_many_urls: String = (0..=MAX_TORRENT_URLS_PER_ADD)
+            .map(|i| format!("magnet:?xt=urn:btih:{i:040x}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let many_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("urls", &too_many_urls)
+            .finish();
+        let many_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/torrents/add")
+                    .header(header::AUTHORIZATION, "Bearer secret-pw")
+                    .body(Body::from(many_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(many_res.status(), StatusCode::BAD_REQUEST);
+        assert!(backend.last_add.lock().unwrap().is_none());
+
+        // 2. Delegated fetch_remote_torrent_url takes precedence over built-in HTTP fetcher.
+        let delegated_torrent = b"d4:infod4:name9:delegatede4:testi1ee".to_vec();
+        let delegated_clone = delegated_torrent.clone();
+        *backend.remote_fetch_handler.lock().unwrap() = Some(Box::new(move |url, max_bytes| {
+            assert_eq!(max_bytes, MAX_TORRENT_URL_BYTES);
+            if url.contains("delegated.example") {
+                Some(Ok(delegated_clone.clone()))
+            } else if url.contains("denied.example") {
+                Some(Err((
+                    StatusCode::FORBIDDEN,
+                    "delegated proxy blocked".into(),
+                )))
+            } else if url.contains("bigchunk.example") {
+                Some(Ok(vec![b'a'; 12 * 1024 * 1024]))
+            } else {
+                None
+            }
+        }));
+        let del_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("urls", "https://delegated.example/a.torrent")
+            .finish();
+        let del_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/torrents/add")
+                    .header(header::AUTHORIZATION, "Bearer secret-pw")
+                    .body(Body::from(del_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::OK);
+        assert_eq!(backend.remote_fetch_calls.lock().unwrap().len(), 1);
+        match backend.last_add.lock().unwrap().take().unwrap().source {
+            TransferSource::TorrentBytes(b) => assert_eq!(b, delegated_torrent),
+            other => panic!("expected TorrentBytes, got {other:?}"),
+        }
+
+        // 3. Cumulative total > MAX_TOTAL_FETCHED_ADD_BYTES (3 x 12 MiB = 36 MiB > 32 MiB) -> 413.
+        let over_total_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair(
+                "urls",
+                "https://bigchunk.example/1.torrent\nhttps://bigchunk.example/2.torrent\nhttps://bigchunk.example/3.torrent",
+            )
+            .finish();
+        let over_total_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/torrents/add")
+                    .header(header::AUTHORIZATION, "Bearer secret-pw")
+                    .body(Body::from(over_total_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(over_total_res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(backend.last_add.lock().unwrap().is_none());
+
+        // 4. Delegated fetch error propagates without falling back.
+        let denied_body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("urls", "https://denied.example/a.torrent")
+            .finish();
+        let denied_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/torrents/add")
+                    .header(header::AUTHORIZATION, "Bearer secret-pw")
+                    .body(Body::from(denied_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied_res.status(), StatusCode::FORBIDDEN);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn qbit_info_pagination_empty_filters_and_preferences_overlay_isolation() {
+        let base = std::env::temp_dir().join(format!("monarr-qbit-p19-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let backend = Arc::new(MockQbitBackend::new(base.clone(), Some("secret-pw")));
+        {
+            let mut list = backend.transfers.lock().unwrap();
+            list[0].name = "A_Categorized_Tagged".into();
+            for (idx, (cat, tags)) in [
+                (None, vec![]),
+                (Some("   ".to_string()), vec!["4k".to_string()]),
+                (Some("movies".to_string()), vec![]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let h = format!("{:040x}", idx + 2);
+                list.push(TransferInfo {
+                    id: h.clone(),
+                    info_hash: h,
+                    name: format!("Item_{idx}"),
+                    backend: TransferBackendKind::NativeBt,
+                    state: TransferState::Seeding,
+                    is_private: true,
+                    tracker_domain: None,
+                    tracker_status: None,
+                    category: cat,
+                    tags,
+                    save_path: base.clone(),
+                    total_bytes: 1000,
+                    downloaded_bytes: 1000,
+                    uploaded_bytes: 0,
+                    download_rate_bps: 0,
+                    upload_rate_bps: 0,
+                    progress: 1.0,
+                    ratio: 0.0,
+                    seed_time_secs: 0,
+                    added_at: Utc::now(),
+                    completed_at: Some(Utc::now()),
+                    files: Vec::new(),
+                    last_activity_at: None,
+                    ratio_limit: None,
+                    seeding_time_limit_mins: None,
+                    inactive_seeding_time_limit_mins: None,
+                    client_state: None,
+                });
+            }
+        }
+        let (app, _) = build_test_app(Arc::clone(&backend), None);
+
+        // limit=0 means unlimited (all 4 items).
+        let lim0_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/torrents/info?sort=name&limit=0")
+                    .header(header::AUTHORIZATION, "Bearer secret-pw")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let lim0: Vec<Value> = serde_json::from_slice(
+            &axum::body::to_bytes(lim0_res.into_body(), 64_000)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lim0.len(), 4);
+
+        // Negative offset indexes from the end.
+        let neg_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/torrents/info")
+                    .header(header::AUTHORIZATION, "Bearer secret-pw")
+                    .body(Body::from("sort=name&offset=-2&limit=1"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let neg_arr: Vec<Value> = serde_json::from_slice(
+            &axum::body::to_bytes(neg_res.into_body(), 64_000)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(neg_arr.len(), 1);
+        assert_eq!(neg_arr[0]["name"], "Item_1");
+
+        // category="" matches uncategorized only (Item_0, Item_1).
+        let uncat_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/torrents/info?sort=name&category=")
+                    .header(header::AUTHORIZATION, "Bearer secret-pw")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let uncat: Vec<Value> = serde_json::from_slice(
+            &axum::body::to_bytes(uncat_res.into_body(), 64_000)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(uncat.len(), 2);
+        assert_eq!(uncat[0]["name"], "Item_0");
+        assert_eq!(uncat[1]["name"], "Item_1");
+
+        // tag="" matches untagged only (Item_0, Item_2).
+        let untag_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/torrents/info?sort=name&tag=")
+                    .header(header::AUTHORIZATION, "Bearer secret-pw")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let untag: Vec<Value> = serde_json::from_slice(
+            &axum::body::to_bytes(untag_res.into_body(), 64_000)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(untag.len(), 2);
+        assert_eq!(untag[0]["name"], "Item_0");
+        assert_eq!(untag[1]["name"], "Item_2");
+
+        // setPreferences rejects non-boolean dht/pex/lsd with 400 Bad Request.
+        for bad_pref in [r#"{"dht":"true"}"#, r#"{"pex":1}"#, r#"{"lsd":null}"#] {
+            let bad_res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v2/app/setPreferences")
+                        .header(header::AUTHORIZATION, "Bearer secret-pw")
+                        .body(Body::from(bad_pref))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // Backend-managed keys must NOT shadow live backend state in overlay preferences.
+        let custom_save = base.join("tv");
+        std::fs::create_dir_all(&custom_save).unwrap();
+        let set_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/app/setPreferences")
+                    .header(header::AUTHORIZATION, "Bearer secret-pw")
+                    .body(Body::from(
+                        json!({
+                            "save_path": custom_save,
+                            "listen_port": 9999,
+                            "dht": false,
+                            "max_connec_per_torrent": 42,
+                            "dl_limit": 1234,
+                            "max_active_downloads": 2,
+                            "locale": "en_US",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_res.status(), StatusCode::OK);
+
+        // Simulate backend live state update independently from overlay.
+        *backend.runtime_settings_override.lock().unwrap() = Some(QbitRuntimeSettings {
+            download_dir: base.join("live-updated").to_string_lossy().to_string(),
+            download_roots: vec![base.clone()],
+            listen_port: 51413,
+            max_global_peers: 350,
+            max_peers_per_torrent: 77,
+            dht_enabled: true,
+            pex_enabled: false,
+            lsd_enabled: false,
+        });
+        let prefs_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v2/app/preferences")
+                    .header(header::AUTHORIZATION, "Bearer secret-pw")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let prefs_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(prefs_res.into_body(), 64_000)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            prefs_json["save_path"],
+            base.join("live-updated").to_string_lossy().to_string()
+        );
+        assert_eq!(prefs_json["listen_port"], 51413);
+        assert_eq!(prefs_json["dht"], true);
+        assert_eq!(prefs_json["max_connec_per_torrent"], 77);
+        assert_eq!(prefs_json["locale"], "en_US");
 
         let _ = std::fs::remove_dir_all(&base);
     }
