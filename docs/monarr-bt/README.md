@@ -152,7 +152,7 @@ cookie_secure = false # Set true behind HTTPS reverse proxy
 
 ## 5. Optional CAPMail v0.1 Control-Plane Capabilities, Alerts & Remote HITL (`[capmail]`)
 
-`monarr-bt` integrates pure-Rust Muddle Box **CAPMail v0.1** (`monarr-capmail`) for least-privilege scoped `cap1.<b64url>` bearer tokens, encrypted-at-rest Ed25519 custody (`0600` `[daemon].data_dir/.capmail.key`), SSRF-safe outbound `EventBus` alerting, and cryptographic out-of-band human-in-the-loop (HITL) approval (`A2aApprovalRequest` / `A2aApprovalDecision`).
+`monarr-bt` integrates pure-Rust Muddle Box **CAPMail v0.1** (`monarr-capmail`) for least-privilege scoped `cap1.<b64url>` bearer tokens, `0600` PKCS#8 v2 Ed25519 key custody (`[daemon].data_dir/.capmail.key` written atomically with `0700` parent dirs, `O_CREAT | O_EXCL | O_NOFOLLOW` symlink guards, and `Zeroizing` in memory), SSRF-safe outbound `EventBus` alerting, and cryptographic out-of-band human-in-the-loop (HITL) approval (`A2aApprovalRequest` / `A2aApprovalDecision`).
 
 ### 5.1 CLI Capability Lifecycle (`monarr-bt capmail`)
 ```bash
