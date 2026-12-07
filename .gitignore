@@ -14,5 +14,15 @@ docker/assistant/agy-guard
 docker/assistant/__pycache__/
 *.pyc
 monarr-data/
+docs/plans/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.sqlite
+*.sqlite3
+/target*/
+/crates/*/target/
 
 

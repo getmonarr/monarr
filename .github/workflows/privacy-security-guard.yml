@@ -1,0 +1,140 @@
+name: Privacy & Security Guard
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: privacy-security-guard-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secret-and-leak-guard:
+    name: Gitleaks & Tracked Leak Guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Install pinned gitleaks (v8.30.1)
+        shell: bash
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          archive="${tmp_dir}/gitleaks.tar.gz"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o "$archive"
+          echo "${GITLEAKS_SHA256}  ${archive}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/gitleaks-bin"
+          tar -xzf "$archive" -C "${RUNNER_TEMP}/gitleaks-bin" gitleaks
+          chmod 0755 "${RUNNER_TEMP}/gitleaks-bin/gitleaks"
+          echo "${RUNNER_TEMP}/gitleaks-bin" >> "${GITHUB_PATH}"
+          "${RUNNER_TEMP}/gitleaks-bin/gitleaks" version
+
+      - name: Run gitleaks on git history (HEAD and PR range)
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          gitleaks detect --source . --log-opts="HEAD" --no-banner --redact
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ] && [ -n "${PR_HEAD_SHA}" ]; then
+            gitleaks detect --source . --log-opts="${PR_BASE_SHA}..${PR_HEAD_SHA}" --no-banner --redact
+          fi
+
+      - name: Run gitleaks on working tree (--no-git)
+        shell: bash
+        run: |
+          set -euo pipefail
+          gitleaks detect --source . --no-git --no-banner --redact
+
+      - name: Enforce tracked path and local-leak shell guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          tracked = [
+              p for p in subprocess.check_output(["git", "ls-files", "-z"]).split(b"\x00")
+              if p
+          ]
+
+          forbidden_path_res = [
+              re.compile(r"^docs/plans/"),
+              re.compile(r"\.(pem|key|db|sqlite|sqlite3)$", re.IGNORECASE),
+          ]
+          env_re = re.compile(r"(^|/)\.env(\.|$)")
+          env_example_re = re.compile(r"(^|/)\.env\.example$")
+
+          leak_res = [
+              ("local-macos-user-path", re.compile(r"/Users/(?!(?:alice|runner)(?:[^a-zA-Z0-9._-]|$))[a-zA-Z0-9._-]+")),
+              ("local-macos-volume-path", re.compile(r"/Volumes/")),
+              ("nas-qnap-zfs-path", re.compile(r"/share/ZFS[0-9]+_DATA")),
+              ("nas-qpkg-path", re.compile(r"[.]qpkg/")),
+              ("nas-container-private-path", re.compile(r"[.]container-private/")),
+          ]
+
+          excluded_content_files = {
+              ".gitleaks.toml",
+              ".github/workflows/privacy-security-guard.yml",
+          }
+
+          violations = []
+          for raw_path in tracked:
+              path = raw_path.decode("utf-8", errors="replace")
+              if any(rx.search(path) for rx in forbidden_path_res) or (
+                  env_re.search(path) and not env_example_re.search(path)
+              ):
+                  violations.append(f"forbidden tracked file path: {path}")
+                  continue
+
+              if path in excluded_content_files:
+                  continue
+
+              if os.path.islink(raw_path):
+                  target = os.readlink(raw_path)
+                  target_str = target.decode("utf-8", errors="replace") if isinstance(target, bytes) else target
+                  for rule_id, rx in leak_res:
+                      if rx.search(target_str):
+                          violations.append(f"{path}: symlink target matched {rule_id}")
+                  continue
+
+              try:
+                  with open(raw_path, "rb") as fh:
+                      data = fh.read()
+              except OSError as exc:
+                  violations.append(f"unreadable tracked file {path}: {exc}")
+                  continue
+
+              if b"\x00" in data:
+                  continue
+
+              text = data.decode("utf-8", errors="replace")
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  for rule_id, rx in leak_res:
+                      if rx.search(line):
+                          violations.append(f"{path}:{lineno}: matched {rule_id}")
+
+          if violations:
+              for v in violations:
+                  print(f"ERROR: {v}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Privacy/security guard passed across {len(tracked)} tracked files.")
+          PY

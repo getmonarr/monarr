@@ -1,0 +1,137 @@
+title = "Monarr Anti-Leak Gitleaks Config"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "local-macos-user-path"
+description = "Local macOS /Users/<user> filesystem path"
+regex = '''/Users/[a-zA-Z0-9._-]+'''
+
+[[rules.allowlists]]
+description = "Allow synthetic CI and test fixture usernames"
+regexTarget = "match"
+regexes = ['''^/Users/(?:alice|runner)$''']
+
+[[rules]]
+id = "local-macos-volume-path"
+description = "Local macOS /Volumes/<volume> mount path"
+regex = '''/Volumes/[a-zA-Z0-9._-]+'''
+
+[[rules]]
+id = "nas-qnap-zfs-path"
+description = "NAS QNAP ZFS pool path"
+regex = '''/share/ZFS[0-9]+_DATA'''
+
+[[rules]]
+id = "nas-qpkg-path"
+description = "NAS QPKG internal package path"
+regex = '''[.]qpkg/'''
+
+[[rules]]
+id = "nas-container-private-path"
+description = "NAS container-private path"
+regex = '''[.]container-private/'''
+
+[[allowlists]]
+description = "Exclude gitignored local build, cache, and vault directories from --no-git scans"
+paths = [
+  '''(?:^|/)target(?:-[A-Za-z0-9._-]+)?/''',
+  '''(?:^|/)__pycache__/''',
+  '''\.pyc$''',
+  '''^\.turbocalm_vault/''',
+  '''^\.claude/''',
+]
+
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "Synthetic runtime test fixture in bin/monarr/src/runtime.rs"
+condition = "AND"
+paths = ['''^bin/monarr/src/runtime\.rs$''']
+regexTarget = "match"
+regexes = ['''ptp-key-123456''']
+
+[[rules.allowlists]]
+description = "Synthetic transition test fixtures in bin/monarr/src/transition.rs"
+condition = "AND"
+paths = ['''^bin/monarr/src/transition\.rs$''']
+regexTarget = "match"
+regexes = [
+  '''SENTINEL-PERSIST-KEY-4455''',
+  '''^hex_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"$''',
+]
+
+[[rules.allowlists]]
+description = "Synthetic dial key names in crates/monarr-bt/src/dials.rs"
+condition = "AND"
+paths = ['''^crates/monarr-bt/src/dials\.rs$''']
+regexTarget = "match"
+regexes = [
+  '''owner_quota_med_3m''',
+  '''owner_quota_std_1m''',
+]
+
+[[rules.allowlists]]
+description = "Synthetic passkey fixture in crates/monarr-bt/tests/swarm_conformance.rs"
+condition = "AND"
+paths = ['''^crates/monarr-bt/tests/swarm_conformance\.rs$''']
+regexTarget = "match"
+regexes = ['''passkey=0123456789abcdef0123456789abcdef''']
+
+[[rules.allowlists]]
+description = "Synthetic passkey fixture in crates/monarr-core/src/passkey.rs"
+condition = "AND"
+paths = ['''^crates/monarr-core/src/passkey\.rs$''']
+regexTarget = "match"
+regexes = ['''a1b2c3d4e5f60718293a4b5c6d7e8f90''']
+
+[[rules.allowlists]]
+description = "Synthetic AES key fixtures in crates/monarr-core/src/vault.rs"
+condition = "AND"
+paths = ['''^crates/monarr-core/src/vault\.rs$''']
+regexTarget = "match"
+regexes = [
+  '''0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef''',
+  '''fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210''',
+]
+
+[[rules.allowlists]]
+description = "Synthetic passkey fixture in crates/monarr-indexers/src/filelist.rs"
+condition = "AND"
+paths = ['''^crates/monarr-indexers/src/filelist\.rs$''']
+regexTarget = "match"
+regexes = ['''fl_secret_passkey_789''']
+
+[[rules.allowlists]]
+description = "Synthetic passkey fixture in crates/monarr-indexers/src/hdbits.rs"
+condition = "AND"
+paths = ['''^crates/monarr-indexers/src/hdbits\.rs$''']
+regexTarget = "match"
+regexes = ['''hdb_secret_passkey_012345''']
+
+[[rules.allowlists]]
+description = "Synthetic peer token and RFC 6455 Sec-WebSocket-Key fixtures in crates/monarr-web/src/globe.rs"
+condition = "AND"
+paths = ['''^crates/monarr-web/src/globe\.rs$''']
+regexTarget = "match"
+regexes = [
+  '''p_a1b2c3d4e5f6''',
+  '''p_f6e5d4c3b2a1''',
+  '''dGhlIHNhbXBsZSBub25jZQ==''',
+]
+
+[[rules.allowlists]]
+description = "RFC 6455 Sec-WebSocket-Key sample nonce in crates/monarr-web/src/lib.rs"
+condition = "AND"
+paths = ['''^crates/monarr-web/src/lib\.rs$''']
+regexTarget = "match"
+regexes = ['''dGhlIHNhbXBsZSBub25jZQ==''']
+
+[[rules.allowlists]]
+description = "RFC 6455 Sec-WebSocket-Key sample nonce in crates/monarr-web/src/parity_tests.rs"
+condition = "AND"
+paths = ['''^crates/monarr-web/src/parity_tests\.rs$''']
+regexTarget = "match"
+regexes = ['''dGhlIHNhbXBsZSBub25jZQ==''']
