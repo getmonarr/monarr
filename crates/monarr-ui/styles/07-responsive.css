@@ -293,6 +293,10 @@
     overflow-y: auto;
     z-index: 20;
   }
+  .globe-table-drawer .table-wrap {
+    max-height: 42vh;
+    max-height: 42dvh;
+  }
   .cal-dow {
     padding: 6px 2px;
     font-size: 11px;
@@ -369,6 +373,15 @@
     height: auto;
     max-height: 68vh;
     min-height: 300px;
+  }
+  .vlist-viewport,
+  .vlist-viewport.epg-viewport,
+  .epg-viewport {
+    height: clamp(280px, 52vh, 520px);
+    height: clamp(280px, 52dvh, 520px);
+  }
+  .fill-pane {
+    min-height: 200px;
   }
 }
 

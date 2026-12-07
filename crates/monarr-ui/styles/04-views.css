@@ -1419,7 +1419,7 @@
 .event-feed {
   display: flex;
   flex-direction: column;
-  max-height: 360px;
+  max-height: var(--scroll-md);
   overflow-y: auto;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
@@ -1491,7 +1491,7 @@
   background: var(--bg-inset);
   border: 1px solid var(--border-subtle);
   overflow: auto;
-  max-height: 420px;
+  max-height: var(--scroll-md);
   margin: 0;
   white-space: pre-wrap;
   word-break: break-word;
@@ -1535,11 +1535,17 @@
 }
 
 .vlist-viewport {
-  height: 440px;
+  height: clamp(360px, calc(100vh - 320px), 78vh);
+  height: clamp(360px, calc(100dvh - 320px), 78dvh);
   overflow-y: auto;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   background: var(--bg-inset);
+}
+.vlist-viewport.epg-viewport,
+.epg-viewport {
+  height: clamp(360px, calc(100vh - 340px), 76vh);
+  height: clamp(360px, calc(100dvh - 340px), 76dvh);
 }
 
 .vlist-row {
@@ -1908,7 +1914,7 @@
 }
 
 .ops-scroll-list {
-  max-height: 440px;
+  max-height: var(--scroll-lg);
   overflow-y: auto;
   display: flex;
   flex-direction: column;
@@ -1996,7 +2002,7 @@
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   line-height: 1.5;
-  max-height: 360px;
+  max-height: var(--scroll-md);
   overflow-y: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -2035,7 +2041,7 @@
 }
 
 .table-wrap {
-  overflow-x: auto;
+  overflow: auto;
   max-width: 100%;
   min-width: 0;
 }

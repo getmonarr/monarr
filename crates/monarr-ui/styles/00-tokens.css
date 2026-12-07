@@ -114,6 +114,16 @@
   /* Table Striping */
   --table-stripe: oklch(0.18 0.013 252);
   --table-hover: oklch(0.24 0.02 238);
+
+  /* Responsive Scroll Viewport Tokens */
+  --scroll-xs: clamp(180px, 28vh, 380px);
+  --scroll-xs: clamp(180px, 28dvh, 380px);
+  --scroll-sm: clamp(220px, 36vh, 520px);
+  --scroll-sm: clamp(220px, 36dvh, 520px);
+  --scroll-md: clamp(280px, 48vh, 720px);
+  --scroll-md: clamp(280px, 48dvh, 720px);
+  --scroll-lg: clamp(340px, 60vh, 880px);
+  --scroll-lg: clamp(340px, 60dvh, 880px);
 }
 
 :root[data-theme="light"] {
