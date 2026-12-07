@@ -142,8 +142,9 @@ struct AlertDeliveryState {
 }
 
 pub struct CapMailRuntime {
+    active: bool,
     cfg: Arc<StdRwLock<CapMailConfig>>,
-    key: DaemonEd25519Key,
+    key: Option<DaemonEd25519Key>,
     key_path: PathBuf,
     db: Database,
     revocations: InMemoryRevocationChecker,
@@ -168,20 +169,27 @@ impl CapMailRuntime {
         cfg: Arc<StdRwLock<CapMailConfig>>,
         key_path: PathBuf,
         db: Database,
+        active: bool,
     ) -> Result<Arc<Self>> {
-        let key = load_or_create_key_0600(&key_path).map_err(|e| {
-            MonarrError::Config(format!(
-                "failed to load or create CAPMail Ed25519 key '{}': {e}",
-                key_path.display()
-            ))
-        })?;
         let revocations = InMemoryRevocationChecker::new();
-        let indexed = load_revoked_index(&db).await?;
-        for tid in indexed {
-            revocations.revoke(tid);
-        }
+        let key = if active {
+            let loaded = load_or_create_key_0600(&key_path).map_err(|e| {
+                MonarrError::Config(format!(
+                    "failed to load or create CAPMail Ed25519 key '{}': {e}",
+                    key_path.display()
+                ))
+            })?;
+            let indexed = load_revoked_index(&db).await?;
+            for tid in indexed {
+                revocations.revoke(tid);
+            }
+            Some(loaded)
+        } else {
+            None
+        };
 
         Ok(Arc::new(Self {
+            active,
             cfg,
             key,
             key_path,
@@ -204,12 +212,19 @@ impl CapMailRuntime {
         }))
     }
 
+    pub fn is_active(&self) -> bool {
+        self.active && self.key.is_some() && self.config_snapshot().enabled
+    }
+
     pub fn key_path(&self) -> &Path {
         &self.key_path
     }
 
     pub fn public_key_b64(&self) -> String {
-        self.key.public_key_b64()
+        self.key
+            .as_ref()
+            .map(DaemonEd25519Key::public_key_b64)
+            .unwrap_or_default()
     }
 
     pub fn config_snapshot(&self) -> CapMailConfig {
@@ -239,15 +254,21 @@ impl CapMailRuntime {
         required_http_scope: Option<&str>,
     ) -> std::result::Result<McpCallerPolicy, CapabilityError> {
         let cfg = self.config_snapshot();
-        if !cfg.enabled {
+        if !self.active || !cfg.enabled {
             self.auth_denials.fetch_add(1, Ordering::Relaxed);
             return Err(CapabilityError::ScopeDenied(
-                "CAPMail capability auth is disabled by [capmail].enabled = false".into(),
+                "CAPMail capability auth is inactive (restricted to remote installs with [daemon].deployment_mode = \"remote\" and [capmail].enabled = true)".into(),
             ));
         }
+        let Some(ref key) = self.key else {
+            self.auth_denials.fetch_add(1, Ordering::Relaxed);
+            return Err(CapabilityError::ScopeDenied(
+                "CAPMail identity key is not loaded".into(),
+            ));
+        };
 
         let (token, scope) = match decode_and_verify_cap_token(
-            &self.key.public_key_bytes(),
+            &key.public_key_bytes(),
             raw_token,
             &self.revocations,
         ) {
@@ -346,11 +367,11 @@ impl CapMailRuntime {
         card: &SemanticCard,
     ) -> std::result::Result<Value, ApprovalDecisionError> {
         let cfg = self.config_snapshot();
-        if !cfg.enabled {
+        if !self.active || !cfg.enabled {
             return Err(ApprovalDecisionError::new(
                 StatusCode::FORBIDDEN,
                 "capmail_disabled",
-                "CAPMail is disabled by [capmail].enabled = false",
+                "CAPMail is inactive (restricted to remote installs with [daemon].deployment_mode = \"remote\" and [capmail].enabled = true)",
             ));
         }
 
@@ -544,9 +565,9 @@ impl CapMailRuntime {
             args_sha256,
             args_sha256_without_aid,
         } = ctx;
-        if !cfg.enabled {
+        if !self.active || !cfg.enabled {
             return Err(MonarrError::Policy(
-                "remote HITL approval required, but [capmail].enabled = false".into(),
+                "remote HITL approval required, but CAPMail is inactive (requires [daemon].deployment_mode = \"remote\" and [capmail].enabled = true)".into(),
             ));
         }
 
@@ -984,11 +1005,20 @@ impl CapMailRuntime {
 
     pub async fn status_snapshot(&self) -> CapMailStatusSnapshot {
         let cfg = self.config_snapshot();
-        let revoked_count = load_revoked_index(&self.db)
-            .await
-            .map(|v| v.len())
-            .unwrap_or(0);
-        let (key_permissions_ok, key_mode) = inspect_key_file_permissions(&self.key_path);
+        let active = self.is_active();
+        let revoked_count = if active {
+            load_revoked_index(&self.db)
+                .await
+                .map(|v| v.len())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let (key_permissions_ok, key_mode) = if active || self.key_path.exists() {
+            inspect_key_file_permissions(&self.key_path)
+        } else {
+            (true, None)
+        };
         let alert_state = self
             .alert_state
             .read()
@@ -996,9 +1026,9 @@ impl CapMailRuntime {
             .clone();
 
         CapMailStatusSnapshot {
-            enabled: cfg.enabled,
+            enabled: active,
             node_domain: cfg.node_domain,
-            identity_public_key_b64: self.key.public_key_b64(),
+            identity_public_key_b64: self.public_key_b64(),
             key_path: self.key_path.display().to_string(),
             key_permissions_ok,
             key_mode,
@@ -1051,7 +1081,7 @@ impl CapMailRuntime {
         };
 
         let cfg = self.config_snapshot();
-        if !cfg.enabled {
+        if !self.active || !cfg.enabled {
             return false;
         }
         let Some(rcpt) = cfg
@@ -1118,6 +1148,9 @@ impl CapMailRuntime {
         mut rx: broadcast::Receiver<MonarrEvent>,
         cancel: CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
+        if !self.active {
+            return tokio::spawn(async {});
+        }
         let runtime = Arc::clone(self);
         tokio::spawn(async move {
             loop {
@@ -1143,10 +1176,12 @@ impl CapMailRuntime {
 #[async_trait]
 impl RemoteApprovalGate for CapMailRuntime {
     fn requires_remote_approval_by_default(&self) -> bool {
-        self.cfg
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .require_remote_approval_for_destructive
+        self.is_active()
+            && self
+                .cfg
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .require_remote_approval_for_destructive
     }
 
     async fn request_or_verify_approval(
@@ -1227,9 +1262,9 @@ impl RemoteApprovalGate for CapMailRuntime {
             }
         }
 
-        if !cfg.enabled {
+        if !self.active || !cfg.enabled {
             return Err(MonarrError::Policy(
-                "remote HITL approval required, but [capmail].enabled = false".into(),
+                "remote HITL approval required, but CAPMail is inactive (requires [daemon].deployment_mode = \"remote\" and [capmail].enabled = true)".into(),
             ));
         }
 

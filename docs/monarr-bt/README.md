@@ -10,7 +10,11 @@ For tracker-staff protocol verification details, see [TRACKER_COMPLIANCE.md](TRA
 
 ### 1.1 Initialize Config & Directories
 ```bash
+# Local / co-located install (default: deployment_mode = "local", CAPMail hard-disabled)
 monarr-bt init --dir ./monarr-bt-data
+
+# Remote seedbox / torrent client install where monarr runs locally (sets deployment_mode = "remote")
+monarr-bt init --dir ./monarr-bt-data --remote
 ```
 `init` creates `0700` state/data directories, writes a `0600` `monarr-bt.toml` pre-populated with a 32-byte random hex `[mcp].auth_token`, and prints ready-to-paste MCP client snippets.
 
@@ -150,9 +154,12 @@ cookie_secure = false # Set true behind HTTPS reverse proxy
 
 ---
 
-## 5. Optional CAPMail v0.1 Control-Plane Capabilities, Alerts & Remote HITL (`[capmail]`)
+## 5. Optional CAPMail v0.1 Control-Plane Capabilities, Alerts & Remote HITL (`[capmail]`, Remote-Only)
 
-`monarr-bt` integrates pure-Rust Muddle Box **CAPMail v0.1** (`monarr-capmail`) for least-privilege scoped `cap1.<b64url>` bearer tokens, encrypted-at-rest Ed25519 custody (`0600` `[daemon].data_dir/.capmail.key`), SSRF-safe outbound `EventBus` alerting, and cryptographic out-of-band human-in-the-loop (HITL) approval (`A2aApprovalRequest` / `A2aApprovalDecision`).
+> [!IMPORTANT]
+> CAPMail (`[capmail]`) is **strictly restricted to remote torrent client installs** where `monarr` runs locally and `monarr-bt` runs on a remote host (`[daemon].deployment_mode = "remote"`). Local installs (`deployment_mode = "local"`, the default) reject `[capmail].enabled = true` fail-closed, create no `.capmail.key`, do not mount `/api/v1/capmail/*` routes, and reject `Bearer cap1.<...>` tokens with `403 capmail_disabled`.
+
+`monarr-bt` integrates pure-Rust Muddle Box **CAPMail v0.1** (`monarr-capmail`) for least-privilege scoped `cap1.<b64url>` bearer tokens, `0600` PKCS#8 v2 Ed25519 key custody (`[daemon].data_dir/.capmail.key` written atomically with `0700` parent dirs, `O_CREAT | O_EXCL | O_NOFOLLOW` symlink guards, and `Zeroizing` in memory), SSRF-safe outbound `EventBus` alerting, and cryptographic out-of-band human-in-the-loop (HITL) approval (`A2aApprovalRequest` / `A2aApprovalDecision`).
 
 ### 5.1 CLI Capability Lifecycle (`monarr-bt capmail`)
 ```bash

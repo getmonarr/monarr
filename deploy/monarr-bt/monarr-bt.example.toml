@@ -3,6 +3,8 @@
 #   monarr-bt init --dir ./monarr-bt-data
 
 [daemon]
+# "local" (default, co-located with monarr) or "remote" (remote torrent client; required for [capmail]).
+deployment_mode = "local"
 data_dir = "./monarr-bt-data"
 download_roots = ["./monarr-bt-data/downloads"]
 # Non-loopback bindings fail closed unless [mcp].auth_token is >= 16 characters.
@@ -77,6 +79,7 @@ toolsets = ["core", "bt", "transfers"]
 
 # Optional Muddle Box CAPMail v0.1 federation, scoped capability tokens (cap1.<b64url>),
 # EventBus operational alerting, and out-of-band HITL approval for destructive MCP tools.
+# Strictly restricted to remote torrent client installs ([daemon].deployment_mode = "remote").
 [capmail]
 enabled = false
 node_domain = "monarr-bt.local"

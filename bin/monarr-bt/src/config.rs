@@ -20,10 +20,32 @@ pub const DEFAULT_DATA_DIR: &str = "./monarr-bt-data";
 pub const DEFAULT_HTTP_BIND: &str = "127.0.0.1:8790";
 pub const MIN_NON_LOOPBACK_TOKEN_LEN: usize = 16;
 
+/// Deployment topology for this `monarr-bt` daemon (`"local"` default vs `"remote"`).
+///
+/// CAPMail (`[capmail]`) is strictly restricted to `"remote"` torrent client installs where
+/// `monarr` runs locally and `monarr-bt` runs on a remote host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeploymentMode {
+    #[default]
+    Local,
+    Remote,
+}
+
+impl DeploymentMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Remote => "remote",
+        }
+    }
+}
+
 /// Standalone daemon operational, HTTP, and private-only admission settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DaemonConfig {
+    pub deployment_mode: DeploymentMode,
     pub data_dir: PathBuf,
     pub download_roots: Vec<PathBuf>,
     pub http_bind: String,
@@ -36,6 +58,7 @@ impl Default for DaemonConfig {
     fn default() -> Self {
         let data_dir = PathBuf::from(DEFAULT_DATA_DIR);
         Self {
+            deployment_mode: DeploymentMode::Local,
             download_roots: vec![data_dir.join("downloads")],
             data_dir,
             http_bind: DEFAULT_HTTP_BIND.to_string(),
@@ -450,10 +473,22 @@ impl StandaloneBtConfig {
         }
 
         if self.capmail.enabled {
+            if self.daemon.deployment_mode != DeploymentMode::Remote {
+                return Err(MonarrError::Policy(
+                    "refusing [capmail].enabled = true on a local monarr-bt install: CAPMail is restricted to remote torrent client installs where monarr is local and monarr-bt runs remotely ([daemon].deployment_mode = \"remote\")"
+                        .into(),
+                ));
+            }
             validate_capmail_config(&mut self.capmail)?;
         }
 
         Ok(())
+    }
+
+    /// Returns `true` iff this daemon is running in remote topology (`deployment_mode = "remote"`)
+    /// AND `[capmail].enabled = true`.
+    pub fn capmail_active(&self) -> bool {
+        self.daemon.deployment_mode == DeploymentMode::Remote && self.capmail.enabled
     }
 
     pub fn parse_http_bind(&self) -> Result<SocketAddr> {
@@ -581,6 +616,12 @@ impl StandaloneBtConfig {
         }
 
         if self.capmail.enabled {
+            if self.daemon.deployment_mode != DeploymentMode::Remote {
+                return Err(MonarrError::Policy(
+                    "refusing [capmail].enabled = true on a local monarr-bt install: CAPMail is restricted to remote torrent client installs where monarr is local and monarr-bt runs remotely ([daemon].deployment_mode = \"remote\")"
+                        .into(),
+                ));
+            }
             validate_capmail_config(&mut self.capmail)?;
         }
 
@@ -835,11 +876,24 @@ fn normalize_and_validate_qbit_url_base(raw: &str, mcp_http_path: &str) -> Resul
 }
 
 /// Render a well-commented standalone `monarr-bt.toml` configuration with optional `[qbit]` settings.
+#[cfg(test)]
 pub fn render_annotated_example_toml_with_options(
     token: &str,
     data_dir: &Path,
     qbit_enabled: bool,
     qbit_url_base: &str,
+) -> String {
+    render_annotated_example_toml_with_topology(token, data_dir, qbit_enabled, qbit_url_base, false)
+}
+
+/// Render a well-commented standalone `monarr-bt.toml` configuration specifying local vs remote
+/// deployment topology (`--remote` sets `[daemon].deployment_mode = "remote"`).
+pub fn render_annotated_example_toml_with_topology(
+    token: &str,
+    data_dir: &Path,
+    qbit_enabled: bool,
+    qbit_url_base: &str,
+    remote_mode: bool,
 ) -> String {
     let downloads_dir = data_dir.join("downloads");
     let resume_dir = data_dir.join("bt-resume");
@@ -848,6 +902,11 @@ pub fn render_annotated_example_toml_with_options(
     let resume_lit = toml_path_literal(&resume_dir);
     let tok_lit = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
     let qbit_base_lit = serde_json::to_string(qbit_url_base).unwrap_or_else(|_| "\"\"".to_string());
+    let mode_lit = if remote_mode {
+        "\"remote\""
+    } else {
+        "\"local\""
+    };
 
     format!(
         r#"# monarr-bt standalone private-tracker BitTorrent + MCP configuration
@@ -855,6 +914,9 @@ pub fn render_annotated_example_toml_with_options(
 # Keep permissions 0600 (owner read/write only) because [mcp].auth_token is a bearer credential.
 
 [daemon]
+# Deployment topology: "local" (default, co-located with monarr) or "remote" (remote seedbox/torrent client).
+# CAPMail ([capmail]) is strictly permitted only when deployment_mode = "remote".
+deployment_mode = {mode_lit}
 # Persistent directory for monarr-bt.db (EXCLUSIVE WAL mode) and state.
 data_dir = {data_lit}
 # Allowed canonical download root directories for add_transfer / set_transfer_location.
@@ -930,6 +992,7 @@ cookie_secure = false
 [capmail]
 # Optional Muddle Box CAPMail v0.1 federation, scoped capability tokens (cap1.<b64url>),
 # and out-of-band HITL approval gate for destructive MCP actions.
+# Strictly restricted to remote torrent client installs ([daemon].deployment_mode = "remote").
 enabled = false
 node_domain = "monarr-bt.local"
 # Base URL of your Muddle Box server (must be https:// unless allow_private_endpoints = true).
@@ -1325,12 +1388,23 @@ peer_id_prefix = "-qB5040-"
         use monarr_capmail::{mint_mail_capability, CapabilityClaims, DaemonEd25519Key};
 
         let mut cfg = StandaloneBtConfig::default();
+        assert_eq!(cfg.daemon.deployment_mode, DeploymentMode::Local);
         assert!(!cfg.capmail.enabled);
+        assert!(!cfg.capmail_active());
         assert_eq!(cfg.capmail.node_domain, "monarr-bt.local");
         assert_eq!(cfg.capmail.alert_cooldown_secs, 300);
         assert_eq!(cfg.capmail.approval_ttl_secs, 300);
         assert_eq!(cfg.capmail.max_outbound_pow_bits, 18);
         assert!(!cfg.capmail.allow_private_endpoints);
+
+        // Enabling CAPMail on a local deployment MUST fail closed.
+        let mut local_bad = cfg.clone();
+        local_bad.capmail.enabled = true;
+        let local_err = local_bad.validate().unwrap_err();
+        assert!(
+            matches!(local_err, MonarrError::Policy(_)),
+            "expected Policy error when enabling CAPMail in local mode, got: {local_err}"
+        );
 
         let key = DaemonEd25519Key::generate().unwrap();
         let pub_b64 = key.public_key_b64();
@@ -1353,7 +1427,9 @@ peer_id_prefix = "-qB5040-"
         .unwrap();
         let cap_json = serde_json::to_string(&mail_cap).unwrap();
 
+        cfg.daemon.deployment_mode = DeploymentMode::Remote;
         cfg.capmail.enabled = true;
+        assert!(cfg.capmail_active());
         cfg.capmail.muddle_base_url = Some("https://mail.example.com".into());
         cfg.capmail.muddle_server_pubkey_b64 = Some(pub_b64.clone());
         cfg.capmail.muddle_capability_token_json = Some(SecretString::new(cap_json.clone()));
