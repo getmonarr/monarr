@@ -555,7 +555,7 @@ pub fn CmdPalette() -> impl IntoView {
                         />
                         <kbd>"ESC"</kbd>
                     </div>
-                    <div class="modal-body" style="max-height:420px;gap:4px;padding:10px;">
+                    <div class="modal-body cmd-palette-body">
                         {move || {
                             let list = entries();
                             let sel = selected.get();

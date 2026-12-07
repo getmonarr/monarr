@@ -198,7 +198,7 @@ pub fn GlobeView() -> impl IntoView {
                             <strong style="font-size:12.5px;">"Synchronized Peer List (Zero-IP Privacy)"</strong>
                             <button class="btn xs" type="button" data-gaction="toggleTable">"Hide"</button>
                         </div>
-                        <div class="table-wrap" style="max-height:200px;">
+                        <div class="table-wrap">
                             <table>
                                 <thead><tr><th>"Location"</th><th>"Client / Backend"</th><th>"Network / ASN"</th><th>"Down"</th><th>"Up"</th><th>"State / RTT"</th></tr></thead>
                                 <tbody id="globe-peer-tbody"></tbody>

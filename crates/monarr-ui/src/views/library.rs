@@ -1129,7 +1129,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
 
         let results_list = el_s(
             "stack",
-            "max-height:280px;overflow-y:auto;",
+            "max-height:var(--scroll-sm);overflow-y:auto;",
             vec![dyn_v(move || {
                 let rows: Vec<AnyView> = lookup_results
                     .get()

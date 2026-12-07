@@ -166,7 +166,7 @@ pub fn RawJsonDetails(
     view! {
         <details class="debug-raw">
             <summary>{label}</summary>
-            <pre class="code-block sensitive-text" style="max-height:260px;margin-top:6px;">{pretty}</pre>
+            <pre class="code-block sensitive-text" style="max-height:var(--scroll-sm);margin-top:6px;">{pretty}</pre>
         </details>
     }
     .into_any()

@@ -403,9 +403,19 @@ mod pk {
             .into_any()
     }
 
-    pub fn table_custom(ths: Vec<AnyView>, max_h: &'static str, rows: Vec<AnyView>) -> AnyView {
+    pub fn table_custom_cls(
+        ths: Vec<AnyView>,
+        extra_cls: &'static str,
+        max_h: &'static str,
+        rows: Vec<AnyView>,
+    ) -> AnyView {
+        let cls = if extra_cls.is_empty() {
+            "table-wrap".to_string()
+        } else {
+            format!("table-wrap {extra_cls}")
+        };
         view! {
-            <div class="table-wrap" style=max_h>
+            <div class=cls style=max_h>
                 <table>
                     <thead><tr>{ths}</tr></thead>
                     <tbody>{rows}</tbody>
@@ -413,6 +423,19 @@ mod pk {
             </div>
         }
         .into_any()
+    }
+
+    pub fn table_raw_cls(
+        headers: &'static [&'static str],
+        extra_cls: &'static str,
+        max_h: &'static str,
+        rows: Vec<AnyView>,
+    ) -> AnyView {
+        let ths: Vec<AnyView> = headers
+            .iter()
+            .map(|&h| view! { <th>{h}</th> }.into_any())
+            .collect();
+        table_custom_cls(ths, extra_cls, max_h, rows)
     }
 
     pub fn td_stop(child: AnyView) -> AnyView {
@@ -3719,12 +3742,8 @@ fn transfer_inspector_drawer(
                         ])
                     })
                     .collect();
-                stack.push(pk::table_custom(
-                    ths,
-                    "max-height:46vh;overflow-y:auto;",
-                    rows,
-                ));
-                k::div("stack", stack)
+                stack.push(pk::table_custom_cls(ths, "fill-scroll", "", rows));
+                k::div("stack fill-pane", stack)
             }
             "peers" => {
                 let peers = arr_field(&d, &["peers"]).to_vec();
@@ -3849,12 +3868,13 @@ fn transfer_inspector_drawer(
                     })
                     .collect();
                 k::div(
-                    "stack",
+                    "stack fill-pane",
                     vec![
                         k::div_text("field-label", count_lbl),
-                        hk::table_raw(
+                        pk::table_raw_cls(
                             &["Peer", "Client", "Proto / Flags", "↓ / ↑", "RTT", "Action"],
-                            "max-height:48vh;overflow-y:auto;",
+                            "fill-scroll",
+                            "",
                             rows,
                         ),
                     ],
@@ -3948,12 +3968,13 @@ fn transfer_inspector_drawer(
                         ])
                     })
                     .collect();
-                stack.push(hk::table_raw(
+                stack.push(pk::table_raw_cls(
                     &["Tier", "Tracker URL", "Status", "S / L / P", "Message"],
-                    "max-height:46vh;overflow-y:auto;",
+                    "fill-scroll",
+                    "",
                     rows,
                 ));
-                k::div("stack", stack)
+                k::div("stack fill-pane", stack)
             }
             "limits" => {
                 let h_tune = h_tab.clone();

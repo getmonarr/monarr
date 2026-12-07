@@ -532,21 +532,33 @@ fn detail_drawer(app: AppState) -> AnyView {
                                     ]
                                 })
                                 .collect();
-                            k::table(
+                            k::table_cls(
                                 &["Node", "Title", "Air / Date", "Status", "Action"],
                                 rows,
-                                "max-height:320px;",
+                                "fill-scroll",
+                                "",
                             )
                         };
-                        k::div(
-                            "stack",
-                            vec![k::div(
-                                "card",
+                        let head_right = if total > 120 {
+                            k::div(
+                                "flex wrap",
                                 vec![
-                                    k::card_head(
-                                        "Episodes / Nodes".to_string(),
-                                        k::span("badge", format!("{total} total")),
+                                    k::span(
+                                        "field-hint",
+                                        format!("Showing first 120 of {total} nodes"),
                                     ),
+                                    k::span("badge", format!("{total} total")),
+                                ],
+                            )
+                        } else {
+                            k::span("badge", format!("{total} total"))
+                        };
+                        k::div(
+                            "stack fill-pane",
+                            vec![k::div(
+                                "card fill-card",
+                                vec![
+                                    k::card_head("Episodes / Nodes".to_string(), head_right),
                                     content,
                                 ],
                             )],
@@ -998,6 +1010,15 @@ pub(crate) mod ui_kit {
         rows: Vec<Vec<AnyView>>,
         max_h: &'static str,
     ) -> AnyView {
+        table_cls(headers, rows, "", max_h)
+    }
+
+    pub fn table_cls(
+        headers: &'static [&'static str],
+        rows: Vec<Vec<AnyView>>,
+        extra_cls: &'static str,
+        max_h: &'static str,
+    ) -> AnyView {
         let ths: Vec<AnyView> = headers
             .iter()
             .map(|&h| view! { <th>{h}</th> }.into_any())
@@ -1012,8 +1033,13 @@ pub(crate) mod ui_kit {
                 view! { <tr>{tds}</tr> }.into_any()
             })
             .collect();
+        let cls = if extra_cls.is_empty() {
+            "table-wrap".to_string()
+        } else {
+            format!("table-wrap {extra_cls}")
+        };
         view! {
-            <div class="table-wrap" style=max_h>
+            <div class=cls style=max_h>
                 <table>
                     <thead><tr>{ths}</tr></thead>
                     <tbody>{trs}</tbody>
@@ -1110,7 +1136,7 @@ pub(crate) mod ui_kit {
             table(
                 &["Score", "Lang", "Provider", "Release", "Action"],
                 rows,
-                "max-height:240px;",
+                "max-height:var(--scroll-sm);",
             )
         };
         let mut children = vec![card_head(heading, btn("btn xs", "Clear", on_clear))];
@@ -1702,7 +1728,7 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                                         ]
                                     })
                                     .collect();
-                                k::table(
+                                k::table_cls(
                                     &[
                                         "Decision",
                                         "Release",
@@ -1712,7 +1738,8 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                                         "Action",
                                     ],
                                     tbl_rows,
-                                    "max-height:480px;",
+                                    "fill-scroll-auto",
+                                    "",
                                 )
                             }))
                         }),
