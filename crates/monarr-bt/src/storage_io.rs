@@ -8,7 +8,7 @@ use bytes::Bytes;
 use monarr_core::{MonarrError, Result, TransferContentLayout, TransferFilePriority};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -2040,25 +2040,30 @@ fn ensure_no_symlink_escape_with_canon(
     } else {
         None
     };
+    let mut missing = false;
 
     for comp in rel.components() {
         match comp {
             std::path::Component::Normal(part) => {
                 cur.push(part);
-                match std::fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() {
-                            return Err(MonarrError::Storage(format!(
-                                "symlink escape blocked at '{}' inside save_root '{}'",
-                                cur.display(),
-                                save_root.display()
-                            )));
+                if !missing {
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return Err(MonarrError::Storage(format!(
+                                    "symlink escape blocked at '{}' inside save_root '{}'",
+                                    cur.display(),
+                                    save_root.display()
+                                )));
+                            }
+                            deepest_existing = Some(cur.clone());
                         }
-                        deepest_existing = Some(cur.clone());
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                    Err(e) => {
-                        return Err(MonarrError::Io(e));
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            missing = true;
+                        }
+                        Err(e) => {
+                            return Err(MonarrError::Io(e));
+                        }
                     }
                 }
             }
@@ -2725,7 +2730,7 @@ impl DiskIoEngine {
                     .as_ref()
                     .and_then(|p| p.get(slice.file_idx).copied())
                     == Some(TransferFilePriority::DoNotDownload);
-                if skipped && !slice.path.exists() {
+                if skipped {
                     if let Some((ref pf_store, ref pf_hash)) = partfile {
                         let fps = match full_piece_slices.as_ref() {
                             Some(existing) => existing,
@@ -2760,10 +2765,12 @@ impl DiskIoEngine {
                             continue;
                         }
                     }
-                    return Err(MonarrError::Storage(format!(
-                        "missing boundary partfile slice piece={piece} file_idx={}",
-                        slice.file_idx
-                    )));
+                    if !slice.path.exists() {
+                        return Err(MonarrError::Storage(format!(
+                            "missing boundary partfile slice piece={piece} file_idx={}",
+                            slice.file_idx
+                        )));
+                    }
                 }
                 let file = pool.get_or_open_with_canon(
                     &map.save_root,
@@ -3073,6 +3080,173 @@ impl DiskIoEngine {
         .map_err(|e| MonarrError::Internal(format!("disk write join error: {e}")))?
     }
 
+    /// Materialize boundary slices from `PartfileStore` into newly re-enabled files (`enabled_file_ids`),
+    /// preallocating/opening them safely and returning any pieces in `have` whose on-disk data cannot
+    /// be recovered or verified so callers can clear them from `PiecePicker`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn materialize_reenabled_files(
+        &self,
+        info_hash: [u8; 20],
+        info_hash_hex: String,
+        map: Arc<PieceMap>,
+        have: Bitfield,
+        enabled_file_ids: Vec<usize>,
+        file_priorities: Vec<TransferFilePriority>,
+        partfile: Arc<PartfileStore>,
+    ) -> Result<Vec<u32>> {
+        let mut enabled_set = BTreeSet::new();
+        for fid in enabled_file_ids {
+            if let Some(mf) = map.files.get(fid) {
+                if !mf.is_padding {
+                    enabled_set.insert(fid);
+                }
+            }
+        }
+        if enabled_set.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let enabled_paths: Vec<PathBuf> = enabled_set
+            .iter()
+            .map(|&fid| map.files[fid].path.clone())
+            .collect();
+        let pool = Arc::clone(&self.pool);
+        let cache = Arc::clone(&self.cache);
+        let io_metrics = Arc::clone(&self.io_metrics);
+        let mode = self.preallocation_mode();
+
+        tokio::task::spawn_blocking(move || -> Result<Vec<u32>> {
+            const VERIFY_MAX_OPEN_FILES: usize = 64;
+            let canon_root = map.canonical_save_root().map(Path::to_path_buf);
+            pool.evict_paths(&enabled_paths);
+
+            let mut file_handles: HashMap<usize, File> = HashMap::with_capacity(enabled_set.len());
+            for &fid in &enabled_set {
+                let mf = &map.files[fid];
+                ensure_no_symlink_escape_with_canon(
+                    &map.save_root,
+                    canon_root.as_deref(),
+                    &mf.path,
+                )?;
+                if let Some(parent) = mf.path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if path_is_hardlinked(&mf.path)? {
+                    let _ = break_hardlink_cow(&mf.path)?;
+                }
+                let handle = open_file_nofollow(&mf.path, true)?;
+                if mf.length > 0 && !matches!(mode, PreallocationMode::Sparse) {
+                    let current_len = handle.metadata().map(|m| m.len()).unwrap_or(0);
+                    if current_len < mf.length {
+                        let _ = fallocate_file(&handle, mf.length, mode)?;
+                    }
+                }
+                file_handles.insert(fid, handle);
+            }
+
+            let mut candidate_pieces = BTreeSet::new();
+            for &fid in &enabled_set {
+                if let Some((start_p, end_p)) = map.piece_range_for_file(fid) {
+                    for p in start_p..=end_p {
+                        if have.has(p) {
+                            candidate_pieces.insert(p);
+                        }
+                    }
+                }
+            }
+            if candidate_pieces.is_empty() {
+                pool.evict_paths(&enabled_paths);
+                return Ok(Vec::new());
+            }
+
+            let mut verify_priorities = file_priorities;
+            if verify_priorities.len() < map.files.len() {
+                verify_priorities.resize(map.files.len(), TransferFilePriority::Normal);
+            }
+            for &fid in &enabled_set {
+                if verify_priorities[fid] == TransferFilePriority::DoNotDownload {
+                    verify_priorities[fid] = TransferFilePriority::Normal;
+                }
+            }
+
+            let pf_pair = (Arc::clone(&partfile), info_hash_hex.clone());
+            let mut open_files: LruMap<PathBuf, Option<File>> = LruMap::new();
+            let mut v2_piece_buf = if map.is_pure_v2 {
+                Vec::with_capacity(map.piece_length.min(16 * 1024 * 1024) as usize)
+            } else {
+                Vec::new()
+            };
+            let mut verify_buf = vec![0u8; 64 * 1024];
+            let mut touched_files: HashSet<usize> = HashSet::new();
+            let mut invalidated_pieces = Vec::new();
+
+            for p in candidate_pieces {
+                let Some(piece_sz) = map.piece_size(p) else {
+                    continue;
+                };
+                let slices = map.map_piece_slice(p, 0, piece_sz)?;
+                let mut overlaps_enabled = false;
+                let mut any_missing_from_partfile = false;
+                for slice in &slices {
+                    if !enabled_set.contains(&slice.file_idx) {
+                        continue;
+                    }
+                    overlaps_enabled = true;
+                    if let Some(buf) =
+                        partfile.read_slice(&info_hash_hex, p, slice.file_idx, 0, slice.len)?
+                    {
+                        let handle = file_handles.get(&slice.file_idx).ok_or_else(|| {
+                            MonarrError::Storage(format!(
+                                "missing opened handle for re-enabled file {}",
+                                slice.file_idx
+                            ))
+                        })?;
+                        let write_started = Instant::now();
+                        write_all_at_file(handle, slice.file_offset, &buf)?;
+                        io_metrics.record_write(write_started.elapsed());
+                        touched_files.insert(slice.file_idx);
+                        cache.invalidate_piece(&info_hash, p);
+                    } else {
+                        any_missing_from_partfile = true;
+                    }
+                }
+                if overlaps_enabled && any_missing_from_partfile {
+                    let verified = verify_piece_with_partfile_sync(
+                        &map,
+                        canon_root.as_deref(),
+                        p,
+                        Some(&verify_priorities),
+                        Some(&pf_pair),
+                        None,
+                        &mut open_files,
+                        VERIFY_MAX_OPEN_FILES,
+                        &mut v2_piece_buf,
+                        &mut verify_buf,
+                    )?;
+                    if !verified {
+                        invalidated_pieces.push(p);
+                        cache.invalidate_piece(&info_hash, p);
+                    }
+                }
+            }
+
+            for fid in touched_files {
+                if let Some(handle) = file_handles.get(&fid) {
+                    let started = Instant::now();
+                    handle.sync_data()?;
+                    io_metrics.record_fsync(started.elapsed());
+                }
+            }
+            drop(file_handles);
+            pool.evict_paths(&enabled_paths);
+            Ok(invalidated_pieces)
+        })
+        .await
+        .map_err(|e| {
+            MonarrError::Internal(format!("materialize_reenabled_files join error: {e}"))
+        })?
+    }
+
     pub async fn verify_bitfield(&self, map: Arc<PieceMap>) -> Result<Bitfield> {
         self.verify_bitfield_with_partfile(map, None, None).await
     }
@@ -3122,198 +3296,19 @@ impl DiskIoEngine {
             };
             let mut open_files: LruMap<PathBuf, Option<File>> = LruMap::new();
             for idx in 0..map.piece_count {
-                if cancel_token.is_cancelled() {
-                    return Err(MonarrError::Transfer {
-                        backend: "native_bt".into(),
-                        message: VERIFICATION_CANCELLED_MSG.into(),
-                    });
-                }
                 let piece_idx = idx as u32;
-                let Some(piece_sz) = map.piece_size(piece_idx) else {
-                    if let Some(ref p) = progress_counter {
-                        p.store((idx + 1) as u64, Ordering::Relaxed);
-                    }
-                    continue;
-                };
-                let Ok(slices) = map.map_piece_slice(piece_idx, 0, piece_sz) else {
-                    if let Some(ref p) = progress_counter {
-                        p.store((idx + 1) as u64, Ordering::Relaxed);
-                    }
-                    continue;
-                };
-
-                if map.is_pure_v2 {
-                    let Some(expected_v2) = map.expected_v2_hash(piece_idx) else {
-                        if let Some(ref p) = progress_counter {
-                            p.store((idx + 1) as u64, Ordering::Relaxed);
-                        }
-                        continue;
-                    };
-                    v2_piece_buf.resize(piece_sz, 0);
-                    let mut pos = 0usize;
-                    let mut ok = true;
-                    for slice in slices {
-                        if cancel_token.is_cancelled() {
-                            return Err(MonarrError::Transfer {
-                                backend: "native_bt".into(),
-                                message: VERIFICATION_CANCELLED_MSG.into(),
-                            });
-                        }
-                        if map
-                            .files
-                            .get(slice.file_idx)
-                            .is_some_and(|mf| mf.is_padding)
-                        {
-                            v2_piece_buf[pos..pos + slice.len].fill(0);
-                            pos += slice.len;
-                            continue;
-                        }
-                        if !open_files.contains_key(&slice.path) {
-                            if ensure_no_symlink_escape_with_canon(
-                                &map.save_root,
-                                canon_root.as_deref(),
-                                &slice.path,
-                            )
-                            .is_err()
-                            {
-                                ok = false;
-                                break;
-                            }
-                            if open_files.len() >= RECHECK_MAX_OPEN_FILES {
-                                let _ = open_files.pop_lru();
-                            }
-                            open_files.insert(
-                                slice.path.clone(),
-                                open_existing_nofollow(&slice.path, false).ok(),
-                            );
-                        }
-                        let Some(Some(f)) = open_files.get_mut(&slice.path) else {
-                            ok = false;
-                            break;
-                        };
-                        if f.seek(SeekFrom::Start(slice.file_offset)).is_err()
-                            || f.read_exact(&mut v2_piece_buf[pos..pos + slice.len])
-                                .is_err()
-                        {
-                            ok = false;
-                            break;
-                        }
-                        pos += slice.len;
-                    }
-                    let got_v2 = if map.is_single_piece_v2_file(piece_idx) {
-                        compute_single_piece_file_merkle_root(&v2_piece_buf[..piece_sz])
-                    } else {
-                        compute_piece_merkle_root(
-                            &v2_piece_buf[..piece_sz],
-                            map.piece_length as usize,
-                        )
-                    };
-                    if ok && got_v2 == expected_v2 {
-                        bf.set(piece_idx);
-                    }
-                    if let Some(ref p) = progress_counter {
-                        p.store((idx + 1) as u64, Ordering::Relaxed);
-                    }
-                    continue;
-                }
-
-                let Some(expected) = map.expected_hash(piece_idx) else {
-                    if let Some(ref p) = progress_counter {
-                        p.store((idx + 1) as u64, Ordering::Relaxed);
-                    }
-                    continue;
-                };
-                let mut hasher = Sha1::new();
-                let mut ok = true;
-                static ZERO_BUF: [u8; 64 * 1024] = [0u8; 64 * 1024];
-                for slice in slices {
-                    if cancel_token.is_cancelled() {
-                        return Err(MonarrError::Transfer {
-                            backend: "native_bt".into(),
-                            message: VERIFICATION_CANCELLED_MSG.into(),
-                        });
-                    }
-                    if map
-                        .files
-                        .get(slice.file_idx)
-                        .is_some_and(|mf| mf.is_padding)
-                    {
-                        let mut rem = slice.len;
-                        while rem > 0 {
-                            let chunk = rem.min(ZERO_BUF.len());
-                            hasher.update(&ZERO_BUF[..chunk]);
-                            rem -= chunk;
-                        }
-                        continue;
-                    }
-                    let skipped = file_priorities
-                        .as_ref()
-                        .and_then(|p| p.get(slice.file_idx).copied())
-                        == Some(TransferFilePriority::DoNotDownload);
-                    if skipped && !slice.path.exists() {
-                        if let Some((ref pf_store, ref pf_hash)) = partfile {
-                            if let Ok(Some(pf_bytes)) = pf_store.read_slice(
-                                pf_hash,
-                                piece_idx,
-                                slice.file_idx,
-                                0,
-                                slice.len,
-                            ) {
-                                hasher.update(&pf_bytes);
-                                continue;
-                            }
-                        }
-                        ok = false;
-                        break;
-                    }
-                    if !open_files.contains_key(&slice.path) {
-                        if ensure_no_symlink_escape_with_canon(
-                            &map.save_root,
-                            canon_root.as_deref(),
-                            &slice.path,
-                        )
-                        .is_err()
-                        {
-                            ok = false;
-                            break;
-                        }
-                        if open_files.len() >= RECHECK_MAX_OPEN_FILES {
-                            let _ = open_files.pop_lru();
-                        }
-                        open_files.insert(
-                            slice.path.clone(),
-                            open_existing_nofollow(&slice.path, false).ok(),
-                        );
-                    }
-                    let Some(Some(f)) = open_files.get_mut(&slice.path) else {
-                        ok = false;
-                        break;
-                    };
-                    if f.seek(SeekFrom::Start(slice.file_offset)).is_err() {
-                        ok = false;
-                        break;
-                    }
-                    let mut rem = slice.len;
-                    while rem > 0 {
-                        if cancel_token.is_cancelled() {
-                            return Err(MonarrError::Transfer {
-                                backend: "native_bt".into(),
-                                message: VERIFICATION_CANCELLED_MSG.into(),
-                            });
-                        }
-                        let chunk = rem.min(buf.len());
-                        if f.read_exact(&mut buf[..chunk]).is_err() {
-                            ok = false;
-                            break;
-                        }
-                        hasher.update(&buf[..chunk]);
-                        rem -= chunk;
-                    }
-                    if !ok {
-                        break;
-                    }
-                }
-                if ok && hasher.finalize().as_slice() == expected {
+                if verify_piece_with_partfile_sync(
+                    &map,
+                    canon_root.as_deref(),
+                    piece_idx,
+                    file_priorities.as_deref(),
+                    partfile.as_ref(),
+                    Some(&cancel_token),
+                    &mut open_files,
+                    RECHECK_MAX_OPEN_FILES,
+                    &mut v2_piece_buf,
+                    &mut buf,
+                )? {
                     bf.set(piece_idx);
                 }
                 if let Some(ref p) = progress_counter {
@@ -3325,6 +3320,181 @@ impl DiskIoEngine {
         .await
         .map_err(|e| MonarrError::Internal(format!("verify_bitfield join error: {e}")))?
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_piece_with_partfile_sync(
+    map: &PieceMap,
+    canon_root: Option<&Path>,
+    piece_idx: u32,
+    file_priorities: Option<&[TransferFilePriority]>,
+    partfile: Option<&(Arc<PartfileStore>, String)>,
+    cancel: Option<&CancellationToken>,
+    open_files: &mut LruMap<PathBuf, Option<File>>,
+    max_open_files: usize,
+    v2_piece_buf: &mut Vec<u8>,
+    buf: &mut [u8],
+) -> Result<bool> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(MonarrError::Transfer {
+            backend: "native_bt".into(),
+            message: VERIFICATION_CANCELLED_MSG.into(),
+        });
+    }
+    let Some(piece_sz) = map.piece_size(piece_idx) else {
+        return Ok(false);
+    };
+    let Ok(slices) = map.map_piece_slice(piece_idx, 0, piece_sz) else {
+        return Ok(false);
+    };
+
+    if map.is_pure_v2 {
+        let Some(expected_v2) = map.expected_v2_hash(piece_idx) else {
+            return Ok(false);
+        };
+        v2_piece_buf.resize(piece_sz, 0);
+        let mut pos = 0usize;
+        for slice in slices {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(MonarrError::Transfer {
+                    backend: "native_bt".into(),
+                    message: VERIFICATION_CANCELLED_MSG.into(),
+                });
+            }
+            if map
+                .files
+                .get(slice.file_idx)
+                .is_some_and(|mf| mf.is_padding)
+            {
+                v2_piece_buf[pos..pos + slice.len].fill(0);
+                pos += slice.len;
+                continue;
+            }
+            let skipped = file_priorities.and_then(|p| p.get(slice.file_idx).copied())
+                == Some(TransferFilePriority::DoNotDownload);
+            if skipped {
+                if let Some((pf_store, pf_hash)) = partfile {
+                    if let Ok(Some(pf_bytes)) =
+                        pf_store.read_slice(pf_hash, piece_idx, slice.file_idx, 0, slice.len)
+                    {
+                        v2_piece_buf[pos..pos + slice.len].copy_from_slice(&pf_bytes);
+                        pos += slice.len;
+                        continue;
+                    }
+                }
+                if !slice.path.exists() {
+                    return Ok(false);
+                }
+            }
+            if !open_files.contains_key(&slice.path) {
+                if ensure_no_symlink_escape_with_canon(&map.save_root, canon_root, &slice.path)
+                    .is_err()
+                {
+                    return Ok(false);
+                }
+                if open_files.len() >= max_open_files {
+                    let _ = open_files.pop_lru();
+                }
+                open_files.insert(
+                    slice.path.clone(),
+                    open_existing_nofollow(&slice.path, false).ok(),
+                );
+            }
+            let Some(Some(f)) = open_files.get_mut(&slice.path) else {
+                return Ok(false);
+            };
+            if f.seek(SeekFrom::Start(slice.file_offset)).is_err()
+                || f.read_exact(&mut v2_piece_buf[pos..pos + slice.len])
+                    .is_err()
+            {
+                return Ok(false);
+            }
+            pos += slice.len;
+        }
+        let got_v2 = if map.is_single_piece_v2_file(piece_idx) {
+            compute_single_piece_file_merkle_root(&v2_piece_buf[..piece_sz])
+        } else {
+            compute_piece_merkle_root(&v2_piece_buf[..piece_sz], map.piece_length as usize)
+        };
+        return Ok(got_v2 == expected_v2);
+    }
+
+    let Some(expected) = map.expected_hash(piece_idx) else {
+        return Ok(false);
+    };
+    let mut hasher = Sha1::new();
+    static ZERO_BUF: [u8; 64 * 1024] = [0u8; 64 * 1024];
+    for slice in slices {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(MonarrError::Transfer {
+                backend: "native_bt".into(),
+                message: VERIFICATION_CANCELLED_MSG.into(),
+            });
+        }
+        if map
+            .files
+            .get(slice.file_idx)
+            .is_some_and(|mf| mf.is_padding)
+        {
+            let mut rem = slice.len;
+            while rem > 0 {
+                let chunk = rem.min(ZERO_BUF.len());
+                hasher.update(&ZERO_BUF[..chunk]);
+                rem -= chunk;
+            }
+            continue;
+        }
+        let skipped = file_priorities.and_then(|p| p.get(slice.file_idx).copied())
+            == Some(TransferFilePriority::DoNotDownload);
+        if skipped {
+            if let Some((pf_store, pf_hash)) = partfile {
+                if let Ok(Some(pf_bytes)) =
+                    pf_store.read_slice(pf_hash, piece_idx, slice.file_idx, 0, slice.len)
+                {
+                    hasher.update(&pf_bytes);
+                    continue;
+                }
+            }
+            if !slice.path.exists() {
+                return Ok(false);
+            }
+        }
+        if !open_files.contains_key(&slice.path) {
+            if ensure_no_symlink_escape_with_canon(&map.save_root, canon_root, &slice.path).is_err()
+            {
+                return Ok(false);
+            }
+            if open_files.len() >= max_open_files {
+                let _ = open_files.pop_lru();
+            }
+            open_files.insert(
+                slice.path.clone(),
+                open_existing_nofollow(&slice.path, false).ok(),
+            );
+        }
+        let Some(Some(f)) = open_files.get_mut(&slice.path) else {
+            return Ok(false);
+        };
+        if f.seek(SeekFrom::Start(slice.file_offset)).is_err() {
+            return Ok(false);
+        }
+        let mut rem = slice.len;
+        while rem > 0 {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(MonarrError::Transfer {
+                    backend: "native_bt".into(),
+                    message: VERIFICATION_CANCELLED_MSG.into(),
+                });
+            }
+            let chunk = rem.min(buf.len());
+            if f.read_exact(&mut buf[..chunk]).is_err() {
+                return Ok(false);
+            }
+            hasher.update(&buf[..chunk]);
+            rem -= chunk;
+        }
+    }
+    Ok(hasher.finalize().as_slice() == expected)
 }
 
 #[cfg(test)]
@@ -4586,5 +4756,270 @@ mod tests {
         assert!(m.read_ops_total >= 1 && m.read_latency_us_ema >= 1);
         assert_eq!(m.hash_queue_depth, 0);
         assert_eq!(m.write_workers_target, 2);
+    }
+
+    #[test]
+    fn symlink_escape_guard_rejects_parent_dir_traversal_after_missing_segment() {
+        let save_root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let traversal = save_root.path().join("missing/../../outside/secret.bin");
+        let err = ensure_no_symlink_escape(save_root.path(), &traversal).unwrap_err();
+        assert!(
+            matches!(err, MonarrError::Storage(_)),
+            "expected Storage error for traversal after missing segment, got: {err}"
+        );
+
+        let existing_sub = save_root.path().join("existing");
+        std::fs::create_dir_all(&existing_sub).unwrap();
+        let nested_traversal = existing_sub.join("missing/../../../outside/secret.bin");
+        let err2 = ensure_no_symlink_escape(save_root.path(), &nested_traversal).unwrap_err();
+        assert!(matches!(err2, MonarrError::Storage(_)));
+
+        // Valid non-existent nested paths inside save_root remain allowed.
+        assert!(ensure_no_symlink_escape(
+            save_root.path(),
+            &save_root.path().join("missing/subdir/file.bin")
+        )
+        .is_ok());
+        drop(outside);
+    }
+
+    #[tokio::test]
+    async fn read_block_with_partfile_prefers_partfile_over_preallocated_skipped_file() {
+        let dir = tempdir().unwrap();
+        let file1 = vec![0xA1u8; 10_000];
+        let file2 = vec![0xB2u8; 10_000];
+        let piece_len = 16_384usize;
+        let meta = make_multifile_metainfo(&file1, &file2, piece_len);
+        let map = Arc::new(PieceMap::from_metainfo(&meta, dir.path()));
+        let disk = DiskIoEngine::new(256 * 1024);
+        let pf = Arc::new(PartfileStore::new(dir.path().join("resume")));
+        let prios = vec![
+            TransferFilePriority::Normal,
+            TransferFilePriority::DoNotDownload,
+        ];
+
+        let mut p0 = Vec::with_capacity(piece_len);
+        p0.extend_from_slice(&file1);
+        p0.extend_from_slice(&file2[..6_384]);
+
+        disk.write_verified_piece_with_partfile(
+            meta.info_hash_v1,
+            Arc::clone(&map),
+            0,
+            p0.clone(),
+            None,
+            None,
+            Some(prios.clone()),
+            Some((Arc::clone(&pf), meta.info_hash_v1_hex.clone())),
+        )
+        .await
+        .unwrap();
+
+        // Simulate a preallocated zero-filled disk file at skipped file2's path.
+        let f2_path = dir.path().join("Test.Release/extras/sub.srt");
+        std::fs::create_dir_all(f2_path.parent().unwrap()).unwrap();
+        std::fs::write(&f2_path, vec![0u8; file2.len()]).unwrap();
+
+        // Reading piece 0 MUST consult partfile first and return verified bytes, not zeros.
+        let blk = disk
+            .read_block_with_partfile(
+                meta.info_hash_v1,
+                Arc::clone(&map),
+                0,
+                0,
+                16_384,
+                Some(prios.clone()),
+                Some((Arc::clone(&pf), meta.info_hash_v1_hex.clone())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(&blk[..], p0.as_slice());
+
+        // Recheck must also validate piece 0 via partfile rather than failing on preallocated zeros.
+        let bf = disk
+            .verify_bitfield_with_partfile(
+                Arc::clone(&map),
+                Some(prios.clone()),
+                Some((Arc::clone(&pf), meta.info_hash_v1_hex.clone())),
+            )
+            .await
+            .unwrap();
+        assert!(bf.has(0));
+
+        // When partfile returns None (e.g. file2 already held valid bytes on disk before being skipped),
+        // read_block_with_partfile falls back cleanly to reading slice.path.
+        std::fs::write(&f2_path, &file2).unwrap();
+        let pf_empty = Arc::new(PartfileStore::new(dir.path().join("resume_empty")));
+        let fresh_disk = DiskIoEngine::new(256 * 1024);
+        let blk_fallback = fresh_disk
+            .read_block_with_partfile(
+                meta.info_hash_v1,
+                Arc::clone(&map),
+                0,
+                0,
+                16_384,
+                Some(prios),
+                Some((pf_empty, meta.info_hash_v1_hex.clone())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(&blk_fallback[..], p0.as_slice());
+    }
+
+    #[tokio::test]
+    async fn materialize_reenabled_files_restores_partfile_and_invalidates_unrecoverable_holes() {
+        let dir = tempdir().unwrap();
+        let file1 = vec![0x31u8; 10_000];
+        let file2 = vec![0x7Au8; 22_768];
+        let piece_len = 16_384usize;
+        let meta = make_multifile_metainfo(&file1, &file2, piece_len);
+        let map = Arc::new(PieceMap::from_metainfo(&meta, dir.path()));
+        let disk = DiskIoEngine::new(256 * 1024);
+        let pf = Arc::new(PartfileStore::new(dir.path().join("resume")));
+        let skipped_prios = vec![
+            TransferFilePriority::Normal,
+            TransferFilePriority::DoNotDownload,
+        ];
+
+        let mut p0 = Vec::with_capacity(piece_len);
+        p0.extend_from_slice(&file1);
+        p0.extend_from_slice(&file2[..6_384]);
+
+        disk.write_verified_piece_with_partfile(
+            meta.info_hash_v1,
+            Arc::clone(&map),
+            0,
+            p0.clone(),
+            None,
+            None,
+            Some(skipped_prios),
+            Some((Arc::clone(&pf), meta.info_hash_v1_hex.clone())),
+        )
+        .await
+        .unwrap();
+
+        // Preallocate zero-filled file2 and populate stale block cache before re-enabling.
+        let f2_path = dir.path().join("Test.Release/extras/sub.srt");
+        std::fs::create_dir_all(f2_path.parent().unwrap()).unwrap();
+        std::fs::write(&f2_path, vec![0u8; file2.len()]).unwrap();
+        let _ = disk
+            .read_block(meta.info_hash_v1, Arc::clone(&map), 0, 0, 16_384)
+            .await
+            .unwrap();
+
+        let normal_prios = vec![TransferFilePriority::Normal, TransferFilePriority::Normal];
+
+        // 1. Piece 0 is recovered from PartfileStore; stale cache is invalidated; 0 pieces invalidated.
+        let mut have_p0 = Bitfield::new(2);
+        have_p0.set(0);
+        let inv0 = disk
+            .materialize_reenabled_files(
+                meta.info_hash_v1,
+                meta.info_hash_v1_hex.clone(),
+                Arc::clone(&map),
+                have_p0,
+                vec![1],
+                normal_prios.clone(),
+                Arc::clone(&pf),
+            )
+            .await
+            .unwrap();
+        assert!(inv0.is_empty(), "expected no invalidated pieces: {inv0:?}");
+        assert_eq!(&std::fs::read(&f2_path).unwrap()[..6_384], &file2[..6_384]);
+        let disk_read = disk
+            .read_block(meta.info_hash_v1, Arc::clone(&map), 0, 0, 16_384)
+            .await
+            .unwrap();
+        assert_eq!(&disk_read[..], p0.as_slice());
+
+        // 2. If have claims piece 1 as well, but piece 1 is missing from PartfileStore and zeroed on
+        //    disk, materialize_reenabled_files must return piece 1 for PiecePicker invalidation.
+        let mut have_both = Bitfield::new(2);
+        have_both.set(0);
+        have_both.set(1);
+        let inv1 = disk
+            .materialize_reenabled_files(
+                meta.info_hash_v1,
+                meta.info_hash_v1_hex.clone(),
+                Arc::clone(&map),
+                have_both,
+                vec![1],
+                normal_prios.clone(),
+                Arc::clone(&pf),
+            )
+            .await
+            .unwrap();
+        assert_eq!(inv1, vec![1]);
+
+        // 3. When piece 1 actually exists on disk with valid bytes, it must NOT be invalidated.
+        disk.write_verified_piece_with_partfile(
+            meta.info_hash_v1,
+            Arc::clone(&map),
+            1,
+            file2[6_384..].to_vec(),
+            None,
+            None,
+            Some(normal_prios.clone()),
+            Some((Arc::clone(&pf), meta.info_hash_v1_hex.clone())),
+        )
+        .await
+        .unwrap();
+        let mut have_both_ok = Bitfield::new(2);
+        have_both_ok.set(0);
+        have_both_ok.set(1);
+        let inv_none = disk
+            .materialize_reenabled_files(
+                meta.info_hash_v1,
+                meta.info_hash_v1_hex,
+                map,
+                have_both_ok,
+                vec![1],
+                normal_prios,
+                pf,
+            )
+            .await
+            .unwrap();
+        assert!(inv_none.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn materialize_reenabled_files_blocks_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let save_root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let outside_file = outside.path().join("victim.bin");
+        std::fs::write(&outside_file, b"untouched").unwrap();
+
+        let file1 = vec![0x11u8; 10_000];
+        let file2 = vec![0x22u8; 10_000];
+        let meta = make_multifile_metainfo(&file1, &file2, 16_384);
+        let map = Arc::new(PieceMap::from_metainfo(&meta, save_root.path()));
+        let disk = DiskIoEngine::new(256 * 1024);
+        let pf = Arc::new(PartfileStore::new(save_root.path().join("resume")));
+
+        let target = save_root.path().join("Test.Release/extras/sub.srt");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        symlink(&outside_file, &target).unwrap();
+
+        let err = disk
+            .materialize_reenabled_files(
+                meta.info_hash_v1,
+                meta.info_hash_v1_hex,
+                map,
+                Bitfield::full(meta.pieces_v1.len()),
+                vec![1],
+                vec![TransferFilePriority::Normal, TransferFilePriority::Normal],
+                pf,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("symlink escape blocked"),
+            "unexpected symlink error: {err}"
+        );
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"untouched");
     }
 }

@@ -492,7 +492,10 @@ impl PartfileStore {
             let Some(&slot) = state.slots.get(&(piece_idx, file_idx)) else {
                 return Ok(None);
             };
-            if offset_in_slice.saturating_add(len) > slot.len as usize {
+            if offset_in_slice
+                .checked_add(len)
+                .is_none_or(|end| end > slot.len as usize)
+            {
                 return Err(MonarrError::Storage(
                     "partfile slice read out of bounds".into(),
                 ));

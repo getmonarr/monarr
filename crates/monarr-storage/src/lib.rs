@@ -93,10 +93,7 @@ impl StorageEngine {
         Self { db }
     }
 
-    pub fn inspect_file(path: &Path) -> Result<FileIdentity> {
-        let meta = fs::metadata(path).map_err(|e| {
-            MonarrError::Storage(format!("stat failed for '{}': {e}", path.display()))
-        })?;
+    fn identity_from_metadata(meta: &fs::Metadata) -> FileIdentity {
         let modified_at = meta
             .modified()
             .ok()
@@ -109,13 +106,143 @@ impl StorageEngine {
         #[cfg(not(unix))]
         let (dev, ino, nlink) = (0u64, 0u64, 1u64);
 
-        Ok(FileIdentity {
+        FileIdentity {
             dev,
             ino,
             nlink,
             size_bytes: meta.len(),
             modified_at,
-        })
+        }
+    }
+
+    pub fn inspect_file(path: &Path) -> Result<FileIdentity> {
+        let meta = fs::metadata(path).map_err(|e| {
+            MonarrError::Storage(format!("stat failed for '{}': {e}", path.display()))
+        })?;
+        Ok(Self::identity_from_metadata(&meta))
+    }
+
+    fn inspect_file_nofollow(path: &Path) -> Result<Option<FileIdentity>> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(MonarrError::Storage(format!(
+                    "stat failed for '{}': {e}",
+                    path.display()
+                )));
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(MonarrError::Storage(format!(
+                "symlink escape blocked during delete: refusing symlink '{}'",
+                path.display()
+            )));
+        }
+        Ok(Some(Self::identity_from_metadata(&meta)))
+    }
+
+    fn ensure_delete_path_under_root(save_root: &Path, path: &Path) -> Result<()> {
+        let rel = path.strip_prefix(save_root).map_err(|_| {
+            MonarrError::Storage(format!(
+                "symlink escape blocked during delete: '{}' is outside save_root '{}'",
+                path.display(),
+                save_root.display()
+            ))
+        })?;
+
+        let mut cur = save_root.to_path_buf();
+        let mut missing = false;
+        let mut saw_normal = false;
+        let mut deepest_existing: Option<PathBuf> =
+            match fs::symlink_metadata(if save_root.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                save_root
+            }) {
+                Ok(_) => Some(save_root.to_path_buf()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    missing = true;
+                    None
+                }
+                Err(e) => {
+                    return Err(MonarrError::Storage(format!(
+                        "stat failed for save_root '{}': {e}",
+                        save_root.display()
+                    )));
+                }
+            };
+
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(part) => {
+                    saw_normal = true;
+                    cur.push(part);
+                    if !missing {
+                        match fs::symlink_metadata(&cur) {
+                            Ok(meta) => {
+                                if meta.file_type().is_symlink() {
+                                    return Err(MonarrError::Storage(format!(
+                                        "symlink escape blocked during delete at '{}' inside save_root '{}'",
+                                        cur.display(),
+                                        save_root.display()
+                                    )));
+                                }
+                                deepest_existing = Some(cur.clone());
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                missing = true;
+                            }
+                            Err(e) => {
+                                return Err(MonarrError::Storage(format!(
+                                    "stat failed for '{}': {e}",
+                                    cur.display()
+                                )));
+                            }
+                        }
+                    }
+                }
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    return Err(MonarrError::Storage(format!(
+                        "symlink escape blocked during delete: unsafe path component in '{}' relative to '{}'",
+                        path.display(),
+                        save_root.display()
+                    )));
+                }
+            }
+        }
+
+        if !saw_normal {
+            return Err(MonarrError::Storage(format!(
+                "symlink escape blocked during delete: '{}' does not name a child under save_root '{}'",
+                path.display(),
+                save_root.display()
+            )));
+        }
+
+        if let Some(existing) = deepest_existing {
+            let root_probe = if save_root.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                save_root
+            };
+            if let (Ok(canon_root), Ok(canon_existing)) =
+                (fs::canonicalize(root_probe), fs::canonicalize(&existing))
+            {
+                if !canon_existing.starts_with(&canon_root) {
+                    return Err(MonarrError::Storage(format!(
+                        "symlink escape blocked during delete: canonical path '{}' escapes save_root '{}'",
+                        canon_existing.display(),
+                        canon_root.display()
+                    )));
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Compute a fast partial SHA-256 fingerprint (first 64 KiB + last 64 KiB + file size)
@@ -310,19 +437,65 @@ impl StorageEngine {
 
     /// Evaluate and execute file deletion according to the operator's `DeletePolicy`.
     /// Under `SafeHardlink`, refuses to unlink files that share an inode (`nlink > 1`)
-    /// or are referenced by multiple DB records.
+    /// or are referenced by multiple DB records. Inspects the leaf with `symlink_metadata`
+    /// and refuses symlinks without following them.
     pub async fn delete_with_policy(
         &self,
         path: &Path,
         policy: DeletePolicy,
         dry_run: bool,
     ) -> Result<DeleteOutcome> {
-        let path_owned = path.to_path_buf();
-        let id_opt = tokio::task::spawn_blocking(move || -> Result<Option<FileIdentity>> {
-            if !path_owned.exists() {
-                return Ok(None);
+        self.delete_with_policy_inner(None, path, policy, dry_run)
+            .await
+    }
+
+    /// Evaluate and execute file deletion confined strictly inside `save_root`.
+    /// Rejects any path outside `save_root`, any `..` traversal (even after missing segments),
+    /// any symlinked parent directory or symlinked leaf inside `save_root`, and any canonical escape.
+    pub async fn delete_with_policy_under_root(
+        &self,
+        save_root: &Path,
+        path: &Path,
+        policy: DeletePolicy,
+        dry_run: bool,
+    ) -> Result<DeleteOutcome> {
+        self.delete_with_policy_inner(Some(save_root), path, policy, dry_run)
+            .await
+    }
+
+    async fn unlink_verified(&self, save_root: Option<&Path>, path: &Path) -> Result<()> {
+        let rm_path = path.to_path_buf();
+        let root_guard = save_root.map(Path::to_path_buf);
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            if let Some(ref root) = root_guard {
+                Self::ensure_delete_path_under_root(root, &rm_path)?;
             }
-            Self::inspect_file(&path_owned).map(Some)
+            let _ = Self::inspect_file_nofollow(&rm_path)?;
+            fs::remove_file(&rm_path)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| {
+            MonarrError::Storage(format!("delete_with_policy remove task failed: {e}"))
+        })??;
+        self.db.remove_inode(path).await?;
+        Ok(())
+    }
+
+    async fn delete_with_policy_inner(
+        &self,
+        save_root: Option<&Path>,
+        path: &Path,
+        policy: DeletePolicy,
+        dry_run: bool,
+    ) -> Result<DeleteOutcome> {
+        let path_owned = path.to_path_buf();
+        let save_root_owned = save_root.map(Path::to_path_buf);
+        let id_opt = tokio::task::spawn_blocking(move || -> Result<Option<FileIdentity>> {
+            if let Some(ref root) = save_root_owned {
+                Self::ensure_delete_path_under_root(root, &path_owned)?;
+            }
+            Self::inspect_file_nofollow(&path_owned)
         })
         .await
         .map_err(|e| MonarrError::Storage(format!("delete_with_policy stat task failed: {e}")))??;
@@ -374,13 +547,7 @@ impl StorageEngine {
                         nlink_before: id.nlink,
                     });
                 }
-                let rm_path = path.to_path_buf();
-                tokio::task::spawn_blocking(move || fs::remove_file(&rm_path))
-                    .await
-                    .map_err(|e| {
-                        MonarrError::Storage(format!("delete_with_policy remove task failed: {e}"))
-                    })??;
-                self.db.remove_inode(path).await?;
+                self.unlink_verified(save_root, path).await?;
                 Ok(DeleteOutcome {
                     path: path.to_path_buf(),
                     deleted: true,
@@ -402,13 +569,7 @@ impl StorageEngine {
                         nlink_before: id.nlink,
                     });
                 }
-                let rm_path = path.to_path_buf();
-                tokio::task::spawn_blocking(move || fs::remove_file(&rm_path))
-                    .await
-                    .map_err(|e| {
-                        MonarrError::Storage(format!("delete_with_policy remove task failed: {e}"))
-                    })??;
-                self.db.remove_inode(path).await?;
+                self.unlink_verified(save_root, path).await?;
                 Ok(DeleteOutcome {
                     path: path.to_path_buf(),
                     deleted: true,
@@ -843,5 +1004,124 @@ mod tests {
         assert!(outcome.hardlinked || outcome.copied);
         assert!(src.exists(), "seeding source must remain untouched");
         assert!(dest.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_with_policy_under_root_blocks_symlink_and_traversal_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let save_root = dir.path().join("downloads");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&save_root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let outside_secret = outside.join("secret.mkv");
+        fs::write(&outside_secret, b"important-data").unwrap();
+
+        // 1. Symlinked directory inside save_root pointing outside must be refused.
+        let sym_dir = save_root.join("EvilRelease");
+        symlink(&outside, &sym_dir).unwrap();
+        let err_dir = StorageEngine::new(Database::open_in_memory().unwrap())
+            .delete_with_policy_under_root(
+                &save_root,
+                &sym_dir.join("secret.mkv"),
+                DeletePolicy::ForceDelete,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err_dir.to_string().contains("symlink escape blocked"),
+            "unexpected dir symlink error: {err_dir}"
+        );
+        assert_eq!(fs::read(&outside_secret).unwrap(), b"important-data");
+
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db);
+
+        // 2. Path outside save_root and traversal after missing segments must be refused.
+        let err_outside = storage
+            .delete_with_policy_under_root(
+                &save_root,
+                &outside_secret,
+                DeletePolicy::ForceDelete,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_outside.to_string().contains("symlink escape blocked"));
+
+        let err_trav = storage
+            .delete_with_policy_under_root(
+                &save_root,
+                &save_root.join("missing/../../outside/secret.mkv"),
+                DeletePolicy::ForceDelete,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_trav.to_string().contains("symlink escape blocked"));
+        assert!(outside_secret.exists());
+
+        // 3. Leaf symlinks (both live and broken) must be inspected via symlink_metadata and refused.
+        let real_dir = save_root.join("RealRelease");
+        fs::create_dir_all(&real_dir).unwrap();
+        let live_leaf_link = real_dir.join("live_link.mkv");
+        let broken_leaf_link = real_dir.join("broken_link.mkv");
+        symlink(&outside_secret, &live_leaf_link).unwrap();
+        symlink(outside.join("nonexistent.mkv"), &broken_leaf_link).unwrap();
+
+        let err_leaf = storage
+            .delete_with_policy_under_root(
+                &save_root,
+                &live_leaf_link,
+                DeletePolicy::ForceDelete,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_leaf.to_string().contains("symlink escape blocked"));
+        assert_eq!(fs::read(&outside_secret).unwrap(), b"important-data");
+
+        let err_broken = storage
+            .delete_with_policy_under_root(
+                &save_root,
+                &broken_leaf_link,
+                DeletePolicy::ForceDelete,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_broken.to_string().contains("symlink escape blocked"));
+
+        let err_direct = storage
+            .delete_with_policy(&broken_leaf_link, DeletePolicy::ForceDelete, false)
+            .await
+            .unwrap_err();
+        assert!(err_direct.to_string().contains("symlink escape blocked"));
+
+        // 4. Legitimate non-symlinked hardlinks inside save_root still honor SafeHardlink & ForceDelete.
+        let dl_file = real_dir.join("movie.mkv");
+        let lib_file = outside.join("library_movie.mkv");
+        fs::write(&dl_file, b"shared-bytes").unwrap();
+        fs::hard_link(&dl_file, &lib_file).unwrap();
+
+        let safe_res = storage
+            .delete_with_policy_under_root(&save_root, &dl_file, DeletePolicy::SafeHardlink, false)
+            .await
+            .unwrap();
+        assert!(!safe_res.deleted);
+        assert_eq!(safe_res.nlink_before, 2);
+        assert!(dl_file.exists());
+
+        let force_res = storage
+            .delete_with_policy_under_root(&save_root, &dl_file, DeletePolicy::ForceDelete, false)
+            .await
+            .unwrap();
+        assert!(force_res.deleted);
+        assert!(!dl_file.exists());
+        assert_eq!(fs::read(&lib_file).unwrap(), b"shared-bytes");
     }
 }
