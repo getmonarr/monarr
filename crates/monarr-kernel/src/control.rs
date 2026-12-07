@@ -37,6 +37,9 @@ pub trait ControlPlane: Send + Sync {
 
     async fn get_redacted_config(&self) -> Result<Value>;
     async fn patch_config(&self, patch: Value) -> Result<Value>;
+    async fn live_mcp_config(&self) -> Option<monarr_core::config::McpConfig> {
+        None
+    }
 
     async fn list_indexers(&self) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))

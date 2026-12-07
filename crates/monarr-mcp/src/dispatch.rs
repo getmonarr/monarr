@@ -83,7 +83,9 @@ impl McpServer {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| MonarrError::Parse("missing 'indexer_id'".into()))?;
                 let res = self.control.test_indexer(id).await?;
-                Ok(json!({ "indexer_id": id, "result": res }))
+                Ok(self
+                    .fence_payload_live(json!({ "indexer_id": id, "result": res }))
+                    .await)
             }
             "monarr_search" => {
                 let query = SearchQuery {
@@ -104,7 +106,7 @@ impl McpServer {
                     ..Default::default()
                 };
                 let res = self.control.search_indexers(query).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_transfers_list" => {
                 let list = self.control.list_transfers().await?;
@@ -193,15 +195,17 @@ impl McpServer {
                     })
                     .collect();
                 let returned = page.len();
-                Ok(self.fence_payload(json!({
-                    "total": total,
-                    "count": returned,
-                    "limit": limit,
-                    "offset": offset,
-                    "returned": returned,
-                    "include_files": include_files,
-                    "transfers": page
-                })))
+                Ok(self
+                    .fence_payload_live(json!({
+                        "total": total,
+                        "count": returned,
+                        "limit": limit,
+                        "offset": offset,
+                        "returned": returned,
+                        "include_files": include_files,
+                        "transfers": page
+                    }))
+                    .await)
             }
             "monarr_transfer_add" => {
                 self.check_read_only(name, "transfer_add").await?;
@@ -250,7 +254,9 @@ impl McpServer {
                     Ok(added) => {
                         self.audit(name, "transfer_add", false, true, "ok", &added.info_hash)
                             .await;
-                        Ok(self.fence_payload(serde_json::to_value(added).unwrap_or_default()))
+                        Ok(self
+                            .fence_payload_live(serde_json::to_value(added).unwrap_or_default())
+                            .await)
                     }
                     Err(e) => {
                         self.audit(name, "transfer_add", false, true, "error", &e.to_string())
@@ -329,7 +335,7 @@ impl McpServer {
                 let peers_limit = opt_usize(&args, "peers_limit", 50).min(250);
                 let mut detail = self.control.inspect_transfer(hash).await?;
                 project_transfer_inspect(&mut detail, files_limit, files_offset, peers_limit);
-                Ok(self.fence_payload(detail))
+                Ok(self.fence_payload_live(detail).await)
             }
             "monarr_transfer_bind" => {
                 self.check_read_only(name, "transfer_bind").await?;
@@ -340,7 +346,7 @@ impl McpServer {
                 let res = self.control.bind_transfer_files(hash, args.clone()).await?;
                 self.audit(name, hash, false, true, "ok", "bound transfer file slots")
                     .await;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_node_priority" => {
                 self.check_read_only(name, "node_priority").await?;
@@ -373,7 +379,7 @@ impl McpServer {
                     "updated node file priority",
                 )
                 .await;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_transfer_tune" => {
                 self.check_read_only(name, "transfer_tune").await?;
@@ -532,15 +538,15 @@ impl McpServer {
                     offset,
                     include_security_events,
                 );
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_bt_telemetry_windows" => {
                 let res = self.control.bt_native_telemetry_windows().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_bt_diagnose" => {
                 let res = self.control.bt_native_diagnose().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_bt_dials_get" => {
                 let include_specs = opt_bool(&args, "include_specs", false);
@@ -645,7 +651,7 @@ impl McpServer {
                     },
                 )
                 .await;
-                Ok(res)
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_transfer_reannounce" => {
                 let hash = req_str(&args, "info_hash")?;
@@ -732,7 +738,7 @@ impl McpServer {
             }
             "monarr_bt_banned_ips" => {
                 let res = self.control.bt_banned_ips().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_transfer_queue_priority" => {
                 let hash = req_str(&args, "info_hash")?;
@@ -769,7 +775,9 @@ impl McpServer {
                     .and_then(|v| v.as_str())
                     .and_then(MediaKind::parse);
                 let items = self.control.list_library(kind).await?;
-                Ok(json!({ "count": items.len(), "items": items }))
+                Ok(self
+                    .fence_payload_live(json!({ "count": items.len(), "items": items }))
+                    .await)
             }
             "monarr_library_add" => {
                 self.check_read_only(name, "library_add").await?;
@@ -777,7 +785,9 @@ impl McpServer {
                     Ok(item) => {
                         self.audit(name, "library_add", false, true, "ok", &item.id)
                             .await;
-                        Ok(serde_json::to_value(item).unwrap_or_default())
+                        Ok(self
+                            .fence_payload_live(serde_json::to_value(item).unwrap_or_default())
+                            .await)
                     }
                     Err(e) => {
                         self.audit(name, "library_add", false, true, "error", &e.to_string())
@@ -789,7 +799,7 @@ impl McpServer {
             "monarr_scoring_explain" => self.scoring_explain(&args).await,
             "monarr_guardian_audit" => {
                 let res = self.control.guardian_audit().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_guardian_prune" => {
                 let dry_run = args
@@ -830,7 +840,7 @@ impl McpServer {
                             "guardian prune completed",
                         )
                         .await;
-                        Ok(v)
+                        Ok(self.fence_payload_live(v).await)
                     }
                     Err(e) => {
                         self.audit(
@@ -934,21 +944,23 @@ impl McpServer {
                     }));
                 }
 
-                Ok(self.fence_payload(json!({
-                    "query": query_orig,
-                    "matched_count": diagnostics.len(),
-                    "diagnostics": diagnostics,
-                })))
+                Ok(self
+                    .fence_payload_live(json!({
+                        "query": query_orig,
+                        "matched_count": diagnostics.len(),
+                        "diagnostics": diagnostics,
+                    }))
+                    .await)
             }
             "monarr_mediaserver_status" => self.control.mediaserver_status().await,
             "monarr_plex_status" => self.control.plex_status().await,
             "monarr_plex_sessions" => {
                 let res = self.control.plex_sessions().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_plex_drift" => {
                 let res = self.control.plex_drift().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_plex_scan" => {
                 let dry_run = args
@@ -997,7 +1009,7 @@ impl McpServer {
                     .ok_or_else(|| MonarrError::Parse("missing 'query'".into()))?;
                 let year = args.get("year").and_then(|v| v.as_i64()).map(|n| n as i32);
                 let res = self.control.metadata_lookup(kind, query, year).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_metadata_refresh" => {
                 self.check_read_only(name, "metadata_refresh").await?;
@@ -1018,7 +1030,7 @@ impl McpServer {
                     .and_then(|v| v.as_str())
                     .unwrap_or("poster");
                 let res = self.control.artwork_candidates(item_id, kind).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_artwork_pin" => {
                 let item_id = args
@@ -1037,11 +1049,11 @@ impl McpServer {
             "monarr_secrets_status" => self.control.secrets_list().await,
             "monarr_btn_intel" => {
                 let res = self.control.guardian_btn_intel().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_crossseed_btn_hashes" => {
                 let res = self.control.crossseed_btn_hashes(args).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_secret_request" => {
                 let raw_key = args
@@ -1136,7 +1148,7 @@ impl McpServer {
                         );
                         self.audit(name, "secrets_extract_passkey", false, true, "ok", &summary)
                             .await;
-                        Ok(self.fence_payload(res))
+                        Ok(self.fence_payload_live(res).await)
                     }
                     Err(e) => {
                         let safe_err = monarr_core::redact_url_secrets(&e.to_string());
@@ -1155,23 +1167,31 @@ impl McpServer {
             }
             "monarr_arr_discover" => {
                 let res = self.control.discover_local_arr().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_arr_port" => {
+                let dry_run = opt_bool(&args, "dry_run", false);
+                if !dry_run {
+                    self.check_read_only(name, "arr_port").await?;
+                }
                 let res = self.control.port_local_arr(args).await?;
-                Ok(self.fence_payload(res))
+                if !dry_run {
+                    self.audit(name, "arr_port", false, true, "ok", "arr ported")
+                        .await;
+                }
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_transition_status" => {
                 let res = self.control.transition_status().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_transition_discover" => {
                 let res = self.control.transition_discover(args).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_transition_parity" => {
                 let res = self.control.transition_parity().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_transition_shadow" => {
                 let dry = args
@@ -1199,12 +1219,14 @@ impl McpServer {
                         ));
                     }
                 }
+                let req = strip_confirm_token(&args);
+                let action_desc = format!("transition_shadow:{req}");
                 if !dry {
-                    self.check_read_only(name, "transition_shadow").await?;
+                    self.check_read_only(name, &action_desc).await?;
                     if let Some(preview) = self
                         .enforce_confirm_or_preview(
                             name,
-                            "transition_shadow",
+                            &action_desc,
                             &args,
                             "Re-invoke with confirm_token to execute Shadow Sync.",
                         )
@@ -1213,28 +1235,22 @@ impl McpServer {
                         return Ok(preview);
                     }
                 }
-                let res = self.control.transition_shadow_sync(args).await?;
+                let res = self.control.transition_shadow_sync(req).await?;
                 if !dry {
-                    self.audit(
-                        name,
-                        "transition_shadow",
-                        false,
-                        true,
-                        "ok",
-                        "shadow sync applied",
-                    )
-                    .await;
+                    self.audit(name, &action_desc, false, true, "ok", "shadow sync applied")
+                        .await;
                 }
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_transition_cutover" => {
                 let dry = args
                     .get("dry_run")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
+                let req = strip_confirm_token(&args);
                 if !dry {
                     self.check_read_only(name, "transition_cutover").await?;
-                    let fp = format!("transition_cutover:{args}");
+                    let fp = format!("transition_cutover:{req}");
                     if let Some(preview) = self
                         .enforce_confirm_or_preview(
                             name,
@@ -1247,7 +1263,7 @@ impl McpServer {
                         return Ok(preview);
                     }
                 }
-                let res = self.control.transition_cutover(args).await?;
+                let res = self.control.transition_cutover(req).await?;
                 if !dry {
                     self.audit(
                         name,
@@ -1259,16 +1275,17 @@ impl McpServer {
                     )
                     .await;
                 }
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_transition_rollback" => {
                 let dry = args
                     .get("dry_run")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
+                let req = strip_confirm_token(&args);
                 if !dry {
                     self.check_read_only(name, "transition_rollback").await?;
-                    let fp = format!("transition_rollback:{args}");
+                    let fp = format!("transition_rollback:{req}");
                     if let Some(preview) = self
                         .enforce_confirm_or_preview(
                             name,
@@ -1281,7 +1298,7 @@ impl McpServer {
                         return Ok(preview);
                     }
                 }
-                let res = self.control.transition_rollback(args).await?;
+                let res = self.control.transition_rollback(req).await?;
                 if !dry {
                     self.audit(
                         name,
@@ -1293,15 +1310,26 @@ impl McpServer {
                     )
                     .await;
                 }
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_indexers_sync" => {
+                self.check_read_only(name, "indexers_sync").await?;
                 let res = self.control.sync_indexers().await?;
-                Ok(self.fence_payload(res))
+                self.audit(name, "indexers_sync", false, true, "ok", "synced")
+                    .await;
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_library_discover" => {
+                let dry_run = opt_bool(&args, "dry_run", false);
+                if !dry_run {
+                    self.check_read_only(name, "library_discover").await?;
+                }
                 let res = self.control.discover_library(args).await?;
-                Ok(self.fence_payload(res))
+                if !dry_run {
+                    self.audit(name, "library_discover", false, true, "ok", "discovered")
+                        .await;
+                }
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_ecosystem_overview" => self.control.ecosystem_overview().await,
             "monarr_item_provenance" => {
@@ -1310,7 +1338,7 @@ impl McpServer {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| MonarrError::Parse("missing 'item_id'".into()))?;
                 let res = self.control.library_item_provenance(item_id).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_queue_hygiene" => {
                 let dry = args
@@ -1340,21 +1368,37 @@ impl McpServer {
                     .get("dry_run")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
+                if !dry {
+                    self.check_read_only(name, "subtitles_scan").await?;
+                }
                 let res = self.control.scan_subtitles(dry).await?;
-                Ok(self.fence_payload(res))
+                if !dry {
+                    self.audit(name, "subtitles_scan", false, true, "ok", "scanned")
+                        .await;
+                }
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_transcode_plan" => {
                 let dry = args.get("dry_run").and_then(|v| v.as_bool());
-                let res = self.control.plan_transcode(dry).await?;
-                Ok(self.fence_payload(res))
+                let live_cfg = self.effective_cfg().await;
+                if dry == Some(false) {
+                    self.check_read_only(name, "transcode_plan").await?;
+                }
+                let effective_dry = if live_cfg.read_only { Some(true) } else { dry };
+                let res = self.control.plan_transcode(effective_dry).await?;
+                if effective_dry == Some(false) {
+                    self.audit(name, "transcode_plan", false, true, "ok", "planned")
+                        .await;
+                }
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_integrity_scan" => {
                 let res = self.control.run_integrity_check().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_collections_list" => {
                 let res = self.control.evaluate_collections().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_policy_bundles" => self.control.list_policy_bundles().await,
             "monarr_policy_sync" => {
@@ -1376,14 +1420,14 @@ impl McpServer {
             }
             "monarr_requests_list" => {
                 let res = self.control.list_requests().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_request_submit" => {
                 self.check_read_only(name, "request_submit").await?;
                 let res = self.control.submit_request(args).await?;
                 self.audit(name, "request_submit", false, true, "ok", "request created")
                     .await;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_request_approve" => {
                 self.check_read_only(name, "request_approve").await?;
@@ -1394,7 +1438,7 @@ impl McpServer {
                 let res = self.control.approve_request(req_id).await?;
                 self.audit(name, "request_approve", false, true, "ok", req_id)
                     .await;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_retention_evaluate" => {
                 let min_days = args
@@ -1425,7 +1469,7 @@ impl McpServer {
             }
             "monarr_telemetry_summary" => {
                 let res = self.control.telemetry_summary().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_invites_list" => self.control.list_invites().await,
             "monarr_invite_create" => {
@@ -1449,27 +1493,27 @@ impl McpServer {
                 } else {
                     self.control.list_live_channels().await?
                 };
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_livetv_status" => {
                 let res = self.control.livetv_status().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_livetv_sources" => {
                 let res = self.control.livetv_list_sources().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_livetv_sessions" => {
                 let res = self.control.livetv_list_sessions().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_livetv_epg_now" => {
                 let res = self.control.livetv_epg_now(args).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_livetv_clients" => {
                 let res = self.control.livetv_list_clients().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_livetv_source_sync" => {
                 let source_id = req_str(&args, "source_id")?.to_string();
@@ -1506,7 +1550,7 @@ impl McpServer {
                 {
                     if let Ok(plan) = self.control.livetv_rules_preview(req).await {
                         if let Some(obj) = preview.as_object_mut() {
-                            obj.insert("rules_preview".into(), self.fence_payload(plan));
+                            obj.insert("rules_preview".into(), self.fence_payload_live(plan).await);
                         }
                     }
                     return Ok(preview);
@@ -1532,7 +1576,10 @@ impl McpServer {
                 {
                     if let Ok(plan) = self.control.livetv_epg_automatch_preview(req).await {
                         if let Some(obj) = preview.as_object_mut() {
-                            obj.insert("automatch_preview".into(), self.fence_payload(plan));
+                            obj.insert(
+                                "automatch_preview".into(),
+                                self.fence_payload_live(plan).await,
+                            );
                         }
                     }
                     return Ok(preview);
@@ -1649,7 +1696,7 @@ impl McpServer {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| MonarrError::Parse("missing 'item_id'".into()))?;
                 let res = self.control.tv_series_detail(item_id).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_tv_monitor" => {
                 self.check_read_only(name, "tv_monitor").await?;
@@ -1682,7 +1729,7 @@ impl McpServer {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| MonarrError::Parse("missing 'item_id'".into()))?;
                 let res = self.control.movie_detail(item_id).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_interactive_search" => {
                 let item_id = args
@@ -1702,7 +1749,7 @@ impl McpServer {
                     }
                 }
                 let res = self.control.interactive_search(item_id, req).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_wanted_list" => {
                 let kind = match args.get("kind").and_then(|v| v.as_str()) {
@@ -1721,16 +1768,16 @@ impl McpServer {
                 } else {
                     self.control.wanted_missing(kind).await?
                 };
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_queue_list" => {
                 let res = self.control.activity_queue().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_blocklist_list" => {
                 let item_id = args.get("item_id").and_then(|v| v.as_str());
                 let res = self.control.blocklist_list(item_id).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_rename_preview" => {
                 let item_id = args
@@ -1738,7 +1785,7 @@ impl McpServer {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| MonarrError::Parse("missing 'item_id'".into()))?;
                 let res = self.control.rename_preview(item_id).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_profiles_list" => {
                 let kind = match args.get("kind").and_then(|v| v.as_str()) {
@@ -1763,26 +1810,28 @@ impl McpServer {
                         "movie": self.control.naming_config_get(monarr_core::MediaKind::Movie).await.unwrap_or(Value::Null),
                     }),
                 };
-                Ok(self.fence_payload(json!({
-                    "quality_profiles": quality_profiles,
-                    "custom_formats": custom_formats,
-                    "delay_profiles": delay_profiles,
-                    "release_profiles": release_profiles,
-                    "naming": naming,
-                })))
+                Ok(self
+                    .fence_payload_live(json!({
+                        "quality_profiles": quality_profiles,
+                        "custom_formats": custom_formats,
+                        "delay_profiles": delay_profiles,
+                        "release_profiles": release_profiles,
+                        "naming": naming,
+                    }))
+                    .await)
             }
             "monarr_horizon_status" => self.control.horizon_status().await,
             "monarr_horizon_recent" => {
                 let res = self.control.horizon_recent(args).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_horizon_premieres" => {
                 let res = self.control.horizon_premieres(args).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_horizon_next" => {
                 let res = self.control.horizon_next(args).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_horizon_conflicts" => {
                 let status = args.get("status").and_then(|v| v.as_str());
@@ -1792,7 +1841,7 @@ impl McpServer {
                     .map(|n| n as usize)
                     .unwrap_or(50);
                 let res = self.control.horizon_conflicts(status, limit).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_horizon_sync" => {
                 self.check_read_only(name, "horizon_sync").await?;
@@ -1825,18 +1874,16 @@ impl McpServer {
                 let res = self.control.horizon_curate(dry_run, limit, backend).await?;
                 self.audit(name, "horizon_curate", dry_run, !dry_run, "ok", "curated")
                     .await;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_horizon_resolve" => {
                 let cid = args
                     .get("conflict_id")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| MonarrError::Parse("missing 'conflict_id'".into()))?;
-                let decision = args
-                    .get("decision")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("resolve");
-                let action_desc = format!("horizon_resolve:{cid}:{decision}");
+                    .ok_or_else(|| MonarrError::Parse("missing 'conflict_id'".into()))?
+                    .to_string();
+                let req = strip_confirm_token(&args);
+                let action_desc = format!("horizon_resolve:{req}");
                 self.check_read_only(name, &action_desc).await?;
                 if let Some(preview) = self
                     .enforce_confirm_or_preview(
@@ -1849,11 +1896,9 @@ impl McpServer {
                 {
                     return Ok(preview);
                 }
-                let res = self
-                    .control
-                    .horizon_resolve_conflict(cid, args.clone())
-                    .await?;
-                self.audit(name, &action_desc, false, true, "ok", cid).await;
+                let res = self.control.horizon_resolve_conflict(&cid, req).await?;
+                self.audit(name, &action_desc, false, true, "ok", &cid)
+                    .await;
                 Ok(res)
             }
             "monarr_email_status" => self.control.email_status().await,
@@ -1893,20 +1938,12 @@ impl McpServer {
                         obj.insert("recent_announces".into(), a);
                     }
                 }
-                Ok(self.fence_payload(status))
+                Ok(self.fence_payload_live(status).await)
             }
             "monarr_tv_release_metrics" => self.control.tv_release_metrics().await,
             "monarr_email_configure" => {
-                let mode = args
-                    .get("mode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("custom");
-                let host = args
-                    .get("smtp_host")
-                    .or_else(|| args.get("imap_host"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let action_desc = format!("email_configure:{mode}:{host}");
+                let req = strip_confirm_token(&args);
+                let action_desc = format!("email_configure:{req}");
                 self.check_read_only(name, &action_desc).await?;
                 if let Some(preview) = self
                     .enforce_confirm_or_preview(
@@ -1919,14 +1956,14 @@ impl McpServer {
                 {
                     return Ok(preview);
                 }
-                let res = self.control.email_configure(args).await?;
+                let res = self.control.email_configure(req).await?;
                 self.audit(name, &action_desc, false, true, "ok", "configured")
                     .await;
                 Ok(res)
             }
             "monarr_email_provision_muddlemail" => {
-                let addr = args.get("address").and_then(|v| v.as_str()).unwrap_or("");
-                let action_desc = format!("email_provision_muddlemail:{addr}");
+                let req = strip_confirm_token(&args);
+                let action_desc = format!("email_provision_muddlemail:{req}");
                 self.check_read_only(name, &action_desc).await?;
                 if let Some(preview) = self
                     .enforce_confirm_or_preview(
@@ -1939,27 +1976,18 @@ impl McpServer {
                 {
                     return Ok(preview);
                 }
-                let res = self.control.email_provision_muddlemail(args).await?;
+                let res = self.control.email_provision_muddlemail(req).await?;
                 self.audit(name, &action_desc, false, true, "ok", "provisioned")
                     .await;
                 Ok(res)
             }
-            "monarr_email_test" => self.control.email_test().await,
+            "monarr_email_test" => {
+                let res = self.control.email_test().await?;
+                Ok(self.fence_payload_live(res).await)
+            }
             "monarr_email_send" => {
-                let to_desc = args
-                    .get("to")
-                    .map(|v| match v {
-                        Value::Array(arr) => arr
-                            .iter()
-                            .filter_map(|x| x.as_str())
-                            .collect::<Vec<_>>()
-                            .join(","),
-                        Value::String(s) => s.clone(),
-                        _ => String::new(),
-                    })
-                    .unwrap_or_default();
-                let subj = args.get("subject").and_then(|v| v.as_str()).unwrap_or("");
-                let action_desc = format!("email_send:{to_desc}:{subj}");
+                let req = strip_confirm_token(&args);
+                let action_desc = format!("email_send:{req}");
                 self.check_read_only(name, &action_desc).await?;
                 if let Some(preview) = self
                     .enforce_confirm_or_preview(
@@ -1972,14 +2000,20 @@ impl McpServer {
                 {
                     return Ok(preview);
                 }
-                let res = self.control.email_send(args).await?;
+                let res = self.control.email_send(req).await?;
                 self.audit(name, &action_desc, false, true, "ok", "sent")
                     .await;
                 Ok(res)
             }
             "monarr_youtube_status" => self.control.youtube_status().await,
-            "monarr_youtube_channels" => self.control.youtube_channels_list(args).await,
-            "monarr_youtube_videos" => self.control.youtube_videos_list(args).await,
+            "monarr_youtube_channels" => {
+                let res = self.control.youtube_channels_list(args).await?;
+                Ok(self.fence_payload_live(res).await)
+            }
+            "monarr_youtube_videos" => {
+                let res = self.control.youtube_videos_list(args).await?;
+                Ok(self.fence_payload_live(res).await)
+            }
             "monarr_youtube_sync_subscriptions" => {
                 self.check_read_only(name, "youtube_sync_subscriptions")
                     .await?;
@@ -2022,7 +2056,7 @@ impl McpServer {
                 let res = self.control.youtube_channel_add(args).await?;
                 self.audit(name, "youtube_channel_add", false, true, "ok", "added")
                     .await;
-                Ok(res)
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_youtube_poll" => {
                 self.check_read_only(name, "youtube_poll").await?;
@@ -2034,15 +2068,11 @@ impl McpServer {
                 let res = self.control.youtube_channel_poll(cid, backfill).await?;
                 self.audit(name, "youtube_poll", false, true, "ok", "polled")
                     .await;
-                Ok(res)
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_youtube_grab" => {
-                let target = args
-                    .get("video_id")
-                    .or_else(|| args.get("url"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
-                let action_desc = format!("youtube_grab:{target}");
+                let req = strip_confirm_token(&args);
+                let action_desc = format!("youtube_grab:{req}");
                 self.check_read_only(name, &action_desc).await?;
                 if let Some(preview) = self
                     .enforce_confirm_or_preview(
@@ -2055,31 +2085,30 @@ impl McpServer {
                 {
                     return Ok(preview);
                 }
-                let mut res = self.control.youtube_video_grab(args).await?;
-                monarr_core::secret::redact_json_secrets(&mut res);
+                let res = self.control.youtube_video_grab(req).await?;
                 self.audit(name, &action_desc, false, true, "ok", "queued")
                     .await;
-                Ok(res)
+                Ok(self.fence_payload_live(res).await)
             }
             // ---- Stage 3E Parity Read-Only Query Tools ----
             "monarr_library_wall" => {
                 let kind = parse_opt_media_kind(&args, "kind")?.unwrap_or(MediaKind::Tv);
                 let res = self.control.list_catalog_wall_items(kind).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_delete_preview" => {
                 let item_id = req_str_any(&args, &["item_id", "id"])?;
                 let res = self.control.catalog_delete_preview(item_id).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_import_lists" => {
                 let kind = parse_opt_media_kind(&args, "kind")?;
                 let res = self.control.list_import_lists(kind).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_indexer_telemetry" => {
                 let res = self.control.indexer_telemetry_summary().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_crossseed_status" => {
                 let status = self.control.crossseed_status().await?;
@@ -2094,24 +2123,26 @@ impl McpServer {
                 });
                 let matches = self.control.crossseed_matches(filter).await.ok();
                 let link_safety = self.control.crossseed_diagnose_links().await.ok();
-                Ok(self.fence_payload(json!({
-                    "status": status,
-                    "matches": matches,
-                    "link_safety": link_safety,
-                })))
+                Ok(self
+                    .fence_payload_live(json!({
+                        "status": status,
+                        "matches": matches,
+                        "link_safety": link_safety,
+                    }))
+                    .await)
             }
             "monarr_guardian_rules" => {
                 let res = self.control.guardian_rules_list().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_guardian_orphans" => {
                 let res = self.control.guardian_scan_orphans().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_cleanuperr_history" => {
                 let limit = opt_usize(&args, "limit", 50);
                 let res = self.control.cleanuperr_history(limit).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_subtitles_profiles" => {
                 let profiles = self.control.subtitles_list_profiles().await?;
@@ -2121,17 +2152,19 @@ impl McpServer {
                 };
                 let history_limit = opt_usize(&args, "history_limit", 25);
                 let history = self.control.subtitles_history(history_limit).await.ok();
-                Ok(self.fence_payload(json!({
-                    "profiles": profiles,
-                    "item_tracks": item_tracks,
-                    "history": history,
-                })))
+                Ok(self
+                    .fence_payload_live(json!({
+                        "profiles": profiles,
+                        "item_tracks": item_tracks,
+                        "history": history,
+                    }))
+                    .await)
             }
             "monarr_postprocess_jobs" => {
                 let status = opt_str(&args, "status");
                 let limit = opt_usize(&args, "limit", 50);
                 let res = self.control.postprocess_list_jobs(status, limit).await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_issues_list" => {
                 let mut filter = serde_json::Map::new();
@@ -2152,23 +2185,25 @@ impl McpServer {
                     .control
                     .seerr_list_issues(Value::Object(filter))
                     .await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_bt_categories_tags" => {
                 let categories = self.control.bt_list_categories().await?;
                 let tags = self.control.bt_list_tags().await?;
-                Ok(self.fence_payload(json!({
-                    "categories": categories,
-                    "tags": tags,
-                })))
+                Ok(self
+                    .fence_payload_live(json!({
+                        "categories": categories,
+                        "tags": tags,
+                    }))
+                    .await)
             }
             "monarr_collections_rules" => {
                 let res = self.control.kometa_list_rules().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             "monarr_collections_overlay_status" => {
                 let res = self.control.kometa_overlay_status().await?;
-                Ok(self.fence_payload(res))
+                Ok(self.fence_payload_live(res).await)
             }
             // ---- Stage 3E Parity Mutating / Action Tools ----
             "monarr_delete_catalog_item" => {
@@ -2188,11 +2223,13 @@ impl McpServer {
                         &item_id,
                     )
                     .await;
-                    return Ok(self.fence_payload(json!({
-                        "dry_run": true,
-                        "item_id": item_id,
-                        "delete_preview": prev,
-                    })));
+                    return Ok(self
+                        .fence_payload_live(json!({
+                            "dry_run": true,
+                            "item_id": item_id,
+                            "delete_preview": prev,
+                        }))
+                        .await);
                 }
                 let delete_files = opt_bool(&args, "delete_files", false);
                 let delete_empty_folder = opt_bool(&args, "delete_empty_folder", false);
@@ -2214,7 +2251,10 @@ impl McpServer {
                 {
                     if let Ok(prev) = self.control.catalog_delete_preview(&item_id).await {
                         if let Some(obj) = preview.as_object_mut() {
-                            obj.insert("delete_preview".into(), self.fence_payload(prev));
+                            obj.insert(
+                                "delete_preview".into(),
+                                self.fence_payload_live(prev).await,
+                            );
                         }
                     }
                     return Ok(preview);
@@ -2476,13 +2516,17 @@ impl McpServer {
             }
             "monarr_request_approve_rich" => {
                 let req_id = req_str_any(&args, &["request_id", "id"])?.to_string();
+                let approved_by = opt_str(&args, "approved_by").unwrap_or("mcp");
                 let quality_profile = opt_str(&args, "quality_profile");
                 let root_path = opt_str(&args, "root_path");
                 let override_exclusion = opt_bool(&args, "override_exclusion", false);
-                let action_desc = format!(
-                    "request_approve_rich:{req_id}:profile={}:override={override_exclusion}",
-                    quality_profile.unwrap_or("default")
-                );
+                let opts = json!({
+                    "approved_by": approved_by,
+                    "quality_profile": quality_profile,
+                    "root_path": root_path,
+                    "override_exclusion": override_exclusion,
+                });
+                let action_desc = format!("request_approve_rich:{req_id}:{opts}");
                 if let Some(preview) = self
                     .guard_live_mutation(
                         name,
@@ -2494,12 +2538,6 @@ impl McpServer {
                 {
                     return Ok(preview);
                 }
-                let opts = json!({
-                    "approved_by": opt_str(&args, "approved_by").unwrap_or("mcp"),
-                    "quality_profile": quality_profile,
-                    "root_path": root_path,
-                    "override_exclusion": override_exclusion,
-                });
                 let res = self.control.seerr_approve_request_rich(&req_id, opts).await;
                 self.audit_and_fence(name, &action_desc, false, true, &req_id, res)
                     .await
@@ -2789,9 +2827,7 @@ impl McpServer {
         if ctx.len() <= 1 {
             return None;
         }
-        let mut val = Value::Object(ctx);
-        crate::sanitize_value(&mut val);
-        Some(val)
+        Some(self.fence_payload_live(Value::Object(ctx)).await)
     }
 
     async fn guard_live_mutation(
@@ -2819,10 +2855,10 @@ impl McpServer {
             Ok(val) => {
                 self.audit(tool, action_desc, dry_run, confirmed, "ok", detail)
                     .await;
-                Ok(self.fence_payload(val))
+                Ok(self.fence_payload_live(val).await)
             }
             Err(e) => {
-                let safe_err = monarr_core::secret::redact_embedded_urls(&e.to_string());
+                let safe_err = monarr_core::secret::redact_audit_detail(&e.to_string());
                 self.audit(tool, action_desc, dry_run, confirmed, "error", &safe_err)
                     .await;
                 Err(e)
@@ -3087,6 +3123,14 @@ fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+fn strip_confirm_token(args: &Value) -> Value {
+    let mut cleaned = args.clone();
+    if let Some(obj) = cleaned.as_object_mut() {
+        obj.remove("confirm_token");
+    }
+    cleaned
 }
 
 fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
@@ -4634,5 +4678,454 @@ mod parity_tests {
             );
             assert_eq!(ctrl.mutations.load(Ordering::SeqCst), before + 1);
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_fencing_readonly_and_confirm_fingerprints_hardening() {
+        use monarr_core::{TransferBackendKind, TransferInfo, TransferState};
+
+        struct HardeningControl {
+            mutations: AtomicUsize,
+            dry_runs: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl ControlPlane for HardeningControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+                vec![]
+            }
+            async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+                Ok(ModuleDescriptor {
+                    id,
+                    display_name: id.as_str().into(),
+                    description: String::new(),
+                    compiled: true,
+                    enabled,
+                    state: monarr_core::ModuleState::Running,
+                    last_error: None,
+                })
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn bt_native_set_strict_mode(&self, enabled: bool) -> Result<Value> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "strict": enabled, "note": "evil\u{E0001}\u{202E}" }))
+            }
+            async fn test_indexer(&self, id: &str) -> Result<String> {
+                Ok(format!(
+                    "ok {id} https://t.org/0123456789abcdef0123456789abcdef/a \u{202E}"
+                ))
+            }
+            async fn sync_indexers(&self) -> Result<Value> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "synced": 1 }))
+            }
+            async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
+                Ok(vec![CatalogItem {
+                    id: "tv-1".into(),
+                    kind: MediaKind::Tv,
+                    title: "Show\u{E0001}\u{202E}".into(),
+                    year: Some(2025),
+                    external_id: None,
+                    monitored: true,
+                    quality_profile: "default".into(),
+                    root_path: std::path::PathBuf::from("/tv"),
+                    status: "continuing".into(),
+                    metadata_json: Value::Null,
+                    created_at: chrono::Utc::now(),
+                    updated_at: chrono::Utc::now(),
+                }])
+            }
+            async fn add_library_item(&self, _req: Value) -> Result<CatalogItem> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(CatalogItem {
+                    id: "tv-2".into(),
+                    kind: MediaKind::Tv,
+                    title: "Added\u{E0100}".into(),
+                    year: Some(2025),
+                    external_id: None,
+                    monitored: true,
+                    quality_profile: "default".into(),
+                    root_path: std::path::PathBuf::from("/tv"),
+                    status: "continuing".into(),
+                    metadata_json: Value::Null,
+                    created_at: chrono::Utc::now(),
+                    updated_at: chrono::Utc::now(),
+                })
+            }
+            async fn discover_library(&self, req: Value) -> Result<Value> {
+                if req.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                    self.dry_runs.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.mutations.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(json!({ "discovered": 0 }))
+            }
+            async fn port_local_arr(&self, req: Value) -> Result<Value> {
+                if req.get("dry_run").and_then(Value::as_bool) == Some(true) {
+                    self.dry_runs.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.mutations.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(json!({ "ported": true }))
+            }
+            async fn scan_subtitles(&self, dry_run: bool) -> Result<Value> {
+                if dry_run {
+                    self.dry_runs.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.mutations.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(json!({ "dry_run": dry_run }))
+            }
+            async fn plan_transcode(&self, dry_run: Option<bool>) -> Result<Value> {
+                if dry_run == Some(false) {
+                    self.mutations.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.dry_runs.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(json!({ "dry_run": dry_run.unwrap_or(true) }))
+            }
+            async fn guardian_prune(
+                &self,
+                dry_run: Option<bool>,
+                _policy: Option<DeletePolicy>,
+            ) -> Result<Value> {
+                Ok(json!({ "dry_run": dry_run.unwrap_or(true), "title": "Prune\u{202E}" }))
+            }
+            async fn email_test(&self) -> Result<Value> {
+                Ok(json!({ "ok": true, "banner": "IMAP\u{E0001}" }))
+            }
+            async fn email_provision_muddlemail(&self, req: Value) -> Result<Value> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "provisioned": true, "req": req }))
+            }
+            async fn email_send(&self, _req: Value) -> Result<Value> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "sent": true }))
+            }
+            async fn youtube_channels_list(&self, _q: Value) -> Result<Value> {
+                Ok(json!({ "items": [{ "title": "YT\u{202E}" }] }))
+            }
+            async fn youtube_videos_list(&self, _q: Value) -> Result<Value> {
+                Ok(json!({ "items": [{ "title": "Vid\u{E007F}" }] }))
+            }
+            async fn youtube_channel_add(&self, _req: Value) -> Result<Value> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "added": true, "title": "Ch\u{202E}" }))
+            }
+            async fn youtube_channel_poll(
+                &self,
+                _cid: Option<&str>,
+                _backfill: Option<usize>,
+            ) -> Result<Value> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "polled": true, "note": "Poll\u{E0100}" }))
+            }
+            async fn youtube_video_grab(&self, _req: Value) -> Result<Value> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "queued": true, "title": "Grab\u{202E}" }))
+            }
+            async fn transition_shadow_sync(&self, _req: Value) -> Result<Value> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "shadow": true }))
+            }
+            async fn transition_cutover(&self, _req: Value) -> Result<Value> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "cutover": true }))
+            }
+            async fn transition_rollback(&self, _req: Value) -> Result<Value> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "rollback": true }))
+            }
+            async fn horizon_resolve_conflict(&self, _cid: &str, _req: Value) -> Result<Value> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "resolved": true }))
+            }
+            async fn seerr_approve_request_rich(&self, _id: &str, _opts: Value) -> Result<Value> {
+                self.mutations.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "approved": true }))
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(vec![TransferInfo {
+                    id: "t-1".into(),
+                    info_hash: "aaaa1111bbbb2222cccc3333dddd4444eeee5555".into(),
+                    name: "External\u{E0001}\u{202E}Release".into(),
+                    backend: TransferBackendKind::NativeBt,
+                    state: TransferState::Seeding,
+                    is_private: true,
+                    tracker_domain: Some("tracker.test".into()),
+                    tracker_status: None,
+                    category: None,
+                    tags: vec![],
+                    save_path: std::path::PathBuf::from("/dl"),
+                    total_bytes: 100,
+                    downloaded_bytes: 100,
+                    uploaded_bytes: 0,
+                    download_rate_bps: 0,
+                    upload_rate_bps: 0,
+                    progress: 1.0,
+                    ratio: 0.0,
+                    seed_time_secs: 0,
+                    added_at: chrono::Utc::now(),
+                    completed_at: None,
+                    files: vec![],
+                    last_activity_at: None,
+                    ratio_limit: None,
+                    seeding_time_limit_mins: None,
+                    inactive_seeding_time_limit_mins: None,
+                    client_state: None,
+                }])
+            }
+        }
+
+        let db = Database::open_in_memory().unwrap();
+        let ctrl = Arc::new(HardeningControl {
+            mutations: AtomicUsize::new(0),
+            dry_runs: AtomicUsize::new(0),
+        });
+
+        // 1. Read-only mode blocks all 5 newly guarded live mutation paths while allowing dry_run=true
+        let ro = McpServer::with_config_and_db(
+            ctrl.clone(),
+            McpConfig {
+                read_only: true,
+                fence_untrusted_data: true,
+                require_explicit_confirm_for_destructive: true,
+                ..Default::default()
+            },
+            db.clone(),
+        );
+        for (id, tool, args) in [
+            (1, "monarr_arr_port", json!({})),
+            (2, "monarr_arr_port", json!({ "dry_run": false })),
+            (3, "monarr_indexers_sync", json!({})),
+            (4, "monarr_library_discover", json!({})),
+            (5, "monarr_library_discover", json!({ "dry_run": false })),
+            (6, "monarr_subtitles_scan", json!({ "dry_run": false })),
+            (7, "monarr_transcode_plan", json!({ "dry_run": false })),
+        ] {
+            let resp = ro
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "{tool} must fail in read_only"
+            );
+        }
+        assert_eq!(ctrl.mutations.load(Ordering::SeqCst), 0);
+
+        for (id, tool, args) in [
+            (10, "monarr_arr_port", json!({ "dry_run": true })),
+            (11, "monarr_library_discover", json!({ "dry_run": true })),
+            (12, "monarr_subtitles_scan", json!({ "dry_run": true })),
+            (13, "monarr_transcode_plan", json!({ "dry_run": true })),
+            (14, "monarr_transcode_plan", json!({})),
+        ] {
+            let resp = ro
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp["result"]["isError"], false,
+                "{tool} dry_run failed: {resp}"
+            );
+        }
+        assert_eq!(ctrl.mutations.load(Ordering::SeqCst), 0);
+
+        // 2. Read-write server verifies fencing on all 12 specified outputs/previews
+        let rw = McpServer::with_config_and_db(
+            ctrl.clone(),
+            McpConfig {
+                read_only: false,
+                fence_untrusted_data: true,
+                require_explicit_confirm_for_destructive: true,
+                ..Default::default()
+            },
+            db.clone(),
+        );
+        for (id, tool, args) in [
+            (20, "monarr_bt_strict_mode", json!({ "enabled": true })),
+            (21, "monarr_indexer_test", json!({ "indexer_id": "btn" })),
+            (22, "monarr_library_list", json!({})),
+            (23, "monarr_library_add", json!({ "title": "Show" })),
+            (24, "monarr_guardian_prune", json!({ "dry_run": true })),
+            (25, "monarr_email_test", json!({})),
+            (26, "monarr_youtube_channels", json!({})),
+            (27, "monarr_youtube_videos", json!({})),
+            (28, "monarr_youtube_channel_add", json!({ "input": "@ch" })),
+            (29, "monarr_youtube_poll", json!({})),
+        ] {
+            let resp = rw
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(resp["result"]["isError"], false, "{tool}: {resp}");
+            assert_eq!(
+                resp["result"]["structuredContent"]["untrusted_external_data"], true,
+                "{tool} must be fenced"
+            );
+            let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(txt.starts_with(crate::UNTRUSTED_TEXT_BANNER), "{tool}");
+            assert!(!txt.contains('\u{202E}'), "{tool}");
+            assert!(!txt.contains('\u{E0001}'), "{tool}");
+            assert!(!txt.contains('\u{E007F}'), "{tool}");
+            assert!(!txt.contains('\u{E0100}'), "{tool}");
+        }
+
+        // monarr_transfer_control(remove) preview containing external `target` triggers banner & fencing
+        let rm_prev = rw
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 30, "method": "tools/call",
+                "params": { "name": "monarr_transfer_control", "arguments": { "info_hash": "aaaa1111bbbb2222cccc3333dddd4444eeee5555", "action": "remove" } }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            rm_prev["result"]["structuredContent"]["target"]["untrusted_external_data"],
+            true
+        );
+        assert!(rm_prev["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(crate::UNTRUSTED_TEXT_BANNER));
+        assert!(!rm_prev.to_string().contains('\u{E0001}'));
+
+        // 3. Confirm fingerprint fixes for cutover, rollback, shadow, email_send, muddlemail, horizon_resolve, request_approve_rich, youtube_grab
+        let confirm_cases: Vec<(&str, Value, Value, bool)> = vec![
+            (
+                "monarr_transition_cutover",
+                json!({ "dry_run": false, "domains": ["tv"] }),
+                json!({ "dry_run": false, "domains": ["movies"] }),
+                false,
+            ),
+            (
+                "monarr_transition_rollback",
+                json!({ "dry_run": false, "reason": "a" }),
+                json!({ "dry_run": false, "reason": "b" }),
+                false,
+            ),
+            (
+                "monarr_transition_shadow",
+                json!({ "dry_run": false, "write_config_path": "a.toml" }),
+                json!({ "dry_run": false, "write_config_path": "b.toml" }),
+                false,
+            ),
+            (
+                "monarr_email_send",
+                json!({ "to": ["a@b.test"], "subject": "hi", "body": "body-1" }),
+                json!({ "to": ["a@b.test"], "subject": "hi", "body": "body-2" }),
+                false,
+            ),
+            (
+                "monarr_email_provision_muddlemail",
+                json!({ "muddlemail_url": "https://a.test", "address": "u@a.test", "password": "pw_secret_value" }),
+                json!({ "muddlemail_url": "https://b.test", "address": "u@a.test", "password": "pw_secret_value" }),
+                false,
+            ),
+            (
+                "monarr_horizon_resolve",
+                json!({ "conflict_id": "c-1", "decision": "pick_observation", "chosen_observation_id": "obs-1" }),
+                json!({ "conflict_id": "c-1", "decision": "pick_observation", "chosen_observation_id": "obs-2" }),
+                false,
+            ),
+            (
+                "monarr_request_approve_rich",
+                json!({ "request_id": "req-1", "quality_profile": "uhd", "root_path": "/tv" }),
+                json!({ "request_id": "req-1", "quality_profile": "uhd", "root_path": "/movies" }),
+                false,
+            ),
+            (
+                "monarr_youtube_grab",
+                json!({ "url": "https://youtube.com/watch?v=1", "quality": "1080p" }),
+                json!({ "url": "https://youtube.com/watch?v=1", "quality": "2160p" }),
+                true,
+            ),
+        ];
+
+        for (idx, (tool, base_args, alt_args, expect_fenced)) in
+            confirm_cases.into_iter().enumerate()
+        {
+            let before = ctrl.mutations.load(Ordering::SeqCst);
+            let prev = rw
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0", "id": 100 + idx * 10, "method": "tools/call",
+                    "params": { "name": tool, "arguments": base_args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(prev["result"]["isError"], false, "{tool} preview: {prev}");
+            let planned = prev["result"]["structuredContent"]["planned_action"]
+                .as_str()
+                .unwrap();
+            assert!(
+                !planned.contains("pw_secret_value"),
+                "{tool} leaked secret in planned_action"
+            );
+            let tok = prev["result"]["structuredContent"]["confirm_token"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+            // Tampering any bound param must fail
+            let mut tampered = alt_args;
+            tampered["confirm_token"] = json!(tok.clone());
+            let mis = rw
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0", "id": 101 + idx * 10, "method": "tools/call",
+                    "params": { "name": tool, "arguments": tampered }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                mis["result"]["isError"], true,
+                "{tool} accepted tampered params"
+            );
+            assert_eq!(ctrl.mutations.load(Ordering::SeqCst), before);
+
+            // Matching params + confirm_token must succeed once
+            let mut ok_args = base_args;
+            ok_args["confirm_token"] = json!(tok);
+            let ok = rw
+                .handle_jsonrpc(json!({
+                    "jsonrpc": "2.0", "id": 102 + idx * 10, "method": "tools/call",
+                    "params": { "name": tool, "arguments": ok_args }
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                ok["result"]["isError"], false,
+                "{tool} confirm failed: {ok}"
+            );
+            assert_eq!(ctrl.mutations.load(Ordering::SeqCst), before + 1);
+            if expect_fenced {
+                assert_eq!(
+                    ok["result"]["structuredContent"]["untrusted_external_data"],
+                    true
+                );
+            }
+        }
+
+        // Audit rows must not retain raw password from email_provision_muddlemail
+        let audits = db.list_mcp_audit(50).await.unwrap();
+        assert!(audits.iter().all(
+            |r| !r.action.contains("pw_secret_value") && !r.detail.contains("pw_secret_value")
+        ));
     }
 }

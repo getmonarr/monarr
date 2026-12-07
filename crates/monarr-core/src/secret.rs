@@ -86,9 +86,9 @@ impl<'de> Deserialize<'de> for SecretString {
     }
 }
 
-/// Redact passkeys, API keys, auth tokens, and userinfo from tracker/indexer URLs
-/// (including `http://`, `https://`, `udp://`, and percent-encoded `magnet:?` tracker URLs)
-/// before emitting them in logs, error messages, or API/MCP responses.
+/// Redact passkeys, API keys, auth tokens, and userinfo from tracker/indexer/proxy URLs
+/// (including `http://`, `https://`, `udp://`, `socks5://`, `socks5h://`, and percent-encoded
+/// `magnet:?` tracker URLs) before emitting them in logs, error messages, or API/MCP responses.
 pub fn redact_url_secrets(raw_url: &str) -> String {
     redact_url_secrets_inner(raw_url, 0)
 }
@@ -97,27 +97,47 @@ fn redact_url_secrets_inner(raw_url: &str, depth: u8) -> String {
     if depth > 2 {
         return "[REDACTED_URL]".to_string();
     }
-    let Ok(mut parsed) = url::Url::parse(raw_url) else {
+    let (parse_input, had_redacted_userinfo) = match raw_url.find("://[REDACTED]@") {
+        Some(idx)
+            if idx > 0
+                && raw_url[..idx]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) =>
+        {
+            (
+                format!(
+                    "{}://monarr_redacted_userinfo@{}",
+                    &raw_url[..idx],
+                    &raw_url[idx + "://[REDACTED]@".len()..]
+                ),
+                true,
+            )
+        }
+        _ => (raw_url.to_string(), false),
+    };
+    let Ok(mut parsed) = url::Url::parse(&parse_input) else {
         return "[REDACTED_URL]".to_string();
     };
     let is_magnet = parsed.scheme().eq_ignore_ascii_case("magnet");
+    let is_socks = parsed.scheme().eq_ignore_ascii_case("socks5")
+        || parsed.scheme().eq_ignore_ascii_case("socks5h");
 
-    if parsed.password().is_some() {
-        let _ = parsed.set_password(Some("REDACTED"));
-    }
     let uname = parsed.username();
-    if !uname.is_empty()
-        && (parsed.password().is_some()
-            || (uname.len() >= 12
-                && uname
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                && (uname.len() >= 16
-                    || uname.bytes().any(|b| b.is_ascii_digit())
-                    || uname.contains('_')
-                    || uname.contains('-'))))
-    {
-        let _ = parsed.set_username("REDACTED");
+    let redact_userinfo = had_redacted_userinfo
+        || parsed.password().is_some()
+        || (!uname.is_empty()
+            && (is_socks
+                || (uname.len() >= 12
+                    && uname
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    && (uname.len() >= 16
+                        || uname.bytes().any(|b| b.is_ascii_digit())
+                        || uname.contains('_')
+                        || uname.contains('-')))));
+    if redact_userinfo {
+        let _ = parsed.set_password(None);
+        let _ = parsed.set_username("monarr_redacted_userinfo");
     }
 
     // Redact sensitive query parameters.
@@ -262,12 +282,19 @@ fn redact_url_secrets_inner(raw_url: &str, depth: u8) -> String {
             }
         }
 
-        if !redacted_segments.is_empty() {
+        if !parsed.path().is_empty() && !redacted_segments.is_empty() {
             parsed.set_path(&format!("/{}", redacted_segments.join("/")));
         }
     }
 
-    parsed.to_string()
+    let mut out = parsed.to_string();
+    if redact_userinfo {
+        let prefix = format!("{}://monarr_redacted_userinfo@", parsed.scheme());
+        if let Some(rest) = out.strip_prefix(&prefix) {
+            out = format!("{}://[REDACTED]@{rest}", parsed.scheme());
+        }
+    }
+    out
 }
 
 fn find_url_start(text: &str) -> Option<(usize, bool)> {
@@ -277,6 +304,8 @@ fn find_url_start(text: &str) -> Option<(usize, bool)> {
         if (rem.len() >= 7 && rem[..7].eq_ignore_ascii_case(b"http://"))
             || (rem.len() >= 8 && rem[..8].eq_ignore_ascii_case(b"https://"))
             || (rem.len() >= 6 && rem[..6].eq_ignore_ascii_case(b"udp://"))
+            || (rem.len() >= 9 && rem[..9].eq_ignore_ascii_case(b"socks5://"))
+            || (rem.len() >= 10 && rem[..10].eq_ignore_ascii_case(b"socks5h://"))
         {
             return Some((i, false));
         }
@@ -287,21 +316,43 @@ fn find_url_start(text: &str) -> Option<(usize, bool)> {
     None
 }
 
-/// Redact `http://`, `https://`, `udp://`, and `magnet:?` URL spans embedded inside prose error
-/// messages or logs, keeping HTTP status codes, hostnames, and diagnostic error text intact.
+fn find_embedded_url_end(after: &str, is_magnet: bool) -> usize {
+    let authority_start = after.find("://").map_or(0, |idx| idx + 3);
+    let mut in_authority = !is_magnet && authority_start > 0;
+    let mut authority_bracket_depth = 0usize;
+    for (idx, ch) in after.char_indices() {
+        if idx >= authority_start && in_authority {
+            if matches!(ch, '/' | '?' | '#') {
+                in_authority = false;
+                authority_bracket_depth = 0;
+            } else if ch == '[' {
+                authority_bracket_depth += 1;
+                continue;
+            } else if ch == ']' && authority_bracket_depth > 0 {
+                authority_bracket_depth -= 1;
+                continue;
+            }
+        }
+        if ch.is_whitespace()
+            || matches!(ch, '\'' | '"' | ')' | ']' | '>')
+            || (!is_magnet && ch == ',')
+        {
+            return idx;
+        }
+    }
+    after.len()
+}
+
+/// Redact `http://`, `https://`, `udp://`, `socks5://`, `socks5h://`, and `magnet:?` URL spans
+/// embedded inside prose error messages or logs, keeping HTTP status codes, hostnames, and
+/// diagnostic error text intact.
 pub fn redact_embedded_urls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some((start, is_magnet)) = find_url_start(rest) {
         out.push_str(&rest[..start]);
         let after = &rest[start..];
-        let end = after
-            .find(|c: char| {
-                c.is_whitespace()
-                    || matches!(c, '\'' | '"' | ')' | ']' | '>')
-                    || (!is_magnet && c == ',')
-            })
-            .unwrap_or(after.len());
+        let end = find_embedded_url_end(after, is_magnet);
         let url_span = &after[..end];
         out.push_str(&redact_url_secrets(url_span));
         rest = &after[end..];
@@ -326,9 +377,41 @@ fn is_dial_spec_object(map: &serde_json::Map<String, serde_json::Value>) -> bool
         && map.get("hard_max").and_then(|v| v.as_u64()).is_some()
 }
 
+fn redact_proxy_url_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let mut scrubbed = redact_url_secrets(trimmed);
+            if let Ok(recheck) = url::Url::parse(&scrubbed) {
+                if !recheck.username().is_empty() || recheck.password().is_some() {
+                    let mut p = recheck;
+                    let _ = p.set_password(None);
+                    let _ = p.set_username("monarr_redacted_userinfo");
+                    let mut out = p.to_string();
+                    let prefix = format!("{}://monarr_redacted_userinfo@", p.scheme());
+                    if let Some(rest) = out.strip_prefix(&prefix) {
+                        out = format!("{}://[REDACTED]@{rest}", p.scheme());
+                    }
+                    scrubbed = out;
+                }
+            }
+            return scrubbed;
+        }
+        return redact_url_secrets(trimmed);
+    }
+    if trimmed.contains("://") {
+        return redact_embedded_urls(trimmed);
+    }
+    "[REDACTED]".to_string()
+}
+
 /// Recursively redact secret fields (`passkey`, `authkey`, `torrent_pass`, `api_key`, `irc_key`,
-/// `session_key`, `password`, `token`, `secret`), credentialed URLs, and email addresses inside
-/// arbitrary JSON payloads while preserving non-secret `DialSpec.key` identifiers.
+/// `session_key`, `password`, `token`, `secret`), credentialed URLs (including `proxy_url`),
+/// and email addresses inside arbitrary JSON payloads while preserving non-secret `DialSpec.key`
+/// identifiers.
 pub fn redact_json_secrets(val: &mut serde_json::Value) {
     const SECRET_KEYS: &[&str] = &[
         "key",
@@ -357,6 +440,14 @@ pub fn redact_json_secrets(val: &mut serde_json::Value) {
             let dial_spec = is_dial_spec_object(map);
             for (k, v) in map.iter_mut() {
                 let kl = k.to_ascii_lowercase();
+                if kl == "proxy_url" || kl.ends_with("_proxy_url") {
+                    if let serde_json::Value::String(s) = v {
+                        if !s.is_empty() {
+                            *s = redact_proxy_url_value(s);
+                        }
+                        continue;
+                    }
+                }
                 let is_exempt_dial_key = dial_spec && kl == "key";
                 let is_secret_key = !is_exempt_dial_key
                     && (SECRET_KEYS.iter().any(|sk| kl == *sk)
@@ -402,6 +493,8 @@ pub fn redact_json_secrets(val: &mut serde_json::Value) {
             if (lower.starts_with("http://")
                 || lower.starts_with("https://")
                 || lower.starts_with("udp://")
+                || lower.starts_with("socks5://")
+                || lower.starts_with("socks5h://")
                 || lower.starts_with("magnet:?"))
                 && !s.chars().any(char::is_whitespace)
             {
@@ -409,6 +502,8 @@ pub fn redact_json_secrets(val: &mut serde_json::Value) {
             } else if lower.contains("http://")
                 || lower.contains("https://")
                 || lower.contains("udp://")
+                || lower.contains("socks5://")
+                || lower.contains("socks5h://")
                 || lower.contains("magnet:?")
             {
                 *s = redact_embedded_urls(s);
@@ -427,6 +522,60 @@ pub fn redact_json_secrets(val: &mut serde_json::Value) {
         }
         _ => {}
     }
+}
+
+/// Redact secrets inside audit details or error strings: scrubs embedded URLs
+/// (`http`, `https`, `udp`, `magnet`, `socks5`, `socks5h`) and, when the text is JSON
+/// or contains a `prefix:{...}` JSON suffix (e.g. `config_patch:{...}` or
+/// `transfer_tune:<hash>:{...}`), parses the JSON, runs `redact_json_secrets`, and
+/// re-serializes so stringified `auth_token`, `password`, `proxy_url`, and URL secrets
+/// are scrubbed.
+pub fn redact_audit_detail(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut found = None;
+        for (idx, ch) in rest.char_indices() {
+            if ch != '{' && ch != '[' {
+                continue;
+            }
+            let prefix_trimmed = rest[..idx].trim_end();
+            let valid_boundary =
+                idx == 0 || prefix_trimmed.ends_with(':') || prefix_trimmed.ends_with('=');
+            if !valid_boundary {
+                continue;
+            }
+            let mut stream =
+                serde_json::Deserializer::from_str(&rest[idx..]).into_iter::<serde_json::Value>();
+            if let Some(Ok(mut val)) = stream.next() {
+                if matches!(
+                    val,
+                    serde_json::Value::Object(_) | serde_json::Value::Array(_)
+                ) {
+                    let consumed = stream.byte_offset();
+                    if consumed > 0 {
+                        redact_json_secrets(&mut val);
+                        let serialized =
+                            serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+                        found = Some((idx, consumed, serialized));
+                        break;
+                    }
+                }
+            }
+        }
+        match found {
+            Some((idx, consumed, serialized)) => {
+                out.push_str(&redact_embedded_urls(&rest[..idx]));
+                out.push_str(&serialized);
+                rest = &rest[idx + consumed..];
+            }
+            None => {
+                out.push_str(&redact_embedded_urls(rest));
+                break;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -702,5 +851,80 @@ mod tests {
         assert!(!serialized.contains("0123456789abcdef"));
         assert!(!serialized.contains("fedcba9876543210"));
         assert!(!serialized.contains("magsecret77"));
+    }
+
+    #[test]
+    fn socks5_urls_and_audit_details_redact_credentials_cleanly() {
+        let s5 = redact_url_secrets("socks5://alice:s3cr3t_pw@proxy.internal:1080");
+        assert_eq!(s5, "socks5://[REDACTED]@proxy.internal:1080");
+        assert!(!s5.contains("%5B"));
+
+        let s5h = redact_url_secrets("socks5h://bob:top_secret@127.0.0.1:1080");
+        assert_eq!(s5h, "socks5h://[REDACTED]@127.0.0.1:1080");
+
+        let s5h_user_only = redact_url_secrets("socks5h://bob@127.0.0.1:1080");
+        assert_eq!(s5h_user_only, "socks5h://[REDACTED]@127.0.0.1:1080");
+
+        let s5h_plain = redact_url_secrets("socks5h://127.0.0.1:1080");
+        assert_eq!(s5h_plain, "socks5h://127.0.0.1:1080");
+
+        let embedded = redact_embedded_urls(
+            "dial failed via socks5h://alice:s3cr3t_pw@proxy.internal:1080 and socks5://u:p@10.0.0.5:1080 (timeout)",
+        );
+        assert!(!embedded.contains("alice"));
+        assert!(!embedded.contains("s3cr3t_pw"));
+        assert!(!embedded.contains("u:p"));
+        assert!(embedded.contains("socks5h://[REDACTED]@proxy.internal:1080"));
+        assert!(embedded.contains("socks5://[REDACTED]@10.0.0.5:1080"));
+
+        let mut json_payload = serde_json::json!({
+            "proxy_url": "socks5h://alice:s3cr3t_pw@proxy.internal:1080",
+            "safe_proxy": "socks5h://127.0.0.1:1080",
+            "note": "using socks5://user:pw@10.0.0.2:1080"
+        });
+        redact_json_secrets(&mut json_payload);
+        assert_eq!(
+            json_payload["proxy_url"],
+            "socks5h://[REDACTED]@proxy.internal:1080"
+        );
+        assert_eq!(json_payload["safe_proxy"], "socks5h://127.0.0.1:1080");
+        assert_eq!(
+            json_payload["note"],
+            "using socks5://[REDACTED]@10.0.0.2:1080"
+        );
+
+        let patch_detail = redact_audit_detail(
+            r#"config_patch:{"web":{"auth_token":"web_secret_tok"},"bt":{"proxy_url":"socks5h://alice:s3cr3t_pw@proxy.internal:1080"}}"#,
+        );
+        assert!(!patch_detail.contains("web_secret_tok"));
+        assert!(!patch_detail.contains("s3cr3t_pw"));
+        assert!(patch_detail.starts_with("config_patch:"));
+        assert!(patch_detail.contains("[REDACTED]"));
+        assert!(patch_detail.contains("socks5h://[REDACTED]@proxy.internal:1080"));
+
+        let tune_detail = redact_audit_detail(
+            r#"transfer_tune:deadbeef:{"password":"pw_secret","trackers":{"add":["https://t.org/0123456789abcdef0123456789abcdef/announce?passkey=pk99"]}}"#,
+        );
+        assert!(tune_detail.starts_with("transfer_tune:deadbeef:"));
+        assert!(!tune_detail.contains("pw_secret"));
+        assert!(!tune_detail.contains("pk99"));
+        assert!(!tune_detail.contains("0123456789abcdef"));
+
+        let pure_json = redact_audit_detail(
+            r#"{"auth_token":"secret_tok","proxy_url":"socks5://u:p@127.0.0.1:1080"}"#,
+        );
+        assert!(!pure_json.contains("secret_tok"));
+        assert!(!pure_json.contains("u:p"));
+        assert!(pure_json.contains("socks5://[REDACTED]@127.0.0.1:1080"));
+        assert_eq!(redact_audit_detail(&pure_json), pure_json);
+        assert_eq!(redact_url_secrets(&s5h), s5h);
+        assert_eq!(
+            redact_embedded_urls(&format!("via \"{s5h}\"")),
+            "via \"socks5h://[REDACTED]@127.0.0.1:1080\""
+        );
+        assert_eq!(
+            redact_embedded_urls("[http://alice:pw@[::1]:8080/api?passkey=pk1]"),
+            "[http://[REDACTED]@[::1]:8080/api?passkey=REDACTED]"
+        );
     }
 }
