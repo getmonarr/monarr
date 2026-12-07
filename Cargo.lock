@@ -1445,6 +1445,7 @@ dependencies = [
  "hex",
  "mimalloc",
  "monarr-bt",
+ "monarr-capmail",
  "monarr-core",
  "monarr-db",
  "monarr-kernel",
@@ -1464,6 +1465,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "zeroize",
 ]
 
 [[package]]

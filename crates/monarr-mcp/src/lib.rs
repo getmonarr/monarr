@@ -982,9 +982,18 @@ impl McpServer {
     /// enforcing `MAX_MCP_MESSAGE_BYTES` before full-line allocation.
     pub async fn serve_stdio(&self) -> Result<()> {
         let stdin = tokio::io::stdin();
-        let mut stdout = tokio::io::stdout();
-        let mut reader = BufReader::new(stdin);
+        let stdout = tokio::io::stdout();
+        self.serve_stdio_streams(BufReader::new(stdin), stdout)
+            .await
+    }
 
+    /// Serve MCP over arbitrary buffered async input/output streams, enforcing
+    /// `MAX_MCP_MESSAGE_BYTES` before full-line allocation.
+    pub async fn serve_stdio_streams<R, W>(&self, mut reader: R, mut writer: W) -> Result<()>
+    where
+        R: tokio::io::AsyncBufRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
         loop {
             match read_bounded_stdio_line(&mut reader, MAX_MCP_MESSAGE_BYTES).await? {
                 StdioLine::Eof => break,
@@ -996,16 +1005,16 @@ impl McpServer {
                             "invalid request: MCP stdio frame exceeds {MAX_MCP_MESSAGE_BYTES} byte limit"
                         ),
                     );
-                    stdout.write_all(format!("{resp}\n").as_bytes()).await?;
-                    stdout.flush().await?;
+                    writer.write_all(format!("{resp}\n").as_bytes()).await?;
+                    writer.flush().await?;
                 }
                 StdioLine::Line(raw) => {
                     if raw.iter().all(u8::is_ascii_whitespace) {
                         continue;
                     }
                     if let Some(resp) = self.handle_jsonrpc_bytes(&raw).await {
-                        stdout.write_all(format!("{resp}\n").as_bytes()).await?;
-                        stdout.flush().await?;
+                        writer.write_all(format!("{resp}\n").as_bytes()).await?;
+                        writer.flush().await?;
                     }
                 }
             }

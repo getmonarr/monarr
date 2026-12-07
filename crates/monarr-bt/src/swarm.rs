@@ -10748,7 +10748,7 @@ mod tests {
                     let mut req_buf = vec![0u8; 4096];
                     let n = s.read(&mut req_buf).await.unwrap_or(0);
                     let req_str = String::from_utf8_lossy(&req_buf[..n]);
-                    if req_str.contains("GET /redirect ") {
+                    if req_str.contains("GET /redirect?") || req_str.contains("GET /redirect ") {
                         let resp = "HTTP/1.1 302 Found\r\nLocation: http://blocked.dynamic.example:8080/announce\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                         let _ = s.write_all(resp.as_bytes()).await;
                     } else {
@@ -10830,7 +10830,10 @@ mod tests {
         let res_ok = coord
             .announce_event(&e_btn, AnnounceEvent::Started, true)
             .await;
-        assert!(res_ok.is_none(), "unexpected announce error: {res_ok:?}");
+        assert!(
+            res_ok.as_deref().is_some_and(|s| s.starts_with("ok ")),
+            "expected ok announce status, got {res_ok:?}"
+        );
         assert!(seen_hosts.lock().unwrap().iter().any(|h| h == "landof.tv"));
 
         // 2. Updating runtime_blocked_trackers dynamically blocks future announces AND parked stops AND SOCKS5 redirects!
@@ -10876,6 +10879,29 @@ mod tests {
             )
             .await;
         assert_eq!(stop_out, crate::tracker::ParkedStopOutcome::Delivered);
+
+        let mut owed_blocked = ParkedStop {
+            announce_url: "http://blocked.dynamic.example:8080/announce".to_string(),
+            key: "k2".to_string(),
+            tracker_id: None,
+            uploaded: 0,
+            downloaded: 0,
+            left: 0,
+            corrupt: 0,
+            attempts: 0,
+        };
+        let blocked_stop_out = coord
+            .send_parked_stop(
+                &e_btn.metainfo_arc(),
+                6881,
+                &mut owed_blocked,
+                Duration::from_secs(2),
+            )
+            .await;
+        assert_eq!(
+            blocked_stop_out,
+            crate::tracker::ParkedStopOutcome::PermanentReject
+        );
 
         srv.abort();
     }
