@@ -3595,7 +3595,11 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
                         ],
                     ));
                 }
-                sk::el_s("stack", "max-height:280px;overflow-y:auto;gap:6px;", q_rows)
+                sk::el_s(
+                    "stack",
+                    "max-height:var(--scroll-sm);overflow-y:auto;gap:6px;",
+                    q_rows,
+                )
             });
 
             let group_controls = sk::el(
@@ -3792,7 +3796,11 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
                 if rows.is_empty() {
                     sk::div_t("field-hint", "No matching custom formats.".to_string())
                 } else {
-                    sk::el_s("stack", "max-height:240px;overflow-y:auto;gap:6px;", rows)
+                    sk::el_s(
+                        "stack",
+                        "max-height:var(--scroll-sm);overflow-y:auto;gap:6px;",
+                        rows,
+                    )
                 }
             });
 
@@ -4558,7 +4566,7 @@ fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
 
                 sk::el_s(
                     "",
-                    "max-height:360px;overflow-y:auto;",
+                    "max-height:var(--scroll-md);overflow-y:auto;",
                     vec![sk::table_view(
                         &[
                             "Quality",

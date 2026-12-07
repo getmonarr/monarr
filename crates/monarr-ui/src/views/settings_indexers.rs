@@ -1383,7 +1383,7 @@ fn render_preset_picker(
             ),
             sk::el_s(
                 "",
-                "display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:6px;max-height:220px;overflow-y:auto;padding-right:2px;",
+                "display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:6px;max-height:var(--scroll-sm);overflow-y:auto;padding-right:2px;",
                 vec![k::dyn_v(Box::new(move || {
                     let q = form.preset_search.get().trim().to_ascii_lowercase();
                     let grp = form.preset_group.get();

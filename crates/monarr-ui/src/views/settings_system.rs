@@ -441,7 +441,7 @@ fn render_mcp_card(
             ),
             hk::pre_dyn(
                 "code-block",
-                "max-height:190px;",
+                "max-height:var(--scroll-xs);",
                 Box::new(move || mcp_snippet(mcp_tab.get(), &mcp_url_for(&cfg.get()))),
             ),
             k::div(
@@ -521,7 +521,7 @@ fn render_mcp_card(
                 .collect();
             hk::table_raw(
                 &["Time", "Tool", "Action", "Mode", "Outcome", "Detail"],
-                "max-height:260px;",
+                "max-height:var(--scroll-sm);",
                 rows,
             )
         };
@@ -837,7 +837,7 @@ fn render_config_editor_card(
                     ),
                     hk::pre_dyn(
                         "code-block sensitive-text",
-                        "max-height:420px;",
+                        "max-height:var(--scroll-md);",
                         Box::new(move || pretty.clone()),
                     ),
                 ],
@@ -964,7 +964,7 @@ fn render_routes_card(tel: RwSignal<Value>, route_filter: RwSignal<String>) -> A
                         k::div("flex wrap", badges),
                         hk::table_raw(
                             &["Route", "Reqs", "Avg ms", "Max ms", "4xx", "5xx"],
-                            "max-height:380px;",
+                            "max-height:var(--scroll-lg);",
                             rows,
                         ),
                     ],

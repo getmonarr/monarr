@@ -12,6 +12,8 @@ use leptos::prelude::*;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 // ---------------------------------------------------------------------------
@@ -241,22 +243,115 @@ mod lt {
         .into_any()
     }
 
+    pub fn estimate_vlist_height(is_epg: bool) -> f64 {
+        let w = window();
+        let win_h = w
+            .inner_height()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .filter(|h| *h > 0.0)
+            .unwrap_or(800.0);
+        let win_w = w
+            .inner_width()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .filter(|w| *w > 0.0)
+            .unwrap_or(1280.0);
+        if win_w <= 900.0 {
+            (win_h * 0.52).clamp(280.0, 520.0)
+        } else if is_epg {
+            (win_h - 340.0).min(win_h * 0.76).max(360.0)
+        } else {
+            (win_h - 320.0).min(win_h * 0.78).max(360.0)
+        }
+    }
+
+    fn sync_vlist_height(
+        vp_ref: NodeRef<leptos::html::Div>,
+        vp_h: RwSignal<f64>,
+        fallback_h: Option<f64>,
+    ) {
+        let ch = vp_ref
+            .try_get_untracked()
+            .flatten()
+            .map(|el| el.client_height() as f64)
+            .filter(|h| *h > 0.0);
+        if let Some(h) = ch.or(fallback_h) {
+            if vp_h
+                .try_get_untracked()
+                .is_some_and(|cur| (cur - h).abs() > 0.5)
+            {
+                let _ = vp_h.try_set(h);
+            }
+        }
+    }
+
     pub fn vlist_viewport(
+        extra_cls: &'static str,
         style: &'static str,
         role: &'static str,
         aria: &'static str,
         scroll_top: RwSignal<f64>,
+        vp_h: RwSignal<f64>,
         body: AnyView,
     ) -> AnyView {
+        let cls = if extra_cls.is_empty() {
+            "vlist-viewport".to_string()
+        } else {
+            format!("vlist-viewport {extra_cls}")
+        };
         let r = (!role.is_empty()).then_some(role);
         let a = (!aria.is_empty()).then_some(aria);
+        let st = (!style.is_empty()).then_some(style);
+        let vp_ref = NodeRef::<leptos::html::Div>::new();
+        let is_epg = extra_cls.split_whitespace().any(|c| c == "epg-viewport");
+
+        Effect::new(move |_| {
+            if vp_ref.get().is_some() {
+                sync_vlist_height(vp_ref, vp_h, None);
+            }
+        });
+
+        let raf_cb = Closure::<dyn FnMut(f64)>::new(move |_ts: f64| {
+            sync_vlist_height(vp_ref, vp_h, None);
+        });
+        let raf_stored = StoredValue::new_local(raf_cb);
+        let raf_id = raf_stored
+            .with_value(|c| window().request_animation_frame(c.as_ref().unchecked_ref()))
+            .ok();
+
+        let on_resize = Closure::<dyn FnMut()>::new(move || {
+            sync_vlist_height(vp_ref, vp_h, Some(estimate_vlist_height(is_epg)));
+        });
+        let resize_stored = StoredValue::new_local(on_resize);
+        let _ = resize_stored.with_value(|c| {
+            window().add_event_listener_with_callback("resize", c.as_ref().unchecked_ref())
+        });
+
+        on_cleanup(move || {
+            let _ = resize_stored.with_value(|c| {
+                window().remove_event_listener_with_callback("resize", c.as_ref().unchecked_ref())
+            });
+            resize_stored.dispose();
+            if let Some(id) = raf_id {
+                let _ = window().cancel_animation_frame(id);
+            }
+            raf_stored.dispose();
+        });
+
+        let scroll_handler = on_virtual_scroll(scroll_top);
+
         view! {
             <div
-                class="vlist-viewport"
-                style=style
+                node_ref=vp_ref
+                class=cls
+                style=st
                 role=r
                 aria-label=a
-                on:scroll=on_virtual_scroll(scroll_top)
+                on:scroll=move |ev| {
+                    scroll_handler(ev);
+                    sync_vlist_height(vp_ref, vp_h, None);
+                }
             >{body}</div>
         }
         .into_any()
@@ -1958,7 +2053,9 @@ fn studio_catalog_view(app: AppState, st: StudioState, is_streams: bool) -> AnyV
         ));
     }
 
+    let vp_h = RwSignal::new(lt::estimate_vlist_height(false));
     left_kids.push(lt::vlist_viewport(
+        "",
         "",
         "listbox",
         if is_streams {
@@ -1967,6 +2064,7 @@ fn studio_catalog_view(app: AppState, st: StudioState, is_streams: bool) -> AnyV
             "Channels List"
         },
         st.scroll_top,
+        vp_h,
         k::dyn_v(Box::new(move || {
             let row_h = if app.density.get() == "compact" {
                 34.0
@@ -1994,7 +2092,7 @@ fn studio_catalog_view(app: AppState, st: StudioState, is_streams: bool) -> AnyV
                     "Sync an M3U/Xtream provider or adjust search filters.",
                 );
             }
-            let win = calc_virtual_window(rows.len(), st.scroll_top.get(), 440.0, row_h, 6);
+            let win = calc_virtual_window(rows.len(), st.scroll_top.get(), vp_h.get(), row_h, 6);
             let sel_id = st
                 .selected_channel
                 .get()
@@ -2571,6 +2669,21 @@ fn live_tv_guide(app: AppState) -> AnyView {
         ],
     );
 
+    let vp_h = RwSignal::new(lt::estimate_vlist_height(true));
+    let filtered_rows = Memo::new(move |_| {
+        let incog = app.incognito.get();
+        let adult_ids = adult_group_ids(&groups.get());
+        guide_rows
+            .get()
+            .into_iter()
+            .filter(|r| {
+                let ch = r.get("channel").unwrap_or(r);
+                !(incog && is_channel_adult(ch, &adult_ids))
+            })
+            .collect::<Vec<Value>>()
+    });
+    let has_rows = Memo::new(move |_| filtered_rows.with(|r| !r.is_empty()));
+
     let grid_card = lt::card(vec![
         k::div(
             "card-head",
@@ -2596,121 +2709,21 @@ fn live_tv_guide(app: AppState) -> AnyView {
             ],
         ),
         k::dyn_v(Box::new(move || {
-            let s = start_utc.get();
-            let hrs = window_hours.get();
-            let span_secs = (hrs * 3600) as f64;
-            let end = s + hrs * 3600;
-            let now = now_epoch_secs();
-            let now_pct = (now >= s && now <= end).then(|| ((now - s) as f64 / span_secs) * 100.0);
-            let ticks: Vec<AnyView> = (0..=hrs)
-                .map(|i| k::span("mono field-hint", fmt_epoch_hm(s + i * 3600)))
-                .collect();
-
-            let incog = app.incognito.get();
-            let adult_ids = adult_group_ids(&groups.get());
-            let rows: Vec<Value> = guide_rows
-                .get()
-                .into_iter()
-                .filter(|r| {
-                    let ch = r.get("channel").unwrap_or(r);
-                    !(incog && is_channel_adult(ch, &adult_ids))
-                })
-                .collect();
-            if rows.is_empty() {
+            if !has_rows.get() {
                 return sk::empty_state(
                     "No EPG guide rows in this window",
                     "Sync an XMLTV/Xtream EPG source under Sources & Endpoints and run Auto-Match.",
                 );
             }
 
-            let row_h = if app.density.get() == "compact" {
-                44.0
-            } else {
-                52.0
-            };
-            let win = calc_virtual_window(rows.len(), scroll_top.get(), 420.0, row_h, 5);
-            let mut vp_kids = Vec::with_capacity(win.end - win.start + 2);
-            vp_kids.push(lt::div_ds(
-                "",
-                format!("height:{:.0}px;", win.top_pad_px),
-                vec![],
-            ));
-            for row in rows[win.start..win.end].iter() {
-                let ch = row.get("channel").unwrap_or(row);
-                let cid = s_field(ch, &["id", "channel_id"]).to_string();
-                let cname = s_field(ch, &["name", "channel_name"]).to_string();
-                let cnum = f_field(ch, &["channel_number"]);
-                let mode = s_field(ch, &["epg_match_mode"]).to_string();
-                let epg_cid = s_field(ch, &["epg_channel_id"]).to_string();
-                let tshift = i_field(ch, &["timeshift_mins"]);
-                let dmins = i_field(ch, &["dummy_epg_block_mins"]).max(60);
-                let progs = arr_field(row, &["programmes", "programs", "items"]).to_vec();
-
-                let mode_ed = if mode.is_empty() {
-                    "auto".to_string()
-                } else {
-                    mode
-                };
-                let cname_ed = cname.clone();
-                let ch_btn = lt::btn_kids_ds(
-                    "epg-ch-col epg-ch-btn",
-                    String::new(),
-                    String::new(),
-                    Box::new(move || {
-                        edit_ch_id.set(cid.clone());
-                        edit_ch_name.set(cname_ed.clone());
-                        edit_epg_mode.set(mode_ed.clone());
-                        edit_epg_ch_id.set(epg_cid.clone());
-                        edit_timeshift.set(tshift.to_string());
-                        edit_dummy_mins.set(dmins.to_string());
-                    }),
-                    vec![
-                        k::span(
-                            "mono field-hint",
-                            if cnum > 0.0 {
-                                format!("{cnum}")
-                            } else {
-                                "·".to_string()
-                            },
-                        ),
-                        k::span("sensitive-text trunc", cname),
-                    ],
-                );
-
-                let mut track_kids = Vec::new();
-                if let Some(np) = now_pct {
-                    track_kids.push(lt::div_ds("epg-now-line", format!("left:{np:.2}%;"), vec![]));
-                }
-                for p in progs {
-                    let pstart = i_field(&p, &["start_utc"]).max(s);
-                    let pstop = i_field(&p, &["stop_utc"]).min(end);
-                    if pstop <= pstart {
-                        continue;
-                    }
-                    let left_pct = ((pstart - s) as f64 / span_secs) * 100.0;
-                    let width_pct = (((pstop - pstart) as f64 / span_secs) * 100.0).max(2.0);
-                    let title = s_field(&p, &["title"]).to_string();
-                    let title_attr = title.clone();
-                    track_kids.push(lt::btn_kids_ds(
-                        "epg-prog",
-                        format!("left:{left_pct:.2}%;width:{width_pct:.2}%;"),
-                        title_attr,
-                        Box::new(move || selected_prog.set(Some(p.clone()))),
-                        vec![k::span("sensitive-text trunc", title)],
-                    ));
-                }
-
-                vp_kids.push(lt::div_ds(
-                    "epg-row",
-                    format!("height:{:.0}px;", win.row_h),
-                    vec![ch_btn, k::div("epg-track", track_kids)],
-                ));
-            }
-            vp_kids.push(lt::div_ds(
-                "",
-                format!("height:{:.0}px;", win.bottom_pad_px),
-                vec![],
-            ));
+            let ticks_view = k::dyn_v(Box::new(move || {
+                let s = start_utc.get();
+                let hrs = window_hours.get();
+                let ticks: Vec<AnyView> = (0..=hrs)
+                    .map(|i| k::span("mono field-hint", fmt_epoch_hm(s + i * 3600)))
+                    .collect();
+                k::div("epg-track-head", ticks)
+            }));
 
             k::div(
                 "epg-shell",
@@ -2719,10 +2732,129 @@ fn live_tv_guide(app: AppState) -> AnyView {
                         "epg-axis",
                         vec![
                             k::div_text("epg-ch-col field-hint", "Channel".to_string()),
-                            k::div("epg-track-head", ticks),
+                            ticks_view,
                         ],
                     ),
-                    lt::vlist_viewport("height:420px;", "", "", scroll_top, k::div("", vp_kids)),
+                    lt::vlist_viewport(
+                        "epg-viewport",
+                        "",
+                        "",
+                        "",
+                        scroll_top,
+                        vp_h,
+                        k::dyn_v(Box::new(move || {
+                            let s = start_utc.get();
+                            let hrs = window_hours.get();
+                            let span_secs = (hrs * 3600) as f64;
+                            let end = s + hrs * 3600;
+                            let now = now_epoch_secs();
+                            let now_pct = (now >= s && now <= end)
+                                .then(|| ((now - s) as f64 / span_secs) * 100.0);
+
+                            let rows = filtered_rows.get();
+                            let row_h = if app.density.get() == "compact" {
+                                44.0
+                            } else {
+                                52.0
+                            };
+                            let win = calc_virtual_window(
+                                rows.len(),
+                                scroll_top.get(),
+                                vp_h.get(),
+                                row_h,
+                                5,
+                            );
+                            let mut vp_kids = Vec::with_capacity(win.end - win.start + 2);
+                            vp_kids.push(lt::div_ds(
+                                "",
+                                format!("height:{:.0}px;", win.top_pad_px),
+                                vec![],
+                            ));
+                            for row in rows[win.start..win.end].iter() {
+                                let ch = row.get("channel").unwrap_or(row);
+                                let cid = s_field(ch, &["id", "channel_id"]).to_string();
+                                let cname = s_field(ch, &["name", "channel_name"]).to_string();
+                                let cnum = f_field(ch, &["channel_number"]);
+                                let mode = s_field(ch, &["epg_match_mode"]).to_string();
+                                let epg_cid = s_field(ch, &["epg_channel_id"]).to_string();
+                                let tshift = i_field(ch, &["timeshift_mins"]);
+                                let dmins = i_field(ch, &["dummy_epg_block_mins"]).max(60);
+                                let progs =
+                                    arr_field(row, &["programmes", "programs", "items"]).to_vec();
+
+                                let mode_ed = if mode.is_empty() {
+                                    "auto".to_string()
+                                } else {
+                                    mode
+                                };
+                                let cname_ed = cname.clone();
+                                let ch_btn = lt::btn_kids_ds(
+                                    "epg-ch-col epg-ch-btn",
+                                    String::new(),
+                                    String::new(),
+                                    Box::new(move || {
+                                        edit_ch_id.set(cid.clone());
+                                        edit_ch_name.set(cname_ed.clone());
+                                        edit_epg_mode.set(mode_ed.clone());
+                                        edit_epg_ch_id.set(epg_cid.clone());
+                                        edit_timeshift.set(tshift.to_string());
+                                        edit_dummy_mins.set(dmins.to_string());
+                                    }),
+                                    vec![
+                                        k::span(
+                                            "mono field-hint",
+                                            if cnum > 0.0 {
+                                                format!("{cnum}")
+                                            } else {
+                                                "·".to_string()
+                                            },
+                                        ),
+                                        k::span("sensitive-text trunc", cname),
+                                    ],
+                                );
+
+                                let mut track_kids = Vec::new();
+                                if let Some(np) = now_pct {
+                                    track_kids.push(lt::div_ds(
+                                        "epg-now-line",
+                                        format!("left:{np:.2}%;"),
+                                        vec![],
+                                    ));
+                                }
+                                for p in progs {
+                                    let pstart = i_field(&p, &["start_utc"]).max(s);
+                                    let pstop = i_field(&p, &["stop_utc"]).min(end);
+                                    if pstop <= pstart {
+                                        continue;
+                                    }
+                                    let left_pct = ((pstart - s) as f64 / span_secs) * 100.0;
+                                    let width_pct =
+                                        (((pstop - pstart) as f64 / span_secs) * 100.0).max(2.0);
+                                    let title = s_field(&p, &["title"]).to_string();
+                                    let title_attr = title.clone();
+                                    track_kids.push(lt::btn_kids_ds(
+                                        "epg-prog",
+                                        format!("left:{left_pct:.2}%;width:{width_pct:.2}%;"),
+                                        title_attr,
+                                        Box::new(move || selected_prog.set(Some(p.clone()))),
+                                        vec![k::span("sensitive-text trunc", title)],
+                                    ));
+                                }
+
+                                vp_kids.push(lt::div_ds(
+                                    "epg-row",
+                                    format!("height:{:.0}px;", win.row_h),
+                                    vec![ch_btn, k::div("epg-track", track_kids)],
+                                ));
+                            }
+                            vp_kids.push(lt::div_ds(
+                                "",
+                                format!("height:{:.0}px;", win.bottom_pad_px),
+                                vec![],
+                            ));
+                            k::div("", vp_kids)
+                        })),
+                    ),
                 ],
             )
         })),
@@ -2978,7 +3110,7 @@ fn live_tv_guide(app: AppState) -> AnyView {
                     .collect();
                 kids.push(hk::table_raw(
                     &["Use", "Channel", "EPG Match", "Tier"],
-                    "max-height:260px;",
+                    "max-height:var(--scroll-sm);",
                     rows,
                 ));
             }
