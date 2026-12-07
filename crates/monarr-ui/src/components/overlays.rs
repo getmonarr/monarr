@@ -1,4 +1,4 @@
-use crate::api::{api_req, b_field, s_field};
+use crate::api::{api_get, api_post, api_req, arr_field, b_field, s_field, url_encode};
 use crate::components::icons::{Icon, IconKind};
 use crate::state::AppState;
 use leptos::prelude::*;
@@ -184,74 +184,125 @@ pub fn DangerConfirmModal() -> impl IntoView {
     }
 }
 
+pub(super) fn safe_http_url(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let rest = t
+        .strip_prefix("https://")
+        .or_else(|| t.strip_prefix("http://"))?;
+    (!rest.is_empty()).then(|| t.to_string())
+}
+
+fn alert_key(a: &Value) -> String {
+    let id = s_field(a, &["id"]);
+    if !id.is_empty() {
+        id.to_string()
+    } else {
+        format!(
+            "{}\0{}",
+            s_field(a, &["title", "kind"]),
+            s_field(a, &["message", "summary"])
+        )
+    }
+}
+
 #[component]
 pub fn TvNagBanner() -> impl IntoView {
     let app = expect_context::<AppState>();
-    let dismissed = RwSignal::new(false);
+    let snoozed_ids = RwSignal::new(Vec::<String>::new());
+
+    Effect::new(move |_| {
+        let tick = app.refresh_tick.get();
+        if tick > 0 && app.auth.get_untracked().is_admin {
+            spawn_local(async move {
+                if let Ok(v) = api_get("/api/v1/tv-alerts").await {
+                    if v.is_array() || v.get("alerts").is_some() || v.get("items").is_some() {
+                        app.tv_alerts
+                            .set(arr_field(&v, &["alerts", "items"]).to_vec());
+                    }
+                }
+            });
+        }
+    });
 
     let first_alert = move || -> Option<Value> {
-        if dismissed.get() {
-            return None;
-        }
+        let snoozed = snoozed_ids.get();
         app.tv_alerts
             .get()
             .into_iter()
-            .find(|a| !b_field(a, &["resolved", "dismissed"]))
+            .find(|a| !b_field(a, &["resolved", "dismissed"]) && !snoozed.contains(&alert_key(a)))
     };
 
     view! {
-        <Show when=move || first_alert().is_some()>
-            {move || {
-                let a = first_alert().unwrap();
-                let alert_id = s_field(&a, &["id"]).to_string();
-                let title = s_field(&a, &["title", "kind"]).to_string();
-                let msg = s_field(&a, &["message", "summary"]).to_string();
-                let pr_url = s_field(&a, &["pr_url", "url"]).to_string();
-                view! {
-                    <div class="banner warn" style="border-radius:0;border-left:none;border-right:none;" role="alert">
-                        <div class="flex wrap" style="min-width:0;">
-                            <span class="badge warn">"Action Needed"</span>
-                            <strong>{if title.is_empty() { "Alert".to_string() } else { title }}</strong>
-                            <span class="field-hint">{msg}</span>
-                            {(!pr_url.is_empty()).then(|| view! {
-                                <a class="btn xs" href=pr_url target="_blank" rel="noopener noreferrer">"Open PR"</a>
-                            })}
-                        </div>
-                        <div class="flex">
-                            <button class="btn xs" type="button" on:click=move |_| dismissed.set(true)>"Dismiss"</button>
-                            <button
-                                class="btn xs primary"
-                                type="button"
-                                on:click=move |_| {
-                                    let aid = alert_id.clone();
-                                    spawn_local(async move {
-                                        let ep = if aid.is_empty() {
-                                            "/api/v1/tv-alerts/clear-all".to_string()
-                                        } else {
-                                            format!("/api/v1/tv-alerts/{}/clear", crate::api::url_encode(&aid))
-                                        };
-                                        match crate::api::api_post(&ep, serde_json::json!({})).await {
-                                            Ok(_) => {
-                                                if aid.is_empty() {
-                                                    app.tv_alerts.set(Vec::new());
-                                                } else {
-                                                    app.tv_alerts.update(|list| {
-                                                        list.retain(|item| s_field(item, &["id"]) != aid);
-                                                    });
-                                                }
-                                                app.toast("ok", "Alert cleared");
-                                            }
-                                            Err(e) => app.toast("danger", format!("Failed to clear alert: {e}")),
-                                        }
-                                    });
-                                }
-                            >
-                                "Mark Done"
-                            </button>
-                        </div>
+        {move || first_alert().map(|a| {
+            let alert_id = s_field(&a, &["id"]).to_string();
+            let key = alert_key(&a);
+            let title = s_field(&a, &["title", "kind"]).to_string();
+            let msg = s_field(&a, &["message", "summary"]).to_string();
+            let raw_url = ["action_url", "pr_url", "url"]
+                .iter()
+                .find_map(|k| {
+                    a.get(*k)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("");
+            let pr_url = safe_http_url(raw_url);
+            view! {
+                <div class="banner warn" style="border-radius:0;border-left:none;border-right:none;" role="alert">
+                    <div class="flex wrap" style="min-width:0;">
+                        <span class="badge warn">"Action Needed"</span>
+                        <strong>{if title.is_empty() { "Alert".to_string() } else { title }}</strong>
+                        <span class="field-hint">{msg}</span>
+                        {pr_url.map(|url| view! {
+                            <a class="btn xs" href=url target="_blank" rel="noopener noreferrer">"Open PR"</a>
+                        })}
                     </div>
-                }
-            }}
-        </Show>
+                    <div class="flex">
+                        <button
+                            class="btn xs"
+                            type="button"
+                            on:click=move |_| {
+                                let k = key.clone();
+                                snoozed_ids.update(|list| {
+                                    if !list.contains(&k) {
+                                        list.push(k);
+                                    }
+                                });
+                            }
+                        >"Dismiss"</button>
+                        <button
+                            class="btn xs primary"
+                            type="button"
+                            on:click=move |_| {
+                                let aid = alert_id.clone();
+                                spawn_local(async move {
+                                    let ep = if aid.is_empty() {
+                                        "/api/v1/tv-alerts/clear-all".to_string()
+                                    } else {
+                                        format!("/api/v1/tv-alerts/{}/clear", url_encode(&aid))
+                                    };
+                                    match api_post(&ep, serde_json::json!({})).await {
+                                        Ok(_) => {
+                                            if aid.is_empty() {
+                                                app.tv_alerts.set(Vec::new());
+                                            } else {
+                                                app.tv_alerts.update(|list| {
+                                                    list.retain(|item| s_field(item, &["id"]) != aid);
+                                                });
+                                            }
+                                            app.toast("ok", "Alert cleared");
+                                        }
+                                        Err(e) => app.toast("danger", format!("Failed to clear alert: {e}")),
+                                    }
+                                });
+                            }
+                        >
+                            "Mark Done"
+                        </button>
+                    </div>
+                </div>
+            }
+        })}
     }
 }
