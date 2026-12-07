@@ -1,4 +1,6 @@
-use crate::config::{host_matches_domain, normalize_blocked_host, StandaloneBtConfig};
+use crate::config::{
+    host_matches_domain, normalize_blocked_host, CapMailConfig, StandaloneBtConfig,
+};
 use async_trait::async_trait;
 use chrono::Utc;
 use monarr_bt::metainfo::TorrentMetainfo;
@@ -51,6 +53,7 @@ impl Module for McpLifecycleModule {
 /// Standalone `ControlPlane` backed directly by `NativeBtEngine`, `Database`, and `StandaloneBtConfig`.
 pub struct StandaloneBtControlPlane {
     pub config: Arc<RwLock<StandaloneBtConfig>>,
+    pub capmail_cfg: Arc<std::sync::RwLock<CapMailConfig>>,
     pub bt: NativeBtEngine,
     pub db: Database,
     pub events: EventBus,
@@ -66,6 +69,7 @@ impl StandaloneBtControlPlane {
         root_cancel: CancellationToken,
     ) -> Result<Arc<Self>> {
         cfg.validate()?;
+        let capmail_cfg = Arc::new(std::sync::RwLock::new(cfg.capmail.clone()));
         let bt = NativeBtEngine::new(cfg.bt.clone(), db.clone(), storage.clone(), events.clone())?;
         let registry = ModuleRegistry::new(events.clone(), root_cancel);
         registry.register(Arc::new(bt.clone()), true).await;
@@ -73,6 +77,7 @@ impl StandaloneBtControlPlane {
 
         Ok(Arc::new(Self {
             config: Arc::new(RwLock::new(cfg)),
+            capmail_cfg,
             bt,
             db,
             events,
@@ -309,6 +314,60 @@ fn validate_config_patch_policy(
         ));
     }
 
+    if current.capmail.enabled
+        && (!candidate.capmail.enabled
+            || patch.pointer("/capmail/enabled").and_then(Value::as_bool) == Some(false))
+    {
+        return Err(MonarrError::Policy(
+            "cannot weaken capmail.enabled from true to false via runtime config patch; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+    if candidate.capmail.trusted_approvers != current.capmail.trusted_approvers
+        || patch.pointer("/capmail/trusted_approvers").is_some()
+    {
+        return Err(MonarrError::Policy(
+            "modifying or clearing capmail.trusted_approvers via runtime config patch is forbidden; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+    if current.capmail.require_remote_approval_for_destructive
+        && (!candidate.capmail.require_remote_approval_for_destructive
+            || patch
+                .pointer("/capmail/require_remote_approval_for_destructive")
+                .and_then(Value::as_bool)
+                == Some(false))
+    {
+        return Err(MonarrError::Policy(
+            "cannot weaken capmail.require_remote_approval_for_destructive from true to false via runtime config patch; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+    if current.capmail.require_webauthn_for_approval
+        && (!candidate.capmail.require_webauthn_for_approval
+            || patch
+                .pointer("/capmail/require_webauthn_for_approval")
+                .and_then(Value::as_bool)
+                == Some(false))
+    {
+        return Err(MonarrError::Policy(
+            "cannot weaken capmail.require_webauthn_for_approval from true to false via runtime config patch; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+    if !current.capmail.allow_private_endpoints
+        && (candidate.capmail.allow_private_endpoints
+            || patch
+                .pointer("/capmail/allow_private_endpoints")
+                .and_then(Value::as_bool)
+                == Some(true))
+    {
+        return Err(MonarrError::Policy(
+            "cannot weaken capmail.allow_private_endpoints from false to true via runtime config patch; edit monarr-bt.toml directly and restart"
+                .into(),
+        ));
+    }
+
     Ok(())
 }
 
@@ -522,6 +581,7 @@ impl ControlPlane for StandaloneBtControlPlane {
         candidate.apply_json_patch(&patch)?;
         validate_config_patch_policy(&guard, &candidate, &patch)?;
         let redacted = candidate.to_redacted_json()?;
+        *self.capmail_cfg.write().unwrap_or_else(|e| e.into_inner()) = candidate.capmail.clone();
         *guard = candidate;
         Ok(redacted)
     }

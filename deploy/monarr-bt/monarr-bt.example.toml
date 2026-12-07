@@ -74,3 +74,26 @@ toolsets = ["core", "bt", "transfers"]
 # password = "replace-with-strong-qbit-password"
 # url_base = ""
 # cookie_secure = false
+
+# Optional Muddle Box CAPMail v0.1 federation, scoped capability tokens (cap1.<b64url>),
+# EventBus operational alerting, and out-of-band HITL approval for destructive MCP tools.
+[capmail]
+enabled = false
+node_domain = "monarr-bt.local"
+# Base URL of your Muddle Box server (https:// required unless allow_private_endpoints = true).
+# muddle_base_url = "https://mail.example.com"
+# Pinned Ed25519 verifying key (base64url) obtained from `monarr-bt capmail probe`.
+# muddle_server_pubkey_b64 = ""
+# Optional pre-authorized Muddle SignedCapabilityToken JSON (secret; always redacted in APIs).
+# muddle_capability_token_json = ""
+# alert_recipient = "ops@example.com"
+# approval_recipient = "approver@example.com"
+# Map of trusted approver email -> pinned Ed25519 verifying key (base64url).
+trusted_approvers = {}
+require_remote_approval_for_destructive = false
+require_webauthn_for_approval = false
+alert_cooldown_secs = 300
+approval_ttl_secs = 300
+# Hard ceiling <= 22 bits for Front Porch BLAKE3 PoW knocks.
+max_outbound_pow_bits = 18
+allow_private_endpoints = false

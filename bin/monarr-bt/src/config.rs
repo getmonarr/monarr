@@ -2,13 +2,19 @@ use monarr_bt::net_guard::validate_interface_name;
 use monarr_bt::policy::{
     compiled_wire_identity, generate_honest_peer_id, validate_honest_user_agent,
 };
+use monarr_capmail::{
+    decode_ed25519_pubkey_b64, is_restricted_hostname, is_restricted_ip, SignedCapabilityToken,
+    MAX_OUTBOUND_POW_BITS,
+};
 use monarr_core::config::{BtNativeConfig, McpConfig, PrivateTrackerMode};
 use monarr_core::secret::redact_json_secrets;
 use monarr_core::{MonarrError, Result, SecretString};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use std::net::SocketAddr;
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use url::Host;
 
 pub const DEFAULT_DATA_DIR: &str = "./monarr-bt-data";
 pub const DEFAULT_HTTP_BIND: &str = "127.0.0.1:8790";
@@ -63,6 +69,48 @@ impl Default for QbitConfig {
     }
 }
 
+/// Optional Muddle Box CAPMail v0.1 federation, scoped capability auth, and remote HITL
+/// approval settings (`[capmail]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CapMailConfig {
+    pub enabled: bool,
+    pub node_domain: String,
+    pub muddle_base_url: Option<String>,
+    pub muddle_server_pubkey_b64: Option<String>,
+    pub muddle_capability_token_json: Option<SecretString>,
+    pub alert_recipient: Option<String>,
+    pub approval_recipient: Option<String>,
+    pub trusted_approvers: BTreeMap<String, String>,
+    pub require_remote_approval_for_destructive: bool,
+    pub require_webauthn_for_approval: bool,
+    pub alert_cooldown_secs: u64,
+    pub approval_ttl_secs: u64,
+    pub max_outbound_pow_bits: u32,
+    pub allow_private_endpoints: bool,
+}
+
+impl Default for CapMailConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            node_domain: "monarr-bt.local".to_string(),
+            muddle_base_url: None,
+            muddle_server_pubkey_b64: None,
+            muddle_capability_token_json: None,
+            alert_recipient: None,
+            approval_recipient: None,
+            trusted_approvers: BTreeMap::new(),
+            require_remote_approval_for_destructive: false,
+            require_webauthn_for_approval: false,
+            alert_cooldown_secs: 300,
+            approval_ttl_secs: 300,
+            max_outbound_pow_bits: 18,
+            allow_private_endpoints: false,
+        }
+    }
+}
+
 /// Standalone `monarr-bt` configuration loaded from `monarr-bt.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -80,6 +128,8 @@ pub struct StandaloneBtConfig {
     pub mcp: McpConfig,
     #[serde(default)]
     pub qbit: QbitConfig,
+    #[serde(default)]
+    pub capmail: CapMailConfig,
 }
 
 impl Default for StandaloneBtConfig {
@@ -93,6 +143,7 @@ impl Default for StandaloneBtConfig {
             bt,
             mcp: default_standalone_mcp_config(),
             qbit: QbitConfig::default(),
+            capmail: CapMailConfig::default(),
         }
     }
 }
@@ -391,6 +442,10 @@ impl StandaloneBtConfig {
             }
         }
 
+        if self.capmail.enabled {
+            validate_capmail_config(&mut self.capmail)?;
+        }
+
         Ok(())
     }
 
@@ -425,6 +480,10 @@ impl StandaloneBtConfig {
         self.daemon.data_dir.join("monarr-bt.db")
     }
 
+    pub fn capmail_key_path(&self) -> PathBuf {
+        self.daemon.data_dir.join(".capmail.key")
+    }
+
     /// Return the effective qBittorrent WebAPI password (`[qbit].password` if non-empty,
     /// otherwise `[mcp].auth_token` if non-empty).
     pub fn effective_qbit_password(&self) -> Option<&SecretString> {
@@ -457,10 +516,19 @@ impl StandaloneBtConfig {
         vec![PathBuf::from(DEFAULT_DATA_DIR).join("downloads")]
     }
 
-    /// Return a JSON representation with `auth_token` and any embedded URL credentials redacted.
+    /// Return a JSON representation with `auth_token`, CAPMail tokens, and embedded URL
+    /// credentials redacted.
     pub fn to_redacted_json(&self) -> Result<Value> {
         let mut val = serde_json::to_value(self).map_err(|e| MonarrError::Config(e.to_string()))?;
         redact_json_secrets(&mut val);
+        if self.capmail.muddle_capability_token_json.is_some() {
+            if let Some(cap_obj) = val.get_mut("capmail").and_then(Value::as_object_mut) {
+                cap_obj.insert(
+                    "muddle_capability_token_json".to_string(),
+                    Value::String("[REDACTED]".to_string()),
+                );
+            }
+        }
         Ok(val)
     }
 
@@ -482,6 +550,11 @@ impl StandaloneBtConfig {
             &prev.qbit.password,
             patch.pointer("/qbit/password"),
         );
+        preserve_redacted_secret(
+            &mut updated.capmail.muddle_capability_token_json,
+            &prev.capmail.muddle_capability_token_json,
+            patch.pointer("/capmail/muddle_capability_token_json"),
+        );
         updated.validate()?;
         *self = updated;
         if self.daemon.require_private_torrents {
@@ -498,6 +571,10 @@ impl StandaloneBtConfig {
             {
                 self.bt.blocked_trackers.push(norm);
             }
+        }
+
+        if self.capmail.enabled {
+            validate_capmail_config(&mut self.capmail)?;
         }
 
         Ok(())
@@ -526,6 +603,145 @@ fn preserve_redacted_secret(
     } else if patch_val.and_then(Value::as_str) == Some("[REDACTED]") {
         *updated = prev.clone();
     }
+}
+
+fn validate_capmail_address(field: &str, raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 254
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(MonarrError::Config(format!(
+            "invalid [capmail].{field}: must be non-empty without whitespace or control characters"
+        )));
+    }
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return Err(MonarrError::Config(format!(
+            "invalid [capmail].{field} '{trimmed}': expected user@domain address"
+        )));
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return Err(MonarrError::Config(format!(
+            "invalid [capmail].{field} '{trimmed}': expected user@domain address"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_capmail_config(cfg: &mut CapMailConfig) -> Result<()> {
+    let dom = cfg.node_domain.trim().to_ascii_lowercase();
+    if dom.is_empty() || dom.len() > 253 || dom.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(MonarrError::Config(
+            "[capmail].node_domain must not be empty or contain whitespace".into(),
+        ));
+    }
+    cfg.node_domain = dom;
+
+    if cfg.max_outbound_pow_bits > MAX_OUTBOUND_POW_BITS {
+        return Err(MonarrError::Config(format!(
+            "[capmail].max_outbound_pow_bits ({}) exceeds hard maximum ({MAX_OUTBOUND_POW_BITS})",
+            cfg.max_outbound_pow_bits
+        )));
+    }
+
+    for (email, pubkey_b64) in &cfg.trusted_approvers {
+        let _ = validate_capmail_address("trusted_approvers key", email)?;
+        decode_ed25519_pubkey_b64(pubkey_b64).map_err(|e| {
+            MonarrError::Config(format!(
+                "invalid Ed25519 public key in [capmail].trusted_approvers['{email}']: {e}"
+            ))
+        })?;
+    }
+
+    if let Some(ref pubkey_b64) = cfg.muddle_server_pubkey_b64 {
+        if !pubkey_b64.trim().is_empty() {
+            decode_ed25519_pubkey_b64(pubkey_b64).map_err(|e| {
+                MonarrError::Config(format!(
+                    "invalid Ed25519 public key in [capmail].muddle_server_pubkey_b64: {e}"
+                ))
+            })?;
+        }
+    }
+
+    if let Some(ref raw_url) = cfg.muddle_base_url {
+        let trimmed = raw_url.trim();
+        if !trimmed.is_empty() {
+            let parsed = url::Url::parse(trimmed).map_err(|e| {
+                MonarrError::Config(format!("invalid [capmail].muddle_base_url: {e}"))
+            })?;
+            let host = parsed.host().ok_or_else(|| {
+                MonarrError::Config("[capmail].muddle_base_url missing host".into())
+            })?;
+            if cfg.allow_private_endpoints {
+                if !matches!(parsed.scheme(), "https" | "http") {
+                    return Err(MonarrError::Config(format!(
+                        "invalid [capmail].muddle_base_url scheme '{}'; expected http:// or https://",
+                        parsed.scheme()
+                    )));
+                }
+            } else {
+                if parsed.scheme() != "https" {
+                    return Err(MonarrError::Policy(format!(
+                        "refusing non-HTTPS [capmail].muddle_base_url '{}' while allow_private_endpoints = false",
+                        parsed.scheme()
+                    )));
+                }
+                if !parsed.username().is_empty() || parsed.password().is_some() {
+                    return Err(MonarrError::Config(
+                        "[capmail].muddle_base_url must not embed credentials".into(),
+                    ));
+                }
+                match host {
+                    Host::Ipv4(v4) => {
+                        if is_restricted_ip(IpAddr::V4(v4)) {
+                            return Err(MonarrError::Policy(format!(
+                                "refusing restricted IP in [capmail].muddle_base_url ({v4}) while allow_private_endpoints = false"
+                            )));
+                        }
+                    }
+                    Host::Ipv6(v6) => {
+                        if is_restricted_ip(IpAddr::V6(v6)) {
+                            return Err(MonarrError::Policy(format!(
+                                "refusing restricted IP in [capmail].muddle_base_url ({v6}) while allow_private_endpoints = false"
+                            )));
+                        }
+                    }
+                    Host::Domain(domain_host) => {
+                        if is_restricted_hostname(domain_host) {
+                            return Err(MonarrError::Policy(format!(
+                                "refusing local/internal host '{domain_host}' in [capmail].muddle_base_url while allow_private_endpoints = false"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ref cap_secret) = cfg.muddle_capability_token_json {
+        let raw = cap_secret.expose_secret().trim();
+        if !raw.is_empty() {
+            serde_json::from_str::<SignedCapabilityToken>(raw).map_err(|e| {
+                MonarrError::Config(format!(
+                    "invalid JSON SignedCapabilityToken in [capmail].muddle_capability_token_json: {e}"
+                ))
+            })?;
+        }
+    }
+
+    if let Some(ref rcpt) = cfg.alert_recipient {
+        if !rcpt.trim().is_empty() {
+            let _ = validate_capmail_address("alert_recipient", rcpt)?;
+        }
+    }
+    if let Some(ref rcpt) = cfg.approval_recipient {
+        if !rcpt.trim().is_empty() {
+            let _ = validate_capmail_address("approval_recipient", rcpt)?;
+        }
+    }
+
+    Ok(())
 }
 
 fn normalize_and_validate_qbit_url_base(raw: &str, mcp_http_path: &str) -> Result<String> {
@@ -659,6 +875,29 @@ username = "admin"
 # Optional URL base prefix (e.g. "/qbit"); leave "" to mount /api/v2/* at root.
 url_base = {qbit_base_lit}
 cookie_secure = false
+
+[capmail]
+# Optional Muddle Box CAPMail v0.1 federation, scoped capability tokens (cap1.<b64url>),
+# and out-of-band HITL approval gate for destructive MCP actions.
+enabled = false
+node_domain = "monarr-bt.local"
+# Base URL of your Muddle Box server (must be https:// unless allow_private_endpoints = true).
+# muddle_base_url = "https://mail.example.com"
+# Pinned Ed25519 verifying key (base64url) from `monarr-bt capmail probe`.
+# muddle_server_pubkey_b64 = ""
+# Optional pre-authorized Muddle SignedCapabilityToken JSON (secret; redacted in /api/v1/status & config_get).
+# muddle_capability_token_json = ""
+# alert_recipient = "ops@example.com"
+# approval_recipient = "approver@example.com"
+# Map of trusted approver email -> pinned Ed25519 verifying key (base64url).
+trusted_approvers = {{}}
+require_remote_approval_for_destructive = false
+require_webauthn_for_approval = false
+alert_cooldown_secs = 300
+approval_ttl_secs = 300
+# Hard ceiling <= 22 bits for Front Porch BLAKE3 PoW knocks.
+max_outbound_pow_bits = 18
+allow_private_endpoints = false
 "#
     )
 }
@@ -937,5 +1176,104 @@ user_agent = "qBittorrent/5.0.4"
 peer_id_prefix = "-qB5040-"
 "#;
         assert!(StandaloneBtConfig::from_toml_str(spoof_prefix).is_err());
+    }
+
+    #[test]
+    fn capmail_config_validates_fail_closed_and_redacts_capability_json() {
+        use chrono::{Duration, Utc};
+        use monarr_capmail::{mint_mail_capability, CapabilityClaims, DaemonEd25519Key};
+
+        let mut cfg = StandaloneBtConfig::default();
+        assert!(!cfg.capmail.enabled);
+        assert_eq!(cfg.capmail.node_domain, "monarr-bt.local");
+        assert_eq!(cfg.capmail.alert_cooldown_secs, 300);
+        assert_eq!(cfg.capmail.approval_ttl_secs, 300);
+        assert_eq!(cfg.capmail.max_outbound_pow_bits, 18);
+        assert!(!cfg.capmail.allow_private_endpoints);
+
+        let key = DaemonEd25519Key::generate().unwrap();
+        let pub_b64 = key.public_key_b64();
+        let mail_cap = mint_mail_capability(
+            &key,
+            CapabilityClaims {
+                token_id: "mail-tok-1".into(),
+                parent_mcp_token_id: None,
+                issuer: "muddle.example".into(),
+                recipient_mailbox: "ops@muddle.example".into(),
+                subject: "monarr-bt@monarr-bt.local".into(),
+                on_behalf_of: None,
+                allowed_cards: vec!["markdown".into(), "a2a_approval_request".into()],
+                max_amount_usd: None,
+                expires_at: Utc::now() + Duration::hours(1),
+                renewable: false,
+                max_renew_until: None,
+            },
+        )
+        .unwrap();
+        let cap_json = serde_json::to_string(&mail_cap).unwrap();
+
+        cfg.capmail.enabled = true;
+        cfg.capmail.muddle_base_url = Some("https://mail.example.com".into());
+        cfg.capmail.muddle_server_pubkey_b64 = Some(pub_b64.clone());
+        cfg.capmail.muddle_capability_token_json = Some(SecretString::new(cap_json.clone()));
+        cfg.capmail.alert_recipient = Some("ops@example.com".into());
+        cfg.capmail.approval_recipient = Some("approver@example.com".into());
+        cfg.capmail
+            .trusted_approvers
+            .insert("approver@example.com".into(), pub_b64.clone());
+        cfg.validate().expect("valid capmail config passes");
+
+        // Redaction must mask muddle_capability_token_json and patch must preserve it.
+        let redacted = cfg.to_redacted_json().unwrap();
+        assert_eq!(
+            redacted["capmail"]["muddle_capability_token_json"],
+            "[REDACTED]"
+        );
+        assert!(!redacted.to_string().contains("mail-tok-1"));
+        cfg.apply_json_patch(&serde_json::json!({
+            "capmail": { "alert_cooldown_secs": 120 }
+        }))
+        .expect("unrelated patch preserves redacted muddle_capability_token_json");
+        assert_eq!(
+            cfg.capmail
+                .muddle_capability_token_json
+                .as_ref()
+                .map(SecretString::expose_secret),
+            Some(cap_json.as_str())
+        );
+        assert_eq!(cfg.capmail.alert_cooldown_secs, 120);
+
+        // Fail-closed validation checks when enabled.
+        let mut bad = cfg.clone();
+        bad.capmail.node_domain = "   ".into();
+        assert!(bad.validate().is_err());
+
+        let mut bad = cfg.clone();
+        bad.capmail.max_outbound_pow_bits = 23;
+        assert!(bad.validate().is_err());
+
+        let mut bad = cfg.clone();
+        bad.capmail.muddle_base_url = Some("http://mail.example.com".into());
+        assert!(bad.validate().is_err());
+        bad.capmail.allow_private_endpoints = true;
+        assert!(bad.validate().is_ok());
+
+        let mut bad = cfg.clone();
+        bad.capmail.muddle_base_url = Some("https://127.0.0.1:8443".into());
+        assert!(bad.validate().is_err());
+
+        let mut bad = cfg.clone();
+        bad.capmail.muddle_server_pubkey_b64 = Some("not-a-valid-key".into());
+        assert!(bad.validate().is_err());
+
+        let mut bad = cfg.clone();
+        bad.capmail
+            .trusted_approvers
+            .insert("approver@example.com".into(), "AAAA".into());
+        assert!(bad.validate().is_err());
+
+        let mut bad = cfg.clone();
+        bad.capmail.muddle_capability_token_json = Some(SecretString::new("{invalid json"));
+        assert!(bad.validate().is_err());
     }
 }

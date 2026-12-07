@@ -150,20 +150,57 @@ cookie_secure = false # Set true behind HTTPS reverse proxy
 
 ---
 
-## 5. HTTP Endpoints
+## 5. Optional CAPMail v0.1 Control-Plane Capabilities, Alerts & Remote HITL (`[capmail]`)
+
+`monarr-bt` integrates pure-Rust Muddle Box **CAPMail v0.1** (`monarr-capmail`) for least-privilege scoped `cap1.<b64url>` bearer tokens, encrypted-at-rest Ed25519 custody (`0600` `[daemon].data_dir/.capmail.key`), SSRF-safe outbound `EventBus` alerting, and cryptographic out-of-band human-in-the-loop (HITL) approval (`A2aApprovalRequest` / `A2aApprovalDecision`).
+
+### 5.1 CLI Capability Lifecycle (`monarr-bt capmail`)
+```bash
+# Inspect or initialize this daemon's 0600 Ed25519 keypair (safe while `serve` is running)
+monarr-bt capmail identity --config ./monarr-bt-data/monarr-bt.toml
+
+# Mint a scoped capability token (presets: readonly | arr | cross-seed | operator)
+monarr-bt capmail mint --config ./monarr-bt-data/monarr-bt.toml \
+  --preset arr --subject sonarr@local --download-root /srv/downloads/tv --ttl-secs 3600
+
+# Monotonically attenuate an existing token (narrowing only; widening fails closed)
+monarr-bt capmail attenuate --config ./monarr-bt-data/monarr-bt.toml \
+  --token cap1.... --tool monarr_transfers_list --deny-destructive --force-remote-hitl --ttl-secs 900
+
+# Probe a Muddle Box discovery document (/.well-known/capmail.json)
+monarr-bt capmail probe --config ./monarr-bt-data/monarr-bt.toml --domain muddle.example --url https://mail.muddle.example
+
+# Revoke a token by token_id (or cap1.<...>) via HTTP on the running daemon (or --offline when stopped)
+monarr-bt capmail revoke <token_id> --config ./monarr-bt-data/monarr-bt.toml --reason "rotated"
+```
+> [!NOTE]
+> `capmail identity`, `mint`, `attenuate`, `probe`, and online `revoke` avoid opening `monarr-bt.db` directly, respecting SQLite `PRAGMA locking_mode = EXCLUSIVE`. Use `--offline` only when `monarr-bt serve` is stopped.
+
+### 5.2 Remote HITL Approvals & Security Guarantees
+- **Auth-before-parse & Scope Enforcement:** HTTP requests presenting `Bearer cap1.<...>` are cryptographically verified before reading/parsing request bodies and checked against both `InMemoryRevocationChecker` and SQLite KV (`capmail:revoked:{token_id}` + parent cascade). Scopes convert into `McpCallerPolicy` enforcing `allowed_tools`, `allow_destructive`, canonical `allowed_download_roots`, and `require_remote_hitl`.
+- **Tamper-Locked `[capmail]` Config:** MCP `monarr_config_patch` refuses weakening `capmail.enabled` (`true` -> `false`), modifying/clearing `trusted_approvers`, disabling `require_remote_approval_for_destructive` or `require_webauthn_for_approval`, or enabling `allow_private_endpoints`. `muddle_capability_token_json` is always redacted to `"[REDACTED]"`.
+- **Cryptographic HITL (`A2aApprovalDecision`):** When remote HITL is required, destructive calls return a `Pending` payload with `approval_id` and canonical `args_sha256` without mutating state, and dispatch `SemanticCard::A2aApprovalRequest` over SSRF-safe HTTPS (`PublicOnlyDnsResolver`, PoW `<= 22` bits). Signed `A2aApprovalDecision` cards submitted to `POST /api/v1/capmail/approvals/decision` verify pinned `trusted_approvers` Ed25519 keys, optional WebAuthn requirement, expiry, `args_sha256`, `requesting_token_id`, and single-use consumption (`409 approval_already_consumed` on replay). `"deny_and_revoke"` immediately revokes the requesting capability token.
+- **EventBus Alert Bridge:** Subscribes to `GuardianAction`, `ReleaseBlocklisted`, `TransferCompleted`, and failed/degraded `ModuleStateChanged` events, redacts URLs/passkeys with `redact_embedded_urls`, applies per-`(event_kind, subject_key)` cooldown (`alert_cooldown_secs`), and sends `SemanticCard::Markdown`.
+
+---
+
+## 6. HTTP Endpoints
 
 | Method & Path | Auth | Purpose |
 |---|---|---|
 | `GET /healthz` | Public | Liveness & safety check (`db`, engine alive, `public_discovery_compiled == false`). Returns `200` or `503`. |
-| `GET /metrics` | Bearer token (when configured) | Bounded OpenMetrics text exposition (zero secrets). |
-| `POST /mcp` | Bearer token (when configured) | Streamable JSON-RPC 2.0 MCP endpoint (`2 MiB` max payload). |
-| `GET /api/v1/status` | Bearer token (when configured) | Daemon status snapshot (`wire_user_agent`, `wire_peer_id_prefix`, `qbit_compat`, transfer counts) for `monarr-bt status`. |
-| `GET /api/v1/doctor` | Bearer token (when configured) | Compliance & health diagnostics (`qbit_compat_boundary`, strict whitelist, permissions) for `monarr-bt doctor`. |
+| `GET /metrics` | Bearer (`<hex>` or `cap1.` w/ `read`) | Bounded OpenMetrics text exposition including CAPMail counters (zero secrets). |
+| `POST /mcp` | Bearer (`<hex>` or `cap1.` w/ `mcp`) | Streamable JSON-RPC 2.0 MCP endpoint (`2 MiB` max payload). |
+| `GET /api/v1/status` | Bearer (`<hex>` or `cap1.` w/ `read`) | Daemon status snapshot (`wire_user_agent`, `wire_peer_id_prefix`, `qbit_compat`, `capmail`). |
+| `GET /api/v1/doctor` | Bearer (`<hex>` or `cap1.` w/ `read`) | Compliance & health diagnostics (`capmail_key_permissions`, `capmail_boundary`, `qbit_compat_boundary`). |
+| `GET /api/v1/capmail/status` | Bearer (`<hex>` or `cap1.` w/ `read`) | CAPMail identity, policy summary, alert delivery health, and counters. |
+| `POST /api/v1/capmail/revoke` | Operator / Admin (`<hex>` or `cap1.` w/ `admin`/`*`) | Revoke a capability `token_id` persistently (`64 KiB` max payload). |
+| `POST /api/v1/capmail/approvals/decision` | Trusted Approver Ed25519 Signature | Submit signed `SemanticCard::A2aApprovalDecision` (`64 KiB` max payload). |
 | `/api/v2/*` | `[qbit]` `SID` cookie or Bearer | Optional qBittorrent Web API v2 compatibility (`[qbit].enabled = true`) for Sonarr/Radarr/`cross-seed`. |
 
 ---
 
-## 6. Deployment (Docker & systemd)
+## 7. Deployment (Docker & systemd)
 
 Reference deployment manifests live under `deploy/monarr-bt/`:
 - `deploy/monarr-bt/Dockerfile` — Multi-stage static musl build (`rust:1.88-alpine` -> `alpine:3.21` non-root `USER 1000:1000`, `MONARR_BT_HTTP_PORT=8790` `/healthz` healthcheck, static linkage verified with `readelf -d`).

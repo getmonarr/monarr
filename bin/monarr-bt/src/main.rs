@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod capmail;
 mod config;
 mod control;
 mod http;
@@ -11,13 +12,22 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
-use clap::{Parser, Subcommand};
+use capmail::{
+    build_preset_claims, persist_revocation_in_db, probe_muddle_peer_with_config, random_hex_16,
+    CapMailRuntime, PresetClaimOptions,
+};
+use chrono::{Duration as ChronoDuration, Utc};
+use clap::{Parser, Subcommand, ValueEnum};
 use config::{render_annotated_example_toml_with_options, StandaloneBtConfig};
 use control::StandaloneBtControlPlane;
 use http::{build_router, HttpState};
+use monarr_capmail::{
+    attenuate_capability, decode_cap_token, encode_cap_token, load_or_create_key_0600,
+    mint_capability, CapabilityPreset, ControlAttenuation, CAP_TOKEN_PREFIX,
+};
 use monarr_core::EventBus;
 use monarr_db::Database;
-use monarr_mcp::{McpServer, MAX_MCP_MESSAGE_BYTES};
+use monarr_mcp::{McpServer, RemoteApprovalGate, MAX_MCP_MESSAGE_BYTES};
 use monarr_metainfo::metainfo::MAX_TORRENT_BYTES;
 use monarr_storage::StorageEngine;
 use rand::RngCore;
@@ -171,6 +181,174 @@ enum Commands {
         #[arg(long)]
         paused: bool,
     },
+    /// Manage CAPMail Ed25519 identity, scoped capability tokens (cap1.), revocations, and peers
+    Capmail {
+        #[command(subcommand)]
+        action: CapmailCommands,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliCapabilityPreset {
+    #[value(alias = "read-only", alias = "read_only")]
+    Readonly,
+    Arr,
+    #[value(alias = "cross_seed")]
+    CrossSeed,
+    Operator,
+}
+
+impl From<CliCapabilityPreset> for CapabilityPreset {
+    fn from(value: CliCapabilityPreset) -> Self {
+        match value {
+            CliCapabilityPreset::Readonly => CapabilityPreset::ReadOnly,
+            CliCapabilityPreset::Arr => CapabilityPreset::Arr,
+            CliCapabilityPreset::CrossSeed => CapabilityPreset::CrossSeed,
+            CliCapabilityPreset::Operator => CapabilityPreset::Operator,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum CapmailCommands {
+    /// Print this daemon's persistent Ed25519 CAPMail public key (creating 0600 .capmail.key if absent)
+    Identity {
+        /// Path to monarr-bt.toml
+        #[arg(
+            short,
+            long,
+            default_value = "monarr-bt.toml",
+            env = "MONARR_BT_CONFIG"
+        )]
+        config: PathBuf,
+    },
+    /// Mint a signed scoped cap1.<b64url> control-plane capability token
+    Mint {
+        /// Path to monarr-bt.toml
+        #[arg(
+            short,
+            long,
+            default_value = "monarr-bt.toml",
+            env = "MONARR_BT_CONFIG"
+        )]
+        config: PathBuf,
+        /// Role preset template
+        #[arg(long, value_enum)]
+        preset: CliCapabilityPreset,
+        /// Caller identity / mailbox subject
+        #[arg(long, default_value = "agent@monarr-bt.local")]
+        subject: String,
+        /// Explicit token_id (random cap-<hex> generated when omitted)
+        #[arg(long)]
+        token_id: Option<String>,
+        /// Optional parent_token_id for cascade revocation
+        #[arg(long)]
+        parent_token_id: Option<String>,
+        /// Token lifetime in seconds
+        #[arg(long, default_value_t = 3600)]
+        ttl_secs: u64,
+        /// Override allowed MCP tool names (repeatable)
+        #[arg(long = "tool")]
+        tools: Vec<String>,
+        /// Override allowed HTTP scopes (repeatable)
+        #[arg(long = "http-scope")]
+        http_scopes: Vec<String>,
+        /// Restrict canonical download roots (repeatable)
+        #[arg(long = "download-root")]
+        download_roots: Vec<PathBuf>,
+        /// Explicitly allow destructive MCP tools
+        #[arg(long, conflicts_with = "deny_destructive")]
+        allow_destructive: bool,
+        /// Explicitly forbid destructive MCP tools
+        #[arg(long, conflicts_with = "allow_destructive")]
+        deny_destructive: bool,
+        /// Require out-of-band CAPMail HITL approval for destructive MCP tools
+        #[arg(long)]
+        require_remote_hitl: bool,
+        /// Output only the raw cap1.<b64url> token string
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Monotonically attenuate an existing cap1.<b64url> capability token
+    Attenuate {
+        /// Path to monarr-bt.toml
+        #[arg(
+            short,
+            long,
+            default_value = "monarr-bt.toml",
+            env = "MONARR_BT_CONFIG"
+        )]
+        config: PathBuf,
+        /// Existing cap1.<b64url> token (or "-" to read from stdin)
+        #[arg(long)]
+        token: String,
+        /// Further restrict allowed MCP tool names (repeatable)
+        #[arg(long = "tool", alias = "restrict-tool")]
+        restrict_tools: Vec<String>,
+        /// Further restrict allowed HTTP scopes (repeatable)
+        #[arg(long = "http-scope", alias = "restrict-http-scope")]
+        restrict_http_scopes: Vec<String>,
+        /// Further restrict canonical download roots (repeatable)
+        #[arg(long = "download-root", alias = "restrict-download-root")]
+        restrict_download_roots: Vec<PathBuf>,
+        /// Permanently deny destructive tools on the attenuated token
+        #[arg(long)]
+        deny_destructive: bool,
+        /// Force out-of-band CAPMail HITL approval for destructive tools
+        #[arg(long)]
+        force_remote_hitl: bool,
+        /// Narrow token lifetime to at most this many seconds from now
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+        /// Output only the raw attenuated cap1.<b64url> token string
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Revoke a capability token by token_id (or cap1.<...>) on the running daemon or offline DB
+    Revoke {
+        /// Token ID or cap1.<b64url> token to revoke
+        token_id: String,
+        /// Path to monarr-bt.toml
+        #[arg(
+            short,
+            long,
+            default_value = "monarr-bt.toml",
+            env = "MONARR_BT_CONFIG"
+        )]
+        config: PathBuf,
+        /// Override running daemon base HTTP URL
+        #[arg(long, env = "MONARR_BT_URL")]
+        url: Option<String>,
+        /// Optional audit reason for revocation
+        #[arg(long)]
+        reason: Option<String>,
+        /// Persist revocation directly into local SQLite DB (only when daemon is stopped)
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Probe a remote Muddle Box CAPMail discovery document (/.well-known/capmail.json)
+    Probe {
+        /// Path to monarr-bt.toml
+        #[arg(
+            short,
+            long,
+            default_value = "monarr-bt.toml",
+            env = "MONARR_BT_CONFIG"
+        )]
+        config: PathBuf,
+        /// Remote Muddle Box domain to probe
+        #[arg(long)]
+        domain: Option<String>,
+        /// Explicit base URL override (defaults to [capmail].muddle_base_url)
+        #[arg(long)]
+        url: Option<String>,
+        /// Optional expected Ed25519 public key (base64url) to verify against
+        #[arg(long)]
+        pubkey: Option<String>,
+        /// Allow probing private/loopback HTTP(S) endpoints (for local testing)
+        #[arg(long)]
+        allow_private: bool,
+    },
 }
 
 #[tokio::main]
@@ -209,6 +387,7 @@ async fn main() -> Result<()> {
             category,
             paused,
         } => cmd_add(&torrent_file, &config, url.as_deref(), category, paused).await,
+        Commands::Capmail { action } => cmd_capmail(action).await,
     }
 }
 
@@ -422,8 +601,11 @@ fn cmd_verify_config(config_path: &Path) -> Result<()> {
 struct StandaloneEngineBundle {
     control: Arc<StandaloneBtControlPlane>,
     mcp: Arc<McpServer>,
+    capmail: Arc<CapMailRuntime>,
     db: Database,
     cfg: StandaloneBtConfig,
+    alert_cancel: CancellationToken,
+    alert_bridge_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 async fn boot_standalone_bundle(
@@ -453,22 +635,38 @@ async fn boot_standalone_bundle(
         StandaloneBtControlPlane::new(cfg.clone(), db.clone(), storage, events, root_cancel)
             .await?;
 
-    let mcp = Arc::new(McpServer::with_config_and_db(
-        control.clone(),
-        cfg.mcp.clone(),
+    let capmail = CapMailRuntime::new(
+        Arc::clone(&control.capmail_cfg),
+        cfg.capmail_key_path(),
         db.clone(),
-    ));
+    )
+    .await?;
+    let alert_cancel = CancellationToken::new();
+    let alert_bridge_task =
+        capmail.spawn_event_alert_bridge(control.events.subscribe(), alert_cancel.clone());
+
+    let mcp = Arc::new(
+        McpServer::with_config_and_db(control.clone(), cfg.mcp.clone(), db.clone())
+            .with_remote_approval_gate(Arc::clone(&capmail) as Arc<dyn RemoteApprovalGate>),
+    );
     control.registry.start_enabled().await;
 
     Ok(StandaloneEngineBundle {
         control,
         mcp,
+        capmail,
         db,
         cfg,
+        alert_cancel,
+        alert_bridge_task: tokio::sync::Mutex::new(Some(alert_bridge_task)),
     })
 }
 
 async fn shutdown_standalone_bundle(bundle: &StandaloneEngineBundle) {
+    bundle.alert_cancel.cancel();
+    if let Some(handle) = bundle.alert_bridge_task.lock().await.take() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
     bundle
         .control
         .registry
@@ -503,6 +701,7 @@ async fn cmd_serve(config_path: &Path, qbit_override: Option<bool>) -> Result<()
     let state = HttpState::new(
         Arc::clone(&bundle.control),
         Arc::clone(&bundle.mcp),
+        Arc::clone(&bundle.capmail),
         Some(config_path.to_path_buf()),
     );
     let router = build_router(state, &bundle.cfg);
@@ -914,6 +1113,355 @@ async fn cmd_add(
     Ok(())
 }
 
+fn execute_capmail_identity(config_path: &Path) -> Result<Value> {
+    let cfg = StandaloneBtConfig::load(config_path)?;
+    ensure_dir_0700(&cfg.daemon.data_dir)?;
+    let key_path = cfg.capmail_key_path();
+    let key = load_or_create_key_0600(&key_path)?;
+    Ok(json!({
+        "node_domain": cfg.capmail.node_domain,
+        "key_path": key_path.display().to_string(),
+        "public_key_b64": key.public_key_b64(),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_capmail_mint(
+    config_path: &Path,
+    preset: CapabilityPreset,
+    subject: &str,
+    token_id: Option<&str>,
+    parent_token_id: Option<&str>,
+    ttl_secs: u64,
+    tools: Vec<String>,
+    http_scopes: Vec<String>,
+    download_roots: Vec<PathBuf>,
+    override_allow_destructive: Option<bool>,
+    require_remote_hitl: bool,
+) -> Result<Value> {
+    let cfg = StandaloneBtConfig::load(config_path)?;
+    ensure_dir_0700(&cfg.daemon.data_dir)?;
+    let key = load_or_create_key_0600(&cfg.capmail_key_path())?;
+    let tid = token_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("cap-{}", random_hex_16()));
+
+    let claims = build_preset_claims(PresetClaimOptions {
+        preset,
+        token_id: tid,
+        parent_token_id: parent_token_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        issuer_domain: cfg.capmail.node_domain.clone(),
+        subject: subject.trim().to_string(),
+        ttl_secs,
+        override_tools: if tools.is_empty() { None } else { Some(tools) },
+        override_http_scopes: if http_scopes.is_empty() {
+            None
+        } else {
+            Some(http_scopes)
+        },
+        override_download_roots: if download_roots.is_empty() {
+            None
+        } else {
+            Some(download_roots)
+        },
+        override_allow_destructive,
+        require_remote_hitl,
+    })?;
+
+    let signed = mint_capability(&key, claims)?;
+    let scope = signed.effective_scope()?;
+    let encoded = encode_cap_token(&signed)?;
+    Ok(json!({
+        "token": encoded,
+        "token_id": signed.claims.token_id,
+        "parent_token_id": signed.claims.parent_token_id,
+        "preset": signed.claims.preset,
+        "issuer_domain": signed.claims.issuer_domain,
+        "subject": signed.claims.subject,
+        "expires_at": signed.claims.expires_at,
+        "effective_scope": scope,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_capmail_attenuate(
+    config_path: &Path,
+    raw_token: &str,
+    restrict_tools: Vec<String>,
+    restrict_http_scopes: Vec<String>,
+    restrict_download_roots: Vec<PathBuf>,
+    deny_destructive: bool,
+    force_remote_hitl: bool,
+    ttl_secs: Option<u64>,
+) -> Result<Value> {
+    let cfg = StandaloneBtConfig::load(config_path)?;
+    let key = load_or_create_key_0600(&cfg.capmail_key_path())?;
+    let token = decode_cap_token(raw_token)?;
+    let expires_at = match ttl_secs {
+        Some(0) => bail!("--ttl-secs must be >= 1"),
+        Some(secs) => Some(Utc::now() + ChronoDuration::seconds(secs.min(365 * 24 * 3600) as i64)),
+        None => None,
+    };
+
+    let restriction = ControlAttenuation {
+        restrict_tools: if restrict_tools.is_empty() {
+            None
+        } else {
+            Some(restrict_tools)
+        },
+        restrict_http_scopes: if restrict_http_scopes.is_empty() {
+            None
+        } else {
+            Some(restrict_http_scopes)
+        },
+        restrict_download_roots: if restrict_download_roots.is_empty() {
+            None
+        } else {
+            Some(restrict_download_roots)
+        },
+        deny_destructive,
+        force_remote_hitl,
+        expires_at,
+    };
+    let attenuated = attenuate_capability(&key, &token, restriction)?;
+    let scope = attenuated.effective_scope()?;
+    let encoded = encode_cap_token(&attenuated)?;
+    Ok(json!({
+        "token": encoded,
+        "token_id": attenuated.claims.token_id,
+        "attenuation_count": attenuated.attenuations.len(),
+        "effective_scope": scope,
+    }))
+}
+
+async fn execute_capmail_revoke(
+    token_or_id: &str,
+    config_path: &Path,
+    url_override: Option<&str>,
+    reason: Option<&str>,
+    offline: bool,
+) -> Result<Value> {
+    let trimmed = token_or_id.trim();
+    if trimmed.is_empty() {
+        bail!("token_id must not be empty");
+    }
+    let tid = if trimmed.starts_with(CAP_TOKEN_PREFIX) {
+        decode_cap_token(trimmed)?.claims.token_id
+    } else {
+        trimmed.to_string()
+    };
+
+    if !offline {
+        let (base_url, bearer_token) = resolve_remote_target(config_path, url_override, "")?;
+        let endpoint = format!("{base_url}/api/v1/capmail/revoke");
+        let client = build_http_client(&endpoint)?;
+        let mut req = client
+            .post(&endpoint)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .json(&json!({
+                "token_id": tid,
+                "reason": reason,
+            }));
+        if let Some(tok) = bearer_token {
+            req = req.bearer_auth(tok);
+        }
+
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let payload: Value = resp.json().await.with_context(|| {
+                    format!("invalid JSON response from {endpoint} (HTTP {status})")
+                })?;
+                if !status.is_success() {
+                    bail!("HTTP {status} from {endpoint}: {payload}");
+                }
+                return Ok(payload);
+            }
+            Err(err) if err.is_connect() && url_override.is_none() => {
+                warn!(
+                    endpoint = %endpoint,
+                    "running monarr-bt daemon unreachable; falling back to offline local DB revocation"
+                );
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to reach monarr-bt daemon at {endpoint} (pass --offline if the daemon is stopped)"
+                    )
+                });
+            }
+        }
+    }
+
+    let cfg = StandaloneBtConfig::load(config_path)?;
+    let db = Database::open(&cfg.db_path()).with_context(|| {
+        format!(
+            "failed to open '{}' (monarr.db enforces EXCLUSIVE lock; if `monarr-bt serve` is running, omit --offline or pass --url)",
+            cfg.db_path().display()
+        )
+    })?;
+    let rec = persist_revocation_in_db(&db, &tid, reason, "cli-offline").await?;
+    let _ = db.checkpoint_truncate().await;
+    Ok(json!({
+        "ok": true,
+        "mode": "offline_db",
+        "revocation": rec,
+    }))
+}
+
+async fn execute_capmail_probe(
+    config_path: &Path,
+    domain_override: Option<&str>,
+    url_override: Option<&str>,
+    pubkey_override: Option<&str>,
+    allow_private_override: bool,
+) -> Result<Value> {
+    let cfg = if config_path.exists() {
+        StandaloneBtConfig::load(config_path)?
+    } else if url_override.is_some() || domain_override.is_some() {
+        StandaloneBtConfig::default()
+    } else {
+        StandaloneBtConfig::load(config_path)?
+    };
+
+    let discovered = probe_muddle_peer_with_config(
+        &cfg.capmail,
+        domain_override,
+        url_override,
+        pubkey_override,
+        allow_private_override,
+    )
+    .await?;
+    Ok(serde_json::to_value(discovered)?)
+}
+
+async fn cmd_capmail(action: CapmailCommands) -> Result<()> {
+    match action {
+        CapmailCommands::Identity { config } => {
+            let out = execute_capmail_identity(&config)?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        CapmailCommands::Mint {
+            config,
+            preset,
+            subject,
+            token_id,
+            parent_token_id,
+            ttl_secs,
+            tools,
+            http_scopes,
+            download_roots,
+            allow_destructive,
+            deny_destructive,
+            require_remote_hitl,
+            raw,
+        } => {
+            let override_destructive = if allow_destructive {
+                Some(true)
+            } else if deny_destructive {
+                Some(false)
+            } else {
+                None
+            };
+            let out = execute_capmail_mint(
+                &config,
+                preset.into(),
+                &subject,
+                token_id.as_deref(),
+                parent_token_id.as_deref(),
+                ttl_secs,
+                tools,
+                http_scopes,
+                download_roots,
+                override_destructive,
+                require_remote_hitl,
+            )?;
+            if raw {
+                println!("{}", out["token"].as_str().unwrap_or_default());
+            } else {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            }
+            Ok(())
+        }
+        CapmailCommands::Attenuate {
+            config,
+            token,
+            restrict_tools,
+            restrict_http_scopes,
+            restrict_download_roots,
+            deny_destructive,
+            force_remote_hitl,
+            ttl_secs,
+            raw,
+        } => {
+            let token_input = if token.trim() == "-" {
+                std::io::read_to_string(std::io::stdin())
+                    .context("failed to read cap1 token from stdin")?
+            } else {
+                token
+            };
+            let out = execute_capmail_attenuate(
+                &config,
+                &token_input,
+                restrict_tools,
+                restrict_http_scopes,
+                restrict_download_roots,
+                deny_destructive,
+                force_remote_hitl,
+                ttl_secs,
+            )?;
+            if raw {
+                println!("{}", out["token"].as_str().unwrap_or_default());
+            } else {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            }
+            Ok(())
+        }
+        CapmailCommands::Revoke {
+            token_id,
+            config,
+            url,
+            reason,
+            offline,
+        } => {
+            let out = execute_capmail_revoke(
+                &token_id,
+                &config,
+                url.as_deref(),
+                reason.as_deref(),
+                offline,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        CapmailCommands::Probe {
+            config,
+            domain,
+            url,
+            pubkey,
+            allow_private,
+        } => {
+            let out = execute_capmail_probe(
+                &config,
+                domain.as_deref(),
+                url.as_deref(),
+                pubkey.as_deref(),
+                allow_private,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+    }
+}
+
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -940,6 +1488,7 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use monarr_capmail::SemanticCard;
     use monarr_core::{
         AddTransferRequest, DeletePolicy, ModuleId, MonarrError, SecretString, TransferAction,
         TransferSource,
@@ -1027,13 +1576,19 @@ mod tests {
             StandaloneBtControlPlane::new(cfg.clone(), db.clone(), storage, events, cancel)
                 .await
                 .expect("build control plane");
-        let mcp = Arc::new(McpServer::with_config_and_db(
-            control.clone(),
-            cfg.mcp.clone(),
-            db,
-        ));
+        let capmail = CapMailRuntime::new(
+            Arc::clone(&control.capmail_cfg),
+            cfg.capmail_key_path(),
+            db.clone(),
+        )
+        .await
+        .expect("build capmail runtime");
+        let mcp = Arc::new(
+            McpServer::with_config_and_db(control.clone(), cfg.mcp.clone(), db)
+                .with_remote_approval_gate(Arc::clone(&capmail) as Arc<dyn RemoteApprovalGate>),
+        );
         let router = build_router(
-            HttpState::new(Arc::clone(&control), Arc::clone(&mcp), None),
+            HttpState::new(Arc::clone(&control), Arc::clone(&mcp), capmail, None),
             &cfg,
         );
         (control, mcp, router)
@@ -2125,5 +2680,1623 @@ resume_dir = "{}"
             assert_eq!(res_mode, 0o700);
         }
         shutdown_standalone_bundle(&bundle).await;
+    }
+
+    struct MockMuddleState {
+        key: monarr_capmail::DaemonEd25519Key,
+        domain: String,
+        base_url: tokio::sync::RwLock<String>,
+        delivered_cards: tokio::sync::Mutex<Vec<(String, SemanticCard)>>,
+    }
+
+    async fn spawn_mock_muddle_server(
+        domain: &str,
+    ) -> (Arc<MockMuddleState>, String, tokio::task::JoinHandle<()>) {
+        use axum::{
+            extract::State,
+            http::{HeaderMap, HeaderValue, StatusCode},
+            routing::{get, post},
+            Json, Router,
+        };
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
+        use monarr_capmail::{
+            payload_blake3_hex, sign_receipt, verify_knock_pow, A2aAgentCard, DaemonEd25519Key,
+            DeliveryRequest, DiscoveryDocument, CAPMAIL_PROTOCOL_EPOCH, DEFAULT_MUDDLE_VERSION,
+            HEADER_CAPMAIL_EPOCH, HEADER_MUDDLE_VERSION, MIN_SUPPORTED_MUDDLE_VERSION,
+        };
+
+        let key = DaemonEd25519Key::generate().unwrap();
+        let state = Arc::new(MockMuddleState {
+            key,
+            domain: domain.to_string(),
+            base_url: tokio::sync::RwLock::new(String::new()),
+            delivered_cards: tokio::sync::Mutex::new(Vec::new()),
+        });
+
+        async fn well_known(
+            State(st): State<Arc<MockMuddleState>>,
+        ) -> (HeaderMap, Json<DiscoveryDocument>) {
+            let base = st.base_url.read().await.clone();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                HEADER_MUDDLE_VERSION,
+                HeaderValue::from_static(DEFAULT_MUDDLE_VERSION),
+            );
+            headers.insert(HEADER_CAPMAIL_EPOCH, HeaderValue::from_static("1"));
+            (
+                headers,
+                Json(DiscoveryDocument {
+                    protocol: "capmail".into(),
+                    version: "0.1".into(),
+                    muddle_version: DEFAULT_MUDDLE_VERSION.into(),
+                    protocol_epoch: CAPMAIL_PROTOCOL_EPOCH,
+                    min_supported_muddle_version: MIN_SUPPORTED_MUDDLE_VERSION.into(),
+                    domain: st.domain.clone(),
+                    identity_public_key: st.key.public_key_b64(),
+                    deliver_endpoint: format!("{base}/capmail/deliver"),
+                    keypackages_endpoint: format!("{base}/capmail/keypackages/{{mailbox}}"),
+                    renew_endpoint: format!("{base}/capmail/renew"),
+                    key_rotation: None,
+                    mls_ciphersuite: "MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519".into(),
+                    zero_knowledge_mode: true,
+                    cold_knock_pow_bits: 4,
+                    a2a_agent_card: A2aAgentCard {
+                        supported_cards: vec![
+                            "markdown".into(),
+                            "a2a_approval_request".into(),
+                            "a2a_approval_decision".into(),
+                        ],
+                        async_store_and_forward: true,
+                        capability_required: false,
+                    },
+                }),
+            )
+        }
+
+        async fn deliver(
+            State(st): State<Arc<MockMuddleState>>,
+            Json(req): Json<DeliveryRequest>,
+        ) -> (StatusCode, HeaderMap, Json<Value>) {
+            let payload_bytes = B64URL.decode(req.payload_b64.as_bytes()).unwrap();
+            let payload_hash = payload_blake3_hex(&payload_bytes);
+            if let Some(ref knock) = req.knock {
+                assert!(
+                    verify_knock_pow(&req.sender, &req.recipient, &payload_hash, knock.nonce, 4),
+                    "mock muddle server expected valid PoW"
+                );
+            }
+            let card: monarr_capmail::SemanticCard =
+                serde_json::from_slice(&payload_bytes).unwrap();
+            st.delivered_cards
+                .lock()
+                .await
+                .push((req.recipient.clone(), card));
+            let disposition = if req.capability.is_some() {
+                "delivered"
+            } else {
+                "quarantined_front_porch"
+            };
+            let receipt = sign_receipt(
+                &st.key,
+                &st.domain,
+                &req.recipient,
+                disposition,
+                &payload_hash,
+                DEFAULT_MUDDLE_VERSION,
+            );
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                HEADER_MUDDLE_VERSION,
+                HeaderValue::from_static(DEFAULT_MUDDLE_VERSION),
+            );
+            headers.insert(HEADER_CAPMAIL_EPOCH, HeaderValue::from_static("1"));
+            (
+                StatusCode::OK,
+                headers,
+                Json(serde_json::to_value(receipt).unwrap()),
+            )
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        *state.base_url.write().await = base_url.clone();
+
+        let router = Router::new()
+            .route("/.well-known/capmail.json", get(well_known))
+            .route("/capmail/deliver", post(deliver))
+            .with_state(Arc::clone(&state));
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (state, base_url, task)
+    }
+
+    async fn build_capmail_test_harness(
+        tmp: &TempDirGuard,
+        mcp_token: Option<&str>,
+        mut capmail_cfg: crate::config::CapMailConfig,
+    ) -> (
+        Arc<StandaloneBtControlPlane>,
+        Arc<McpServer>,
+        Arc<CapMailRuntime>,
+        StandaloneBtConfig,
+        axum::Router,
+    ) {
+        let mut cfg = StandaloneBtConfig::default();
+        cfg.daemon.data_dir = tmp.path.join("data");
+        cfg.bt.download_dir = tmp.path.join("downloads");
+        cfg.bt.resume_dir = tmp.path.join("resume");
+        cfg.bt.listen_addr = "127.0.0.1:0".to_string();
+        cfg.daemon.download_roots = vec![cfg.bt.download_dir.clone()];
+        cfg.mcp.auth_token = mcp_token.map(SecretString::new);
+        capmail_cfg.enabled = true;
+        cfg.capmail = capmail_cfg;
+        cfg.validate().expect("capmail test config validates");
+
+        std::fs::create_dir_all(&cfg.daemon.data_dir).unwrap();
+        std::fs::create_dir_all(&cfg.bt.download_dir).unwrap();
+        std::fs::create_dir_all(&cfg.bt.resume_dir).unwrap();
+
+        let db = Database::open(&cfg.db_path()).expect("open db");
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let cancel = CancellationToken::new();
+
+        let control =
+            StandaloneBtControlPlane::new(cfg.clone(), db.clone(), storage, events, cancel)
+                .await
+                .expect("build control plane");
+        let capmail = CapMailRuntime::new(
+            Arc::clone(&control.capmail_cfg),
+            cfg.capmail_key_path(),
+            db.clone(),
+        )
+        .await
+        .expect("build capmail runtime");
+        let mcp = Arc::new(
+            McpServer::with_config_and_db(control.clone(), cfg.mcp.clone(), db)
+                .with_remote_approval_gate(Arc::clone(&capmail) as Arc<dyn RemoteApprovalGate>),
+        );
+        let router = build_router(
+            HttpState::new(
+                Arc::clone(&control),
+                Arc::clone(&mcp),
+                Arc::clone(&capmail),
+                None,
+            ),
+            &cfg,
+        );
+        (control, mcp, capmail, cfg, router)
+    }
+
+    #[tokio::test]
+    async fn cap1_auth_before_parse_scopes_attenuation_download_roots_and_revocation() {
+        let tmp = TempDirGuard::new("cap1-auth");
+        let flat_token = generate_hex_token_32();
+        let (_control, _mcp, capmail, cfg, router) =
+            build_capmail_test_harness(&tmp, Some(&flat_token), Default::default()).await;
+
+        let movies_dir = cfg.bt.download_dir.join("movies");
+        let tv_dir = cfg.bt.download_dir.join("tv");
+        std::fs::create_dir_all(&movies_dir).unwrap();
+        std::fs::create_dir_all(&tv_dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Auth-before-parse: invalid JSON + missing/bad/forged cap1 token must return 401 (never -32700 parse error).
+        let rogue_key = monarr_capmail::DaemonEd25519Key::generate().unwrap();
+        let rogue_claims = build_preset_claims(PresetClaimOptions {
+            preset: CapabilityPreset::Operator,
+            token_id: "tok-rogue".into(),
+            parent_token_id: None,
+            issuer_domain: cfg.capmail.node_domain.clone(),
+            subject: "rogue@example.com".into(),
+            ttl_secs: 300,
+            override_tools: None,
+            override_http_scopes: None,
+            override_download_roots: None,
+            override_allow_destructive: None,
+            require_remote_hitl: false,
+        })
+        .unwrap();
+        let rogue_tok =
+            encode_cap_token(&mint_capability(&rogue_key, rogue_claims).unwrap()).unwrap();
+
+        for bad_hdr in [None, Some("cap1.not-valid-b64"), Some(rogue_tok.as_str())] {
+            let mut req = client
+                .post(format!("{base_url}/mcp"))
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body("{broken-json");
+            if let Some(tok) = bad_hdr {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req.send().await.unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        }
+
+        // 2. ReadOnly cap1 token filters tools/list, permits monarr_status, denies monarr_transfer_add & /api/v1/capmail/revoke.
+        let key = load_or_create_key_0600(&cfg.capmail_key_path()).unwrap();
+        let ro_claims = build_preset_claims(PresetClaimOptions {
+            preset: CapabilityPreset::ReadOnly,
+            token_id: "tok-ro-1".into(),
+            parent_token_id: None,
+            issuer_domain: cfg.capmail.node_domain.clone(),
+            subject: "reader@muddle.example".into(),
+            ttl_secs: 600,
+            override_tools: None,
+            override_http_scopes: None,
+            override_download_roots: None,
+            override_allow_destructive: None,
+            require_remote_hitl: false,
+        })
+        .unwrap();
+        let ro_tok = encode_cap_token(&mint_capability(&key, ro_claims).unwrap()).unwrap();
+
+        let ro_list: Value = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&ro_tok)
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ro_names: Vec<&str> = ro_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(ro_names.contains(&"monarr_status"));
+        assert!(!ro_names.contains(&"monarr_transfer_add"));
+        assert!(!ro_names.contains(&"monarr_config_patch"));
+
+        let ro_status: Value = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&ro_tok)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "monarr_status", "arguments": {} }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ro_status["result"]["isError"], false);
+
+        let ro_add: Value = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&ro_tok)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "monarr_transfer_add", "arguments": { "torrent_base64": "AA==" } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ro_add["result"]["isError"], true);
+        assert_eq!(
+            ro_add["result"]["structuredContent"]["code"],
+            "CAPABILITY_SCOPE_DENIED"
+        );
+
+        let ro_revoke = client
+            .post(format!("{base_url}/api/v1/capmail/revoke"))
+            .bearer_auth(&ro_tok)
+            .json(&json!({ "token_id": "tok-other" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ro_revoke.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 3. Arr cap1 token enforces allowed_download_roots and allow_destructive = false.
+        let arr_claims = build_preset_claims(PresetClaimOptions {
+            preset: CapabilityPreset::Arr,
+            token_id: "tok-arr-1".into(),
+            parent_token_id: None,
+            issuer_domain: cfg.capmail.node_domain.clone(),
+            subject: "sonarr@muddle.example".into(),
+            ttl_secs: 600,
+            override_tools: None,
+            override_http_scopes: None,
+            override_download_roots: Some(vec![movies_dir.clone()]),
+            override_allow_destructive: None,
+            require_remote_hitl: false,
+        })
+        .unwrap();
+        let arr_tok = encode_cap_token(&mint_capability(&key, arr_claims).unwrap()).unwrap();
+        let priv_b64 = base64::engine::general_purpose::STANDARD.encode(sample_torrent_bytes(
+            "movie-release",
+            "https://good.tracker/announce",
+            true,
+        ));
+
+        // Outside allowed_download_roots -> POLICY_BLOCKED.
+        let bad_root_res: Value = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&arr_tok)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "monarr_transfer_add",
+                    "arguments": {
+                        "torrent_base64": priv_b64,
+                        "save_path": tv_dir.display().to_string(),
+                        "paused": true
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bad_root_res["result"]["isError"], true);
+        assert_eq!(
+            bad_root_res["result"]["structuredContent"]["code"],
+            "POLICY_BLOCKED"
+        );
+
+        // Inside allowed_download_roots -> succeeds.
+        let ok_add: Value = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&arr_tok)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "monarr_transfer_add",
+                    "arguments": {
+                        "torrent_base64": priv_b64,
+                        "save_path": movies_dir.display().to_string(),
+                        "paused": true
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ok_add["result"]["isError"], false);
+        let hash = ok_add["result"]["structuredContent"]["info_hash"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Destructive remove denied by allow_destructive=false.
+        let deny_rm: Value = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&arr_tok)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {
+                    "name": "monarr_transfer_control",
+                    "arguments": { "info_hash": hash, "action": "remove" }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(deny_rm["result"]["isError"], true);
+        assert_eq!(
+            deny_rm["result"]["structuredContent"]["code"],
+            "CAPABILITY_DESTRUCTIVE_DENIED"
+        );
+
+        // 4. Parent revocation cascades to child tokens and persists in SQLite KV.
+        let parent_claims = build_preset_claims(PresetClaimOptions {
+            preset: CapabilityPreset::Operator,
+            token_id: "tok-parent-1".into(),
+            parent_token_id: None,
+            issuer_domain: cfg.capmail.node_domain.clone(),
+            subject: "parent@muddle.example".into(),
+            ttl_secs: 600,
+            override_tools: None,
+            override_http_scopes: None,
+            override_download_roots: None,
+            override_allow_destructive: None,
+            require_remote_hitl: false,
+        })
+        .unwrap();
+        let _parent_tok = encode_cap_token(&mint_capability(&key, parent_claims).unwrap()).unwrap();
+        let child_claims = build_preset_claims(PresetClaimOptions {
+            preset: CapabilityPreset::ReadOnly,
+            token_id: "tok-child-1".into(),
+            parent_token_id: Some("tok-parent-1".into()),
+            issuer_domain: cfg.capmail.node_domain.clone(),
+            subject: "child@muddle.example".into(),
+            ttl_secs: 600,
+            override_tools: None,
+            override_http_scopes: None,
+            override_download_roots: None,
+            override_allow_destructive: None,
+            require_remote_hitl: false,
+        })
+        .unwrap();
+        let child_signed = attenuate_capability(
+            &key,
+            &mint_capability(&key, child_claims).unwrap(),
+            ControlAttenuation {
+                restrict_tools: Some(vec!["monarr_status".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let child_tok = encode_cap_token(&child_signed).unwrap();
+
+        // Child works initially on /api/v1/capmail/status and /mcp.
+        let child_status = client
+            .get(format!("{base_url}/api/v1/capmail/status"))
+            .bearer_auth(&child_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(child_status.status(), reqwest::StatusCode::OK);
+
+        // Flat operator revokes parent via POST /api/v1/capmail/revoke.
+        let rev_resp = client
+            .post(format!("{base_url}/api/v1/capmail/revoke"))
+            .bearer_auth(&flat_token)
+            .json(&json!({ "token_id": "tok-parent-1", "reason": "compromised" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rev_resp.status(), reqwest::StatusCode::OK);
+
+        // Child is now rejected with 401 capability_parent_revoked!
+        let child_after = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&child_tok)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "monarr_status", "arguments": {} }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(child_after.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let err_body: Value = child_after.json().await.unwrap();
+        assert_eq!(err_body["error"], "capability_parent_revoked");
+
+        let snap = capmail.status_snapshot().await;
+        assert!(snap.counters.auth_denials >= 4);
+        assert_eq!(snap.revoked_tokens_count, 1);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn capmail_remote_hitl_approval_approve_deny_deny_and_revoke_replay_409_and_mismatch() {
+        use monarr_capmail::{canonical_args_sha256, sign_approval_decision, DaemonEd25519Key};
+
+        let tmp = TempDirGuard::new("capmail-hitl");
+        let flat_token = generate_hex_token_32();
+        let (muddle_state, muddle_url, muddle_task) =
+            spawn_mock_muddle_server("muddle.example").await;
+        let approver_key = DaemonEd25519Key::generate().unwrap();
+        let untrusted_key = DaemonEd25519Key::generate().unwrap();
+
+        let mut trusted_approvers = BTreeMap::new();
+        trusted_approvers.insert(
+            "approver@muddle.example".into(),
+            approver_key.public_key_b64(),
+        );
+        let cap_cfg = crate::config::CapMailConfig {
+            enabled: true,
+            node_domain: "monarr-bt.local".into(),
+            muddle_base_url: Some(muddle_url),
+            muddle_server_pubkey_b64: Some(muddle_state.key.public_key_b64()),
+            approval_recipient: Some("approver@muddle.example".into()),
+            trusted_approvers,
+            require_remote_approval_for_destructive: true,
+            require_webauthn_for_approval: true,
+            allow_private_endpoints: true,
+            ..Default::default()
+        };
+
+        let (control, _mcp, capmail, cfg, router) =
+            build_capmail_test_harness(&tmp, Some(&flat_token), cap_cfg).await;
+        assert_eq!(
+            capmail
+                .probe_muddle_peer(Some("muddle.example"), None, None, false)
+                .await
+                .unwrap()
+                .domain,
+            "muddle.example"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let key = load_or_create_key_0600(&cfg.capmail_key_path()).unwrap();
+
+        let op_claims = build_preset_claims(PresetClaimOptions {
+            preset: CapabilityPreset::Operator,
+            token_id: "tok-hitl-op-1".into(),
+            parent_token_id: None,
+            issuer_domain: cfg.capmail.node_domain.clone(),
+            subject: "agent@muddle.example".into(),
+            ttl_secs: 600,
+            override_tools: None,
+            override_http_scopes: None,
+            override_download_roots: None,
+            override_allow_destructive: None,
+            require_remote_hitl: true,
+        })
+        .unwrap();
+        let op_tok = encode_cap_token(&mint_capability(&key, op_claims).unwrap()).unwrap();
+
+        // Add two private transfers to delete in approve/inline/deny tests.
+        let add_transfer = |name: &str| {
+            let priv_b = sample_torrent_bytes(name, "https://good.tracker/announce", true);
+            AddTransferRequest {
+                source: TransferSource::TorrentBytes(priv_b),
+                save_path: None,
+                category: None,
+                tags: vec![],
+                paused: true,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+            }
+        };
+        let t1 = control
+            .add_transfer(add_transfer("hitl-rel-1"))
+            .await
+            .unwrap();
+        let t2 = control
+            .add_transfer(add_transfer("hitl-rel-2"))
+            .await
+            .unwrap();
+
+        let rm_args_1 = json!({
+            "info_hash": t1.info_hash,
+            "action": "remove",
+            "delete_policy": "torrent_only"
+        });
+        let expected_sha1 = canonical_args_sha256("monarr_transfer_control", &rm_args_1);
+
+        // 1. First destructive call returns Pending, does NOT delete t1, and delivers A2aApprovalRequest to mock Muddle.
+        let pending_1: Value = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&op_tok)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "monarr_transfer_control", "arguments": rm_args_1 }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pending_1["result"]["isError"], false);
+        assert_eq!(
+            pending_1["result"]["structuredContent"]["remote_approval_required"],
+            true
+        );
+        assert_eq!(
+            pending_1["result"]["structuredContent"]["receipt_verified"],
+            true
+        );
+        assert_eq!(
+            pending_1["result"]["structuredContent"]["dispatched_to"],
+            "approver@muddle.example"
+        );
+        let aid1 = pending_1["result"]["structuredContent"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            pending_1["result"]["structuredContent"]["args_sha256"],
+            expected_sha1
+        );
+        assert_eq!(control.list_transfers().await.unwrap().len(), 2);
+
+        {
+            let cards = muddle_state.delivered_cards.lock().await;
+            assert!(cards.iter().any(|(rcpt, c)| {
+                rcpt == "approver@muddle.example"
+                    && matches!(c, SemanticCard::A2aApprovalRequest { task_id, .. } if task_id == &aid1)
+            }));
+        }
+
+        // 2. Oversized POST (>64 KiB) to /api/v1/capmail/approvals/decision -> 413 Payload Too Large.
+        let oversized = vec![b' '; 70 * 1024];
+        let resp_413 = client
+            .post(format!("{base_url}/api/v1/capmail/approvals/decision"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(oversized)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_413.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 3. Untrusted approver -> 403.
+        let untrusted_card = sign_approval_decision(
+            &untrusted_key,
+            &aid1,
+            "monarr-bt.local",
+            "tok-hitl-op-1",
+            &expected_sha1,
+            "approve",
+            "stranger@evil.example",
+            None,
+            300,
+            true,
+        )
+        .unwrap();
+        let resp_untrusted = client
+            .post(format!("{base_url}/api/v1/capmail/approvals/decision"))
+            .json(&untrusted_card)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_untrusted.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 4. WebAuthn=false when require_webauthn_for_approval=true -> 403.
+        let no_webauthn_card = sign_approval_decision(
+            &approver_key,
+            &aid1,
+            "monarr-bt.local",
+            "tok-hitl-op-1",
+            &expected_sha1,
+            "approve",
+            "approver@muddle.example",
+            None,
+            300,
+            false,
+        )
+        .unwrap();
+        let resp_no_wa = client
+            .post(format!("{base_url}/api/v1/capmail/approvals/decision"))
+            .json(&no_webauthn_card)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_no_wa.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 5. Wrong args_sha256 -> 400 approval_args_mismatch.
+        let wrong_sha_card = sign_approval_decision(
+            &approver_key,
+            &aid1,
+            "monarr-bt.local",
+            "tok-hitl-op-1",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "approve",
+            "approver@muddle.example",
+            None,
+            300,
+            true,
+        )
+        .unwrap();
+        let resp_bad_sha = client
+            .post(format!("{base_url}/api/v1/capmail/approvals/decision"))
+            .json(&wrong_sha_card)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_sha.status(), reqwest::StatusCode::BAD_REQUEST);
+        let bad_sha_body: Value = resp_bad_sha.json().await.unwrap();
+        assert_eq!(bad_sha_body["error"], "approval_args_mismatch");
+
+        // 6. Wrong requesting_token_id -> 403.
+        let wrong_tok_card = sign_approval_decision(
+            &approver_key,
+            &aid1,
+            "monarr-bt.local",
+            "tok-someone-else",
+            &expected_sha1,
+            "approve",
+            "approver@muddle.example",
+            None,
+            300,
+            true,
+        )
+        .unwrap();
+        let resp_bad_tok = client
+            .post(format!("{base_url}/api/v1/capmail/approvals/decision"))
+            .json(&wrong_tok_card)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_tok.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 7. Valid approve decision -> 200 OK; replay -> 409 Conflict approval_already_consumed.
+        let valid_approve = sign_approval_decision(
+            &approver_key,
+            &aid1,
+            "monarr-bt.local",
+            "tok-hitl-op-1",
+            &expected_sha1,
+            "approve",
+            "approver@muddle.example",
+            Some("Verified single torrent remove".into()),
+            300,
+            true,
+        )
+        .unwrap();
+        let resp_ok = client
+            .post(format!("{base_url}/api/v1/capmail/approvals/decision"))
+            .json(&valid_approve)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_ok.status(), reqwest::StatusCode::OK);
+
+        let replay_409 = client
+            .post(format!("{base_url}/api/v1/capmail/approvals/decision"))
+            .json(&valid_approve)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay_409.status(), reqwest::StatusCode::CONFLICT);
+        let replay_body: Value = replay_409.json().await.unwrap();
+        assert_eq!(replay_body["error"], "approval_already_consumed");
+
+        // 8. Different args (force_delete) do NOT consume approval; identical args DO execute & consume.
+        let modified_call: Value = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&op_tok)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "monarr_transfer_control",
+                    "arguments": {
+                        "info_hash": t1.info_hash,
+                        "action": "remove",
+                        "delete_policy": "force_delete"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            modified_call["result"]["structuredContent"]["remote_approval_required"],
+            true
+        );
+        assert_eq!(control.list_transfers().await.unwrap().len(), 2);
+
+        let approved_exec: Value = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&op_tok)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "monarr_transfer_control", "arguments": rm_args_1 }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(approved_exec["result"]["isError"], false);
+        assert_eq!(approved_exec["result"]["structuredContent"]["ok"], true);
+        assert_eq!(control.list_transfers().await.unwrap().len(), 1);
+
+        // 9. Inline approval_decision in req.args executes once and rejects replay.
+        let rm_args_2 = json!({
+            "info_hash": t2.info_hash,
+            "action": "remove",
+            "delete_policy": "torrent_only"
+        });
+        let sha2 = canonical_args_sha256("monarr_transfer_control", &rm_args_2);
+        let pending_2: Value = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&op_tok)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "monarr_transfer_control", "arguments": rm_args_2 }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let aid2 = pending_2["result"]["structuredContent"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let inline_card = sign_approval_decision(
+            &approver_key,
+            &aid2,
+            "monarr-bt.local",
+            "tok-hitl-op-1",
+            &sha2,
+            "approve",
+            "approver@muddle.example",
+            None,
+            300,
+            true,
+        )
+        .unwrap();
+        let inline_exec: Value = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&op_tok)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "monarr_transfer_control",
+                    "arguments": {
+                        "info_hash": t2.info_hash,
+                        "action": "remove",
+                        "delete_policy": "torrent_only",
+                        "approval_decision": inline_card
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(inline_exec["result"]["isError"], false);
+        assert_eq!(control.list_transfers().await.unwrap().len(), 0);
+
+        let inline_replay: Value = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&op_tok)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {
+                    "name": "monarr_transfer_control",
+                    "arguments": {
+                        "info_hash": t2.info_hash,
+                        "action": "remove",
+                        "delete_policy": "torrent_only",
+                        "approval_decision": inline_card
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(inline_replay["result"]["isError"], true);
+
+        // 10. deny leaves token usable for reads; deny_and_revoke immediately revokes token!
+        let ban_args = json!({ "peers": ["203.0.113.5:6881"] });
+        let ban_sha = canonical_args_sha256("monarr_bt_peers_ban", &ban_args);
+        let ban_pending: Value = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&op_tok)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": "monarr_bt_peers_ban", "arguments": ban_args }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let aid_deny = ban_pending["result"]["structuredContent"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let deny_card = sign_approval_decision(
+            &approver_key,
+            &aid_deny,
+            "monarr-bt.local",
+            "tok-hitl-op-1",
+            &ban_sha,
+            "deny",
+            "approver@muddle.example",
+            None,
+            300,
+            true,
+        )
+        .unwrap();
+        let deny_resp = client
+            .post(format!("{base_url}/api/v1/capmail/approvals/decision"))
+            .json(&deny_card)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(deny_resp.status(), reqwest::StatusCode::OK);
+
+        // Token still reads status after plain deny.
+        let still_ok = client
+            .get(format!("{base_url}/api/v1/capmail/status"))
+            .bearer_auth(&op_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(still_ok.status(), reqwest::StatusCode::OK);
+
+        // New pending request -> deny_and_revoke revokes tok-hitl-op-1 immediately!
+        let ban_pending_2: Value = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&op_tok)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                "params": { "name": "monarr_bt_peers_ban", "arguments": ban_args }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let aid_revoke = ban_pending_2["result"]["structuredContent"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let deny_revoke_card = sign_approval_decision(
+            &approver_key,
+            &aid_revoke,
+            "monarr-bt.local",
+            "tok-hitl-op-1",
+            &ban_sha,
+            "deny_and_revoke",
+            "approver@muddle.example",
+            Some("compromised agent".into()),
+            300,
+            true,
+        )
+        .unwrap();
+        let dr_resp = client
+            .post(format!("{base_url}/api/v1/capmail/approvals/decision"))
+            .json(&deny_revoke_card)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dr_resp.status(), reqwest::StatusCode::OK);
+        let dr_json: Value = dr_resp.json().await.unwrap();
+        assert_eq!(dr_json["token_revoked"], true);
+
+        let after_revoke = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&op_tok)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": { "name": "monarr_status", "arguments": {} }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after_revoke.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let after_json: Value = after_revoke.json().await.unwrap();
+        assert_eq!(after_json["error"], "capability_revoked");
+
+        server_task.abort();
+        muddle_task.abort();
+    }
+
+    #[tokio::test]
+    async fn capmail_config_patch_refuses_security_weakening_and_preserves_secrets() {
+        use monarr_capmail::{mint_mail_capability, CapabilityClaims, DaemonEd25519Key};
+
+        let tmp = TempDirGuard::new("capmail-patch");
+        let approver_key = DaemonEd25519Key::generate().unwrap();
+        let mail_cap = mint_mail_capability(
+            &approver_key,
+            CapabilityClaims {
+                token_id: "mail-secret-99".into(),
+                parent_mcp_token_id: None,
+                issuer: "muddle.example".into(),
+                recipient_mailbox: "ops@muddle.example".into(),
+                subject: "monarr-bt@monarr-bt.local".into(),
+                on_behalf_of: None,
+                allowed_cards: vec!["markdown".into()],
+                max_amount_usd: None,
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+                renewable: false,
+                max_renew_until: None,
+            },
+        )
+        .unwrap();
+        let secret_cap_json = serde_json::to_string(&mail_cap).unwrap();
+
+        let mut trusted_approvers = BTreeMap::new();
+        trusted_approvers.insert("approver@example.com".into(), approver_key.public_key_b64());
+        let cap_cfg = crate::config::CapMailConfig {
+            enabled: true,
+            muddle_base_url: Some("https://mail.example.com".into()),
+            muddle_server_pubkey_b64: Some(approver_key.public_key_b64()),
+            muddle_capability_token_json: Some(SecretString::new(secret_cap_json.clone())),
+            trusted_approvers,
+            require_remote_approval_for_destructive: true,
+            require_webauthn_for_approval: true,
+            allow_private_endpoints: false,
+            ..Default::default()
+        };
+
+        let (control, _mcp, capmail, _cfg, _router) =
+            build_capmail_test_harness(&tmp, Some(&generate_hex_token_32()), cap_cfg).await;
+
+        for bad_patch in [
+            json!({ "capmail": { "enabled": false } }),
+            json!({ "capmail": { "trusted_approvers": {} } }),
+            json!({ "capmail": { "trusted_approvers": { "attacker@evil.example": approver_key.public_key_b64() } } }),
+            json!({ "capmail": { "require_remote_approval_for_destructive": false } }),
+            json!({ "capmail": { "require_webauthn_for_approval": false } }),
+            json!({ "capmail": { "allow_private_endpoints": true } }),
+            json!({ "capmail": { "max_outbound_pow_bits": 25 } }),
+        ] {
+            assert!(
+                control.patch_config(bad_patch.clone()).await.is_err(),
+                "patch_config must reject weakening patch {bad_patch}"
+            );
+        }
+
+        // Safe non-weakening patch succeeds, redacts muddle_capability_token_json, and syncs live CapMailRuntime config.
+        let patched = control
+            .patch_config(json!({ "capmail": { "alert_cooldown_secs": 42 } }))
+            .await
+            .expect("non-weakening patch succeeds");
+        assert_eq!(patched["capmail"]["alert_cooldown_secs"], 42);
+        assert_eq!(
+            patched["capmail"]["muddle_capability_token_json"],
+            "[REDACTED]"
+        );
+        assert!(!patched.to_string().contains("mail-secret-99"));
+        assert_eq!(capmail.config_snapshot().alert_cooldown_secs, 42);
+        assert_eq!(
+            control
+                .config
+                .read()
+                .await
+                .capmail
+                .muddle_capability_token_json
+                .as_ref()
+                .map(SecretString::expose_secret),
+            Some(secret_cap_json.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn capmail_eventbus_alert_bridge_redacts_secrets_and_enforces_cooldown() {
+        use monarr_core::{ModuleId, ModuleState, MonarrEvent, TransferBackendKind};
+
+        let tmp = TempDirGuard::new("capmail-alerts");
+        let (muddle_state, muddle_url, muddle_task) =
+            spawn_mock_muddle_server("muddle.example").await;
+
+        let cap_cfg = crate::config::CapMailConfig {
+            enabled: true,
+            muddle_base_url: Some(muddle_url),
+            muddle_server_pubkey_b64: Some(muddle_state.key.public_key_b64()),
+            alert_recipient: Some("ops@muddle.example".into()),
+            alert_cooldown_secs: 60,
+            allow_private_endpoints: true,
+            ..Default::default()
+        };
+
+        let (control, _mcp, capmail, _cfg, _router) =
+            build_capmail_test_harness(&tmp, Some(&generate_hex_token_32()), cap_cfg).await;
+
+        let cancel = CancellationToken::new();
+        let bridge_handle =
+            capmail.spawn_event_alert_bridge(control.events.subscribe(), cancel.clone());
+
+        // 1. Actionable ReleaseBlocklisted with embedded credentials & passkey gets redacted and sent.
+        control.events.publish(MonarrEvent::ReleaseBlocklisted {
+            info_hash: "deadbeef01".into(),
+            catalog_item_id: Some("cat-1".into()),
+            release_title: "Show.S01E01".into(),
+            reason: "tracker https://user:sekretpw@bad.tracker/0123456789abcdef0123456789abcdef/announce?passkey=supersecret999 rejected".into(),
+            at: Utc::now(),
+        });
+
+        // Wait up to 3s for async PoW + HTTP delivery.
+        for _ in 0..60 {
+            if !muddle_state.delivered_cards.lock().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(muddle_state.delivered_cards.lock().await.len(), 1);
+
+        // 2. Duplicate ReleaseBlocklisted for same info_hash within cooldown is suppressed; non-error ModuleStateChanged is ignored.
+        control.events.publish(MonarrEvent::ReleaseBlocklisted {
+            info_hash: "deadbeef01".into(),
+            catalog_item_id: None,
+            release_title: "Show.S01E01".into(),
+            reason: "duplicate".into(),
+            at: Utc::now(),
+        });
+        control.events.publish(MonarrEvent::ModuleStateChanged {
+            module: ModuleId::BtNative,
+            state: ModuleState::Running,
+            detail: Some("healthy".into()),
+            at: Utc::now(),
+        });
+        // Different event_kind (GuardianAction), TransferCompleted, and error ModuleStateChanged should deliver.
+        control.events.publish(MonarrEvent::GuardianAction {
+            info_hash: "deadbeef01".into(),
+            action: "pause".into(),
+            dry_run: false,
+            reason: "https://tracker.test/announce?authkey=sekretauth".into(),
+            at: Utc::now(),
+        });
+        control.events.publish(MonarrEvent::TransferCompleted {
+            info_hash: "cafebabe02".into(),
+            name: "Linux.ISO".into(),
+            backend: TransferBackendKind::NativeBt,
+            save_path: PathBuf::from("/downloads/Linux.ISO"),
+            at: Utc::now(),
+        });
+        control.events.publish(MonarrEvent::ModuleStateChanged {
+            module: ModuleId::BtNative,
+            state: ModuleState::Failed,
+            detail: Some("bind failed".into()),
+            at: Utc::now(),
+        });
+
+        for _ in 0..80 {
+            if muddle_state.delivered_cards.lock().await.len() >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let cards = muddle_state.delivered_cards.lock().await;
+        assert_eq!(cards.len(), 4);
+        let serialized_cards = serde_json::to_string(&*cards).unwrap();
+        assert!(!serialized_cards.contains("supersecret999"));
+        assert!(!serialized_cards.contains("sekretpw"));
+        assert!(!serialized_cards.contains("sekretauth"));
+        assert!(!serialized_cards.contains("0123456789abcdef0123456789abcdef"));
+
+        let snap = capmail.status_snapshot().await;
+        assert_eq!(snap.counters.alerts_sent, 4);
+        assert_eq!(snap.counters.alerts_suppressed_cooldown, 1);
+        assert_eq!(snap.last_alert_ok, Some(true));
+        assert!(snap.last_alert_at.is_some());
+
+        cancel.cancel();
+        let _ = bridge_handle.await;
+        muddle_task.abort();
+    }
+
+    #[tokio::test]
+    async fn capmail_cli_identity_mint_attenuate_probe_and_revoke_end_to_end() {
+        let tmp = TempDirGuard::new("capmail-cli");
+        let (muddle_state, muddle_url, muddle_task) =
+            spawn_mock_muddle_server("muddle.example").await;
+
+        let data_dir = tmp.path.join("data");
+        let dl_dir = tmp.path.join("downloads");
+        let resume_dir = tmp.path.join("resume");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        std::fs::create_dir_all(&resume_dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{http_addr}");
+
+        let token = generate_hex_token_32();
+        let cfg_path = tmp.path.join("monarr-bt.toml");
+        let toml_raw = format!(
+            r#"
+[daemon]
+data_dir = "{}"
+download_roots = ["{}"]
+http_bind = "{}"
+
+[bt]
+listen_addr = "127.0.0.1:0"
+download_dir = "{}"
+resume_dir = "{}"
+
+[mcp]
+auth_token = "{}"
+
+[capmail]
+enabled = true
+node_domain = "monarr-bt.local"
+muddle_base_url = "{}"
+muddle_server_pubkey_b64 = "{}"
+allow_private_endpoints = true
+"#,
+            data_dir.display(),
+            dl_dir.display(),
+            http_addr,
+            dl_dir.display(),
+            resume_dir.display(),
+            token,
+            muddle_url,
+            muddle_state.key.public_key_b64(),
+        );
+        std::fs::write(&cfg_path, toml_raw).unwrap();
+
+        // 1. CLI parser accepts all 5 capmail subcommands cleanly.
+        assert!(Cli::try_parse_from(["monarr-bt", "capmail", "identity"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "monarr-bt",
+            "capmail",
+            "mint",
+            "--preset",
+            "cross-seed",
+            "--subject",
+            "cs@local"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "monarr-bt",
+            "capmail",
+            "attenuate",
+            "--token",
+            "cap1.abc",
+            "--deny-destructive"
+        ])
+        .is_ok());
+        assert!(
+            Cli::try_parse_from(["monarr-bt", "capmail", "revoke", "tok-1", "--offline"]).is_ok()
+        );
+        assert!(Cli::try_parse_from([
+            "monarr-bt",
+            "capmail",
+            "probe",
+            "--domain",
+            "muddle.example"
+        ])
+        .is_ok());
+
+        // 2. identity -> mint (4 presets) -> attenuate -> probe (while DB is closed).
+        let id1 = execute_capmail_identity(&cfg_path).expect("identity succeeds");
+        let id2 = execute_capmail_identity(&cfg_path).expect("identity reloads");
+        assert_eq!(id1["public_key_b64"], id2["public_key_b64"]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(data_dir.join(".capmail.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        for preset in [
+            CapabilityPreset::ReadOnly,
+            CapabilityPreset::Arr,
+            CapabilityPreset::CrossSeed,
+            CapabilityPreset::Operator,
+        ] {
+            let minted = execute_capmail_mint(
+                &cfg_path,
+                preset,
+                "agent@muddle.example",
+                None,
+                None,
+                600,
+                vec![],
+                vec![],
+                vec![],
+                None,
+                false,
+            )
+            .expect("mint succeeds");
+            assert!(minted["token"].as_str().unwrap().starts_with("cap1."));
+        }
+
+        let op_minted = execute_capmail_mint(
+            &cfg_path,
+            CapabilityPreset::Operator,
+            "agent@muddle.example",
+            Some("tok-cli-rev-1"),
+            None,
+            600,
+            vec![],
+            vec![],
+            vec![],
+            None,
+            false,
+        )
+        .unwrap();
+        let op_tok = op_minted["token"].as_str().unwrap().to_string();
+
+        let attenuated = execute_capmail_attenuate(
+            &cfg_path,
+            &op_tok,
+            vec!["monarr_status".into()],
+            vec!["read".into(), "mcp".into()],
+            vec![],
+            true,
+            true,
+            Some(300),
+        )
+        .expect("attenuate succeeds");
+        assert_eq!(attenuated["attenuation_count"], 1);
+        assert_eq!(attenuated["effective_scope"]["allow_destructive"], false);
+        assert_eq!(attenuated["effective_scope"]["require_remote_hitl"], true);
+        let att_tok = attenuated["token"].as_str().unwrap().to_string();
+
+        let probed = execute_capmail_probe(&cfg_path, Some("muddle.example"), None, None, false)
+            .await
+            .expect("probe succeeds");
+        assert_eq!(probed["domain"], "muddle.example");
+        assert_eq!(
+            probed["identity_pubkey_b64"],
+            muddle_state.key.public_key_b64()
+        );
+
+        // 3. Boot daemon holding EXCLUSIVE SQLite lock and run online CLI revoke over HTTP.
+        let bundle = boot_standalone_bundle(&cfg_path, None).await.unwrap();
+        let router = build_router(
+            HttpState::new(
+                Arc::clone(&bundle.control),
+                Arc::clone(&bundle.mcp),
+                Arc::clone(&bundle.capmail),
+                Some(cfg_path.clone()),
+            ),
+            &bundle.cfg,
+        );
+        let serve_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        // While daemon holds EXCLUSIVE DB lock, --offline must refuse cleanly; online revoke succeeds!
+        assert!(
+            execute_capmail_revoke("tok-cli-rev-1", &cfg_path, None, None, true)
+                .await
+                .is_err()
+        );
+
+        let online_rev = execute_capmail_revoke(
+            "tok-cli-rev-1",
+            &cfg_path,
+            Some(&base_url),
+            Some("cli-test"),
+            false,
+        )
+        .await
+        .expect("online revoke over HTTP succeeds");
+        assert_eq!(online_rev["ok"], true);
+
+        let http_client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let denied_after = http_client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&att_tok)
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "monarr_status", "arguments": {} } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied_after.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        serve_task.abort();
+        shutdown_standalone_bundle(&bundle).await;
+        drop(bundle);
+
+        // 4. After daemon shuts down and releases EXCLUSIVE DB lock, --offline revoke succeeds.
+        let offline_rev = execute_capmail_revoke(
+            "tok-offline-2",
+            &cfg_path,
+            None,
+            Some("offline-rotation"),
+            true,
+        )
+        .await
+        .expect("offline revoke succeeds when daemon is stopped");
+        assert_eq!(offline_rev["ok"], true);
+        assert_eq!(offline_rev["mode"], "offline_db");
+
+        // Re-booting loads the offline revocation into InMemoryRevocationChecker.
+        let bundle2 = boot_standalone_bundle(&cfg_path, None).await.unwrap();
+        let snap2 = bundle2.capmail.status_snapshot().await;
+        assert_eq!(snap2.revoked_tokens_count, 2);
+        let err = bundle2
+            .capmail
+            .verify_bearer_capability(
+                &encode_cap_token(
+                    &mint_capability(
+                        &load_or_create_key_0600(
+                            &cfg_path.parent().unwrap().join("data/.capmail.key"),
+                        )
+                        .unwrap(),
+                        build_preset_claims(PresetClaimOptions {
+                            preset: CapabilityPreset::ReadOnly,
+                            token_id: "tok-offline-2".into(),
+                            parent_token_id: None,
+                            issuer_domain: "monarr-bt.local".into(),
+                            subject: "s@local".into(),
+                            ttl_secs: 300,
+                            override_tools: None,
+                            override_http_scopes: None,
+                            override_download_roots: None,
+                            override_allow_destructive: None,
+                            require_remote_hitl: false,
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+                Some("mcp"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "capability_revoked");
+        shutdown_standalone_bundle(&bundle2).await;
+
+        muddle_task.abort();
+    }
+
+    #[tokio::test]
+    async fn capmail_status_metrics_doctor_example_toml_and_disabled_fail_closed() {
+        use monarr_capmail::{
+            mint_mail_capability, sign_approval_decision, CapabilityClaims, DaemonEd25519Key,
+        };
+
+        // 1. Verify deploy/monarr-bt/monarr-bt.example.toml parses & validates cleanly.
+        let example_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/monarr-bt/monarr-bt.example.toml");
+        let example_cfg = StandaloneBtConfig::load(&example_path)
+            .expect("deploy/monarr-bt/monarr-bt.example.toml must parse and validate");
+        assert!(!example_cfg.capmail.enabled);
+
+        // 2. When capmail.enabled = false, cap1 bearer auth, approval decision, and HITL gate fail closed.
+        let tmp = TempDirGuard::new("capmail-disabled");
+        let flat_tok = generate_hex_token_32();
+        let (_control, _mcp, router) = build_test_harness(&tmp, Some(&flat_tok)).await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let key = load_or_create_key_0600(&tmp.path.join("data/.capmail.key")).unwrap();
+        let cap_claims = build_preset_claims(PresetClaimOptions {
+            preset: CapabilityPreset::Operator,
+            token_id: "tok-disabled-1".into(),
+            parent_token_id: None,
+            issuer_domain: "monarr-bt.local".into(),
+            subject: "op@local".into(),
+            ttl_secs: 300,
+            override_tools: None,
+            override_http_scopes: None,
+            override_download_roots: None,
+            override_allow_destructive: None,
+            require_remote_hitl: true,
+        })
+        .unwrap();
+        let cap_tok = encode_cap_token(&mint_capability(&key, cap_claims).unwrap()).unwrap();
+
+        let denied_when_disabled = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&cap_tok)
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            denied_when_disabled.status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+
+        let decision_card = sign_approval_decision(
+            &key,
+            "apr-none",
+            "monarr-bt.local",
+            "tok-disabled-1",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "approve",
+            "approver@example.com",
+            None,
+            300,
+            true,
+        )
+        .unwrap();
+        let dec_disabled = client
+            .post(format!("{base_url}/api/v1/capmail/approvals/decision"))
+            .json(&decision_card)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dec_disabled.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 3. Doctor, status, and metrics reflect CAPMail key permissions and zero leaked secrets.
+        let doctor = get_authed_json(&format!("{base_url}/api/v1/doctor"), Some(&flat_tok))
+            .await
+            .unwrap();
+        let checks = doctor["checks"].as_array().unwrap();
+        assert!(checks
+            .iter()
+            .any(|c| c["name"] == "capmail_key_permissions" && c["status"] == "ok"));
+        assert!(checks
+            .iter()
+            .any(|c| c["name"] == "capmail_boundary" && c["status"] == "ok"));
+
+        server_task.abort();
+
+        // 4. Enabled capmail status/metrics never leak muddle_capability_token_json.
+        let tmp2 = TempDirGuard::new("capmail-metrics");
+        let mail_key = DaemonEd25519Key::generate().unwrap();
+        let mail_cap = mint_mail_capability(
+            &mail_key,
+            CapabilityClaims {
+                token_id: "super-secret-mail-cap-id".into(),
+                parent_mcp_token_id: None,
+                issuer: "muddle.example".into(),
+                recipient_mailbox: "ops@muddle.example".into(),
+                subject: "monarr-bt@monarr-bt.local".into(),
+                on_behalf_of: None,
+                allowed_cards: vec!["markdown".into()],
+                max_amount_usd: None,
+                expires_at: Utc::now() + ChronoDuration::hours(1),
+                renewable: false,
+                max_renew_until: None,
+            },
+        )
+        .unwrap();
+        let cap_cfg = crate::config::CapMailConfig {
+            enabled: true,
+            muddle_capability_token_json: Some(SecretString::new(
+                serde_json::to_string(&mail_cap).unwrap(),
+            )),
+            ..Default::default()
+        };
+        let (_c2, _m2, _cap2, _cfg2, router2) =
+            build_capmail_test_harness(&tmp2, Some(&flat_tok), cap_cfg).await;
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b2 = format!("http://{}", l2.local_addr().unwrap());
+        let s2 = tokio::spawn(async move {
+            let _ = axum::serve(l2, router2).await;
+        });
+
+        let st_json = get_authed_json(&format!("{b2}/api/v1/status"), Some(&flat_tok))
+            .await
+            .unwrap();
+        assert_eq!(st_json["capmail"]["enabled"], true);
+        assert_eq!(st_json["capmail"]["muddle_capability_configured"], true);
+        assert!(!st_json.to_string().contains("super-secret-mail-cap-id"));
+
+        let metrics = client
+            .get(format!("{b2}/metrics"))
+            .bearer_auth(&flat_tok)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(metrics.contains("monarr_bt_capmail_enabled 1"));
+        assert!(metrics.contains("monarr_bt_capmail_auth_denials_total"));
+        assert!(!metrics.contains("super-secret-mail-cap-id"));
+        assert!(!metrics.contains(&flat_tok));
+
+        s2.abort();
     }
 }
