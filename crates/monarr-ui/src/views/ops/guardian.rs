@@ -2,11 +2,11 @@ use crate::api::{
     api_delete, api_get, api_post, arr_field, b_field, f_field, fmt_bytes, format_local_time_parts,
     i_field, s_field, short_iso_time, url_encode,
 };
-use crate::components::icons::{Icon, IconKind};
-use crate::components::primitives::{
-    EmptyState, KpiCard, RawJsonDetails, SensitiveText, StatusBadge,
-};
+use crate::components::icons::IconKind;
+use crate::components::modals::ui_kit as k;
 use crate::state::{AppState, DangerConfirmReq};
+use crate::views::schedule::kit as sk;
+use crate::views::settings_setup::set_kit as hk;
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -14,6 +14,114 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::spawn_local;
+
+use super::ops_kit as ok;
+
+// ---------------------------------------------------------------------------
+// Minimal non-generic leaf helpers for attributes not covered by shared kits
+// ---------------------------------------------------------------------------
+
+fn tab_btn_kids(
+    selected: Box<dyn Fn() -> bool + Send + Sync>,
+    on_click: Box<dyn Fn()>,
+    kids: Vec<AnyView>,
+) -> AnyView {
+    let sel = Arc::new(selected);
+    let s1 = sel.clone();
+    view! {
+        <button
+            class=move || if sel() { "seg-btn active" } else { "seg-btn" }
+            style="display:inline-flex;align-items:center;gap:6px;"
+            type="button"
+            role="tab"
+            aria-selected=move || if s1() { "true" } else { "false" }
+            on:click=move |_| on_click()
+        >{kids}</button>
+    }
+    .into_any()
+}
+
+fn btn_expanded_kids(
+    cls: &'static str,
+    expanded: Box<dyn Fn() -> bool + Send + Sync>,
+    on_click: Box<dyn Fn()>,
+    kids: Vec<AnyView>,
+) -> AnyView {
+    view! {
+        <button
+            class=cls
+            type="button"
+            aria-expanded=move || if expanded() { "true" } else { "false" }
+            on:click=move |_| on_click()
+        >{kids}</button>
+    }
+    .into_any()
+}
+
+fn select_aria(
+    cls: &'static str,
+    style: &'static str,
+    aria_label: &'static str,
+    sig: RwSignal<String>,
+    opts: &'static [(&'static str, &'static str)],
+) -> AnyView {
+    let opt_views: Vec<AnyView> = opts
+        .iter()
+        .map(|&(v, l)| view! { <option value=v>{l}</option> }.into_any())
+        .collect();
+    view! {
+        <select
+            class=cls
+            style=style
+            aria-label=aria_label
+            prop:value=move || sig.get()
+            on:change=move |ev| sig.set(event_target_value(&ev))
+        >{opt_views}</select>
+    }
+    .into_any()
+}
+
+fn checkbox_aria(
+    aria_label: String,
+    checked: Box<dyn Fn() -> bool + Send + Sync>,
+    on_change: Box<dyn Fn(bool)>,
+) -> AnyView {
+    view! {
+        <input
+            type="checkbox"
+            aria-label=aria_label
+            prop:checked=checked
+            on:change=move |ev| on_change(event_target_checked(&ev))
+        />
+    }
+    .into_any()
+}
+
+fn tr_cls_dyn(cls: Box<dyn Fn() -> &'static str + Send + Sync>, cells: Vec<AnyView>) -> AnyView {
+    view! { <tr class=cls>{cells}</tr> }.into_any()
+}
+
+fn th_cell(style: &'static str, title: &'static str, child: AnyView) -> AnyView {
+    let t = (!title.is_empty()).then_some(title);
+    view! { <th style=style title=t>{child}</th> }.into_any()
+}
+
+fn table_with_ths(max_h: &'static str, ths: Vec<AnyView>, rows: Vec<AnyView>) -> AnyView {
+    view! {
+        <div class="table-wrap" style=max_h>
+            <table>
+                <thead><tr>{ths}</tr></thead>
+                <tbody>{rows}</tbody>
+            </table>
+        </div>
+    }
+    .into_any()
+}
+
+fn div_title(cls: &'static str, title: String, kids: Vec<AnyView>) -> AnyView {
+    let t = (!title.is_empty()).then_some(title);
+    view! { <div class=cls title=t>{kids}</div> }.into_any()
+}
 
 /// Bundled copyable signal state for the Audit & Prune workspace tab.
 #[derive(Clone, Copy)]
@@ -36,35 +144,35 @@ struct AuditTabState {
 pub fn GuardianWorkspace() -> impl IntoView {
     let app = expect_context::<AppState>();
 
-    let sub = RwSignal::new("audit".to_string()); // audit | rules | orphans | btn
-    let audit = RwSignal::new(Value::Null);
-    let history = RwSignal::new(Vec::<Value>::new());
-    let rules_val = RwSignal::new(Value::Null);
-    let orphans_val = RwSignal::new(Value::Null);
-    let btn_account = RwSignal::new(Value::Null);
-    let refreshing = RwSignal::new(false);
+    let sub = hk::sig_str("audit"); // audit | rules | orphans | btn
+    let audit = hk::sig_null();
+    let history = hk::sig_vals();
+    let rules_val = hk::sig_null();
+    let orphans_val = hk::sig_null();
+    let btn_account = hk::sig_null();
+    let refreshing = hk::sig_bool(false);
 
     // Audit & Prune interactive state
-    let search = RwSignal::new(String::new());
-    let cls_filter = RwSignal::new("all".to_string());
-    let show_all_ledger = RwSignal::new(false);
-    let delete_policy = RwSignal::new("safe_hardlink".to_string());
+    let search = hk::sig_str("");
+    let cls_filter = hk::sig_str("all");
+    let show_all_ledger = hk::sig_bool(false);
+    let delete_policy = hk::sig_str("safe_hardlink");
     let selected_prunes = RwSignal::new(BTreeSet::<String>::new());
     let dry_run_result = RwSignal::new(Option::<Value>::None);
-    let scanning = RwSignal::new(false);
-    let inode_scanned = RwSignal::new(false);
-    let dry_running = RwSignal::new(false);
+    let scanning = hk::sig_bool(false);
+    let inode_scanned = hk::sig_bool(false);
+    let dry_running = hk::sig_bool(false);
 
     // Orphans interactive state
-    let orphan_scanning = RwSignal::new(false);
+    let orphan_scanning = hk::sig_bool(false);
     let orphan_scan_report = RwSignal::new(Option::<Value>::None);
     let orphan_dry_purge_out = RwSignal::new(Option::<Value>::None);
 
     // BTN Sync & Intel interactive state
-    let btn_sync_out = RwSignal::new(Value::Null);
-    let btn_intel_out = RwSignal::new(Value::Null);
-    let btn_xseed_hashes = RwSignal::new(String::new());
-    let btn_xseed_out = RwSignal::new(Value::Null);
+    let btn_sync_out = hk::sig_null();
+    let btn_intel_out = hk::sig_null();
+    let btn_xseed_hashes = hk::sig_str("");
+    let btn_xseed_out = hk::sig_null();
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
@@ -133,144 +241,163 @@ pub fn GuardianWorkspace() -> impl IntoView {
         }
     });
 
-    view! {
-        <div class="page-wrap">
-            <div class="ops-header-bar">
-                <div class="segmented" role="tablist" aria-label="Guardian sections">
-                    {move || {
-                        let a = audit.get();
-                        let eligible_cnt = collect_proposals(&a).len();
-                        let rv = rules_val.get();
-                        let rules_cnt = count_all_rules(&rv);
-                        let ov = orphans_val.get();
-                        let orphans_items = arr_field(&ov, &["items", "orphans"]);
-                        let orphan_cnt = if orphans_items.is_empty() {
-                            arr_field(&a, &["orphan_files"]).len()
-                        } else {
-                            orphans_items
-                                .iter()
-                                .filter(|o| {
-                                    let st = s_field(o, &["state"]).to_ascii_lowercase();
-                                    st == "detected" || st == "staged" || st.is_empty()
-                                })
-                                .count()
-                        };
-                        let btn_acc = btn_account.get();
-                        let btn_hnr = btn_acc
-                            .get("account")
-                            .map(|acc| i_field(acc, &["hnr_count"]).max(0))
-                            .unwrap_or(0);
+    let tabs = k::dyn_v(Box::new(move || {
+        let a = audit.get();
+        let eligible_cnt = collect_proposals(&a).len();
+        let rv = rules_val.get();
+        let rules_cnt = count_all_rules(&rv);
+        let ov = orphans_val.get();
+        let orphans_items = arr_field(&ov, &["items", "orphans"]);
+        let orphan_cnt = if orphans_items.is_empty() {
+            arr_field(&a, &["orphan_files"]).len()
+        } else {
+            orphans_items
+                .iter()
+                .filter(|o| {
+                    let st = s_field(o, &["state"]).to_ascii_lowercase();
+                    st == "detected" || st == "staged" || st.is_empty()
+                })
+                .count()
+        };
+        let btn_acc = btn_account.get();
+        let btn_hnr = btn_acc
+            .get("account")
+            .map(|acc| i_field(acc, &["hnr_count"]).max(0))
+            .unwrap_or(0);
 
-                        [
-                            ("audit", "Audit & Prune", eligible_cnt, if eligible_cnt > 0 { "warn" } else { "" }),
-                            ("rules", "Share Limits & Rules", rules_cnt, ""),
-                            ("orphans", "Orphans & RecycleBin", orphan_cnt, if orphan_cnt > 0 { "warn" } else { "" }),
-                            ("btn", "BTN Sync & Intel", btn_hnr as usize, if btn_hnr > 0 { "danger" } else { "" }),
-                        ]
-                        .into_iter()
-                        .map(|(key, lbl, count, tone)| {
-                            let ks = key.to_string();
-                            let kcmp = ks.clone();
-                            let karia = ks.clone();
-                            let badge_cls = if tone.is_empty() {
-                                "badge mono".to_string()
-                            } else {
-                                format!("badge {tone} mono")
-                            };
-                            view! {
-                                <button
-                                    class=move || if sub.get() == kcmp { "seg-btn active" } else { "seg-btn" }
-                                    style="display:inline-flex;align-items:center;gap:6px;"
-                                    type="button"
-                                    role="tab"
-                                    aria-selected=move || if sub.get() == karia { "true" } else { "false" }
-                                    on:click=move |_| sub.set(ks.clone())
-                                >
-                                    <span>{lbl}</span>
-                                    {(count > 0).then(|| view! {
-                                        <span class=badge_cls>{count.to_string()}</span>
-                                    })}
-                                </button>
-                            }
-                        })
-                        .collect_view()
-                    }}
-                </div>
+        let btns: Vec<AnyView> = [
+            (
+                "audit",
+                "Audit & Prune",
+                eligible_cnt,
+                if eligible_cnt > 0 {
+                    "badge warn mono"
+                } else {
+                    "badge mono"
+                },
+            ),
+            ("rules", "Share Limits & Rules", rules_cnt, "badge mono"),
+            (
+                "orphans",
+                "Orphans & RecycleBin",
+                orphan_cnt,
+                if orphan_cnt > 0 {
+                    "badge warn mono"
+                } else {
+                    "badge mono"
+                },
+            ),
+            (
+                "btn",
+                "BTN Sync & Intel",
+                btn_hnr as usize,
+                if btn_hnr > 0 {
+                    "badge danger mono"
+                } else {
+                    "badge mono"
+                },
+            ),
+        ]
+        .into_iter()
+        .map(|(key, lbl, count, badge_cls)| {
+            let mut kids = vec![k::span("", lbl.to_string())];
+            if count > 0 {
+                kids.push(k::span(badge_cls, count.to_string()));
+            }
+            tab_btn_kids(
+                Box::new(move || sub.get() == key),
+                Box::new(move || sub.set(key.to_string())),
+                kids,
+            )
+        })
+        .collect();
+        btns.into_any()
+    }));
 
-                <div class="ops-action-bar">
-                    {move || {
-                        let a = audit.get();
-                        let gen_raw = s_field(&a, &["generated_at"]);
-                        let disp = if gen_raw.is_empty() {
-                            "Pending".to_string()
-                        } else {
-                            let short = short_iso_time(gen_raw);
-                            if short.is_empty() { "Pending".to_string() } else { short }
-                        };
-                        let (_, _, tip) = format_local_time_parts(gen_raw);
-                        view! {
-                            <span class="field-hint mono" title=tip>
-                                {format!("Last audited: {disp}")}
-                            </span>
-                        }
-                    }}
-                    <button
-                        class="btn sm"
-                        type="button"
-                        disabled=move || refreshing.get()
-                        on:click=move |_| app.trigger_refresh()
-                    >
-                        <Icon kind=IconKind::Refresh size=14 />
-                        <span>{move || if refreshing.get() { "Refreshing..." } else { "Refresh" }}</span>
-                    </button>
-                </div>
-            </div>
+    let last_audited = k::dyn_v(Box::new(move || {
+        let a = audit.get();
+        let gen_raw = s_field(&a, &["generated_at"]);
+        let disp = if gen_raw.is_empty() {
+            "Pending".to_string()
+        } else {
+            let short = short_iso_time(gen_raw);
+            if short.is_empty() {
+                "Pending".to_string()
+            } else {
+                short
+            }
+        };
+        let (_, _, tip) = format_local_time_parts(gen_raw);
+        hk::span_ex("field-hint mono", "", tip, format!("Last audited: {disp}"))
+    }));
 
-            {move || match sub.get().as_str() {
-                "rules" => view! {
-                    <RulesTab rules_val=rules_val />
-                }.into_any(),
-                "orphans" => view! {
-                    <OrphansTab
-                        audit=audit
-                        orphans_val=orphans_val
-                        orphan_scanning=orphan_scanning
-                        orphan_scan_report=orphan_scan_report
-                        orphan_dry_purge_out=orphan_dry_purge_out
-                    />
-                }.into_any(),
-                "btn" => view! {
-                    <BtnSyncIntelTab
-                        btn_account=btn_account
-                        btn_sync_out=btn_sync_out
-                        btn_intel_out=btn_intel_out
-                        btn_xseed_hashes=btn_xseed_hashes
-                        btn_xseed_out=btn_xseed_out
-                    />
-                }.into_any(),
-                _ => {
-                    let st = AuditTabState {
-                        audit,
-                        history,
-                        search,
-                        cls_filter,
-                        show_all_ledger,
-                        delete_policy,
-                        selected_prunes,
-                        dry_run_result,
-                        scanning,
-                        inode_scanned,
-                        dry_running,
-                    };
-                    view! { <AuditPruneTab st=st /> }.into_any()
-                }
-            }}
-        </div>
-    }
+    let refresh_btn = ok::btn_icon_dis(
+        "btn sm",
+        IconKind::Refresh,
+        14,
+        Box::new(move || {
+            if refreshing.get() {
+                "Refreshing...".to_string()
+            } else {
+                "Refresh".to_string()
+            }
+        }),
+        Box::new(move || refreshing.get()),
+        Box::new(move || app.trigger_refresh()),
+    );
+
+    let body = k::dyn_v(Box::new(move || match sub.get().as_str() {
+        "rules" => rules_tab(app, rules_val),
+        "orphans" => orphans_tab(
+            app,
+            audit,
+            orphans_val,
+            orphan_scanning,
+            orphan_scan_report,
+            orphan_dry_purge_out,
+        ),
+        "btn" => btn_sync_intel_tab(
+            app,
+            btn_account,
+            btn_sync_out,
+            btn_intel_out,
+            btn_xseed_hashes,
+            btn_xseed_out,
+        ),
+        _ => {
+            let st = AuditTabState {
+                audit,
+                history,
+                search,
+                cls_filter,
+                show_all_ledger,
+                delete_policy,
+                selected_prunes,
+                dry_run_result,
+                scanning,
+                inode_scanned,
+                dry_running,
+            };
+            audit_prune_tab(app, st)
+        }
+    }));
+
+    k::div(
+        "page-wrap",
+        vec![
+            k::div(
+                "ops-header-bar",
+                vec![
+                    hk::div_role("segmented", "", "tablist", "Guardian sections", vec![tabs]),
+                    k::div("ops-action-bar", vec![last_audited, refresh_btn]),
+                ],
+            ),
+            body,
+        ],
+    )
 }
 
-#[component]
-fn AuditPruneTab(st: AuditTabState) -> impl IntoView {
+fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
     let AuditTabState {
         audit,
         history,
@@ -284,782 +411,922 @@ fn AuditPruneTab(st: AuditTabState) -> impl IntoView {
         inode_scanned,
         dry_running,
     } = st;
-    let app = expect_context::<AppState>();
 
-    view! {
-        <div class="stack">
-            // 3-Step Safety Workflow Strip
-            <div class="ops-workflow-strip">
-                <div class=move || if inode_scanned.get() { "ops-step done" } else { "ops-step" }>
-                    <div class="ops-step-num">"1"</div>
-                    <div class="ops-step-body">
-                        <strong class="ops-step-title">"Scan Disk Inodes"</strong>
-                        <span>"Verifies hardlink counts (nlink > 1) so shared library & cross-seed files stay protected."</span>
-                        <div style="margin-top:4px;">
-                            <button
-                                class="btn sm"
-                                type="button"
-                                disabled=move || scanning.get()
-                                on:click=move |_| {
-                                    scanning.set(true);
-                                    spawn_local(async move {
-                                        let res = api_post("/api/v1/storage/scan", json!({})).await;
-                                        let _ = scanning.try_set(false);
-                                        match res {
-                                            Ok(_) => {
-                                                let _ = inode_scanned.try_set(true);
-                                                app.toast("ok", "Disk inode scan complete");
-                                                app.trigger_refresh();
-                                            }
-                                            Err(e) => app.toast("danger", format!("Inode scan failed: {e}")),
+    // 3-Step Safety Workflow Strip
+    let step1 = sk::el_cls_dyn(
+        move || {
+            if inode_scanned.get() {
+                "ops-step done"
+            } else {
+                "ops-step"
+            }
+        },
+        vec![
+            k::div_text("ops-step-num", "1".to_string()),
+            k::div(
+                "ops-step-body",
+                vec![
+                    sk::strong_cls("ops-step-title", "Scan Disk Inodes".to_string()),
+                    k::span(
+                        "",
+                        "Verifies hardlink counts (nlink > 1) so shared library & cross-seed files stay protected."
+                            .to_string(),
+                    ),
+                    sk::el_s(
+                        "",
+                        "margin-top:4px;",
+                        vec![hk::btn_busy_lbl(
+                            "btn sm",
+                            "Scan Disk Inodes",
+                            "Scanning...",
+                            Box::new(move || scanning.get()),
+                            Box::new(move || {
+                                scanning.set(true);
+                                spawn_local(async move {
+                                    let res = api_post("/api/v1/storage/scan", json!({})).await;
+                                    let _ = scanning.try_set(false);
+                                    match res {
+                                        Ok(_) => {
+                                            let _ = inode_scanned.try_set(true);
+                                            app.toast("ok", "Disk inode scan complete");
+                                            app.trigger_refresh();
                                         }
-                                    });
-                                }
-                            >
-                                {move || if scanning.get() { "Scanning..." } else { "Scan Disk Inodes" }}
-                            </button>
-                        </div>
-                    </div>
-                </div>
-
-                <div class=move || {
-                    if dry_run_result.get().is_some() {
-                        "ops-step done"
-                    } else if inode_scanned.get() {
-                        "ops-step active"
-                    } else {
-                        "ops-step"
-                    }
-                }>
-                    <div class="ops-step-num">"2"</div>
-                    <div class="ops-step-body">
-                        <strong class="ops-step-title">"Preview Prune (Dry-Run)"</strong>
-                        <span>"Safely simulates removals using your chosen delete policy without deleting anything."</span>
-                        <div style="margin-top:4px;">
-                            <button
-                                class="btn sm primary"
-                                type="button"
-                                disabled=move || dry_running.get()
-                                on:click=move |_| {
-                                    let pol = delete_policy.get_untracked();
-                                    dry_running.set(true);
-                                    spawn_local(async move {
-                                        let res = api_post(
-                                            "/api/v1/guardian/prune",
-                                            json!({ "dry_run": true, "delete_policy": pol }),
-                                        )
-                                        .await;
-                                        let _ = dry_running.try_set(false);
-                                        match res {
-                                            Ok(v) => {
-                                                let cnt = arr_field(&v, &["pruned", "items"]).len();
-                                                let _ = dry_run_result.try_set(Some(v));
-                                                app.toast("ok", format!("Dry-run complete: {cnt} transfer(s) eligible"));
-                                                app.trigger_refresh();
-                                            }
-                                            Err(e) => app.toast("danger", format!("Dry-run prune failed: {e}")),
+                                        Err(e) => {
+                                            app.toast("danger", format!("Inode scan failed: {e}"))
                                         }
-                                    });
-                                }
-                            >
-                                {move || if dry_running.get() { "Simulating..." } else { "Preview Prune (Dry-Run)" }}
-                            </button>
-                        </div>
-                    </div>
-                </div>
+                                    }
+                                });
+                            }),
+                        )],
+                    ),
+                ],
+            ),
+        ],
+    );
 
-                <div class=move || {
-                    let has_sel = !selected_prunes.get().is_empty();
-                    let has_props = !collect_proposals(&audit.get()).is_empty();
-                    if has_sel {
-                        "ops-step warn"
-                    } else if has_props {
-                        "ops-step active"
-                    } else {
-                        "ops-step"
-                    }
-                }>
-                    <div class="ops-step-num">"3"</div>
-                    <div class="ops-step-body">
-                        <strong class="ops-step-title">"Review & Approve Selected"</strong>
-                        <span>"Select eligible rows below and confirm in the 2-phase approval modal. Nothing is auto-deleted."</span>
-                        <div class="field-hint" style="margin-top:4px;">
-                            {move || {
-                                let sel_cnt = selected_prunes.get().len();
-                                let prop_cnt = collect_proposals(&audit.get()).len();
-                                if sel_cnt > 0 {
-                                    format!("{sel_cnt} of {prop_cnt} eligible transfer(s) selected for approval")
-                                } else if prop_cnt > 0 {
-                                    format!("{prop_cnt} eligible transfer(s) awaiting manual selection")
-                                } else {
-                                    "0 eligible proposals pending".to_string()
-                                }
-                            }}
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            // Dismissible Dry-Run Preview Callout
-            {move || dry_run_result.get().map(|res| {
-                let evaluated = i_field(&res, &["evaluated"]).max(0);
-                let pruned_hashes = arr_field(&res, &["pruned"]).to_vec();
-                let skipped_list = arr_field(&res, &["skipped"]).to_vec();
-                let items = arr_field(&res, &["items"]).to_vec();
-                let would_count = if !items.is_empty() { items.len() } else { pruned_hashes.len() };
-                let policy_used = humanize_delete_policy(s_field(&res, &["policy_used"]));
-                let tone_cls = if would_count > 0 { "ops-callout warn" } else { "ops-callout ok" };
-
-                let selectable_hashes: Vec<String> = if !items.is_empty() {
-                    items
-                        .iter()
-                        .map(|it| s_field(it, &["info_hash", "hash"]).to_string())
-                        .filter(|h| !h.is_empty())
-                        .collect()
-                } else {
-                    pruned_hashes
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(ToString::to_string)
-                        .collect()
-                };
-                let sel_for_btn = selectable_hashes.clone();
-
-                view! {
-                    <div class=tone_cls role="region" aria-label="Dry-run prune preview">
-                        <div class="stack" style="flex:1 1 100%;min-width:0;gap:10px;">
-                            <div class="row">
-                                <div class="flex wrap">
-                                    <strong>
-                                        {if would_count > 0 {
-                                            format!("Dry-Run Preview: {would_count} transfer(s) would be pruned")
-                                        } else {
-                                            "Dry-Run Preview: All audited transfers are protected".to_string()
-                                        }}
-                                    </strong>
-                                    <span class="badge info mono">{format!("Evaluated: {evaluated}")}</span>
-                                    <span class={if would_count > 0 { "badge warn mono" } else { "badge ok mono" }}>
-                                        {format!("Would Prune: {would_count}")}
-                                    </span>
-                                    <span class="badge mono">{format!("Skipped: {}", skipped_list.len())}</span>
-                                    <span class="badge">{format!("Policy: {policy_used}")}</span>
-                                </div>
-                                <div class="ops-action-bar">
-                                    {(!sel_for_btn.is_empty()).then(|| {
-                                        let to_select = sel_for_btn.clone();
-                                        view! {
-                                            <button
-                                                class="btn xs primary"
-                                                type="button"
-                                                on:click=move |_| {
-                                                    let n = to_select.len();
-                                                    selected_prunes.update(|s| {
-                                                        for h in &to_select {
-                                                            s.insert(h.clone());
-                                                        }
-                                                    });
-                                                    app.toast("ok", format!("Selected {n} eligible transfer(s) in Proposals"));
-                                                }
-                                            >
-                                                "Select Eligible in Proposals"
-                                            </button>
-                                        }
-                                    })}
-                                    <button
-                                        class="btn xs ghost"
-                                        type="button"
-                                        on:click=move |_| dry_run_result.set(None)
-                                    >
-                                        <Icon kind=IconKind::Close size=13 />
-                                        <span>"Dismiss"</span>
-                                    </button>
-                                </div>
-                            </div>
-
-                            {if items.is_empty() {
-                                view! {
-                                    <div class="field-hint">
-                                        "No transfers met prune criteria under active HnR, bonus-point, tag, and hardlink safety rules."
-                                    </div>
-                                }.into_any()
-                            } else {
-                                view! {
-                                    <div class="table-wrap" style="max-height:240px;">
-                                        <table>
-                                            <thead>
-                                                <tr>
-                                                    <th>"Release"</th>
-                                                    <th>"Tracker"</th>
-                                                    <th>"Action"</th>
-                                                    <th>"Disk Links"</th>
-                                                    <th>"Policy"</th>
-                                                    <th>"Explanation"</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody>
-                                                {items.into_iter().take(50).map(|it| {
-                                                    let rel = s_field(&it, &["name", "release"]).to_string();
-                                                    let trk = s_field(&it, &["tracker_domain", "tracker"]).to_string();
-                                                    let act_raw = s_field(&it, &["action"]);
-                                                    let (act_tone, act_icon, act_lbl) = humanize_history_action(act_raw);
-                                                    let (is_shared, links_lbl) = format_disk_links(&it);
-                                                    let pol_lbl = humanize_delete_policy(s_field(&it, &["policy_used"]));
-                                                    let expl = {
-                                                        let ex = s_field(&it, &["explanation"]);
-                                                        if ex.is_empty() { s_field(&it, &["reason"]).to_string() } else { ex.to_string() }
-                                                    };
-                                                    view! {
-                                                        <tr>
-                                                            <td><SensitiveText text=rel /></td>
-                                                            <td class="sensitive-text">{if trk.is_empty() { "—".to_string() } else { trk }}</td>
-                                                            <td><StatusBadge tone=act_tone icon=act_icon label=act_lbl /></td>
-                                                            <td class="mono">
-                                                                <span class={if is_shared { "badge accent" } else { "badge" }}>{links_lbl}</span>
-                                                            </td>
-                                                            <td>{pol_lbl}</td>
-                                                            <td class="field-hint sensitive-text">{expl}</td>
-                                                        </tr>
-                                                    }
-                                                }).collect_view()}
-                                            </tbody>
-                                        </table>
-                                    </div>
-                                }.into_any()
-                            }}
-                        </div>
-                    </div>
-                }
-            })}
-
-            // 4-Card KPI Strip + Proposals + Ledger + Activity Log
-            {move || {
-                let a = audit.get();
-                let entries = arr_field(&a, &["entries", "items", "transfers"]).to_vec();
-                let proposals = collect_proposals(&a);
-
-                let total_transfers = {
-                    let t = i_field(&a, &["total_transfers"]).max(0) as usize;
-                    if t > 0 { t } else { entries.len() }
-                };
-                let hnr_cnt = i_field(&a, &["protected_hnr_count"]).max(0);
-                let bonus_cnt = i_field(&a, &["protected_bonus_count"]).max(0);
-                let tag_cnt = i_field(&a, &["protected_tag_count"]).max(0);
-                let hl_cnt = i_field(&a, &["protected_hardlink_count"]).max(0);
-                let prot_total = hnr_cnt + bonus_cnt + tag_cnt + hl_cnt;
-
-                let elig_cnt = i_field(&a, &["eligible_prune_count"]).max(0) as usize;
-                let unreg_cnt = i_field(&a, &["unregistered_count"]).max(0) as usize;
-                let kpi_eligible = if elig_cnt + unreg_cnt > 0 {
-                    elig_cnt + unreg_cnt
-                } else {
-                    proposals.len()
-                };
-                let pending_reannounce = i_field(&a, &["pending_reannounce_count"]).max(0);
-                let active_dl = i_field(&a, &["active_downloading_count"]).max(0);
-                let orphan_files_cnt = arr_field(&a, &["orphan_files"]).len();
-
-                let proposal_hashes: Vec<String> = proposals
-                    .iter()
-                    .map(|p| s_field(p, &["info_hash", "hash"]).to_string())
-                    .filter(|h| !h.is_empty())
-                    .collect();
-                let all_selected = !proposal_hashes.is_empty() && {
-                    let sel = selected_prunes.get();
-                    proposal_hashes.iter().all(|h| sel.contains(h))
-                };
-                let all_hashes_for_toggle = proposal_hashes.clone();
-                let all_hashes_for_prune = proposal_hashes.clone();
-                let proposals_for_sel = StoredValue::new(proposals.clone());
-                let proposals_for_all = StoredValue::new(proposals.clone());
-                let prop_count = proposals.len();
-
-                let q = search.get().trim().to_lowercase();
-                let chip = cls_filter.get();
-                let matching_entries: Vec<Value> = entries
-                    .into_iter()
-                    .filter(|e| {
-                        let cls_key = normalize_cls_key(s_field(e, &["classification", "status"]));
-                        let chip_ok = match chip.as_str() {
-                            "eligible" => matches!(cls_key, "eligible_for_prune" | "unregistered"),
-                            "hnr" => cls_key == "protected_hnr",
-                            "bonus" => cls_key == "protected_bonus",
-                            "tag" => cls_key == "protected_tag",
-                            "hardlink" => cls_key == "protected_hardlink",
-                            "active" => matches!(cls_key, "active_downloading" | "pending_reannounce"),
-                            _ => true,
-                        };
-                        if !chip_ok {
-                            return false;
-                        }
-                        if q.is_empty() {
-                            return true;
-                        }
-                        let (_, _, badge_lbl) = classification_badge(s_field(e, &["classification", "status"]));
-                        format!(
-                            "{} {} {} {} {}",
-                            s_field(e, &["name", "release"]),
-                            s_field(e, &["tracker_domain", "tracker"]),
-                            s_field(e, &["classification", "status"]),
-                            badge_lbl,
-                            s_field(e, &["reason", "recommended_action", "action"])
-                        )
-                        .to_lowercase()
-                        .contains(&q)
-                    })
-                    .collect();
-
-                let matching_len = matching_entries.len();
-                let limit_rows = if show_all_ledger.get() {
-                    matching_len
-                } else {
-                    200
-                };
-                let displayed_entries: Vec<Value> =
-                    matching_entries.into_iter().take(limit_rows).collect();
-                let displayed_len = displayed_entries.len();
-
-                let mut name_by_hash: HashMap<String, String> = HashMap::new();
-                for e in arr_field(&a, &["entries", "items", "transfers"]) {
-                    let ih = s_field(e, &["info_hash", "hash"]).trim().to_ascii_lowercase();
-                    let nm = s_field(e, &["name", "release"]).trim();
-                    if !ih.is_empty() && !nm.is_empty() {
-                        name_by_hash.insert(ih, nm.to_string());
-                    }
-                }
-
-                view! {
-                    <div class="stack">
-                        <div class="kpi-grid">
-                            <KpiCard
-                                label="Audited Transfers".to_string()
-                                value=total_transfers.to_string()
-                                detail=format!("{active_dl} downloading · {pending_reannounce} pending reannounce")
-                            />
-                            <KpiCard
-                                label="Protected".to_string()
-                                value=prot_total.to_string()
-                                detail=format!("{hnr_cnt} HnR · {bonus_cnt} Bonus · {tag_cnt} Tag · {hl_cnt} Hardlink")
-                                tone="ok"
-                            />
-                            <KpiCard
-                                label="Eligible to Prune".to_string()
-                                value=kpi_eligible.to_string()
-                                detail=format!("{elig_cnt} limit met · {unreg_cnt} unregistered")
-                                tone={if kpi_eligible > 0 { "warn" } else { "" }}
-                            />
-                            <KpiCard
-                                label="Orphan Files".to_string()
-                                value=orphan_files_cnt.to_string()
-                                detail={if orphan_files_cnt > 0 {
-                                    "Unlinked files in download roots".to_string()
-                                } else {
-                                    "Download roots clean".to_string()
-                                }}
-                                tone={if orphan_files_cnt > 0 { "warn" } else { "" }}
-                            />
-                        </div>
-
-                        // Pending Prune Proposals Card
-                        <div class="card">
-                            <div class="card-head">
-                                <div>
-                                    <div class="card-title">{format!("Pending Prune Proposals ({prop_count})")}</div>
-                                    <div class="card-sub">"Monarr never auto-deletes without explicit approval"</div>
-                                </div>
-                                <div class="ops-action-bar">
-                                    <select
-                                        class="input-sm"
-                                        aria-label="Delete policy"
-                                        style="max-width:100%;min-width:0;"
-                                        prop:value=move || delete_policy.get()
-                                        on:change=move |ev| delete_policy.set(event_target_value(&ev))
-                                    >
-                                        <option value="safe_hardlink">"Safe Hardlink — delete unshared files, keep library links"</option>
-                                        <option value="torrent_only">"Torrent Entry Only — keep all files on disk"</option>
-                                    </select>
-
-                                    <button
-                                        class="btn sm primary"
-                                        type="button"
-                                        disabled=move || selected_prunes.get().is_empty()
-                                        on:click=move |_| {
-                                            let hashes: Vec<String> = selected_prunes.get_untracked().into_iter().collect();
-                                            if hashes.is_empty() {
-                                                return;
-                                            }
-                                            let pol = delete_policy.get_untracked();
-                                            let cnt = hashes.len();
-                                            let props = proposals_for_sel.get_value();
-                                            open_prune_confirm(
-                                                app,
-                                                hashes,
-                                                pol,
-                                                &props,
-                                                hl_cnt,
-                                                format!("Approve {cnt} Prune Proposal(s)"),
+    let step2 = sk::el_cls_dyn(
+        move || {
+            if dry_run_result.get().is_some() {
+                "ops-step done"
+            } else if inode_scanned.get() {
+                "ops-step active"
+            } else {
+                "ops-step"
+            }
+        },
+        vec![
+            k::div_text("ops-step-num", "2".to_string()),
+            k::div(
+                "ops-step-body",
+                vec![
+                    sk::strong_cls("ops-step-title", "Preview Prune (Dry-Run)".to_string()),
+                    k::span(
+                        "",
+                        "Safely simulates removals using your chosen delete policy without deleting anything."
+                            .to_string(),
+                    ),
+                    sk::el_s(
+                        "",
+                        "margin-top:4px;",
+                        vec![hk::btn_busy_lbl(
+                            "btn sm primary",
+                            "Preview Prune (Dry-Run)",
+                            "Simulating...",
+                            Box::new(move || dry_running.get()),
+                            Box::new(move || {
+                                let pol = delete_policy.get_untracked();
+                                dry_running.set(true);
+                                spawn_local(async move {
+                                    let res = api_post(
+                                        "/api/v1/guardian/prune",
+                                        json!({ "dry_run": true, "delete_policy": pol }),
+                                    )
+                                    .await;
+                                    let _ = dry_running.try_set(false);
+                                    match res {
+                                        Ok(v) => {
+                                            let cnt = arr_field(&v, &["pruned", "items"]).len();
+                                            let _ = dry_run_result.try_set(Some(v));
+                                            app.toast(
+                                                "ok",
+                                                format!(
+                                                    "Dry-run complete: {cnt} transfer(s) eligible"
+                                                ),
                                             );
+                                            app.trigger_refresh();
                                         }
-                                    >
-                                        {move || format!("Approve Selected ({})", selected_prunes.get().len())}
-                                    </button>
+                                        Err(e) => app.toast(
+                                            "danger",
+                                            format!("Dry-run prune failed: {e}"),
+                                        ),
+                                    }
+                                });
+                            }),
+                        )],
+                    ),
+                ],
+            ),
+        ],
+    );
 
-                                    {(prop_count > 0).then(|| {
-                                        let hashes = all_hashes_for_prune.clone();
-                                        view! {
-                                            <button
-                                                class="btn sm danger"
-                                                type="button"
-                                                on:click=move |_| {
-                                                    if hashes.is_empty() {
-                                                        return;
-                                                    }
-                                                    let pol = delete_policy.get_untracked();
-                                                    let cnt = hashes.len();
-                                                    let props = proposals_for_all.get_value();
-                                                    open_prune_confirm(
-                                                        app,
-                                                        hashes.clone(),
-                                                        pol,
-                                                        &props,
-                                                        hl_cnt,
-                                                        format!("Prune All Eligible ({cnt})"),
-                                                    );
-                                                }
-                                            >
-                                                {format!("Prune All Eligible ({prop_count})")}
-                                            </button>
-                                        }
-                                    })}
-                                </div>
-                            </div>
-
-                            {if proposals.is_empty() {
-                                view! {
-                                    <EmptyState
-                                        title="No transfers eligible for pruning".to_string()
-                                        detail="All audited transfers are protected by HnR, bonus-point, tag, or hardlink rules.".to_string()
-                                    />
-                                }.into_any()
+    let step3 = sk::el_cls_dyn(
+        move || {
+            let has_sel = !selected_prunes.get().is_empty();
+            let has_props = !collect_proposals(&audit.get()).is_empty();
+            if has_sel {
+                "ops-step warn"
+            } else if has_props {
+                "ops-step active"
+            } else {
+                "ops-step"
+            }
+        },
+        vec![
+            k::div_text("ops-step-num", "3".to_string()),
+            k::div(
+                "ops-step-body",
+                vec![
+                    sk::strong_cls("ops-step-title", "Review & Approve Selected".to_string()),
+                    k::span(
+                        "",
+                        "Select eligible rows below and confirm in the 2-phase approval modal. Nothing is auto-deleted."
+                            .to_string(),
+                    ),
+                    sk::el_s(
+                        "field-hint",
+                        "margin-top:4px;",
+                        vec![k::dyn_v(Box::new(move || {
+                            let sel_cnt = selected_prunes.get().len();
+                            let prop_cnt = collect_proposals(&audit.get()).len();
+                            if sel_cnt > 0 {
+                                format!(
+                                    "{sel_cnt} of {prop_cnt} eligible transfer(s) selected for approval"
+                                )
+                            } else if prop_cnt > 0 {
+                                format!("{prop_cnt} eligible transfer(s) awaiting manual selection")
                             } else {
-                                view! {
-                                    <div class="table-wrap" style="max-height:320px;">
-                                        <table>
-                                            <thead>
-                                                <tr>
-                                                    <th style="width:40px;">
-                                                        <input
-                                                            type="checkbox"
-                                                            aria-label="Select all eligible proposals"
-                                                            prop:checked=all_selected
-                                                            on:change=move |ev| {
-                                                                let chk = event_target_checked(&ev);
-                                                                let list = all_hashes_for_toggle.clone();
-                                                                selected_prunes.update(|s| {
-                                                                    if chk {
-                                                                        for h in list {
-                                                                            s.insert(h);
-                                                                        }
-                                                                    } else {
-                                                                        for h in list {
-                                                                            s.remove(&h);
-                                                                        }
-                                                                    }
-                                                                });
-                                                            }
-                                                        />
-                                                    </th>
-                                                    <th>"Release"</th>
-                                                    <th>"Tracker"</th>
-                                                    <th>"Status"</th>
-                                                    <th>"Seed Time"</th>
-                                                    <th>"Ratio"</th>
-                                                    <th title="Inode link count (nlink). >1 shared links remain protected under Safe Hardlink.">
-                                                        "Disk Links"
-                                                    </th>
-                                                    <th>"Reason"</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody>
-                                                {proposals.into_iter().map(|p| {
-                                                    let h = s_field(&p, &["info_hash", "hash"]).to_string();
-                                                    let h_chk = h.clone();
-                                                    let h_row = h.clone();
-                                                    let rel = s_field(&p, &["name", "release"]).to_string();
-                                                    let trk = s_field(&p, &["tracker_domain", "tracker"]).to_string();
-                                                    let (cls_tone, cls_icon, cls_lbl) = classification_badge(s_field(&p, &["classification", "status"]));
-                                                    let seed_lbl = format_seed_hours(f_field(&p, &["seed_time_hours"]));
-                                                    let ratio_lbl = format!("{:.2}", f_field(&p, &["ratio"]));
-                                                    let (is_shared, links_lbl) = format_disk_links(&p);
-                                                    let reason = s_field(&p, &["reason", "explanation"]).to_string();
+                                "0 eligible proposals pending".to_string()
+                            }
+                            .into_any()
+                        }))],
+                    ),
+                ],
+            ),
+        ],
+    );
 
-                                                    view! {
-                                                        <tr class=move || if selected_prunes.get().contains(&h_row) { "row-selected" } else { "" }>
-                                                            <td>
-                                                                <input
-                                                                    type="checkbox"
-                                                                    aria-label=format!("Select {}", if rel.is_empty() { &h } else { &rel })
-                                                                    prop:checked=move || selected_prunes.get().contains(&h)
-                                                                    on:change=move |ev| {
-                                                                        let on = event_target_checked(&ev);
-                                                                        selected_prunes.update(|s| {
-                                                                            if on {
-                                                                                s.insert(h_chk.clone());
-                                                                            } else {
-                                                                                s.remove(&h_chk);
-                                                                            }
-                                                                        });
-                                                                    }
-                                                                />
-                                                            </td>
-                                                            <td><SensitiveText text=rel /></td>
-                                                            <td class="sensitive-text">{if trk.is_empty() { "—".to_string() } else { trk }}</td>
-                                                            <td><StatusBadge tone=cls_tone icon=cls_icon label=cls_lbl /></td>
-                                                            <td class="mono">{seed_lbl}</td>
-                                                            <td class="mono sensitive-text">{ratio_lbl}</td>
-                                                            <td class="mono">
-                                                                <span class={if is_shared { "badge accent" } else { "badge" }}>{links_lbl}</span>
-                                                            </td>
-                                                            <td class="field-hint">{reason}</td>
-                                                        </tr>
-                                                    }
-                                                }).collect_view()}
-                                            </tbody>
-                                        </table>
-                                    </div>
-                                }.into_any()
-                            }}
-                        </div>
+    let workflow_strip = k::div("ops-workflow-strip", vec![step1, step2, step3]);
 
-                        // HnR Guardian & Inode Safety Ledger Table
-                        <div class="card">
-                            <div class="card-head">
-                                <div>
-                                    <div class="card-title">"HnR Guardian & Inode Safety Ledger"</div>
-                                    <div class="card-sub">
-                                        {format!("Showing {displayed_len} of {matching_len} matching transfers")}
-                                    </div>
-                                </div>
-                                {(matching_len > 200).then(|| view! {
-                                    <button
-                                        class="btn xs"
-                                        type="button"
-                                        on:click=move |_| show_all_ledger.update(|v| *v = !*v)
-                                    >
-                                        {move || if show_all_ledger.get() { "Show Top 200" } else { "Show All" }}
-                                    </button>
-                                })}
-                            </div>
+    // Dismissible Dry-Run Preview Callout
+    let dry_run_callout = k::dyn_v(Box::new(move || {
+        let Some(res) = dry_run_result.get() else {
+            return sk::empty();
+        };
+        let evaluated = i_field(&res, &["evaluated"]).max(0);
+        let pruned_hashes = arr_field(&res, &["pruned"]).to_vec();
+        let skipped_list = arr_field(&res, &["skipped"]).to_vec();
+        let items = arr_field(&res, &["items"]).to_vec();
+        let would_count = if !items.is_empty() {
+            items.len()
+        } else {
+            pruned_hashes.len()
+        };
+        let policy_used = humanize_delete_policy(s_field(&res, &["policy_used"]));
+        let tone_cls = if would_count > 0 {
+            "ops-callout warn"
+        } else {
+            "ops-callout ok"
+        };
 
-                            <div class="ops-filter-bar">
-                                <div class="chip-bar" role="group" aria-label="Filter transfers by classification">
-                                    {[
-                                        ("all", "All"),
-                                        ("eligible", "Eligible / Unregistered"),
-                                        ("hnr", "HnR Protected"),
-                                        ("bonus", "Bonus Permaseed"),
-                                        ("tag", "Protected Tag"),
-                                        ("hardlink", "Hardlink Protected"),
-                                        ("active", "Active"),
-                                    ]
-                                    .into_iter()
-                                    .map(|(key, lbl)| {
-                                        let ks = key.to_string();
-                                        let kcmp = ks.clone();
-                                        view! {
-                                            <button
-                                                class=move || if cls_filter.get() == kcmp { "chip active" } else { "chip" }
-                                                type="button"
-                                                on:click=move |_| cls_filter.set(ks.clone())
-                                            >
-                                                {lbl}
-                                            </button>
-                                        }
-                                    })
-                                    .collect_view()}
-                                </div>
+        let selectable_hashes: Vec<String> = if !items.is_empty() {
+            items
+                .iter()
+                .map(|it| s_field(it, &["info_hash", "hash"]).to_string())
+                .filter(|h| !h.is_empty())
+                .collect()
+        } else {
+            pruned_hashes
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        };
 
-                                <input
-                                    type="search"
-                                    class="input-sm"
-                                    placeholder="Filter release, tracker, or reason..."
-                                    aria-label="Filter transfers"
-                                    prop:value=move || search.get()
-                                    on:input=move |ev| search.set(event_target_value(&ev))
-                                />
-                            </div>
+        let mut action_btns = Vec::new();
+        if !selectable_hashes.is_empty() {
+            let to_select = selectable_hashes;
+            action_btns.push(k::btn(
+                "btn xs primary",
+                "Select Eligible in Proposals",
+                Box::new(move || {
+                    let n = to_select.len();
+                    selected_prunes.update(|s| {
+                        for h in &to_select {
+                            s.insert(h.clone());
+                        }
+                    });
+                    app.toast(
+                        "ok",
+                        format!("Selected {n} eligible transfer(s) in Proposals"),
+                    );
+                }),
+            ));
+        }
+        action_btns.push(sk::btn_icon(
+            "btn xs ghost",
+            IconKind::Close,
+            13,
+            "Dismiss",
+            move || dry_run_result.set(None),
+        ));
 
-                            {if displayed_entries.is_empty() {
-                                view! {
-                                    <EmptyState
-                                        title="No matching transfers".to_string()
-                                        detail="Adjust the classification chip or search filter above.".to_string()
-                                    />
-                                }.into_any()
+        let head_row = k::div(
+            "row",
+            vec![
+                k::div(
+                    "flex wrap",
+                    vec![
+                        k::strong(if would_count > 0 {
+                            format!("Dry-Run Preview: {would_count} transfer(s) would be pruned")
+                        } else {
+                            "Dry-Run Preview: All audited transfers are protected".to_string()
+                        }),
+                        k::span("badge info mono", format!("Evaluated: {evaluated}")),
+                        k::span(
+                            if would_count > 0 {
+                                "badge warn mono"
                             } else {
-                                view! {
-                                    <div class="table-wrap" style="max-height:420px;">
-                                        <table>
-                                            <thead>
-                                                <tr>
-                                                    <th>"Release"</th>
-                                                    <th>"Tracker"</th>
-                                                    <th>"Classification"</th>
-                                                    <th>"Seed Time"</th>
-                                                    <th>"Ratio"</th>
-                                                    <th title="Inode link count (nlink). Transfers with >1 shared links remain protected under Safe Hardlink so library files stay intact.">
-                                                        "Disk Links"
-                                                    </th>
-                                                    <th>"Action / Reason"</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody>
-                                                {displayed_entries.into_iter().map(|e| {
-                                                    let rel = s_field(&e, &["name", "release"]).to_string();
-                                                    let trk = s_field(&e, &["tracker_domain", "tracker"]).to_string();
-                                                    let (tone, icon, cls_lbl) = classification_badge(s_field(&e, &["classification", "status"]));
-                                                    let seed_lbl = format_seed_hours(f_field(&e, &["seed_time_hours"]));
-                                                    let ratio_lbl = format!("{:.2}", f_field(&e, &["ratio"]));
-                                                    let (is_shared, links_lbl) = format_disk_links(&e);
-                                                    let rec_act = humanize_recommended_action(s_field(&e, &["recommended_action", "action"]));
-                                                    let reason = s_field(&e, &["reason"]).to_string();
-                                                    view! {
-                                                        <tr>
-                                                            <td><SensitiveText text=rel /></td>
-                                                            <td class="sensitive-text">{if trk.is_empty() { "—".to_string() } else { trk }}</td>
-                                                            <td><StatusBadge tone=tone icon=icon label=cls_lbl /></td>
-                                                            <td class="mono">{seed_lbl}</td>
-                                                            <td class="mono sensitive-text">{ratio_lbl}</td>
-                                                            <td class="mono">
-                                                                <span class={if is_shared { "badge accent" } else { "badge" }}>{links_lbl}</span>
-                                                            </td>
-                                                            <td>
-                                                                <div class="stack" style="gap:2px;">
-                                                                    {(!rec_act.is_empty() && rec_act != "—").then(|| view! {
-                                                                        <span style="font-weight:600;font-size:var(--text-xs);color:var(--ink-1);">{rec_act}</span>
-                                                                    })}
-                                                                    {(!reason.is_empty()).then(|| view! {
-                                                                        <span class="field-hint">{reason}</span>
-                                                                    })}
-                                                                </div>
-                                                            </td>
-                                                        </tr>
-                                                    }
-                                                }).collect_view()}
-                                            </tbody>
-                                        </table>
-                                    </div>
-                                }.into_any()
-                            }}
-                        </div>
+                                "badge ok mono"
+                            },
+                            format!("Would Prune: {would_count}"),
+                        ),
+                        k::span("badge mono", format!("Skipped: {}", skipped_list.len())),
+                        k::span("badge", format!("Policy: {policy_used}")),
+                    ],
+                ),
+                k::div("ops-action-bar", action_btns),
+            ],
+        );
 
-                        // Pruning & Audit Activity Log
-                        <div class="card">
-                            <div class="card-head">
-                                <div class="card-title">"Pruning & Audit Activity Log"</div>
-                                <span class="badge mono">{format!("{} entries", history.get().len())}</span>
-                            </div>
-                            {move || {
-                                let rows = history.get();
-                                if rows.is_empty() {
-                                    return view! {
-                                        <EmptyState
-                                            title="No audit activity recorded yet".to_string()
-                                            detail="Dry-run simulations and approved prunes appear here with full reasons.".to_string()
-                                        />
-                                    }.into_any();
-                                }
-                                view! {
-                                    <div class="table-wrap" style="max-height:280px;">
-                                        <table>
-                                            <thead>
-                                                <tr>
-                                                    <th>"Time"</th>
-                                                    <th>"Action"</th>
-                                                    <th>"Release"</th>
-                                                    <th>"Reason"</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody>
-                                                {rows.into_iter().take(50).map(|h| {
-                                                    let ts_raw = s_field(&h, &["timestamp", "created_at"]);
-                                                    let (act_tone, act_icon, act_lbl) = humanize_history_action(s_field(&h, &["action"]));
-                                                    let ih = s_field(&h, &["info_hash"]).trim().to_string();
-                                                    let rel_direct = s_field(&h, &["release", "name", "title"]).trim().to_string();
-                                                    let resolved_name = if !rel_direct.is_empty() {
-                                                        Some(rel_direct)
-                                                    } else {
-                                                        name_by_hash.get(&ih.to_ascii_lowercase()).cloned()
-                                                    };
-                                                    let reason = s_field(&h, &["reason", "explanation"]).to_string();
+        let items_view = if items.is_empty() {
+            k::div_text(
+                "field-hint",
+                "No transfers met prune criteria under active HnR, bonus-point, tag, and hardlink safety rules."
+                    .to_string(),
+            )
+        } else {
+            let rows: Vec<AnyView> = items
+                .into_iter()
+                .take(50)
+                .map(|it| {
+                    let rel = s_field(&it, &["name", "release"]).to_string();
+                    let trk = s_field(&it, &["tracker_domain", "tracker"]).to_string();
+                    let act_raw = s_field(&it, &["action"]);
+                    let (act_tone, act_icon, act_lbl) = humanize_history_action(act_raw);
+                    let (is_shared, links_lbl) = format_disk_links(&it);
+                    let pol_lbl = humanize_delete_policy(s_field(&it, &["policy_used"]));
+                    let expl = {
+                        let ex = s_field(&it, &["explanation"]);
+                        if ex.is_empty() {
+                            s_field(&it, &["reason"]).to_string()
+                        } else {
+                            ex.to_string()
+                        }
+                    };
+                    sk::tr_cells(vec![
+                        sk::td_v("", sk::sensitive(rel)),
+                        sk::td_t(
+                            "sensitive-text",
+                            if trk.is_empty() {
+                                "—".to_string()
+                            } else {
+                                trk
+                            },
+                        ),
+                        sk::td_v("", hk::badge_icon(act_tone, act_lbl, act_icon)),
+                        sk::td_v(
+                            "mono",
+                            k::span(if is_shared { "badge accent" } else { "badge" }, links_lbl),
+                        ),
+                        sk::td_t("", pol_lbl.to_string()),
+                        sk::td_t("field-hint sensitive-text", expl),
+                    ])
+                })
+                .collect();
+            hk::table_raw(
+                &[
+                    "Release",
+                    "Tracker",
+                    "Action",
+                    "Disk Links",
+                    "Policy",
+                    "Explanation",
+                ],
+                "max-height:240px;",
+                rows,
+            )
+        };
 
-                                                    let rel_cell = match resolved_name {
-                                                        Some(nm) => view! {
-                                                            <span title=ih>
-                                                                <SensitiveText text=nm />
-                                                            </span>
-                                                        }.into_any(),
-                                                        None => view! {
-                                                            <span class="mono" title=ih.clone()>
-                                                                <SensitiveText text=short_hash_label(&ih) />
-                                                            </span>
-                                                        }.into_any(),
-                                                    };
+        hk::div_role(
+            tone_cls,
+            "",
+            "region",
+            "Dry-run prune preview",
+            vec![sk::el_s(
+                "stack",
+                "flex:1 1 100%;min-width:0;gap:10px;",
+                vec![head_row, items_view],
+            )],
+        )
+    }));
 
-                                                    view! {
-                                                        <tr>
-                                                            <td>{time_cell(ts_raw)}</td>
-                                                            <td><StatusBadge tone=act_tone icon=act_icon label=act_lbl /></td>
-                                                            <td>{rel_cell}</td>
-                                                            <td class="field-hint">{reason}</td>
-                                                        </tr>
-                                                    }
-                                                }).collect_view()}
-                                            </tbody>
-                                        </table>
-                                    </div>
-                                }.into_any()
-                            }}
-                        </div>
-                    </div>
+    // 4-Card KPI Strip + Proposals + Ledger + Activity Log
+    let main_body = k::dyn_v(Box::new(move || {
+        let a = audit.get();
+        let entries = arr_field(&a, &["entries", "items", "transfers"]).to_vec();
+        let proposals = collect_proposals(&a);
+
+        let total_transfers = {
+            let t = i_field(&a, &["total_transfers"]).max(0) as usize;
+            if t > 0 {
+                t
+            } else {
+                entries.len()
+            }
+        };
+        let hnr_cnt = i_field(&a, &["protected_hnr_count"]).max(0);
+        let bonus_cnt = i_field(&a, &["protected_bonus_count"]).max(0);
+        let tag_cnt = i_field(&a, &["protected_tag_count"]).max(0);
+        let hl_cnt = i_field(&a, &["protected_hardlink_count"]).max(0);
+        let prot_total = hnr_cnt + bonus_cnt + tag_cnt + hl_cnt;
+
+        let elig_cnt = i_field(&a, &["eligible_prune_count"]).max(0) as usize;
+        let unreg_cnt = i_field(&a, &["unregistered_count"]).max(0) as usize;
+        let kpi_eligible = if elig_cnt + unreg_cnt > 0 {
+            elig_cnt + unreg_cnt
+        } else {
+            proposals.len()
+        };
+        let pending_reannounce = i_field(&a, &["pending_reannounce_count"]).max(0);
+        let active_dl = i_field(&a, &["active_downloading_count"]).max(0);
+        let orphan_files_cnt = arr_field(&a, &["orphan_files"]).len();
+
+        let proposal_hashes: Vec<String> = proposals
+            .iter()
+            .map(|p| s_field(p, &["info_hash", "hash"]).to_string())
+            .filter(|h| !h.is_empty())
+            .collect();
+        let all_hashes_for_chk = proposal_hashes.clone();
+        let all_hashes_for_toggle = proposal_hashes.clone();
+        let all_hashes_for_prune = proposal_hashes;
+        let proposals_for_sel = StoredValue::new(proposals.clone());
+        let proposals_for_all = StoredValue::new(proposals.clone());
+        let prop_count = proposals.len();
+
+        let q = search.get().trim().to_lowercase();
+        let chip = cls_filter.get();
+        let matching_entries: Vec<Value> = entries
+            .into_iter()
+            .filter(|e| {
+                let cls_key = normalize_cls_key(s_field(e, &["classification", "status"]));
+                let chip_ok = match chip.as_str() {
+                    "eligible" => matches!(cls_key, "eligible_for_prune" | "unregistered"),
+                    "hnr" => cls_key == "protected_hnr",
+                    "bonus" => cls_key == "protected_bonus",
+                    "tag" => cls_key == "protected_tag",
+                    "hardlink" => cls_key == "protected_hardlink",
+                    "active" => matches!(cls_key, "active_downloading" | "pending_reannounce"),
+                    _ => true,
+                };
+                if !chip_ok {
+                    return false;
                 }
-            }}
-        </div>
-    }
+                if q.is_empty() {
+                    return true;
+                }
+                let (_, _, badge_lbl) =
+                    classification_badge(s_field(e, &["classification", "status"]));
+                format!(
+                    "{} {} {} {} {}",
+                    s_field(e, &["name", "release"]),
+                    s_field(e, &["tracker_domain", "tracker"]),
+                    s_field(e, &["classification", "status"]),
+                    badge_lbl,
+                    s_field(e, &["reason", "recommended_action", "action"])
+                )
+                .to_lowercase()
+                .contains(&q)
+            })
+            .collect();
+
+        let matching_len = matching_entries.len();
+        let limit_rows = if show_all_ledger.get() {
+            matching_len
+        } else {
+            200
+        };
+        let displayed_entries: Vec<Value> = matching_entries.into_iter().take(limit_rows).collect();
+        let displayed_len = displayed_entries.len();
+
+        let mut name_by_hash: HashMap<String, String> = HashMap::new();
+        for e in arr_field(&a, &["entries", "items", "transfers"]) {
+            let ih = s_field(e, &["info_hash", "hash"])
+                .trim()
+                .to_ascii_lowercase();
+            let nm = s_field(e, &["name", "release"]).trim();
+            if !ih.is_empty() && !nm.is_empty() {
+                name_by_hash.insert(ih, nm.to_string());
+            }
+        }
+
+        let kpis = k::div(
+            "kpi-grid",
+            vec![
+                sk::kpi_card(
+                    "Audited Transfers",
+                    total_transfers.to_string(),
+                    format!("{active_dl} downloading · {pending_reannounce} pending reannounce"),
+                ),
+                hk::kpi_tone(
+                    "Protected",
+                    prot_total.to_string(),
+                    format!(
+                        "{hnr_cnt} HnR · {bonus_cnt} Bonus · {tag_cnt} Tag · {hl_cnt} Hardlink"
+                    ),
+                    "ok",
+                ),
+                hk::kpi_tone(
+                    "Eligible to Prune",
+                    kpi_eligible.to_string(),
+                    format!("{elig_cnt} limit met · {unreg_cnt} unregistered"),
+                    if kpi_eligible > 0 { "warn" } else { "" },
+                ),
+                hk::kpi_tone(
+                    "Orphan Files",
+                    orphan_files_cnt.to_string(),
+                    if orphan_files_cnt > 0 {
+                        "Unlinked files in download roots".to_string()
+                    } else {
+                        "Download roots clean".to_string()
+                    },
+                    if orphan_files_cnt > 0 { "warn" } else { "" },
+                ),
+            ],
+        );
+
+        // Pending Prune Proposals Card
+        let mut prop_actions = vec![
+            select_aria(
+                "input-sm",
+                "max-width:100%;min-width:0;",
+                "Delete policy",
+                delete_policy,
+                &[
+                    (
+                        "safe_hardlink",
+                        "Safe Hardlink — delete unshared files, keep library links",
+                    ),
+                    (
+                        "torrent_only",
+                        "Torrent Entry Only — keep all files on disk",
+                    ),
+                ],
+            ),
+            sk::btn_dyn(
+                || "btn sm primary",
+                move || selected_prunes.get().is_empty(),
+                move || format!("Approve Selected ({})", selected_prunes.get().len()),
+                move || {
+                    let hashes: Vec<String> = selected_prunes.get_untracked().into_iter().collect();
+                    if hashes.is_empty() {
+                        return;
+                    }
+                    let pol = delete_policy.get_untracked();
+                    let cnt = hashes.len();
+                    let props = proposals_for_sel.get_value();
+                    open_prune_confirm(
+                        app,
+                        hashes,
+                        pol,
+                        &props,
+                        hl_cnt,
+                        format!("Approve {cnt} Prune Proposal(s)"),
+                    );
+                },
+            ),
+        ];
+
+        if prop_count > 0 {
+            let hashes = all_hashes_for_prune;
+            prop_actions.push(sk::btn_s(
+                "btn sm danger",
+                format!("Prune All Eligible ({prop_count})"),
+                move || {
+                    if hashes.is_empty() {
+                        return;
+                    }
+                    let pol = delete_policy.get_untracked();
+                    let cnt = hashes.len();
+                    let props = proposals_for_all.get_value();
+                    open_prune_confirm(
+                        app,
+                        hashes.clone(),
+                        pol,
+                        &props,
+                        hl_cnt,
+                        format!("Prune All Eligible ({cnt})"),
+                    );
+                },
+            ));
+        }
+
+        let prop_body = if proposals.is_empty() {
+            sk::empty_state(
+                "No transfers eligible for pruning",
+                "All audited transfers are protected by HnR, bonus-point, tag, or hardlink rules.",
+            )
+        } else {
+            let select_all_chk = checkbox_aria(
+                "Select all eligible proposals".to_string(),
+                Box::new(move || {
+                    !all_hashes_for_chk.is_empty() && {
+                        let sel = selected_prunes.get();
+                        all_hashes_for_chk.iter().all(|h| sel.contains(h))
+                    }
+                }),
+                Box::new(move |chk| {
+                    let list = all_hashes_for_toggle.clone();
+                    selected_prunes.update(|s| {
+                        if chk {
+                            for h in list {
+                                s.insert(h);
+                            }
+                        } else {
+                            for h in list {
+                                s.remove(&h);
+                            }
+                        }
+                    });
+                }),
+            );
+            let ths = vec![
+                th_cell("width:40px;", "", select_all_chk),
+                th_cell("", "", "Release".into_any()),
+                th_cell("", "", "Tracker".into_any()),
+                th_cell("", "", "Status".into_any()),
+                th_cell("", "", "Seed Time".into_any()),
+                th_cell("", "", "Ratio".into_any()),
+                th_cell(
+                    "",
+                    "Inode link count (nlink). >1 shared links remain protected under Safe Hardlink.",
+                    "Disk Links".into_any(),
+                ),
+                th_cell("", "", "Reason".into_any()),
+            ];
+            let rows: Vec<AnyView> = proposals
+                .into_iter()
+                .map(|p| {
+                    let h = s_field(&p, &["info_hash", "hash"]).to_string();
+                    let h_chk = h.clone();
+                    let h_row = h.clone();
+                    let rel = s_field(&p, &["name", "release"]).to_string();
+                    let trk = s_field(&p, &["tracker_domain", "tracker"]).to_string();
+                    let (cls_tone, cls_icon, cls_lbl) =
+                        classification_badge(s_field(&p, &["classification", "status"]));
+                    let seed_lbl = format_seed_hours(f_field(&p, &["seed_time_hours"]));
+                    let ratio_lbl = format!("{:.2}", f_field(&p, &["ratio"]));
+                    let (is_shared, links_lbl) = format_disk_links(&p);
+                    let reason = s_field(&p, &["reason", "explanation"]).to_string();
+
+                    let row_chk = checkbox_aria(
+                        format!("Select {}", if rel.is_empty() { &h } else { &rel }),
+                        Box::new(move || selected_prunes.get().contains(&h)),
+                        Box::new(move |on| {
+                            selected_prunes.update(|s| {
+                                if on {
+                                    s.insert(h_chk.clone());
+                                } else {
+                                    s.remove(&h_chk);
+                                }
+                            });
+                        }),
+                    );
+
+                    tr_cls_dyn(
+                        Box::new(move || {
+                            if selected_prunes.get().contains(&h_row) {
+                                "row-selected"
+                            } else {
+                                ""
+                            }
+                        }),
+                        vec![
+                            sk::td_v("", row_chk),
+                            sk::td_v("", sk::sensitive(rel)),
+                            sk::td_t(
+                                "sensitive-text",
+                                if trk.is_empty() {
+                                    "—".to_string()
+                                } else {
+                                    trk
+                                },
+                            ),
+                            sk::td_v("", hk::badge_icon(cls_tone, cls_lbl, cls_icon)),
+                            sk::td_t("mono", seed_lbl),
+                            sk::td_t("mono sensitive-text", ratio_lbl),
+                            sk::td_v(
+                                "mono",
+                                k::span(
+                                    if is_shared { "badge accent" } else { "badge" },
+                                    links_lbl,
+                                ),
+                            ),
+                            sk::td_t("field-hint", reason),
+                        ],
+                    )
+                })
+                .collect();
+            table_with_ths("max-height:320px;", ths, rows)
+        };
+
+        let proposals_card = k::div(
+            "card",
+            vec![
+                k::div(
+                    "card-head",
+                    vec![
+                        k::div(
+                            "",
+                            vec![
+                                k::div_text(
+                                    "card-title",
+                                    format!("Pending Prune Proposals ({prop_count})"),
+                                ),
+                                k::div_text(
+                                    "card-sub",
+                                    "Monarr never auto-deletes without explicit approval"
+                                        .to_string(),
+                                ),
+                            ],
+                        ),
+                        k::div("ops-action-bar", prop_actions),
+                    ],
+                ),
+                prop_body,
+            ],
+        );
+
+        // HnR Guardian & Inode Safety Ledger Table
+        let mut ledger_head_kids = vec![k::div(
+            "",
+            vec![
+                k::div_text(
+                    "card-title",
+                    "HnR Guardian & Inode Safety Ledger".to_string(),
+                ),
+                k::div_text(
+                    "card-sub",
+                    format!("Showing {displayed_len} of {matching_len} matching transfers"),
+                ),
+            ],
+        )];
+        if matching_len > 200 {
+            ledger_head_kids.push(sk::btn_dyn(
+                || "btn xs",
+                || false,
+                move || {
+                    if show_all_ledger.get() {
+                        "Show Top 200"
+                    } else {
+                        "Show All"
+                    }
+                    .to_string()
+                },
+                move || show_all_ledger.update(|v| *v = !*v),
+            ));
+        }
+
+        let chip_btns: Vec<AnyView> = [
+            ("all", "All"),
+            ("eligible", "Eligible / Unregistered"),
+            ("hnr", "HnR Protected"),
+            ("bonus", "Bonus Permaseed"),
+            ("tag", "Protected Tag"),
+            ("hardlink", "Hardlink Protected"),
+            ("active", "Active"),
+        ]
+        .into_iter()
+        .map(|(key, lbl)| {
+            hk::chip_btn_dyn(
+                Box::new(move || cls_filter.get() == key),
+                Box::new(move || lbl.to_string()),
+                Box::new(move || cls_filter.set(key.to_string())),
+            )
+        })
+        .collect();
+
+        let filter_bar = k::div(
+            "ops-filter-bar",
+            vec![
+                hk::div_role(
+                    "chip-bar",
+                    "",
+                    "group",
+                    "Filter transfers by classification",
+                    chip_btns,
+                ),
+                ok::input_aria(
+                    "search",
+                    "input-sm",
+                    "",
+                    "Filter release, tracker, or reason...",
+                    "Filter transfers",
+                    search,
+                ),
+            ],
+        );
+
+        let ledger_body = if displayed_entries.is_empty() {
+            sk::empty_state(
+                "No matching transfers",
+                "Adjust the classification chip or search filter above.",
+            )
+        } else {
+            let ths = vec![
+                th_cell("", "", "Release".into_any()),
+                th_cell("", "", "Tracker".into_any()),
+                th_cell("", "", "Classification".into_any()),
+                th_cell("", "", "Seed Time".into_any()),
+                th_cell("", "", "Ratio".into_any()),
+                th_cell(
+                    "",
+                    "Inode link count (nlink). Transfers with >1 shared links remain protected under Safe Hardlink so library files stay intact.",
+                    "Disk Links".into_any(),
+                ),
+                th_cell("", "", "Action / Reason".into_any()),
+            ];
+            let rows: Vec<AnyView> = displayed_entries
+                .into_iter()
+                .map(|e| {
+                    let rel = s_field(&e, &["name", "release"]).to_string();
+                    let trk = s_field(&e, &["tracker_domain", "tracker"]).to_string();
+                    let (tone, icon, cls_lbl) =
+                        classification_badge(s_field(&e, &["classification", "status"]));
+                    let seed_lbl = format_seed_hours(f_field(&e, &["seed_time_hours"]));
+                    let ratio_lbl = format!("{:.2}", f_field(&e, &["ratio"]));
+                    let (is_shared, links_lbl) = format_disk_links(&e);
+                    let rec_act =
+                        humanize_recommended_action(s_field(&e, &["recommended_action", "action"]));
+                    let reason = s_field(&e, &["reason"]).to_string();
+
+                    let mut act_kids = Vec::new();
+                    if !rec_act.is_empty() && rec_act != "—" {
+                        act_kids.push(hk::span_ex(
+                            "",
+                            "font-weight:600;font-size:var(--text-xs);color:var(--ink-1);",
+                            String::new(),
+                            rec_act,
+                        ));
+                    }
+                    if !reason.is_empty() {
+                        act_kids.push(k::span("field-hint", reason));
+                    }
+
+                    sk::tr_cells(vec![
+                        sk::td_v("", sk::sensitive(rel)),
+                        sk::td_t(
+                            "sensitive-text",
+                            if trk.is_empty() {
+                                "—".to_string()
+                            } else {
+                                trk
+                            },
+                        ),
+                        sk::td_v("", hk::badge_icon(tone, cls_lbl, icon)),
+                        sk::td_t("mono", seed_lbl),
+                        sk::td_t("mono sensitive-text", ratio_lbl),
+                        sk::td_v(
+                            "mono",
+                            k::span(if is_shared { "badge accent" } else { "badge" }, links_lbl),
+                        ),
+                        sk::td_v("", sk::el_s("stack", "gap:2px;", act_kids)),
+                    ])
+                })
+                .collect();
+            table_with_ths("max-height:420px;", ths, rows)
+        };
+
+        let ledger_card = k::div(
+            "card",
+            vec![
+                k::div("card-head", ledger_head_kids),
+                filter_bar,
+                ledger_body,
+            ],
+        );
+
+        // Pruning & Audit Activity Log
+        let history_card = k::div(
+            "card",
+            vec![
+                k::card_head(
+                    "Pruning & Audit Activity Log".to_string(),
+                    ok::span_dyn(
+                        "badge mono",
+                        Box::new(move || format!("{} entries", history.get().len())),
+                    ),
+                ),
+                k::dyn_v(Box::new(move || {
+                    let rows = history.get();
+                    if rows.is_empty() {
+                        return sk::empty_state(
+                            "No audit activity recorded yet",
+                            "Dry-run simulations and approved prunes appear here with full reasons.",
+                        );
+                    }
+                    let trs: Vec<AnyView> = rows
+                        .into_iter()
+                        .take(50)
+                        .map(|h| {
+                            let ts_raw = s_field(&h, &["timestamp", "created_at"]);
+                            let (act_tone, act_icon, act_lbl) =
+                                humanize_history_action(s_field(&h, &["action"]));
+                            let ih = s_field(&h, &["info_hash"]).trim().to_string();
+                            let rel_direct = s_field(&h, &["release", "name", "title"])
+                                .trim()
+                                .to_string();
+                            let resolved_name = if !rel_direct.is_empty() {
+                                Some(rel_direct)
+                            } else {
+                                name_by_hash.get(&ih.to_ascii_lowercase()).cloned()
+                            };
+                            let reason = s_field(&h, &["reason", "explanation"]).to_string();
+
+                            let rel_cell = match resolved_name {
+                                Some(nm) => hk::span_ex("sensitive-text", "", ih, nm),
+                                None => {
+                                    let short = short_hash_label(&ih);
+                                    hk::span_ex("mono sensitive-text", "", ih, short)
+                                }
+                            };
+
+                            sk::tr_cells(vec![
+                                sk::td_v("", time_cell(ts_raw)),
+                                sk::td_v("", hk::badge_icon(act_tone, act_lbl, act_icon)),
+                                sk::td_v("", rel_cell),
+                                sk::td_t("field-hint", reason),
+                            ])
+                        })
+                        .collect();
+                    hk::table_raw(
+                        &["Time", "Action", "Release", "Reason"],
+                        "max-height:280px;",
+                        trs,
+                    )
+                })),
+            ],
+        );
+
+        k::div(
+            "stack",
+            vec![kpis, proposals_card, ledger_card, history_card],
+        )
+    }));
+
+    k::div("stack", vec![workflow_strip, dry_run_callout, main_body])
 }
 
-#[component]
-fn RulesTab(rules_val: RwSignal<Value>) -> impl IntoView {
-    let app = expect_context::<AppState>();
-    let add_open = RwSignal::new(false);
-    let busy = RwSignal::new(false);
+fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
+    let add_open = hk::sig_bool(false);
+    let busy = hk::sig_bool(false);
     let auto_dry_out = RwSignal::new(Option::<Value>::None);
-    let auto_running = RwSignal::new(false);
+    let auto_running = hk::sig_bool(false);
 
     // Inline Add Rule form state
-    let rule_kind = RwSignal::new("tracker".to_string()); // tracker | share_limit
-    let f_domain = RwSignal::new(String::new());
-    let f_display_name = RwSignal::new(String::new());
-    let f_tag = RwSignal::new(String::new());
-    let f_min_seed_hrs = RwSignal::new("24".to_string());
-    let f_min_ratio = RwSignal::new("1.0".to_string());
-    let f_max_seed_days = RwSignal::new(String::new());
-    let f_max_ratio = RwSignal::new(String::new());
-    let f_max_inactive_days = RwSignal::new(String::new());
-    let f_delete_policy = RwSignal::new("safe_hardlink".to_string());
-    let f_priority = RwSignal::new("10".to_string());
-    let f_enforce_hnr = RwSignal::new(true);
-    let f_protect_bonus = RwSignal::new(true);
-    let f_enabled = RwSignal::new(true);
+    let rule_kind = hk::sig_str("tracker"); // tracker | share_limit
+    let f_domain = hk::sig_str("");
+    let f_display_name = hk::sig_str("");
+    let f_tag = hk::sig_str("");
+    let f_min_seed_hrs = hk::sig_str("24");
+    let f_min_ratio = hk::sig_str("1.0");
+    let f_max_seed_days = hk::sig_str("");
+    let f_max_ratio = hk::sig_str("");
+    let f_max_inactive_days = hk::sig_str("");
+    let f_delete_policy = hk::sig_str("safe_hardlink");
+    let f_priority = hk::sig_str("10");
+    let f_enforce_hnr = hk::sig_bool(true);
+    let f_protect_bonus = hk::sig_bool(true);
+    let f_enabled = hk::sig_bool(true);
 
     // Share-limit specific fields
-    let sl_name = RwSignal::new(String::new());
-    let sl_domains = RwSignal::new(String::new());
-    let sl_inc_cats = RwSignal::new(String::new());
-    let sl_exc_tags = RwSignal::new(String::new());
-    let sl_min_seed_mins = RwSignal::new("1440".to_string());
-    let sl_max_seed_mins = RwSignal::new(String::new());
-    let sl_cleanup = RwSignal::new(false);
-    let sl_resume = RwSignal::new(true);
+    let sl_name = hk::sig_str("");
+    let sl_domains = hk::sig_str("");
+    let sl_inc_cats = hk::sig_str("");
+    let sl_exc_tags = hk::sig_str("");
+    let sl_min_seed_mins = hk::sig_str("1440");
+    let sl_max_seed_mins = hk::sig_str("");
+    let sl_cleanup = hk::sig_bool(false);
+    let sl_resume = hk::sig_bool(true);
 
     let reset_form = move || {
         f_domain.set(String::new());
@@ -1085,1537 +1352,1966 @@ fn RulesTab(rules_val: RwSignal<Value>) -> impl IntoView {
         sl_resume.set(true);
     };
 
-    view! {
-        <div class="stack">
-            <div class="card">
-                <div class="card-head">
-                    <div>
-                        <div class="card-title">"Guardian Tracker Share Limits & Rules"</div>
-                        <div class="card-sub">"Enforces private tracker HnR windows, bonus-point permaseed locks, and cleanup thresholds"</div>
-                    </div>
-                    <div class="ops-action-bar">
-                        <button
-                            class="btn sm"
-                            type="button"
-                            disabled=move || auto_running.get()
-                            on:click=move |_| {
-                                auto_running.set(true);
-                                spawn_local(async move {
-                                    let res = api_post("/api/v1/guardian/automation/run", json!({ "dry_run": true })).await;
-                                    let _ = auto_running.try_set(false);
-                                    match res {
-                                        Ok(v) => {
-                                            let _ = auto_dry_out.try_set(Some(v));
-                                            app.toast("ok", "Automation dry-run evaluation complete");
-                                        }
-                                        Err(e) => app.toast("danger", format!("Automation dry-run failed: {e}")),
+    let head = k::div(
+        "card-head",
+        vec![
+            k::div(
+                "",
+                vec![
+                    k::div_text(
+                        "card-title",
+                        "Guardian Tracker Share Limits & Rules".to_string(),
+                    ),
+                    k::div_text(
+                        "card-sub",
+                        "Enforces private tracker HnR windows, bonus-point permaseed locks, and cleanup thresholds"
+                            .to_string(),
+                    ),
+                ],
+            ),
+            k::div(
+                "ops-action-bar",
+                vec![
+                    hk::btn_busy_lbl(
+                        "btn sm",
+                        "Preview Tag Automation",
+                        "Evaluating...",
+                        Box::new(move || auto_running.get()),
+                        Box::new(move || {
+                            auto_running.set(true);
+                            spawn_local(async move {
+                                let res = api_post(
+                                    "/api/v1/guardian/automation/run",
+                                    json!({ "dry_run": true }),
+                                )
+                                .await;
+                                let _ = auto_running.try_set(false);
+                                match res {
+                                    Ok(v) => {
+                                        let _ = auto_dry_out.try_set(Some(v));
+                                        app.toast("ok", "Automation dry-run evaluation complete");
                                     }
-                                });
-                            }
-                        >
-                            {move || if auto_running.get() { "Evaluating..." } else { "Preview Tag Automation" }}
-                        </button>
-                        <button
-                            class="btn sm primary"
-                            type="button"
-                            aria-expanded=move || if add_open.get() { "true" } else { "false" }
-                            on:click=move |_| add_open.update(|v| *v = !*v)
-                        >
-                            <Icon kind={if add_open.get() { IconKind::Close } else { IconKind::Plus }} size=14 />
-                            <span>{move || if add_open.get() { "Close Form" } else { "Add Rule" }}</span>
-                        </button>
-                    </div>
-                </div>
+                                    Err(e) => app.toast(
+                                        "danger",
+                                        format!("Automation dry-run failed: {e}"),
+                                    ),
+                                }
+                            });
+                        }),
+                    ),
+                    btn_expanded_kids(
+                        "btn sm primary",
+                        Box::new(move || add_open.get()),
+                        Box::new(move || add_open.update(|v| *v = !*v)),
+                        vec![
+                            k::dyn_v(Box::new(move || {
+                                sk::icon(
+                                    if add_open.get() {
+                                        IconKind::Close
+                                    } else {
+                                        IconKind::Plus
+                                    },
+                                    14,
+                                )
+                            })),
+                            ok::span_dyn(
+                                "",
+                                Box::new(move || {
+                                    if add_open.get() {
+                                        "Close Form"
+                                    } else {
+                                        "Add Rule"
+                                    }
+                                    .to_string()
+                                }),
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+        ],
+    );
 
-                {move || auto_dry_out.get().map(|rep| {
-                    let evaluated = i_field(&rep, &["evaluated", "transfers_evaluated"]).max(0);
-                    let diffs = arr_field(&rep, &["diffs", "changes", "updates"]).len();
-                    view! {
-                        <div class="ops-callout info">
-                            <div class="flex wrap">
-                                <strong>"Tag Automation Dry-Run:"</strong>
-                                <span class="badge mono">{format!("Evaluated: {evaluated}")}</span>
-                                <span class="badge accent mono">{format!("Planned updates: {diffs}")}</span>
-                            </div>
-                            <button class="btn xs ghost" type="button" on:click=move |_| auto_dry_out.set(None)>
-                                <Icon kind=IconKind::Close size=13 />
-                                <span>"Dismiss"</span>
-                            </button>
-                        </div>
-                    }
-                })}
+    let auto_dry_callout = k::dyn_v(Box::new(move || {
+        let Some(rep) = auto_dry_out.get() else {
+            return sk::empty();
+        };
+        let evaluated = i_field(&rep, &["evaluated", "transfers_evaluated"]).max(0);
+        let diffs = arr_field(&rep, &["diffs", "changes", "updates"]).len();
+        k::div(
+            "ops-callout info",
+            vec![
+                k::div(
+                    "flex wrap",
+                    vec![
+                        k::strong("Tag Automation Dry-Run:".to_string()),
+                        k::span("badge mono", format!("Evaluated: {evaluated}")),
+                        k::span("badge accent mono", format!("Planned updates: {diffs}")),
+                    ],
+                ),
+                sk::btn_icon("btn xs ghost", IconKind::Close, 13, "Dismiss", move || {
+                    auto_dry_out.set(None);
+                }),
+            ],
+        )
+    }));
 
-                <Show when=move || add_open.get()>
-                    <div class="subbox stack">
-                        <div class="row">
-                            <strong style="font-size:var(--text-sm);">"Create Guardian Rule"</strong>
-                            <div class="segmented">
-                                <button
-                                    class=move || if rule_kind.get() == "tracker" { "seg-btn active" } else { "seg-btn" }
-                                    type="button"
-                                    on:click=move |_| rule_kind.set("tracker".to_string())
-                                >"Tracker HnR & Ratio Rule"</button>
-                                <button
-                                    class=move || if rule_kind.get() == "share_limit" { "seg-btn active" } else { "seg-btn" }
-                                    type="button"
-                                    on:click=move |_| rule_kind.set("share_limit".to_string())
-                                >"Share Limit Rule"</button>
-                            </div>
-                        </div>
-
-                        {move || if rule_kind.get() == "tracker" {
-                            view! {
-                                <div class="stack">
-                                    <div class="two-col">
-                                        <div class="field">
-                                            <label class="field-label">"Tracker Domain *"</label>
-                                            <input
-                                                type="text"
-                                                placeholder="broadcasthe.net"
-                                                prop:value=move || f_domain.get()
-                                                on:input=move |ev| f_domain.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                        <div class="field">
-                                            <label class="field-label">"Display Name"</label>
-                                            <input
-                                                type="text"
-                                                placeholder="BTN (defaults to domain)"
-                                                prop:value=move || f_display_name.get()
-                                                on:input=move |ev| f_display_name.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                    </div>
-                                    <div class="three-col">
-                                        <div class="field">
-                                            <label class="field-label">"Min Seed Hours"</label>
-                                            <input
-                                                type="number"
-                                                step="0.5"
-                                                min="0"
-                                                prop:value=move || f_min_seed_hrs.get()
-                                                on:input=move |ev| f_min_seed_hrs.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                        <div class="field">
-                                            <label class="field-label">"Min Ratio"</label>
-                                            <input
-                                                type="number"
-                                                step="0.1"
-                                                min="0"
-                                                prop:value=move || f_min_ratio.get()
-                                                on:input=move |ev| f_min_ratio.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                        <div class="field">
-                                            <label class="field-label">"Delete Policy"</label>
-                                            <select
-                                                prop:value=move || f_delete_policy.get()
-                                                on:change=move |ev| f_delete_policy.set(event_target_value(&ev))
-                                            >
-                                                <option value="safe_hardlink">"Safe Hardlink — preserve shared links"</option>
-                                                <option value="torrent_only">"Torrent Entry Only — keep disk files"</option>
-                                            </select>
-                                        </div>
-                                    </div>
-                                    <div class="three-col">
-                                        <div class="field">
-                                            <label class="field-label">"Max Seed Days (optional)"</label>
-                                            <input
-                                                type="number"
-                                                step="0.5"
-                                                min="0"
-                                                placeholder="e.g. 30"
-                                                prop:value=move || f_max_seed_days.get()
-                                                on:input=move |ev| f_max_seed_days.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                        <div class="field">
-                                            <label class="field-label">"Max Ratio (optional)"</label>
-                                            <input
-                                                type="number"
-                                                step="0.1"
-                                                min="0"
-                                                placeholder="e.g. 4.0"
-                                                prop:value=move || f_max_ratio.get()
-                                                on:input=move |ev| f_max_ratio.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                        <div class="field">
-                                            <label class="field-label">"Max Inactive Days (optional)"</label>
-                                            <input
-                                                type="number"
-                                                step="1"
-                                                min="0"
-                                                placeholder="e.g. 14"
-                                                prop:value=move || f_max_inactive_days.get()
-                                                on:input=move |ev| f_max_inactive_days.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                    </div>
-                                    <div class="two-col">
-                                        <div class="field">
-                                            <label class="field-label">"Tracker Tag (optional)"</label>
-                                            <input
-                                                type="text"
-                                                placeholder="e.g. btn"
-                                                prop:value=move || f_tag.get()
-                                                on:input=move |ev| f_tag.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                        <div class="field">
-                                            <label class="field-label">"Priority (lower runs first)"</label>
-                                            <input
-                                                type="number"
-                                                step="1"
-                                                prop:value=move || f_priority.get()
-                                                on:input=move |ev| f_priority.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                    </div>
-                                    <div class="flex wrap" style="gap:14px;">
-                                        <label class="check-row">
-                                            <input type="checkbox" prop:checked=move || f_enforce_hnr.get() on:change=move |ev| f_enforce_hnr.set(event_target_checked(&ev)) />
-                                            <span>"Enforce HnR"</span>
-                                        </label>
-                                        <label class="check-row">
-                                            <input type="checkbox" prop:checked=move || f_protect_bonus.get() on:change=move |ev| f_protect_bonus.set(event_target_checked(&ev)) />
-                                            <span>"Protect Bonus Points (Permaseed)"</span>
-                                        </label>
-                                        <label class="check-row">
-                                            <input type="checkbox" prop:checked=move || f_enabled.get() on:change=move |ev| f_enabled.set(event_target_checked(&ev)) />
-                                            <span>"Enabled"</span>
-                                        </label>
-                                    </div>
-                                    <div class="ops-action-bar">
-                                        <button
-                                            class="btn sm primary"
-                                            type="button"
-                                            disabled=move || busy.get()
-                                            on:click=move |_| {
-                                                let domain = f_domain.get_untracked().trim().to_ascii_lowercase();
-                                                if domain.is_empty() {
-                                                    app.toast("warn", "Enter a tracker domain (e.g. broadcasthe.net)");
+    let add_form = k::show_if(
+        Box::new(move || add_open.get()),
+        Box::new(move || {
+            let form_fields = k::dyn_v(Box::new(move || {
+                if rule_kind.get() == "tracker" {
+                    k::div(
+                        "stack",
+                        vec![
+                            k::div(
+                                "two-col",
+                                vec![
+                                    k::input(
+                                        "Tracker Domain *",
+                                        "text",
+                                        "broadcasthe.net",
+                                        f_domain,
+                                    ),
+                                    k::input(
+                                        "Display Name",
+                                        "text",
+                                        "BTN (defaults to domain)",
+                                        f_display_name,
+                                    ),
+                                ],
+                            ),
+                            k::div(
+                                "three-col",
+                                vec![
+                                    hk::num_field("Min Seed Hours", "0", "0.5", "", f_min_seed_hrs),
+                                    hk::num_field("Min Ratio", "0", "0.1", "", f_min_ratio),
+                                    k::select(
+                                        "Delete Policy",
+                                        f_delete_policy,
+                                        &[
+                                            (
+                                                "safe_hardlink",
+                                                "Safe Hardlink — preserve shared links",
+                                            ),
+                                            (
+                                                "torrent_only",
+                                                "Torrent Entry Only — keep disk files",
+                                            ),
+                                        ],
+                                    ),
+                                ],
+                            ),
+                            k::div(
+                                "three-col",
+                                vec![
+                                    hk::num_field(
+                                        "Max Seed Days (optional)",
+                                        "0",
+                                        "0.5",
+                                        "e.g. 30",
+                                        f_max_seed_days,
+                                    ),
+                                    hk::num_field(
+                                        "Max Ratio (optional)",
+                                        "0",
+                                        "0.1",
+                                        "e.g. 4.0",
+                                        f_max_ratio,
+                                    ),
+                                    hk::num_field(
+                                        "Max Inactive Days (optional)",
+                                        "0",
+                                        "1",
+                                        "e.g. 14",
+                                        f_max_inactive_days,
+                                    ),
+                                ],
+                            ),
+                            k::div(
+                                "two-col",
+                                vec![
+                                    k::input("Tracker Tag (optional)", "text", "e.g. btn", f_tag),
+                                    hk::num_field(
+                                        "Priority (lower runs first)",
+                                        "",
+                                        "1",
+                                        "",
+                                        f_priority,
+                                    ),
+                                ],
+                            ),
+                            sk::el_s(
+                                "flex wrap",
+                                "gap:14px;",
+                                vec![
+                                    k::check("Enforce HnR", f_enforce_hnr),
+                                    k::check("Protect Bonus Points (Permaseed)", f_protect_bonus),
+                                    k::check("Enabled", f_enabled),
+                                ],
+                            ),
+                            k::div(
+                                "ops-action-bar",
+                                vec![
+                                    hk::btn_busy_lbl(
+                                        "btn sm primary",
+                                        "Save Tracker Rule",
+                                        "Saving...",
+                                        Box::new(move || busy.get()),
+                                        Box::new(move || {
+                                            let domain = f_domain
+                                                .get_untracked()
+                                                .trim()
+                                                .to_ascii_lowercase();
+                                            if domain.is_empty() {
+                                                app.toast(
+                                                    "warn",
+                                                    "Enter a tracker domain (e.g. broadcasthe.net)",
+                                                );
+                                                return;
+                                            }
+                                            let disp = {
+                                                let d = f_display_name
+                                                    .get_untracked()
+                                                    .trim()
+                                                    .to_string();
+                                                if d.is_empty() {
+                                                    domain.clone()
+                                                } else {
+                                                    d
+                                                }
+                                            };
+                                            let min_h = match parse_non_neg_f64(
+                                                &f_min_seed_hrs.get_untracked(),
+                                                24.0,
+                                            ) {
+                                                Ok(v) => v,
+                                                Err(msg) => {
+                                                    app.toast("warn", msg);
                                                     return;
                                                 }
-                                                let disp = {
-                                                    let d = f_display_name.get_untracked().trim().to_string();
-                                                    if d.is_empty() { domain.clone() } else { d }
-                                                };
-                                                let min_h = match parse_non_neg_f64(&f_min_seed_hrs.get_untracked(), 24.0) {
-                                                    Ok(v) => v,
-                                                    Err(msg) => { app.toast("warn", msg); return; }
-                                                };
-                                                let min_r = match parse_non_neg_f64(&f_min_ratio.get_untracked(), 1.0) {
-                                                    Ok(v) => v,
-                                                    Err(msg) => { app.toast("warn", msg); return; }
-                                                };
-                                                let max_sd = match parse_opt_non_neg_f64(&f_max_seed_days.get_untracked()) {
-                                                    Ok(v) => v,
-                                                    Err(msg) => { app.toast("warn", msg); return; }
-                                                };
-                                                let max_r = match parse_opt_non_neg_f64(&f_max_ratio.get_untracked()) {
-                                                    Ok(v) => v,
-                                                    Err(msg) => { app.toast("warn", msg); return; }
-                                                };
-                                                let max_inact = match parse_opt_non_neg_f64(&f_max_inactive_days.get_untracked()) {
-                                                    Ok(v) => v,
-                                                    Err(msg) => { app.toast("warn", msg); return; }
-                                                };
-                                                let prio = f_priority.get_untracked().trim().parse::<i32>().unwrap_or(10);
-                                                let tag_opt = {
-                                                    let t = f_tag.get_untracked().trim().to_string();
-                                                    if t.is_empty() { Value::Null } else { json!(t) }
-                                                };
-                                                let body = json!({
-                                                    "id": "",
-                                                    "tracker_domain": domain,
-                                                    "display_name": disp,
-                                                    "tracker_tag": tag_opt,
-                                                    "min_seed_hours": min_h,
-                                                    "min_ratio": min_r,
-                                                    "max_seed_days": max_sd,
-                                                    "max_ratio": max_r,
-                                                    "max_inactive_days": max_inact,
-                                                    "enforce_hnr": f_enforce_hnr.get_untracked(),
-                                                    "protect_bonus_points": f_protect_bonus.get_untracked(),
-                                                    "delete_policy": f_delete_policy.get_untracked(),
-                                                    "priority": prio,
-                                                    "enabled": f_enabled.get_untracked(),
-                                                });
-                                                busy.set(true);
-                                                spawn_local(async move {
-                                                    let res = api_post("/api/v1/guardian/rules/tracker", body).await;
-                                                    let _ = busy.try_set(false);
-                                                    match res {
-                                                        Ok(_) => {
-                                                            reset_form();
-                                                            let _ = add_open.try_set(false);
-                                                            app.toast("ok", "Tracker rule saved");
-                                                            app.trigger_refresh();
-                                                        }
-                                                        Err(e) => app.toast("danger", format!("Failed to save rule: {e}")),
+                                            };
+                                            let min_r = match parse_non_neg_f64(
+                                                &f_min_ratio.get_untracked(),
+                                                1.0,
+                                            ) {
+                                                Ok(v) => v,
+                                                Err(msg) => {
+                                                    app.toast("warn", msg);
+                                                    return;
+                                                }
+                                            };
+                                            let max_sd = match parse_opt_non_neg_f64(
+                                                &f_max_seed_days.get_untracked(),
+                                            ) {
+                                                Ok(v) => v,
+                                                Err(msg) => {
+                                                    app.toast("warn", msg);
+                                                    return;
+                                                }
+                                            };
+                                            let max_r = match parse_opt_non_neg_f64(
+                                                &f_max_ratio.get_untracked(),
+                                            ) {
+                                                Ok(v) => v,
+                                                Err(msg) => {
+                                                    app.toast("warn", msg);
+                                                    return;
+                                                }
+                                            };
+                                            let max_inact = match parse_opt_non_neg_f64(
+                                                &f_max_inactive_days.get_untracked(),
+                                            ) {
+                                                Ok(v) => v,
+                                                Err(msg) => {
+                                                    app.toast("warn", msg);
+                                                    return;
+                                                }
+                                            };
+                                            let prio = f_priority
+                                                .get_untracked()
+                                                .trim()
+                                                .parse::<i32>()
+                                                .unwrap_or(10);
+                                            let tag_opt = {
+                                                let t = f_tag.get_untracked().trim().to_string();
+                                                if t.is_empty() {
+                                                    Value::Null
+                                                } else {
+                                                    json!(t)
+                                                }
+                                            };
+                                            let body = json!({
+                                                "id": "",
+                                                "tracker_domain": domain,
+                                                "display_name": disp,
+                                                "tracker_tag": tag_opt,
+                                                "min_seed_hours": min_h,
+                                                "min_ratio": min_r,
+                                                "max_seed_days": max_sd,
+                                                "max_ratio": max_r,
+                                                "max_inactive_days": max_inact,
+                                                "enforce_hnr": f_enforce_hnr.get_untracked(),
+                                                "protect_bonus_points": f_protect_bonus.get_untracked(),
+                                                "delete_policy": f_delete_policy.get_untracked(),
+                                                "priority": prio,
+                                                "enabled": f_enabled.get_untracked(),
+                                            });
+                                            busy.set(true);
+                                            spawn_local(async move {
+                                                let res = api_post(
+                                                    "/api/v1/guardian/rules/tracker",
+                                                    body,
+                                                )
+                                                .await;
+                                                let _ = busy.try_set(false);
+                                                match res {
+                                                    Ok(_) => {
+                                                        reset_form();
+                                                        let _ = add_open.try_set(false);
+                                                        app.toast("ok", "Tracker rule saved");
+                                                        app.trigger_refresh();
                                                     }
-                                                });
+                                                    Err(e) => app.toast(
+                                                        "danger",
+                                                        format!("Failed to save rule: {e}"),
+                                                    ),
+                                                }
+                                            });
+                                        }),
+                                    ),
+                                    k::btn(
+                                        "btn sm",
+                                        "Cancel",
+                                        Box::new(move || add_open.set(false)),
+                                    ),
+                                ],
+                            ),
+                        ],
+                    )
+                } else {
+                    k::div(
+                        "stack",
+                        vec![
+                            k::div(
+                                "two-col",
+                                vec![
+                                    k::input(
+                                        "Rule Name *",
+                                        "text",
+                                        "e.g. Public Trackers Cap",
+                                        sl_name,
+                                    ),
+                                    k::input(
+                                        "Tracker Domains (comma-separated)",
+                                        "text",
+                                        "e.g. tracker.example.org",
+                                        sl_domains,
+                                    ),
+                                ],
+                            ),
+                            k::div(
+                                "two-col",
+                                vec![
+                                    k::input(
+                                        "Include Categories (comma-separated)",
+                                        "text",
+                                        "e.g. tv, movies",
+                                        sl_inc_cats,
+                                    ),
+                                    k::input(
+                                        "Exclude Tags (comma-separated)",
+                                        "text",
+                                        "e.g. keep, permaseed",
+                                        sl_exc_tags,
+                                    ),
+                                ],
+                            ),
+                            k::div(
+                                "three-col",
+                                vec![
+                                    hk::num_field(
+                                        "Min Seed Minutes",
+                                        "0",
+                                        "",
+                                        "",
+                                        sl_min_seed_mins,
+                                    ),
+                                    hk::num_field(
+                                        "Max Seed Minutes (optional)",
+                                        "0",
+                                        "",
+                                        "e.g. 20160",
+                                        sl_max_seed_mins,
+                                    ),
+                                    hk::num_field(
+                                        "Max Ratio (optional)",
+                                        "0",
+                                        "0.1",
+                                        "e.g. 2.0",
+                                        f_max_ratio,
+                                    ),
+                                ],
+                            ),
+                            sk::el_s(
+                                "flex wrap",
+                                "gap:14px;",
+                                vec![
+                                    k::check("Eligible for Cleanup When Met", sl_cleanup),
+                                    k::check("Resume Torrent After Change", sl_resume),
+                                    k::check("Enabled", f_enabled),
+                                ],
+                            ),
+                            k::div(
+                                "ops-action-bar",
+                                vec![
+                                    hk::btn_busy_lbl(
+                                        "btn sm primary",
+                                        "Save Share Limit Rule",
+                                        "Saving...",
+                                        Box::new(move || busy.get()),
+                                        Box::new(move || {
+                                            let name = sl_name.get_untracked().trim().to_string();
+                                            if name.is_empty() {
+                                                app.toast("warn", "Enter a share limit rule name");
+                                                return;
                                             }
-                                        >
-                                            {move || if busy.get() { "Saving..." } else { "Save Tracker Rule" }}
-                                        </button>
-                                        <button class="btn sm" type="button" on:click=move |_| add_open.set(false)>"Cancel"</button>
-                                    </div>
-                                </div>
-                            }.into_any()
+                                            let min_mins = sl_min_seed_mins
+                                                .get_untracked()
+                                                .trim()
+                                                .parse::<i64>()
+                                                .unwrap_or(1440)
+                                                .max(0);
+                                            let max_mins: Option<i64> = {
+                                                let t = sl_max_seed_mins.get_untracked();
+                                                let s = t.trim();
+                                                if s.is_empty() {
+                                                    None
+                                                } else {
+                                                    s.parse::<i64>().ok().filter(|v| *v >= 0)
+                                                }
+                                            };
+                                            let max_r = match parse_opt_non_neg_f64(
+                                                &f_max_ratio.get_untracked(),
+                                            ) {
+                                                Ok(v) => v,
+                                                Err(msg) => {
+                                                    app.toast("warn", msg);
+                                                    return;
+                                                }
+                                            };
+                                            let body = json!({
+                                                "id": "",
+                                                "name": name,
+                                                "priority": f_priority.get_untracked().trim().parse::<i32>().unwrap_or(10),
+                                                "enabled": f_enabled.get_untracked(),
+                                                "include_categories": split_csv(&sl_inc_cats.get_untracked()),
+                                                "exclude_categories": [],
+                                                "include_all_tags": [],
+                                                "include_any_tags": [],
+                                                "exclude_tags": split_csv(&sl_exc_tags.get_untracked()),
+                                                "tracker_domains": split_csv(&sl_domains.get_untracked()),
+                                                "max_ratio": max_r,
+                                                "max_seeding_time_mins": max_mins,
+                                                "max_inactive_time_mins": Value::Null,
+                                                "min_seeding_time_mins": min_mins,
+                                                "limit_upload_speed_kib": Value::Null,
+                                                "cleanup": sl_cleanup.get_untracked(),
+                                                "delete_hardlinked": false,
+                                                "resume_torrent_after_change": sl_resume.get_untracked(),
+                                                "add_group_to_tag": false,
+                                            });
+                                            busy.set(true);
+                                            spawn_local(async move {
+                                                let res = api_post(
+                                                    "/api/v1/guardian/rules/share_limit",
+                                                    body,
+                                                )
+                                                .await;
+                                                let _ = busy.try_set(false);
+                                                match res {
+                                                    Ok(_) => {
+                                                        reset_form();
+                                                        let _ = add_open.try_set(false);
+                                                        app.toast("ok", "Share limit rule saved");
+                                                        app.trigger_refresh();
+                                                    }
+                                                    Err(e) => app.toast(
+                                                        "danger",
+                                                        format!("Failed to save rule: {e}"),
+                                                    ),
+                                                }
+                                            });
+                                        }),
+                                    ),
+                                    k::btn(
+                                        "btn sm",
+                                        "Cancel",
+                                        Box::new(move || add_open.set(false)),
+                                    ),
+                                ],
+                            ),
+                        ],
+                    )
+                }
+            }));
+
+            k::div(
+                "subbox stack",
+                vec![
+                    k::div(
+                        "row",
+                        vec![
+                            sk::strong_s(
+                                "font-size:var(--text-sm);",
+                                "Create Guardian Rule".to_string(),
+                            ),
+                            sk::segmented(
+                                vec![
+                                    ("tracker", "Tracker HnR & Ratio Rule"),
+                                    ("share_limit", "Share Limit Rule"),
+                                ],
+                                rule_kind,
+                            ),
+                        ],
+                    ),
+                    form_fields,
+                ],
+            )
+        }),
+    );
+
+    // Rules Tables
+    let tables = k::dyn_v(Box::new(move || {
+        let raw = rules_val.get();
+        let (tracker_rules, share_rules, auto_rules) = split_rule_groups(&raw);
+
+        let tracker_view = if tracker_rules.is_empty() {
+            sk::empty_state(
+                "No tracker rules configured",
+                "Built-in defaults apply until you add a custom tracker rule above.",
+            )
+        } else {
+            let rows: Vec<AnyView> = tracker_rules
+                .into_iter()
+                .map(|r| {
+                    let id = {
+                        let s = s_field(&r, &["id"]).to_string();
+                        if s.is_empty() {
+                            s_field(&r, &["tracker_domain"]).to_string()
                         } else {
-                            view! {
-                                <div class="stack">
-                                    <div class="two-col">
-                                        <div class="field">
-                                            <label class="field-label">"Rule Name *"</label>
-                                            <input
-                                                type="text"
-                                                placeholder="e.g. Public Trackers Cap"
-                                                prop:value=move || sl_name.get()
-                                                on:input=move |ev| sl_name.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                        <div class="field">
-                                            <label class="field-label">"Tracker Domains (comma-separated)"</label>
-                                            <input
-                                                type="text"
-                                                placeholder="e.g. tracker.example.org"
-                                                prop:value=move || sl_domains.get()
-                                                on:input=move |ev| sl_domains.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                    </div>
-                                    <div class="two-col">
-                                        <div class="field">
-                                            <label class="field-label">"Include Categories (comma-separated)"</label>
-                                            <input
-                                                type="text"
-                                                placeholder="e.g. tv, movies"
-                                                prop:value=move || sl_inc_cats.get()
-                                                on:input=move |ev| sl_inc_cats.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                        <div class="field">
-                                            <label class="field-label">"Exclude Tags (comma-separated)"</label>
-                                            <input
-                                                type="text"
-                                                placeholder="e.g. keep, permaseed"
-                                                prop:value=move || sl_exc_tags.get()
-                                                on:input=move |ev| sl_exc_tags.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                    </div>
-                                    <div class="three-col">
-                                        <div class="field">
-                                            <label class="field-label">"Min Seed Minutes"</label>
-                                            <input
-                                                type="number"
-                                                min="0"
-                                                prop:value=move || sl_min_seed_mins.get()
-                                                on:input=move |ev| sl_min_seed_mins.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                        <div class="field">
-                                            <label class="field-label">"Max Seed Minutes (optional)"</label>
-                                            <input
-                                                type="number"
-                                                min="0"
-                                                placeholder="e.g. 20160"
-                                                prop:value=move || sl_max_seed_mins.get()
-                                                on:input=move |ev| sl_max_seed_mins.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                        <div class="field">
-                                            <label class="field-label">"Max Ratio (optional)"</label>
-                                            <input
-                                                type="number"
-                                                step="0.1"
-                                                min="0"
-                                                placeholder="e.g. 2.0"
-                                                prop:value=move || f_max_ratio.get()
-                                                on:input=move |ev| f_max_ratio.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                    </div>
-                                    <div class="flex wrap" style="gap:14px;">
-                                        <label class="check-row">
-                                            <input type="checkbox" prop:checked=move || sl_cleanup.get() on:change=move |ev| sl_cleanup.set(event_target_checked(&ev)) />
-                                            <span>"Eligible for Cleanup When Met"</span>
-                                        </label>
-                                        <label class="check-row">
-                                            <input type="checkbox" prop:checked=move || sl_resume.get() on:change=move |ev| sl_resume.set(event_target_checked(&ev)) />
-                                            <span>"Resume Torrent After Change"</span>
-                                        </label>
-                                        <label class="check-row">
-                                            <input type="checkbox" prop:checked=move || f_enabled.get() on:change=move |ev| f_enabled.set(event_target_checked(&ev)) />
-                                            <span>"Enabled"</span>
-                                        </label>
-                                    </div>
-                                    <div class="ops-action-bar">
-                                        <button
-                                            class="btn sm primary"
-                                            type="button"
-                                            disabled=move || busy.get()
-                                            on:click=move |_| {
-                                                let name = sl_name.get_untracked().trim().to_string();
-                                                if name.is_empty() {
-                                                    app.toast("warn", "Enter a share limit rule name");
-                                                    return;
-                                                }
-                                                let min_mins = sl_min_seed_mins.get_untracked().trim().parse::<i64>().unwrap_or(1440).max(0);
-                                                let max_mins: Option<i64> = {
-                                                    let t = sl_max_seed_mins.get_untracked();
-                                                    let s = t.trim();
-                                                    if s.is_empty() { None } else { s.parse::<i64>().ok().filter(|v| *v >= 0) }
-                                                };
-                                                let max_r = match parse_opt_non_neg_f64(&f_max_ratio.get_untracked()) {
-                                                    Ok(v) => v,
-                                                    Err(msg) => { app.toast("warn", msg); return; }
-                                                };
-                                                let body = json!({
-                                                    "id": "",
-                                                    "name": name,
-                                                    "priority": f_priority.get_untracked().trim().parse::<i32>().unwrap_or(10),
-                                                    "enabled": f_enabled.get_untracked(),
-                                                    "include_categories": split_csv(&sl_inc_cats.get_untracked()),
-                                                    "exclude_categories": [],
-                                                    "include_all_tags": [],
-                                                    "include_any_tags": [],
-                                                    "exclude_tags": split_csv(&sl_exc_tags.get_untracked()),
-                                                    "tracker_domains": split_csv(&sl_domains.get_untracked()),
-                                                    "max_ratio": max_r,
-                                                    "max_seeding_time_mins": max_mins,
-                                                    "max_inactive_time_mins": Value::Null,
-                                                    "min_seeding_time_mins": min_mins,
-                                                    "limit_upload_speed_kib": Value::Null,
-                                                    "cleanup": sl_cleanup.get_untracked(),
-                                                    "delete_hardlinked": false,
-                                                    "resume_torrent_after_change": sl_resume.get_untracked(),
-                                                    "add_group_to_tag": false,
-                                                });
-                                                busy.set(true);
-                                                spawn_local(async move {
-                                                    let res = api_post("/api/v1/guardian/rules/share_limit", body).await;
-                                                    let _ = busy.try_set(false);
-                                                    match res {
-                                                        Ok(_) => {
-                                                            reset_form();
-                                                            let _ = add_open.try_set(false);
-                                                            app.toast("ok", "Share limit rule saved");
-                                                            app.trigger_refresh();
-                                                        }
-                                                        Err(e) => app.toast("danger", format!("Failed to save rule: {e}")),
-                                                    }
-                                                });
-                                            }
-                                        >
-                                            {move || if busy.get() { "Saving..." } else { "Save Share Limit Rule" }}
-                                        </button>
-                                        <button class="btn sm" type="button" on:click=move |_| add_open.set(false)>"Cancel"</button>
-                                    </div>
-                                </div>
-                            }.into_any()
-                        }}
-                    </div>
-                </Show>
+                            s
+                        }
+                    };
+                    let disp = s_field(&r, &["display_name"]).to_string();
+                    let domain = s_field(&r, &["tracker_domain"]).to_string();
+                    let tag = s_field(&r, &["tracker_tag"]).to_string();
+                    let min_r = f_field(&r, &["min_ratio"]);
+                    let max_r = r.get("max_ratio").and_then(Value::as_f64);
+                    let min_h = f_field(&r, &["min_seed_hours"]);
+                    let max_d = r.get("max_seed_days").and_then(Value::as_f64);
+                    let max_inact = r.get("max_inactive_days").and_then(Value::as_f64);
+                    let enforce_hnr = b_field(&r, &["enforce_hnr"]);
+                    let prot_bonus = b_field(&r, &["protect_bonus_points"]);
+                    let del_pol = humanize_delete_policy(s_field(&r, &["delete_policy"]));
+                    let enabled = b_field(&r, &["enabled"]);
 
-                // Tracker Rules Table
-                {move || {
-                    let raw = rules_val.get();
-                    let (tracker_rules, share_rules, auto_rules) = split_rule_groups(&raw);
+                    let ratio_str = match max_r {
+                        Some(mr) => format!("≥ {min_r:.2} / Max {mr:.2}"),
+                        None => format!("≥ {min_r:.2} / No cap"),
+                    };
+                    let seed_str = match (max_d, max_inact) {
+                        (Some(md), Some(mi)) => {
+                            format!(
+                                "{} min / {md:.1}d max ({mi:.0}d idle)",
+                                format_seed_hours(min_h)
+                            )
+                        }
+                        (Some(md), None) => {
+                            format!("{} min / {md:.1}d max", format_seed_hours(min_h))
+                        }
+                        (None, Some(mi)) => {
+                            format!("{} min / {mi:.0}d idle max", format_seed_hours(min_h))
+                        }
+                        (None, None) => format!("{} min / Permaseed", format_seed_hours(min_h)),
+                    };
 
-                    view! {
-                        <div class="stack">
-                            {if tracker_rules.is_empty() {
-                                view! {
-                                    <EmptyState
-                                        title="No tracker rules configured".to_string()
-                                        detail="Built-in defaults apply until you add a custom tracker rule above.".to_string()
-                                    />
-                                }.into_any()
-                            } else {
-                                view! {
-                                    <div class="table-wrap">
-                                        <table>
-                                            <thead>
-                                                <tr>
-                                                    <th>"Rule Match"</th>
-                                                    <th>"Min / Max Ratio"</th>
-                                                    <th>"Min / Max Seed"</th>
-                                                    <th>"Protections & Policy"</th>
-                                                    <th>"Status"</th>
-                                                    <th>"Actions"</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody>
-                                                {tracker_rules.into_iter().map(|r| {
-                                                    let id = {
-                                                        let s = s_field(&r, &["id"]).to_string();
-                                                        if s.is_empty() { s_field(&r, &["tracker_domain"]).to_string() } else { s }
-                                                    };
-                                                    let disp = s_field(&r, &["display_name"]).to_string();
-                                                    let domain = s_field(&r, &["tracker_domain"]).to_string();
-                                                    let tag = s_field(&r, &["tracker_tag"]).to_string();
-                                                    let min_r = f_field(&r, &["min_ratio"]);
-                                                    let max_r = r.get("max_ratio").and_then(Value::as_f64);
-                                                    let min_h = f_field(&r, &["min_seed_hours"]);
-                                                    let max_d = r.get("max_seed_days").and_then(Value::as_f64);
-                                                    let max_inact = r.get("max_inactive_days").and_then(Value::as_f64);
-                                                    let enforce_hnr = b_field(&r, &["enforce_hnr"]);
-                                                    let prot_bonus = b_field(&r, &["protect_bonus_points"]);
-                                                    let del_pol = humanize_delete_policy(s_field(&r, &["delete_policy"]));
-                                                    let enabled = b_field(&r, &["enabled"]);
+                    let r_toggle = r.clone();
+                    let id_del = id;
 
-                                                    let ratio_str = match max_r {
-                                                        Some(mr) => format!("≥ {min_r:.2} / Max {mr:.2}"),
-                                                        None => format!("≥ {min_r:.2} / No cap"),
-                                                    };
-                                                    let seed_str = match (max_d, max_inact) {
-                                                        (Some(md), Some(mi)) => format!("{} min / {md:.1}d max ({mi:.0}d idle)", format_seed_hours(min_h)),
-                                                        (Some(md), None) => format!("{} min / {md:.1}d max", format_seed_hours(min_h)),
-                                                        (None, Some(mi)) => format!("{} min / {mi:.0}d idle max", format_seed_hours(min_h)),
-                                                        (None, None) => format!("{} min / Permaseed", format_seed_hours(min_h)),
-                                                    };
-
-                                                    let r_toggle = r.clone();
-                                                    let id_del = id;
-
-                                                    view! {
-                                                        <tr>
-                                                            <td>
-                                                                <div class="stack" style="gap:2px;">
-                                                                    <strong><SensitiveText text={if disp.is_empty() { domain.clone() } else { disp }} /></strong>
-                                                                    <div class="flex wrap" style="gap:4px;">
-                                                                        <span class="field-hint mono sensitive-text">{domain}</span>
-                                                                        {(!tag.is_empty()).then(|| view! { <span class="badge mono">{tag}</span> })}
-                                                                    </div>
-                                                                </div>
-                                                            </td>
-                                                            <td class="mono">{ratio_str}</td>
-                                                            <td class="mono">{seed_str}</td>
-                                                            <td>
-                                                                <div class="flex wrap" style="gap:4px;">
-                                                                    {enforce_hnr.then(|| view! { <StatusBadge tone="ok" icon=IconKind::Shield label="HnR".to_string() /> })}
-                                                                    {prot_bonus.then(|| view! { <StatusBadge tone="accent" icon=IconKind::Shield label="Bonus".to_string() /> })}
-                                                                    <span class="badge">{del_pol}</span>
-                                                                </div>
-                                                            </td>
-                                                            <td>
-                                                                <StatusBadge
-                                                                    tone={if enabled { "ok" } else { "info" }}
-                                                                    icon={if enabled { IconKind::Check } else { IconKind::Pause }}
-                                                                    label={if enabled { "Enabled".to_string() } else { "Paused".to_string() }}
-                                                                />
-                                                            </td>
-                                                            <td>
-                                                                <div class="flex wrap">
-                                                                    <button
-                                                                        class="btn xs"
-                                                                        type="button"
-                                                                        on:click=move |_| {
-                                                                            let mut updated = r_toggle.clone();
-                                                                            if let Some(obj) = updated.as_object_mut() {
-                                                                                obj.insert("enabled".to_string(), json!(!enabled));
-                                                                                obj.remove("updated_at");
-                                                                            }
-                                                                            spawn_local(async move {
-                                                                                match api_post("/api/v1/guardian/rules/tracker", updated).await {
-                                                                                    Ok(_) => {
-                                                                                        app.toast("ok", if enabled { "Rule paused" } else { "Rule enabled" });
-                                                                                        app.trigger_refresh();
-                                                                                    }
-                                                                                    Err(e) => app.toast("danger", e.to_string()),
-                                                                                }
-                                                                            });
-                                                                        }
-                                                                    >
-                                                                        {if enabled { "Pause" } else { "Enable" }}
-                                                                    </button>
-                                                                    <button
-                                                                        class="btn xs danger"
-                                                                        type="button"
-                                                                        on:click=move |_| {
-                                                                            let del_id = id_del.clone();
-                                                                            spawn_local(async move {
-                                                                                match api_delete(&format!("/api/v1/guardian/rules/tracker/{}", url_encode(&del_id))).await {
-                                                                                    Ok(_) => {
-                                                                                        app.toast("ok", "Tracker rule deleted");
-                                                                                        app.trigger_refresh();
-                                                                                    }
-                                                                                    Err(e) => app.toast("danger", e.to_string()),
-                                                                                }
-                                                                            });
-                                                                        }
-                                                                    >
-                                                                        "Delete"
-                                                                    </button>
-                                                                </div>
-                                                            </td>
-                                                        </tr>
-                                                    }
-                                                }).collect_view()}
-                                            </tbody>
-                                        </table>
-                                    </div>
-                                }.into_any()
-                            }}
-
-                            // Share Limit Rules (qbit_manage style)
-                            {(!share_rules.is_empty()).then(|| view! {
-                                <div class="subbox stack">
-                                    <div class="row">
-                                        <strong style="font-size:var(--text-sm);">{format!("Share Limit Rules ({})", share_rules.len())}</strong>
-                                    </div>
-                                    <div class="table-wrap">
-                                        <table>
-                                            <thead>
-                                                <tr>
-                                                    <th>"Rule"</th>
-                                                    <th>"Scope"</th>
-                                                    <th>"Seed / Ratio Limits"</th>
-                                                    <th>"Cleanup"</th>
-                                                    <th>"Status"</th>
-                                                    <th>"Actions"</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody>
-                                                {share_rules.into_iter().map(|r| {
-                                                    let id = {
-                                                        let s = s_field(&r, &["id"]).to_string();
-                                                        if s.is_empty() { s_field(&r, &["name"]).to_string() } else { s }
-                                                    };
-                                                    let name = s_field(&r, &["name"]).to_string();
-                                                    let doms = join_str_arr(&r, "tracker_domains");
-                                                    let cats = join_str_arr(&r, "include_categories");
-                                                    let scope = match (doms.is_empty(), cats.is_empty()) {
-                                                        (false, false) => format!("{doms} · {cats}"),
-                                                        (false, true) => doms,
-                                                        (true, false) => format!("Categories: {cats}"),
-                                                        (true, true) => "All transfers".to_string(),
-                                                    };
-                                                    let min_m = i_field(&r, &["min_seeding_time_mins"]).max(0) as f64 / 60.0;
-                                                    let max_m = r.get("max_seeding_time_mins").and_then(Value::as_i64);
-                                                    let max_r = r.get("max_ratio").and_then(Value::as_f64);
-                                                    let lim_str = format!(
-                                                        "{} min{}{}",
-                                                        format_seed_hours(min_m),
-                                                        max_m.map(|m| format!(" / {} max", format_seed_hours(m as f64 / 60.0))).unwrap_or_default(),
-                                                        max_r.map(|mr| format!(" / Ratio {mr:.2}")).unwrap_or_default(),
-                                                    );
-                                                    let cleanup = b_field(&r, &["cleanup"]);
-                                                    let enabled = b_field(&r, &["enabled"]);
-                                                    let id_del = id;
-
-                                                    view! {
-                                                        <tr>
-                                                            <td><strong><SensitiveText text=name /></strong></td>
-                                                            <td class="field-hint sensitive-text">{scope}</td>
-                                                            <td class="mono">{lim_str}</td>
-                                                            <td>
-                                                                <StatusBadge
-                                                                    tone={if cleanup { "warn" } else { "info" }}
-                                                                    label={if cleanup { "Cleanup Enabled".to_string() } else { "Tag / Limit Only".to_string() }}
-                                                                />
-                                                            </td>
-                                                            <td>
-                                                                <StatusBadge
-                                                                    tone={if enabled { "ok" } else { "info" }}
-                                                                    label={if enabled { "Enabled".to_string() } else { "Paused".to_string() }}
-                                                                />
-                                                            </td>
-                                                            <td>
-                                                                <button
-                                                                    class="btn xs danger"
-                                                                    type="button"
-                                                                    on:click=move |_| {
-                                                                        let del_id = id_del.clone();
-                                                                        spawn_local(async move {
-                                                                            match api_delete(&format!("/api/v1/guardian/rules/share_limit/{}", url_encode(&del_id))).await {
-                                                                                Ok(_) => {
-                                                                                    app.toast("ok", "Share limit rule deleted");
-                                                                                    app.trigger_refresh();
-                                                                                }
-                                                                                Err(e) => app.toast("danger", e.to_string()),
-                                                                            }
-                                                                        });
-                                                                    }
-                                                                >"Delete"</button>
-                                                            </td>
-                                                        </tr>
-                                                    }
-                                                }).collect_view()}
-                                            </tbody>
-                                        </table>
-                                    </div>
-                                </div>
-                            })}
-
-                            // Tagging Automation Rules
-                            {(!auto_rules.is_empty()).then(|| view! {
-                                <div class="subbox stack">
-                                    <strong style="font-size:var(--text-sm);">{format!("Tag Automation Rules ({})", auto_rules.len())}</strong>
-                                    <div class="table-wrap">
-                                        <table>
-                                            <thead>
-                                                <tr>
-                                                    <th>"Name"</th>
-                                                    <th>"Rule Type"</th>
-                                                    <th>"Action"</th>
-                                                    <th>"Status"</th>
-                                                    <th>"Actions"</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody>
-                                                {auto_rules.into_iter().map(|r| {
-                                                    let id = {
-                                                        let s = s_field(&r, &["id"]).to_string();
-                                                        if s.is_empty() { s_field(&r, &["name"]).to_string() } else { s }
-                                                    };
-                                                    let name = s_field(&r, &["name"]).to_string();
-                                                    let kind = humanize_token(s_field(&r, &["rule_kind", "kind"]));
-                                                    let add_tag = r.get("action").map(|a| s_field(a, &["add_tag"])).unwrap_or("");
-                                                    let set_cat = r.get("action").map(|a| s_field(a, &["set_category"])).unwrap_or("");
-                                                    let act_desc = match (add_tag.is_empty(), set_cat.is_empty()) {
-                                                        (false, false) => format!("Tag '{add_tag}' · Category '{set_cat}'"),
-                                                        (false, true) => format!("Add tag '{add_tag}'"),
-                                                        (true, false) => format!("Set category '{set_cat}'"),
-                                                        (true, true) => "Match only".to_string(),
-                                                    };
-                                                    let enabled = b_field(&r, &["enabled"]);
-                                                    let id_del = id;
-
-                                                    view! {
-                                                        <tr>
-                                                            <td><strong>{name}</strong></td>
-                                                            <td><span class="badge">{kind}</span></td>
-                                                            <td class="field-hint sensitive-text">{act_desc}</td>
-                                                            <td>
-                                                                <StatusBadge
-                                                                    tone={if enabled { "ok" } else { "info" }}
-                                                                    label={if enabled { "Enabled".to_string() } else { "Paused".to_string() }}
-                                                                />
-                                                            </td>
-                                                            <td>
-                                                                <button
-                                                                    class="btn xs danger"
-                                                                    type="button"
-                                                                    on:click=move |_| {
-                                                                        let del_id = id_del.clone();
-                                                                        spawn_local(async move {
-                                                                            match api_delete(&format!("/api/v1/guardian/rules/automation/{}", url_encode(&del_id))).await {
-                                                                                Ok(_) => {
-                                                                                    app.toast("ok", "Automation rule deleted");
-                                                                                    app.trigger_refresh();
-                                                                                }
-                                                                                Err(e) => app.toast("danger", e.to_string()),
-                                                                            }
-                                                                        });
-                                                                    }
-                                                                >"Delete"</button>
-                                                            </td>
-                                                        </tr>
-                                                    }
-                                                }).collect_view()}
-                                            </tbody>
-                                        </table>
-                                    </div>
-                                </div>
-                            })}
-
-                            <RawJsonDetails value=raw label="Inspect raw rules JSON" />
-                        </div>
+                    let mut sub_row =
+                        vec![k::span("field-hint mono sensitive-text", domain.clone())];
+                    if !tag.is_empty() {
+                        sub_row.push(k::span("badge mono", tag));
                     }
-                }}
-            </div>
-        </div>
-    }
+
+                    let mut prot_kids = Vec::new();
+                    if enforce_hnr {
+                        prot_kids.push(hk::badge_icon("ok", "HnR".to_string(), IconKind::Shield));
+                    }
+                    if prot_bonus {
+                        prot_kids.push(hk::badge_icon(
+                            "accent",
+                            "Bonus".to_string(),
+                            IconKind::Shield,
+                        ));
+                    }
+                    prot_kids.push(k::span("badge", del_pol.to_string()));
+
+                    sk::tr_cells(vec![
+                        sk::td_v(
+                            "",
+                            sk::el_s(
+                                "stack",
+                                "gap:2px;",
+                                vec![
+                                    sk::strong_cls(
+                                        "sensitive-text",
+                                        if disp.is_empty() { domain } else { disp },
+                                    ),
+                                    sk::el_s("flex wrap", "gap:4px;", sub_row),
+                                ],
+                            ),
+                        ),
+                        sk::td_t("mono", ratio_str),
+                        sk::td_t("mono", seed_str),
+                        sk::td_v("", sk::el_s("flex wrap", "gap:4px;", prot_kids)),
+                        sk::td_v(
+                            "",
+                            hk::badge_icon(
+                                if enabled { "ok" } else { "info" },
+                                if enabled {
+                                    "Enabled".to_string()
+                                } else {
+                                    "Paused".to_string()
+                                },
+                                if enabled {
+                                    IconKind::Check
+                                } else {
+                                    IconKind::Pause
+                                },
+                            ),
+                        ),
+                        sk::td_v(
+                            "",
+                            k::div(
+                                "flex wrap",
+                                vec![
+                                    k::btn(
+                                        "btn xs",
+                                        if enabled { "Pause" } else { "Enable" },
+                                        Box::new(move || {
+                                            let mut updated = r_toggle.clone();
+                                            if let Some(obj) = updated.as_object_mut() {
+                                                obj.insert("enabled".to_string(), json!(!enabled));
+                                                obj.remove("updated_at");
+                                            }
+                                            spawn_local(async move {
+                                                match api_post(
+                                                    "/api/v1/guardian/rules/tracker",
+                                                    updated,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(_) => {
+                                                        app.toast(
+                                                            "ok",
+                                                            if enabled {
+                                                                "Rule paused"
+                                                            } else {
+                                                                "Rule enabled"
+                                                            },
+                                                        );
+                                                        app.trigger_refresh();
+                                                    }
+                                                    Err(e) => app.toast("danger", e.to_string()),
+                                                }
+                                            });
+                                        }),
+                                    ),
+                                    k::btn(
+                                        "btn xs danger",
+                                        "Delete",
+                                        Box::new(move || {
+                                            let del_id = id_del.clone();
+                                            spawn_local(async move {
+                                                match api_delete(&format!(
+                                                    "/api/v1/guardian/rules/tracker/{}",
+                                                    url_encode(&del_id)
+                                                ))
+                                                .await
+                                                {
+                                                    Ok(_) => {
+                                                        app.toast("ok", "Tracker rule deleted");
+                                                        app.trigger_refresh();
+                                                    }
+                                                    Err(e) => app.toast("danger", e.to_string()),
+                                                }
+                                            });
+                                        }),
+                                    ),
+                                ],
+                            ),
+                        ),
+                    ])
+                })
+                .collect();
+            sk::table_view(
+                &[
+                    "Rule Match",
+                    "Min / Max Ratio",
+                    "Min / Max Seed",
+                    "Protections & Policy",
+                    "Status",
+                    "Actions",
+                ],
+                rows,
+            )
+        };
+
+        let mut stack_kids = vec![tracker_view];
+
+        // Share Limit Rules (qbit_manage style)
+        if !share_rules.is_empty() {
+            let sl_len = share_rules.len();
+            let rows: Vec<AnyView> = share_rules
+                .into_iter()
+                .map(|r| {
+                    let id = {
+                        let s = s_field(&r, &["id"]).to_string();
+                        if s.is_empty() {
+                            s_field(&r, &["name"]).to_string()
+                        } else {
+                            s
+                        }
+                    };
+                    let name = s_field(&r, &["name"]).to_string();
+                    let doms = join_str_arr(&r, "tracker_domains");
+                    let cats = join_str_arr(&r, "include_categories");
+                    let scope = match (doms.is_empty(), cats.is_empty()) {
+                        (false, false) => format!("{doms} · {cats}"),
+                        (false, true) => doms,
+                        (true, false) => format!("Categories: {cats}"),
+                        (true, true) => "All transfers".to_string(),
+                    };
+                    let min_m = i_field(&r, &["min_seeding_time_mins"]).max(0) as f64 / 60.0;
+                    let max_m = r.get("max_seeding_time_mins").and_then(Value::as_i64);
+                    let max_r = r.get("max_ratio").and_then(Value::as_f64);
+                    let lim_str = format!(
+                        "{} min{}{}",
+                        format_seed_hours(min_m),
+                        max_m
+                            .map(|m| format!(" / {} max", format_seed_hours(m as f64 / 60.0)))
+                            .unwrap_or_default(),
+                        max_r
+                            .map(|mr| format!(" / Ratio {mr:.2}"))
+                            .unwrap_or_default(),
+                    );
+                    let cleanup = b_field(&r, &["cleanup"]);
+                    let enabled = b_field(&r, &["enabled"]);
+                    let id_del = id;
+
+                    sk::tr_cells(vec![
+                        sk::td_v("", sk::strong_cls("sensitive-text", name)),
+                        sk::td_t("field-hint sensitive-text", scope),
+                        sk::td_t("mono", lim_str),
+                        sk::td_v(
+                            "",
+                            sk::status_badge(
+                                if cleanup { "warn" } else { "info" },
+                                if cleanup {
+                                    "Cleanup Enabled".to_string()
+                                } else {
+                                    "Tag / Limit Only".to_string()
+                                },
+                            ),
+                        ),
+                        sk::td_v(
+                            "",
+                            sk::status_badge(
+                                if enabled { "ok" } else { "info" },
+                                if enabled {
+                                    "Enabled".to_string()
+                                } else {
+                                    "Paused".to_string()
+                                },
+                            ),
+                        ),
+                        sk::td_v(
+                            "",
+                            k::btn(
+                                "btn xs danger",
+                                "Delete",
+                                Box::new(move || {
+                                    let del_id = id_del.clone();
+                                    spawn_local(async move {
+                                        match api_delete(&format!(
+                                            "/api/v1/guardian/rules/share_limit/{}",
+                                            url_encode(&del_id)
+                                        ))
+                                        .await
+                                        {
+                                            Ok(_) => {
+                                                app.toast("ok", "Share limit rule deleted");
+                                                app.trigger_refresh();
+                                            }
+                                            Err(e) => app.toast("danger", e.to_string()),
+                                        }
+                                    });
+                                }),
+                            ),
+                        ),
+                    ])
+                })
+                .collect();
+            stack_kids.push(k::div(
+                "subbox stack",
+                vec![
+                    k::div(
+                        "row",
+                        vec![sk::strong_s(
+                            "font-size:var(--text-sm);",
+                            format!("Share Limit Rules ({sl_len})"),
+                        )],
+                    ),
+                    sk::table_view(
+                        &[
+                            "Rule",
+                            "Scope",
+                            "Seed / Ratio Limits",
+                            "Cleanup",
+                            "Status",
+                            "Actions",
+                        ],
+                        rows,
+                    ),
+                ],
+            ));
+        }
+
+        // Tagging Automation Rules
+        if !auto_rules.is_empty() {
+            let ar_len = auto_rules.len();
+            let rows: Vec<AnyView> = auto_rules
+                .into_iter()
+                .map(|r| {
+                    let id = {
+                        let s = s_field(&r, &["id"]).to_string();
+                        if s.is_empty() {
+                            s_field(&r, &["name"]).to_string()
+                        } else {
+                            s
+                        }
+                    };
+                    let name = s_field(&r, &["name"]).to_string();
+                    let kind = humanize_token(s_field(&r, &["rule_kind", "kind"]));
+                    let add_tag = r
+                        .get("action")
+                        .map(|a| s_field(a, &["add_tag"]))
+                        .unwrap_or("");
+                    let set_cat = r
+                        .get("action")
+                        .map(|a| s_field(a, &["set_category"]))
+                        .unwrap_or("");
+                    let act_desc = match (add_tag.is_empty(), set_cat.is_empty()) {
+                        (false, false) => format!("Tag '{add_tag}' · Category '{set_cat}'"),
+                        (false, true) => format!("Add tag '{add_tag}'"),
+                        (true, false) => format!("Set category '{set_cat}'"),
+                        (true, true) => "Match only".to_string(),
+                    };
+                    let enabled = b_field(&r, &["enabled"]);
+                    let id_del = id;
+
+                    sk::tr_cells(vec![
+                        sk::td_v("", k::strong(name)),
+                        sk::td_v("", k::span("badge", kind)),
+                        sk::td_t("field-hint sensitive-text", act_desc),
+                        sk::td_v(
+                            "",
+                            sk::status_badge(
+                                if enabled { "ok" } else { "info" },
+                                if enabled {
+                                    "Enabled".to_string()
+                                } else {
+                                    "Paused".to_string()
+                                },
+                            ),
+                        ),
+                        sk::td_v(
+                            "",
+                            k::btn(
+                                "btn xs danger",
+                                "Delete",
+                                Box::new(move || {
+                                    let del_id = id_del.clone();
+                                    spawn_local(async move {
+                                        match api_delete(&format!(
+                                            "/api/v1/guardian/rules/automation/{}",
+                                            url_encode(&del_id)
+                                        ))
+                                        .await
+                                        {
+                                            Ok(_) => {
+                                                app.toast("ok", "Automation rule deleted");
+                                                app.trigger_refresh();
+                                            }
+                                            Err(e) => app.toast("danger", e.to_string()),
+                                        }
+                                    });
+                                }),
+                            ),
+                        ),
+                    ])
+                })
+                .collect();
+            stack_kids.push(k::div(
+                "subbox stack",
+                vec![
+                    sk::strong_s(
+                        "font-size:var(--text-sm);",
+                        format!("Tag Automation Rules ({ar_len})"),
+                    ),
+                    sk::table_view(&["Name", "Rule Type", "Action", "Status", "Actions"], rows),
+                ],
+            ));
+        }
+
+        stack_kids.push(hk::raw_json(raw, "Inspect raw rules JSON"));
+        k::div("stack", stack_kids)
+    }));
+
+    k::div(
+        "stack",
+        vec![k::div(
+            "card",
+            vec![head, auto_dry_callout, add_form, tables],
+        )],
+    )
 }
 
-#[component]
-fn OrphansTab(
+fn orphans_tab(
+    app: AppState,
     audit: RwSignal<Value>,
     orphans_val: RwSignal<Value>,
     orphan_scanning: RwSignal<bool>,
     orphan_scan_report: RwSignal<Option<Value>>,
     orphan_dry_purge_out: RwSignal<Option<Value>>,
-) -> impl IntoView {
-    let app = expect_context::<AppState>();
+) -> AnyView {
     let staging_id = RwSignal::new(Option::<String>::None);
     let restoring_id = RwSignal::new(Option::<String>::None);
-    let purging_dry = RwSignal::new(false);
-    let show_history = RwSignal::new(false);
+    let purging_dry = hk::sig_bool(false);
+    let show_history = hk::sig_bool(false);
 
-    view! {
-        <div class="stack">
-            <div class="card">
-                <div class="card-head">
-                    <div>
-                        <div class="card-title">"Orphans & .RecycleBin Staging"</div>
-                        <div class="card-sub">"Unlinked files (nlink ≤ 1) in download roots are staged safely to .RecycleBin before TTL expiry purge"</div>
-                    </div>
-                    <div class="ops-action-bar">
-                        <button
-                            class="btn sm primary"
-                            type="button"
-                            disabled=move || orphan_scanning.get()
-                            on:click=move |_| {
-                                orphan_scanning.set(true);
-                                spawn_local(async move {
-                                    let res = api_post("/api/v1/guardian/orphans/scan", json!({})).await;
-                                    let _ = orphan_scanning.try_set(false);
-                                    match res {
-                                        Ok(v) => {
-                                            let aborted = b_field(&v, &["aborted"]);
-                                            let found = i_field(&v, &["total_candidates", "found"]).max(0);
-                                            let _ = orphan_scan_report.try_set(Some(v));
-                                            if aborted {
-                                                app.toast("warn", "Orphan scan aborted safely (fail-closed guard)");
-                                            } else {
-                                                app.toast("ok", format!("Orphan scan complete: {found} candidate(s)"));
-                                            }
-                                            app.trigger_refresh();
+    let head = k::div(
+        "card-head",
+        vec![
+            k::div(
+                "",
+                vec![
+                    k::div_text("card-title", "Orphans & .RecycleBin Staging".to_string()),
+                    k::div_text(
+                        "card-sub",
+                        "Unlinked files (nlink ≤ 1) in download roots are staged safely to .RecycleBin before TTL expiry purge"
+                            .to_string(),
+                    ),
+                ],
+            ),
+            k::div(
+                "ops-action-bar",
+                vec![
+                    hk::btn_busy_lbl(
+                        "btn sm primary",
+                        "Scan Orphans",
+                        "Scanning...",
+                        Box::new(move || orphan_scanning.get()),
+                        Box::new(move || {
+                            orphan_scanning.set(true);
+                            spawn_local(async move {
+                                let res = api_post("/api/v1/guardian/orphans/scan", json!({})).await;
+                                let _ = orphan_scanning.try_set(false);
+                                match res {
+                                    Ok(v) => {
+                                        let aborted = b_field(&v, &["aborted"]);
+                                        let found =
+                                            i_field(&v, &["total_candidates", "found"]).max(0);
+                                        let _ = orphan_scan_report.try_set(Some(v));
+                                        if aborted {
+                                            app.toast(
+                                                "warn",
+                                                "Orphan scan aborted safely (fail-closed guard)",
+                                            );
+                                        } else {
+                                            app.toast(
+                                                "ok",
+                                                format!(
+                                                    "Orphan scan complete: {found} candidate(s)"
+                                                ),
+                                            );
                                         }
-                                        Err(e) => app.toast("danger", format!("Orphan scan failed: {e}")),
+                                        app.trigger_refresh();
                                     }
-                                });
-                            }
-                        >
-                            {move || if orphan_scanning.get() { "Scanning..." } else { "Scan Orphans" }}
-                        </button>
-                        <button
-                            class="btn sm"
-                            type="button"
-                            disabled=move || purging_dry.get()
-                            on:click=move |_| {
-                                purging_dry.set(true);
-                                spawn_local(async move {
-                                    let res = api_post("/api/v1/guardian/orphans/purge", json!({ "dry_run": true })).await;
-                                    let _ = purging_dry.try_set(false);
-                                    match res {
-                                        Ok(v) => {
-                                            let cnt = arr_field(&v, &["purged"]).len();
-                                            let _ = orphan_dry_purge_out.try_set(Some(v));
-                                            app.toast("ok", format!("Dry-run purge: {cnt} expired file(s) ready"));
-                                        }
-                                        Err(e) => app.toast("danger", format!("Dry-run purge failed: {e}")),
+                                    Err(e) => {
+                                        app.toast("danger", format!("Orphan scan failed: {e}"))
                                     }
-                                });
-                            }
-                        >
-                            {move || if purging_dry.get() { "Checking..." } else { "Preview Expired Purge" }}
-                        </button>
-                        <button
-                            class="btn sm danger"
-                            type="button"
-                            on:click=move |_| {
-                                let items = arr_field(&orphans_val.get_untracked(), &["items", "orphans"]).to_vec();
-                                let staged_cnt = items
-                                    .iter()
-                                    .filter(|o| s_field(o, &["state"]).eq_ignore_ascii_case("staged"))
-                                    .count();
-                                app.danger_confirm.set(Some(DangerConfirmReq {
-                                    title: "Purge Expired .RecycleBin Files".to_string(),
-                                    subtitle: format!("{staged_cnt} file(s) currently staged in .RecycleBin"),
-                                    blast_summary: "Permanently deletes staged .RecycleBin orphan files whose retention TTL has expired. Each file is re-checked for nlink <= 1 before unlinking.".to_string(),
-                                    confirm_label: "Purge .RecycleBin".to_string(),
-                                    ack_label: None,
-                                    endpoint: "/api/v1/guardian/orphans/purge".to_string(),
-                                    method: "POST".to_string(),
-                                    payload: json!({ "dry_run": false }),
-                                    on_done_msg: "Expired .RecycleBin files purged".to_string(),
-                                }));
-                            }
-                        >
-                            "Purge .RecycleBin"
-                        </button>
-                    </div>
-                </div>
-
-                // Scan Report Callout
-                {move || orphan_scan_report.get().map(|rep| {
-                    let aborted = b_field(&rep, &["aborted"]);
-                    let reason = s_field(&rep, &["abort_reason"]).to_string();
-                    let total = i_field(&rep, &["total_candidates", "found"]).max(0);
-                    let empty_dirs = arr_field(&rep, &["empty_dirs"]).len();
-                    let cls = if aborted { "ops-callout warn" } else { "ops-callout info" };
-                    view! {
-                        <div class=cls>
-                            <div class="flex wrap">
-                                <strong>{if aborted { "Orphan Scan Fail-Closed Guard:" } else { "Latest Orphan Scan:" }}</strong>
-                                {if aborted {
-                                    view! { <span>{if reason.is_empty() { "Backend hydration incomplete; scan aborted to protect active transfers.".to_string() } else { reason }}</span> }.into_any()
-                                } else {
-                                    view! {
-                                        <span class="flex wrap">
-                                            <span class="badge mono">{format!("Candidates: {total}")}</span>
-                                            <span class="badge mono">{format!("Empty dirs: {empty_dirs}")}</span>
-                                        </span>
-                                    }.into_any()
-                                }}
-                            </div>
-                            <button class="btn xs ghost" type="button" on:click=move |_| orphan_scan_report.set(None)>
-                                <Icon kind=IconKind::Close size=13 />
-                                <span>"Dismiss"</span>
-                            </button>
-                        </div>
-                    }
-                })}
-
-                // Dry-Run Purge Callout
-                {move || orphan_dry_purge_out.get().map(|rep| {
-                    let purged = arr_field(&rep, &["purged"]).to_vec();
-                    let skipped = arr_field(&rep, &["skipped"]).len();
-                    view! {
-                        <div class={if purged.is_empty() { "ops-callout ok" } else { "ops-callout warn" }}>
-                            <div class="stack" style="flex:1 1 260px;gap:4px;">
-                                <div class="flex wrap">
-                                    <strong>"Expired .RecycleBin Purge Preview (Dry-Run):"</strong>
-                                    <span class="badge mono">{format!("Would purge: {}", purged.len())}</span>
-                                    <span class="badge mono">{format!("Skipped: {skipped}")}</span>
-                                </div>
-                                {(!purged.is_empty()).then(|| view! {
-                                    <div class="field-hint mono sensitive-text">
-                                        {purged.iter().filter_map(Value::as_str).take(5).collect::<Vec<_>>().join(" · ")}
-                                    </div>
-                                })}
-                            </div>
-                            <button class="btn xs ghost" type="button" on:click=move |_| orphan_dry_purge_out.set(None)>
-                                <Icon kind=IconKind::Close size=13 />
-                                <span>"Dismiss"</span>
-                            </button>
-                        </div>
-                    }
-                })}
-
-                {move || {
-                    let raw = orphans_val.get();
-                    let items = arr_field(&raw, &["items", "orphans"]).to_vec();
-                    let audit_snap = audit.get();
-                    let audit_orphan_paths = arr_field(&audit_snap, &["orphan_files"]).to_vec();
-
-                    let mut detected = Vec::new();
-                    let mut staged = Vec::new();
-                    let mut past = Vec::new();
-                    for it in items {
-                        match s_field(&it, &["state"]).to_ascii_lowercase().as_str() {
-                            "staged" => staged.push(it),
-                            "restored" | "purged" => past.push(it),
-                            _ => detected.push(it),
-                        }
-                    }
-
-                    view! {
-                        <div class="stack">
-                            // Detected Orphans Table
-                            <div class="subbox stack">
-                                <div class="row">
-                                    <strong style="font-size:var(--text-sm);">{format!("Detected Orphan Files ({})", detected.len())}</strong>
-                                    <span class="field-hint">"Files on disk unreferenced by transfers, library, or cross-seeds"</span>
-                                </div>
-                                {if detected.is_empty() {
-                                    if !audit_orphan_paths.is_empty() {
-                                        view! {
-                                            <div class="ops-callout info">
-                                                <span>{format!("Audit noted {} unlinked file(s) in download roots. Click Scan Orphans above to inspect inodes and enable staging.", audit_orphan_paths.len())}</span>
-                                            </div>
-                                        }.into_any()
-                                    } else {
-                                        view! {
-                                            <EmptyState
-                                                title="No detected orphan files".to_string()
-                                                detail="Click Scan Orphans to scan download roots with fail-closed inode protection.".to_string()
-                                            />
-                                        }.into_any()
-                                    }
-                                } else {
-                                    view! {
-                                        <div class="table-wrap" style="max-height:320px;">
-                                            <table>
-                                                <thead>
-                                                    <tr>
-                                                        <th>"Original Path"</th>
-                                                        <th>"Size"</th>
-                                                        <th>"Disk Links"</th>
-                                                        <th>"First Seen"</th>
-                                                        <th>"Action"</th>
-                                                    </tr>
-                                                </thead>
-                                                <tbody>
-                                                    {detected.into_iter().map(|o| {
-                                                        let id = s_field(&o, &["id"]).to_string();
-                                                        let id_act = id.clone();
-                                                        let id_lbl = id.clone();
-                                                        let id_cmp = id;
-                                                        let path = s_field(&o, &["original_path", "path"]).to_string();
-                                                        let sz = fmt_bytes(i_field(&o, &["size_bytes", "size"]).max(0) as u64);
-                                                        let nlink = i_field(&o, &["nlink_at_scan", "nlink"]).max(1);
-                                                        let seen = s_field(&o, &["first_seen_at", "modified_at", "updated_at"]);
-                                                        view! {
-                                                            <tr>
-                                                                <td class="mono"><SensitiveText text=path /></td>
-                                                                <td class="mono">{sz}</td>
-                                                                <td class="mono">{format!("{nlink} ({})", if nlink > 1 { "shared" } else { "unshared" })}</td>
-                                                                <td>{time_cell(seen)}</td>
-                                                                <td>
-                                                                    <button
-                                                                        class="btn xs warning"
-                                                                        type="button"
-                                                                        disabled=move || staging_id.get().as_deref() == Some(id_cmp.as_str())
-                                                                        on:click=move |_| {
-                                                                            let oid = id_act.clone();
-                                                                            staging_id.set(Some(oid.clone()));
-                                                                            spawn_local(async move {
-                                                                                let res = api_post(
-                                                                                    "/api/v1/guardian/orphans/stage",
-                                                                                    json!({ "ids": [oid], "dry_run": false }),
-                                                                                )
-                                                                                .await;
-                                                                                let _ = staging_id.try_set(None);
-                                                                                match res {
-                                                                                    Ok(v) => {
-                                                                                        let staged_n = arr_field(&v, &["staged"]).len();
-                                                                                        let skipped_n = arr_field(&v, &["skipped"]).len();
-                                                                                        if b_field(&v, &["dry_run"]) {
-                                                                                            app.toast("warn", format!("Dry-run policy active: {staged_n} would stage, {skipped_n} skipped"));
-                                                                                        } else if staged_n > 0 {
-                                                                                            app.toast("ok", format!("Staged {staged_n} file(s) to .RecycleBin"));
-                                                                                            app.trigger_refresh();
-                                                                                        } else {
-                                                                                            let first_skip = arr_field(&v, &["skipped"])
-                                                                                                .first()
-                                                                                                .and_then(Value::as_str)
-                                                                                                .unwrap_or("file protected or skipped");
-                                                                                            app.toast("warn", format!("Skipped: {first_skip}"));
-                                                                                        }
-                                                                                    }
-                                                                                    Err(e) => app.toast("danger", format!("Stage failed: {e}")),
-                                                                                }
-                                                                            });
-                                                                        }
-                                                                    >
-                                                                        {move || {
-                                                                            if staging_id.get().as_deref() == Some(id_lbl.as_str()) {
-                                                                                "Staging..."
-                                                                            } else {
-                                                                                "Stage to .RecycleBin"
-                                                                            }
-                                                                        }}
-                                                                    </button>
-                                                                </td>
-                                                            </tr>
-                                                        }
-                                                    }).collect_view()}
-                                                </tbody>
-                                            </table>
-                                        </div>
-                                    }.into_any()
-                                }}
-                            </div>
-
-                            // Staged .RecycleBin Table
-                            <div class="subbox stack">
-                                <div class="row">
-                                    <strong style="font-size:var(--text-sm);">{format!(".RecycleBin Staged Files ({})", staged.len())}</strong>
-                                    <span class="field-hint">"Reversible staging — click Restore to move a file back to its original path"</span>
-                                </div>
-                                {if staged.is_empty() {
-                                    view! {
-                                        <EmptyState
-                                            title="No files staged in .RecycleBin".to_string()
-                                            detail="Staged orphans wait here until their retention TTL expires or you restore them.".to_string()
-                                        />
-                                    }.into_any()
-                                } else {
-                                    view! {
-                                        <div class="table-wrap" style="max-height:320px;">
-                                            <table>
-                                                <thead>
-                                                    <tr>
-                                                        <th>"Original Path"</th>
-                                                        <th>"Staged Path"</th>
-                                                        <th>"Size"</th>
-                                                        <th>"Staged"</th>
-                                                        <th>"Purge After"</th>
-                                                        <th>"Action"</th>
-                                                    </tr>
-                                                </thead>
-                                                <tbody>
-                                                    {staged.into_iter().map(|o| {
-                                                        let id = s_field(&o, &["id"]).to_string();
-                                                        let id_act = id.clone();
-                                                        let id_lbl = id.clone();
-                                                        let id_cmp = id;
-                                                        let orig = s_field(&o, &["original_path"]).to_string();
-                                                        let stg = s_field(&o, &["staged_path"]).to_string();
-                                                        let sz = fmt_bytes(i_field(&o, &["size_bytes", "size"]).max(0) as u64);
-                                                        let staged_at = s_field(&o, &["staged_at"]);
-                                                        let purge_after = s_field(&o, &["purge_after"]);
-                                                        view! {
-                                                            <tr>
-                                                                <td class="mono"><SensitiveText text=orig /></td>
-                                                                <td class="mono"><SensitiveText text={if stg.is_empty() { "—".to_string() } else { stg }} /></td>
-                                                                <td class="mono">{sz}</td>
-                                                                <td>{time_cell(staged_at)}</td>
-                                                                <td>{time_cell(purge_after)}</td>
-                                                                <td>
-                                                                    <button
-                                                                        class="btn xs primary"
-                                                                        type="button"
-                                                                        disabled=move || restoring_id.get().as_deref() == Some(id_cmp.as_str())
-                                                                        on:click=move |_| {
-                                                                            let oid = id_act.clone();
-                                                                            restoring_id.set(Some(oid.clone()));
-                                                                            spawn_local(async move {
-                                                                                let res = api_post(
-                                                                                    &format!("/api/v1/guardian/orphans/{}/restore", url_encode(&oid)),
-                                                                                    json!({}),
-                                                                                )
-                                                                                .await;
-                                                                                let _ = restoring_id.try_set(None);
-                                                                                match res {
-                                                                                    Ok(_) => {
-                                                                                        app.toast("ok", "Orphan restored to original path");
-                                                                                        app.trigger_refresh();
-                                                                                    }
-                                                                                    Err(e) => app.toast("danger", format!("Restore failed: {e}")),
-                                                                                }
-                                                                            });
-                                                                        }
-                                                                    >
-                                                                        {move || {
-                                                                            if restoring_id.get().as_deref() == Some(id_lbl.as_str()) {
-                                                                                "Restoring..."
-                                                                            } else {
-                                                                                "Restore"
-                                                                            }
-                                                                        }}
-                                                                    </button>
-                                                                </td>
-                                                            </tr>
-                                                        }
-                                                    }).collect_view()}
-                                                </tbody>
-                                            </table>
-                                        </div>
-                                    }.into_any()
-                                }}
-                            </div>
-
-                            // Optional History of Restored/Purged Records
-                            {(!past.is_empty()).then(|| {
-                                let past_len = past.len();
-                                let past_sv = StoredValue::new(past);
-                                view! {
-                                    <div class="subbox stack">
-                                        <div class="row">
-                                            <span class="field-hint">{format!("{past_len} completed orphan record(s) (restored / purged)")}</span>
-                                            <button class="btn xs" type="button" on:click=move |_| show_history.update(|v| *v = !*v)>
-                                                {move || if show_history.get() { "Hide History" } else { "Show History" }}
-                                            </button>
-                                        </div>
-                                        <Show when=move || show_history.get()>
-                                            <div class="table-wrap" style="max-height:220px;">
-                                                <table>
-                                                    <thead><tr><th>"Original Path"</th><th>"State"</th><th>"Size"</th><th>"Updated"</th></tr></thead>
-                                                    <tbody>
-                                                        {past_sv.get_value().into_iter().take(50).map(|o| {
-                                                            let path = s_field(&o, &["original_path"]).to_string();
-                                                            let (st_tone, st_icon, st_lbl) = humanize_orphan_state(s_field(&o, &["state"]));
-                                                            let sz = fmt_bytes(i_field(&o, &["size_bytes", "size"]).max(0) as u64);
-                                                            let upd = s_field(&o, &["updated_at"]).to_string();
-                                                            view! {
-                                                                <tr>
-                                                                    <td class="mono"><SensitiveText text=path /></td>
-                                                                    <td><StatusBadge tone=st_tone icon=st_icon label=st_lbl /></td>
-                                                                    <td class="mono">{sz}</td>
-                                                                    <td>{time_cell(&upd)}</td>
-                                                                </tr>
-                                                            }
-                                                        }).collect_view()}
-                                                    </tbody>
-                                                </table>
-                                            </div>
-                                        </Show>
-                                    </div>
                                 }
-                            })}
+                            });
+                        }),
+                    ),
+                    hk::btn_busy_lbl(
+                        "btn sm",
+                        "Preview Expired Purge",
+                        "Checking...",
+                        Box::new(move || purging_dry.get()),
+                        Box::new(move || {
+                            purging_dry.set(true);
+                            spawn_local(async move {
+                                let res = api_post(
+                                    "/api/v1/guardian/orphans/purge",
+                                    json!({ "dry_run": true }),
+                                )
+                                .await;
+                                let _ = purging_dry.try_set(false);
+                                match res {
+                                    Ok(v) => {
+                                        let cnt = arr_field(&v, &["purged"]).len();
+                                        let _ = orphan_dry_purge_out.try_set(Some(v));
+                                        app.toast(
+                                            "ok",
+                                            format!("Dry-run purge: {cnt} expired file(s) ready"),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        app.toast("danger", format!("Dry-run purge failed: {e}"))
+                                    }
+                                }
+                            });
+                        }),
+                    ),
+                    k::btn(
+                        "btn sm danger",
+                        "Purge .RecycleBin",
+                        Box::new(move || {
+                            let items =
+                                arr_field(&orphans_val.get_untracked(), &["items", "orphans"])
+                                    .to_vec();
+                            let staged_cnt = items
+                                .iter()
+                                .filter(|o| s_field(o, &["state"]).eq_ignore_ascii_case("staged"))
+                                .count();
+                            app.danger_confirm.set(Some(DangerConfirmReq {
+                                title: "Purge Expired .RecycleBin Files".to_string(),
+                                subtitle: format!(
+                                    "{staged_cnt} file(s) currently staged in .RecycleBin"
+                                ),
+                                blast_summary: "Permanently deletes staged .RecycleBin orphan files whose retention TTL has expired. Each file is re-checked for nlink <= 1 before unlinking.".to_string(),
+                                confirm_label: "Purge .RecycleBin".to_string(),
+                                ack_label: None,
+                                endpoint: "/api/v1/guardian/orphans/purge".to_string(),
+                                method: "POST".to_string(),
+                                payload: json!({ "dry_run": false }),
+                                on_done_msg: "Expired .RecycleBin files purged".to_string(),
+                            }));
+                        }),
+                    ),
+                ],
+            ),
+        ],
+    );
 
-                            <RawJsonDetails value=raw label="Inspect raw orphans JSON" />
-                        </div>
-                    }
-                }}
-            </div>
-        </div>
-    }
+    // Scan Report Callout
+    let scan_callout = k::dyn_v(Box::new(move || {
+        let Some(rep) = orphan_scan_report.get() else {
+            return sk::empty();
+        };
+        let aborted = b_field(&rep, &["aborted"]);
+        let reason = s_field(&rep, &["abort_reason"]).to_string();
+        let total = i_field(&rep, &["total_candidates", "found"]).max(0);
+        let empty_dirs = arr_field(&rep, &["empty_dirs"]).len();
+        let cls = if aborted {
+            "ops-callout warn"
+        } else {
+            "ops-callout info"
+        };
+        let detail = if aborted {
+            k::span(
+                "",
+                if reason.is_empty() {
+                    "Backend hydration incomplete; scan aborted to protect active transfers."
+                        .to_string()
+                } else {
+                    reason
+                },
+            )
+        } else {
+            sk::span_kids(
+                "flex wrap",
+                vec![
+                    k::span("badge mono", format!("Candidates: {total}")),
+                    k::span("badge mono", format!("Empty dirs: {empty_dirs}")),
+                ],
+            )
+        };
+        k::div(
+            cls,
+            vec![
+                k::div(
+                    "flex wrap",
+                    vec![
+                        k::strong(
+                            if aborted {
+                                "Orphan Scan Fail-Closed Guard:"
+                            } else {
+                                "Latest Orphan Scan:"
+                            }
+                            .to_string(),
+                        ),
+                        detail,
+                    ],
+                ),
+                sk::btn_icon("btn xs ghost", IconKind::Close, 13, "Dismiss", move || {
+                    orphan_scan_report.set(None);
+                }),
+            ],
+        )
+    }));
+
+    // Dry-Run Purge Callout
+    let dry_purge_callout = k::dyn_v(Box::new(move || {
+        let Some(rep) = orphan_dry_purge_out.get() else {
+            return sk::empty();
+        };
+        let purged = arr_field(&rep, &["purged"]).to_vec();
+        let skipped = arr_field(&rep, &["skipped"]).len();
+        let mut inner = vec![k::div(
+            "flex wrap",
+            vec![
+                k::strong("Expired .RecycleBin Purge Preview (Dry-Run):".to_string()),
+                k::span("badge mono", format!("Would purge: {}", purged.len())),
+                k::span("badge mono", format!("Skipped: {skipped}")),
+            ],
+        )];
+        if !purged.is_empty() {
+            inner.push(k::div_text(
+                "field-hint mono sensitive-text",
+                purged
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .take(5)
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            ));
+        }
+        k::div(
+            if purged.is_empty() {
+                "ops-callout ok"
+            } else {
+                "ops-callout warn"
+            },
+            vec![
+                sk::el_s("stack", "flex:1 1 260px;gap:4px;", inner),
+                sk::btn_icon("btn xs ghost", IconKind::Close, 13, "Dismiss", move || {
+                    orphan_dry_purge_out.set(None);
+                }),
+            ],
+        )
+    }));
+
+    let body = k::dyn_v(Box::new(move || {
+        let raw = orphans_val.get();
+        let items = arr_field(&raw, &["items", "orphans"]).to_vec();
+        let audit_snap = audit.get();
+        let audit_orphan_paths = arr_field(&audit_snap, &["orphan_files"]).to_vec();
+
+        let mut detected = Vec::new();
+        let mut staged = Vec::new();
+        let mut past = Vec::new();
+        for it in items {
+            match s_field(&it, &["state"]).to_ascii_lowercase().as_str() {
+                "staged" => staged.push(it),
+                "restored" | "purged" => past.push(it),
+                _ => detected.push(it),
+            }
+        }
+
+        // Detected Orphans Table
+        let det_len = detected.len();
+        let detected_body = if detected.is_empty() {
+            if !audit_orphan_paths.is_empty() {
+                k::div(
+                    "ops-callout info",
+                    vec![k::span(
+                        "",
+                        format!(
+                            "Audit noted {} unlinked file(s) in download roots. Click Scan Orphans above to inspect inodes and enable staging.",
+                            audit_orphan_paths.len()
+                        ),
+                    )],
+                )
+            } else {
+                sk::empty_state(
+                    "No detected orphan files",
+                    "Click Scan Orphans to scan download roots with fail-closed inode protection.",
+                )
+            }
+        } else {
+            let rows: Vec<AnyView> = detected
+                .into_iter()
+                .map(|o| {
+                    let id = s_field(&o, &["id"]).to_string();
+                    let id_act = id.clone();
+                    let id_cmp = id;
+                    let path = s_field(&o, &["original_path", "path"]).to_string();
+                    let sz = fmt_bytes(i_field(&o, &["size_bytes", "size"]).max(0) as u64);
+                    let nlink = i_field(&o, &["nlink_at_scan", "nlink"]).max(1);
+                    let seen = s_field(&o, &["first_seen_at", "modified_at", "updated_at"]);
+                    sk::tr_cells(vec![
+                        sk::td_v("mono", sk::sensitive(path)),
+                        sk::td_t("mono", sz),
+                        sk::td_t(
+                            "mono",
+                            format!(
+                                "{nlink} ({})",
+                                if nlink > 1 { "shared" } else { "unshared" }
+                            ),
+                        ),
+                        sk::td_v("", time_cell(seen)),
+                        sk::td_v(
+                            "",
+                            hk::btn_busy_lbl(
+                                "btn xs warning",
+                                "Stage to .RecycleBin",
+                                "Staging...",
+                                Box::new(move || {
+                                    staging_id.get().as_deref() == Some(id_cmp.as_str())
+                                }),
+                                Box::new(move || {
+                                    let oid = id_act.clone();
+                                    staging_id.set(Some(oid.clone()));
+                                    spawn_local(async move {
+                                        let res = api_post(
+                                            "/api/v1/guardian/orphans/stage",
+                                            json!({ "ids": [oid], "dry_run": false }),
+                                        )
+                                        .await;
+                                        let _ = staging_id.try_set(None);
+                                        match res {
+                                            Ok(v) => {
+                                                let staged_n = arr_field(&v, &["staged"]).len();
+                                                let skipped_n = arr_field(&v, &["skipped"]).len();
+                                                if b_field(&v, &["dry_run"]) {
+                                                    app.toast(
+                                                        "warn",
+                                                        format!(
+                                                            "Dry-run policy active: {staged_n} would stage, {skipped_n} skipped"
+                                                        ),
+                                                    );
+                                                } else if staged_n > 0 {
+                                                    app.toast(
+                                                        "ok",
+                                                        format!(
+                                                            "Staged {staged_n} file(s) to .RecycleBin"
+                                                        ),
+                                                    );
+                                                    app.trigger_refresh();
+                                                } else {
+                                                    let first_skip = arr_field(&v, &["skipped"])
+                                                        .first()
+                                                        .and_then(Value::as_str)
+                                                        .unwrap_or("file protected or skipped");
+                                                    app.toast(
+                                                        "warn",
+                                                        format!("Skipped: {first_skip}"),
+                                                    );
+                                                }
+                                            }
+                                            Err(e) => {
+                                                app.toast("danger", format!("Stage failed: {e}"))
+                                            }
+                                        }
+                                    });
+                                }),
+                            ),
+                        ),
+                    ])
+                })
+                .collect();
+            hk::table_raw(
+                &[
+                    "Original Path",
+                    "Size",
+                    "Disk Links",
+                    "First Seen",
+                    "Action",
+                ],
+                "max-height:320px;",
+                rows,
+            )
+        };
+
+        let detected_box = k::div(
+            "subbox stack",
+            vec![
+                k::div(
+                    "row",
+                    vec![
+                        sk::strong_s(
+                            "font-size:var(--text-sm);",
+                            format!("Detected Orphan Files ({det_len})"),
+                        ),
+                        k::span(
+                            "field-hint",
+                            "Files on disk unreferenced by transfers, library, or cross-seeds"
+                                .to_string(),
+                        ),
+                    ],
+                ),
+                detected_body,
+            ],
+        );
+
+        // Staged .RecycleBin Table
+        let stg_len = staged.len();
+        let staged_body = if staged.is_empty() {
+            sk::empty_state(
+                "No files staged in .RecycleBin",
+                "Staged orphans wait here until their retention TTL expires or you restore them.",
+            )
+        } else {
+            let rows: Vec<AnyView> = staged
+                .into_iter()
+                .map(|o| {
+                    let id = s_field(&o, &["id"]).to_string();
+                    let id_act = id.clone();
+                    let id_cmp = id;
+                    let orig = s_field(&o, &["original_path"]).to_string();
+                    let stg = s_field(&o, &["staged_path"]).to_string();
+                    let sz = fmt_bytes(i_field(&o, &["size_bytes", "size"]).max(0) as u64);
+                    let staged_at = s_field(&o, &["staged_at"]);
+                    let purge_after = s_field(&o, &["purge_after"]);
+                    sk::tr_cells(vec![
+                        sk::td_v("mono", sk::sensitive(orig)),
+                        sk::td_v(
+                            "mono",
+                            sk::sensitive(if stg.is_empty() {
+                                "—".to_string()
+                            } else {
+                                stg
+                            }),
+                        ),
+                        sk::td_t("mono", sz),
+                        sk::td_v("", time_cell(staged_at)),
+                        sk::td_v("", time_cell(purge_after)),
+                        sk::td_v(
+                            "",
+                            hk::btn_busy_lbl(
+                                "btn xs primary",
+                                "Restore",
+                                "Restoring...",
+                                Box::new(move || {
+                                    restoring_id.get().as_deref() == Some(id_cmp.as_str())
+                                }),
+                                Box::new(move || {
+                                    let oid = id_act.clone();
+                                    restoring_id.set(Some(oid.clone()));
+                                    spawn_local(async move {
+                                        let res = api_post(
+                                            &format!(
+                                                "/api/v1/guardian/orphans/{}/restore",
+                                                url_encode(&oid)
+                                            ),
+                                            json!({}),
+                                        )
+                                        .await;
+                                        let _ = restoring_id.try_set(None);
+                                        match res {
+                                            Ok(_) => {
+                                                app.toast("ok", "Orphan restored to original path");
+                                                app.trigger_refresh();
+                                            }
+                                            Err(e) => {
+                                                app.toast("danger", format!("Restore failed: {e}"))
+                                            }
+                                        }
+                                    });
+                                }),
+                            ),
+                        ),
+                    ])
+                })
+                .collect();
+            hk::table_raw(
+                &[
+                    "Original Path",
+                    "Staged Path",
+                    "Size",
+                    "Staged",
+                    "Purge After",
+                    "Action",
+                ],
+                "max-height:320px;",
+                rows,
+            )
+        };
+
+        let staged_box = k::div(
+            "subbox stack",
+            vec![
+                k::div(
+                    "row",
+                    vec![
+                        sk::strong_s(
+                            "font-size:var(--text-sm);",
+                            format!(".RecycleBin Staged Files ({stg_len})"),
+                        ),
+                        k::span(
+                            "field-hint",
+                            "Reversible staging — click Restore to move a file back to its original path"
+                                .to_string(),
+                        ),
+                    ],
+                ),
+                staged_body,
+            ],
+        );
+
+        let mut stack_kids = vec![detected_box, staged_box];
+
+        // Optional History of Restored/Purged Records
+        if !past.is_empty() {
+            let past_len = past.len();
+            let past_sv = StoredValue::new(past);
+            stack_kids.push(k::div(
+                "subbox stack",
+                vec![
+                    k::div(
+                        "row",
+                        vec![
+                            k::span(
+                                "field-hint",
+                                format!(
+                                    "{past_len} completed orphan record(s) (restored / purged)"
+                                ),
+                            ),
+                            sk::btn_dyn(
+                                || "btn xs",
+                                || false,
+                                move || {
+                                    if show_history.get() {
+                                        "Hide History"
+                                    } else {
+                                        "Show History"
+                                    }
+                                    .to_string()
+                                },
+                                move || show_history.update(|v| *v = !*v),
+                            ),
+                        ],
+                    ),
+                    k::show_if(
+                        Box::new(move || show_history.get()),
+                        Box::new(move || {
+                            let rows: Vec<AnyView> = past_sv
+                                .get_value()
+                                .into_iter()
+                                .take(50)
+                                .map(|o| {
+                                    let path = s_field(&o, &["original_path"]).to_string();
+                                    let (st_tone, st_icon, st_lbl) =
+                                        humanize_orphan_state(s_field(&o, &["state"]));
+                                    let sz = fmt_bytes(
+                                        i_field(&o, &["size_bytes", "size"]).max(0) as u64
+                                    );
+                                    let upd = s_field(&o, &["updated_at"]).to_string();
+                                    sk::tr_cells(vec![
+                                        sk::td_v("mono", sk::sensitive(path)),
+                                        sk::td_v("", hk::badge_icon(st_tone, st_lbl, st_icon)),
+                                        sk::td_t("mono", sz),
+                                        sk::td_v("", time_cell(&upd)),
+                                    ])
+                                })
+                                .collect();
+                            hk::table_raw(
+                                &["Original Path", "State", "Size", "Updated"],
+                                "max-height:220px;",
+                                rows,
+                            )
+                        }),
+                    ),
+                ],
+            ));
+        }
+
+        stack_kids.push(hk::raw_json(raw, "Inspect raw orphans JSON"));
+        k::div("stack", stack_kids)
+    }));
+
+    k::div(
+        "stack",
+        vec![k::div(
+            "card",
+            vec![head, scan_callout, dry_purge_callout, body],
+        )],
+    )
 }
 
-#[component]
-fn BtnSyncIntelTab(
+fn btn_sync_intel_tab(
+    app: AppState,
     btn_account: RwSignal<Value>,
     btn_sync_out: RwSignal<Value>,
     btn_intel_out: RwSignal<Value>,
     btn_xseed_hashes: RwSignal<String>,
     btn_xseed_out: RwSignal<Value>,
-) -> impl IntoView {
-    let app = expect_context::<AppState>();
-    let syncing = RwSignal::new(false);
-    let intel_loading = RwSignal::new(false);
-    let xseed_scanning = RwSignal::new(false);
-    let intel_feed_tab = RwSignal::new("news".to_string()); // news | tv_news | blog | inbox
+) -> AnyView {
+    let syncing = hk::sig_bool(false);
+    let intel_loading = hk::sig_bool(false);
+    let xseed_scanning = hk::sig_bool(false);
+    let intel_feed_tab = hk::sig_str("news"); // news | tv_news | blog | inbox
 
-    view! {
-        <div class="stack">
-            // BTN Account & H&R Live Sync Card
-            <div class="card">
-                <div class="card-head">
-                    <div>
-                        <div class="card-title">"BTN Account & H&R Live Sync"</div>
-                        <div class="card-sub">"Quota-guarded JSON-RPC sync (150/hr budget, zero HTML crawling)"</div>
-                    </div>
-                    <div class="ops-action-bar">
-                        <button
-                            class="btn sm primary"
-                            type="button"
-                            disabled=move || syncing.get()
-                            on:click=move |_| {
-                                syncing.set(true);
-                                spawn_local(async move {
-                                    let res = api_post("/api/v1/guardian/btn-sync", json!({})).await;
-                                    let _ = syncing.try_set(false);
-                                    match res {
-                                        Ok(v) => {
-                                            let _ = btn_sync_out.try_set(v);
-                                            if let Ok(acc) = api_get("/api/v1/guardian/btn-account").await {
-                                                let _ = btn_account.try_set(acc);
-                                            }
-                                            app.toast("ok", "BTN account & H&R synced");
+    let sync_card_head = k::div(
+        "card-head",
+        vec![
+            k::div(
+                "",
+                vec![
+                    k::div_text("card-title", "BTN Account & H&R Live Sync".to_string()),
+                    k::div_text(
+                        "card-sub",
+                        "Quota-guarded JSON-RPC sync (150/hr budget, zero HTML crawling)"
+                            .to_string(),
+                    ),
+                ],
+            ),
+            k::div(
+                "ops-action-bar",
+                vec![
+                    hk::btn_busy_lbl(
+                        "btn sm primary",
+                        "Sync Account Now",
+                        "Syncing...",
+                        Box::new(move || syncing.get()),
+                        Box::new(move || {
+                            syncing.set(true);
+                            spawn_local(async move {
+                                let res = api_post("/api/v1/guardian/btn-sync", json!({})).await;
+                                let _ = syncing.try_set(false);
+                                match res {
+                                    Ok(v) => {
+                                        let _ = btn_sync_out.try_set(v);
+                                        if let Ok(acc) =
+                                            api_get("/api/v1/guardian/btn-account").await
+                                        {
+                                            let _ = btn_account.try_set(acc);
                                         }
-                                        Err(e) => app.toast("danger", e.to_string()),
+                                        app.toast("ok", "BTN account & H&R synced");
                                     }
-                                });
-                            }
-                        >
-                            {move || if syncing.get() { "Syncing..." } else { "Sync Account Now" }}
-                        </button>
-                        <button
-                            class="btn sm"
-                            type="button"
-                            disabled=move || intel_loading.get()
-                            on:click=move |_| {
-                                intel_loading.set(true);
-                                spawn_local(async move {
-                                    let res = api_get("/api/v1/guardian/btn-intel").await;
-                                    let _ = intel_loading.try_set(false);
-                                    match res {
-                                        Ok(v) => {
-                                            let _ = btn_intel_out.try_set(v);
-                                            app.toast("ok", "BTN intel loaded");
-                                        }
-                                        Err(e) => app.toast("danger", e.to_string()),
-                                    }
-                                });
-                            }
-                        >
-                            {move || if intel_loading.get() { "Loading Intel..." } else { "Load BTN Intel" }}
-                        </button>
-                    </div>
-                </div>
-
-                {move || {
-                    let acc_resp = btn_account.get();
-                    let sync_rep = btn_sync_out.get();
-                    let configured = b_field(&acc_resp, &["configured"]);
-                    let horizon_ok = b_field(&acc_resp, &["horizon_btn_configured"]);
-                    let xseed_ok = b_field(&acc_resp, &["crossseed_btn_configured"]);
-                    let acc_obj = acc_resp.get("account").filter(|v| !v.is_null());
-
-                    let user_class = {
-                        let s = s_field(&sync_rep, &["user_class"]);
-                        if !s.is_empty() {
-                            s.to_string()
-                        } else {
-                            acc_obj
-                                .map(|a| s_field(a, &["user_class"]).to_string())
-                                .filter(|x| !x.is_empty())
-                                .unwrap_or_else(|| "—".to_string())
-                        }
-                    };
-                    let hnr_count = if !sync_rep.is_null() && sync_rep.get("hnr_count").is_some() {
-                        i_field(&sync_rep, &["hnr_count"]).max(0)
-                    } else {
-                        acc_obj.map(|a| i_field(a, &["hnr_count"]).max(0)).unwrap_or(0)
-                    };
-                    let bonus_points = if !sync_rep.is_null() && sync_rep.get("bonus_points").is_some() {
-                        f_field(&sync_rep, &["bonus_points"])
-                    } else {
-                        acc_obj.map(|a| f_field(a, &["bonus_points"])).unwrap_or(0.0)
-                    };
-                    let lumens = if !sync_rep.is_null() && sync_rep.get("lumens").is_some() {
-                        f_field(&sync_rep, &["lumens"])
-                    } else {
-                        acc_obj.map(|a| f_field(a, &["lumens"])).unwrap_or(0.0)
-                    };
-                    let snatches = {
-                        let c = i_field(&acc_resp, &["recent_snatches_count"]).max(0);
-                        if c > 0 || sync_rep.is_null() {
-                            c
-                        } else {
-                            i_field(&sync_rep, &["synced_snatches"]).max(0)
-                        }
-                    };
-                    let synced_at = {
-                        let s = s_field(&sync_rep, &["synced_at"]);
-                        if !s.is_empty() {
-                            s.to_string()
-                        } else {
-                            acc_obj
-                                .map(|a| s_field(a, &["synced_at"]).to_string())
-                                .unwrap_or_default()
-                        }
-                    };
-                    let alerts = arr_field(&sync_rep, &["active_alerts"]).to_vec();
-
-                    view! {
-                        <div class="stack">
-                            <div class="flex wrap" style="gap:6px;">
-                                <StatusBadge
-                                    tone={if configured { "ok" } else { "warn" }}
-                                    icon={if configured { IconKind::Check } else { IconKind::Warn }}
-                                    label={if configured { "BTN API Key Configured".to_string() } else { "BTN API Key Not Set (btn.api_key)".to_string() }}
-                                />
-                                <StatusBadge
-                                    tone={if horizon_ok { "ok" } else { "info" }}
-                                    label={if horizon_ok { "Horizon RPC Ready".to_string() } else { "Horizon RPC Offline".to_string() }}
-                                />
-                                <StatusBadge
-                                    tone={if xseed_ok { "ok" } else { "info" }}
-                                    label={if xseed_ok { "Cross-Seed RPC Ready".to_string() } else { "Cross-Seed RPC Offline".to_string() }}
-                                />
-                                {(!synced_at.is_empty()).then(|| view! {
-                                    <span class="badge mono">{format!("Last synced: {}", short_iso_time(&synced_at))}</span>
-                                })}
-                            </div>
-
-                            {(!acc_resp.is_null() && !configured).then(|| view! {
-                                <div class="ops-callout info">
-                                    <span>"Configure secret `btn.api_key` in Settings → Secrets Vault to enable quota-guarded BTN H&R monitoring and intel feeds."</span>
-                                </div>
-                            })}
-
-                            {(!alerts.is_empty()).then(|| view! {
-                                <div class="ops-callout danger" role="alert">
-                                    <div class="stack" style="gap:4px;">
-                                        <strong>{format!("Active BTN Alerts ({})", alerts.len())}</strong>
-                                        {alerts.into_iter().filter_map(|v| v.as_str().map(ToString::to_string)).map(|msg| {
-                                            view! { <div class="sensitive-text">{msg}</div> }
-                                        }).collect_view()}
-                                    </div>
-                                </div>
-                            })}
-
-                            <div class="kpi-grid">
-                                <KpiCard
-                                    label="User Class".to_string()
-                                    value=user_class
-                                    detail="broadcasthe.net".to_string()
-                                />
-                                <KpiCard
-                                    label="Active H&Rs".to_string()
-                                    value=hnr_count.to_string()
-                                    detail={if hnr_count == 0 {
-                                        "Good standing".to_string()
-                                    } else if hnr_count > 15 {
-                                        "CRITICAL: >15 disables account".to_string()
-                                    } else {
-                                        "Halts BP earning until cleared".to_string()
-                                    }}
-                                    tone={if hnr_count > 15 { "danger" } else if hnr_count > 0 { "warn" } else { "ok" }}
-                                />
-                                <KpiCard
-                                    label="Bonus Points".to_string()
-                                    value=fmt_grouped_int(bonus_points.round() as i64)
-                                    detail=format!("{} lumens", fmt_grouped_int(lumens.round() as i64))
-                                />
-                                <KpiCard
-                                    label="Recent Snatches".to_string()
-                                    value=snatches.to_string()
-                                    detail="Tracked in Monarr DB".to_string()
-                                />
-                            </div>
-                        </div>
-                    }
-                }}
-
-                // BTN Intel Feeds Panel
-                {move || {
-                    let intel = btn_intel_out.get();
-                    if intel.is_null() {
-                        return ().into_any();
-                    }
-                    let news = arr_field(&intel, &["news"]).to_vec();
-                    let tv_news = arr_field(&intel, &["tv_news"]).to_vec();
-                    let blog = arr_field(&intel, &["blog"]).to_vec();
-                    let user_stats = arr_field(&intel, &["user_stats"]).to_vec();
-                    let inbox_obj = intel.get("inbox").cloned().unwrap_or(Value::Null);
-                    let unread = i_field(&inbox_obj, &["unread_count"]).max(0);
-                    let convs = arr_field(&inbox_obj, &["conversations"]).to_vec();
-                    let errors_map = intel
-                        .get("errors")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-                    let fetched_at = s_field(&intel, &["fetched_at"]).to_string();
-
-                    let active_tab = intel_feed_tab.get();
-                    let posts = match active_tab.as_str() {
-                        "tv_news" => tv_news.clone(),
-                        "blog" => blog.clone(),
-                        _ => news.clone(),
-                    };
-
-                    view! {
-                        <div class="subbox stack">
-                            <div class="row">
-                                <div class="flex wrap">
-                                    <strong style="font-size:var(--text-sm);">"BTN Site Intel"</strong>
-                                    {(!fetched_at.is_empty()).then(|| view! {
-                                        <span class="field-hint mono">{format!("Fetched {}", short_iso_time(&fetched_at))}</span>
-                                    })}
-                                </div>
-                                <div class="segmented">
-                                    {[
-                                        ("news", format!("News ({})", news.len())),
-                                        ("tv_news", format!("TV News ({})", tv_news.len())),
-                                        ("blog", format!("Blog ({})", blog.len())),
-                                        ("inbox", format!("Inbox ({unread} unread)")),
-                                    ]
-                                    .into_iter()
-                                    .map(|(k, lbl)| {
-                                        let ks = k.to_string();
-                                        let kcmp = ks.clone();
-                                        view! {
-                                            <button
-                                                class=move || if intel_feed_tab.get() == kcmp { "seg-btn active" } else { "seg-btn" }
-                                                type="button"
-                                                on:click=move |_| intel_feed_tab.set(ks.clone())
-                                            >{lbl}</button>
-                                        }
-                                    })
-                                    .collect_view()}
-                                </div>
-                            </div>
-
-                            {(!errors_map.is_empty()).then(|| view! {
-                                <div class="ops-callout warn">
-                                    <div class="stack" style="gap:4px;">
-                                        <strong>"Feed Warnings"</strong>
-                                        {errors_map.into_iter().map(|(k, v)| {
-                                            view! {
-                                                <div class="field-hint">{format!("{}: {}", humanize_token(&k), v.as_str().unwrap_or(""))}</div>
-                                            }
-                                        }).collect_view()}
-                                    </div>
-                                </div>
-                            })}
-
-                            {if active_tab == "inbox" {
-                                if convs.is_empty() {
-                                    view! { <div class="field-hint">"No BTN inbox conversations returned."</div> }.into_any()
-                                } else {
-                                    view! {
-                                        <div class="ops-scroll-list">
-                                            {convs.into_iter().map(|c| {
-                                                let subj = s_field(&c, &["subject"]).to_string();
-                                                let is_unread = b_field(&c, &["unread"]);
-                                                let is_sys = b_field(&c, &["is_system_notice"]);
-                                                let is_sticky = b_field(&c, &["sticky"]);
-                                                let dt = c.get("date_unix").and_then(Value::as_i64).map(format_unix_ts).unwrap_or_else(|| "—".to_string());
-                                                view! {
-                                                    <div class="ops-job-row">
-                                                        <div class="row">
-                                                            <strong class="sensitive-text">{subj}</strong>
-                                                            <div class="flex wrap">
-                                                                {is_unread.then(|| view! { <StatusBadge tone="warn" label="Unread".to_string() /> })}
-                                                                {is_sys.then(|| view! { <span class="badge info">"System Notice"</span> })}
-                                                                {is_sticky.then(|| view! { <span class="badge">"Sticky"</span> })}
-                                                                <span class="field-hint mono">{dt}</span>
-                                                            </div>
-                                                        </div>
-                                                    </div>
-                                                }
-                                            }).collect_view()}
-                                        </div>
-                                    }.into_any()
+                                    Err(e) => app.toast("danger", e.to_string()),
                                 }
-                            } else if posts.is_empty() {
-                                view! { <div class="field-hint">"No posts returned for this feed."</div> }.into_any()
-                            } else {
-                                view! {
-                                    <div class="ops-scroll-list">
-                                        {posts.into_iter().map(|p| {
-                                            let title = s_field(&p, &["title"]).to_string();
-                                            let excerpt = s_field(&p, &["excerpt"]).to_string();
-                                            let author = s_field(&p, &["author"]).to_string();
-                                            let ts = p.get("time_unix").and_then(Value::as_i64).map(format_unix_ts).unwrap_or_default();
-                                            view! {
-                                                <div class="ops-job-row">
-                                                    <div class="row">
-                                                        <strong>{title}</strong>
-                                                        <div class="flex wrap">
-                                                            {(!author.is_empty()).then(|| view! { <span class="badge">{author}</span> })}
-                                                            {(!ts.is_empty()).then(|| view! { <span class="field-hint mono">{ts}</span> })}
-                                                        </div>
-                                                    </div>
-                                                    {(!excerpt.is_empty()).then(|| view! { <div class="field-hint">{excerpt}</div> })}
-                                                </div>
-                                            }
-                                        }).collect_view()}
-                                    </div>
-                                }.into_any()
-                            }}
+                            });
+                        }),
+                    ),
+                    hk::btn_busy_lbl(
+                        "btn sm",
+                        "Load BTN Intel",
+                        "Loading Intel...",
+                        Box::new(move || intel_loading.get()),
+                        Box::new(move || {
+                            intel_loading.set(true);
+                            spawn_local(async move {
+                                let res = api_get("/api/v1/guardian/btn-intel").await;
+                                let _ = intel_loading.try_set(false);
+                                match res {
+                                    Ok(v) => {
+                                        let _ = btn_intel_out.try_set(v);
+                                        app.toast("ok", "BTN intel loaded");
+                                    }
+                                    Err(e) => app.toast("danger", e.to_string()),
+                                }
+                            });
+                        }),
+                    ),
+                ],
+            ),
+        ],
+    );
 
-                            {(!user_stats.is_empty()).then(|| view! {
-                                <div class="flex wrap" style="gap:6px;">
-                                    <span class="field-label">"Class Counts:"</span>
-                                    {user_stats.into_iter().map(|us| {
-                                        let cls_name = s_field(&us, &["class"]).to_string();
-                                        let cnt = i_field(&us, &["count"]).max(0);
-                                        view! { <span class="badge mono">{format!("{cls_name}: {cnt}")}</span> }
-                                    }).collect_view()}
-                                </div>
-                            })}
+    let account_summary = k::dyn_v(Box::new(move || {
+        let acc_resp = btn_account.get();
+        let sync_rep = btn_sync_out.get();
+        let configured = b_field(&acc_resp, &["configured"]);
+        let horizon_ok = b_field(&acc_resp, &["horizon_btn_configured"]);
+        let xseed_ok = b_field(&acc_resp, &["crossseed_btn_configured"]);
+        let acc_obj = acc_resp.get("account").filter(|v| !v.is_null());
 
-                            <RawJsonDetails value=intel label="Inspect raw BTN intel JSON" />
-                        </div>
-                    }.into_any()
-                }}
-            </div>
+        let user_class = {
+            let s = s_field(&sync_rep, &["user_class"]);
+            if !s.is_empty() {
+                s.to_string()
+            } else {
+                acc_obj
+                    .map(|a| s_field(a, &["user_class"]).to_string())
+                    .filter(|x| !x.is_empty())
+                    .unwrap_or_else(|| "—".to_string())
+            }
+        };
+        let hnr_count = if !sync_rep.is_null() && sync_rep.get("hnr_count").is_some() {
+            i_field(&sync_rep, &["hnr_count"]).max(0)
+        } else {
+            acc_obj
+                .map(|a| i_field(a, &["hnr_count"]).max(0))
+                .unwrap_or(0)
+        };
+        let bonus_points = if !sync_rep.is_null() && sync_rep.get("bonus_points").is_some() {
+            f_field(&sync_rep, &["bonus_points"])
+        } else {
+            acc_obj
+                .map(|a| f_field(a, &["bonus_points"]))
+                .unwrap_or(0.0)
+        };
+        let lumens = if !sync_rep.is_null() && sync_rep.get("lumens").is_some() {
+            f_field(&sync_rep, &["lumens"])
+        } else {
+            acc_obj.map(|a| f_field(a, &["lumens"])).unwrap_or(0.0)
+        };
+        let snatches = {
+            let c = i_field(&acc_resp, &["recent_snatches_count"]).max(0);
+            if c > 0 || sync_rep.is_null() {
+                c
+            } else {
+                i_field(&sync_rep, &["synced_snatches"]).max(0)
+            }
+        };
+        let synced_at = {
+            let s = s_field(&sync_rep, &["synced_at"]);
+            if !s.is_empty() {
+                s.to_string()
+            } else {
+                acc_obj
+                    .map(|a| s_field(a, &["synced_at"]).to_string())
+                    .unwrap_or_default()
+            }
+        };
+        let alerts = arr_field(&sync_rep, &["active_alerts"]).to_vec();
 
-            // Pre-2023 BTN Infohash Cross-Seed Scanner
-            <div class="card">
-                <div class="card-head">
-                    <div>
-                        <div class="card-title">"Pre-2023 BTN Infohash Cross-Seed Scanner"</div>
-                        <div class="card-sub">"Checks SHA-1 hashes via BTN RPC and flags cross-tracker collisions that require an isolated client"</div>
-                    </div>
-                </div>
-                <div class="ops-filter-bar">
-                    <input
-                        type="text"
-                        style="flex:1 1 280px;max-width:none;"
-                        placeholder="Optional 40-char SHA-1 hashes (comma-separated, leave blank to scan seeding transfers)..."
-                        aria-label="Infohashes to scan on BTN"
-                        prop:value=move || btn_xseed_hashes.get()
-                        on:input=move |ev| btn_xseed_hashes.set(event_target_value(&ev))
-                    />
-                    <button
-                        class="btn sm primary"
-                        type="button"
-                        disabled=move || xseed_scanning.get()
-                        on:click=move |_| {
+        let mut badge_row = vec![
+            hk::badge_icon(
+                if configured { "ok" } else { "warn" },
+                if configured {
+                    "BTN API Key Configured".to_string()
+                } else {
+                    "BTN API Key Not Set (btn.api_key)".to_string()
+                },
+                if configured {
+                    IconKind::Check
+                } else {
+                    IconKind::Warn
+                },
+            ),
+            sk::status_badge(
+                if horizon_ok { "ok" } else { "info" },
+                if horizon_ok {
+                    "Horizon RPC Ready".to_string()
+                } else {
+                    "Horizon RPC Offline".to_string()
+                },
+            ),
+            sk::status_badge(
+                if xseed_ok { "ok" } else { "info" },
+                if xseed_ok {
+                    "Cross-Seed RPC Ready".to_string()
+                } else {
+                    "Cross-Seed RPC Offline".to_string()
+                },
+            ),
+        ];
+        if !synced_at.is_empty() {
+            badge_row.push(k::span(
+                "badge mono",
+                format!("Last synced: {}", short_iso_time(&synced_at)),
+            ));
+        }
+
+        let mut kids = vec![sk::el_s("flex wrap", "gap:6px;", badge_row)];
+
+        if !acc_resp.is_null() && !configured {
+            kids.push(k::div(
+                "ops-callout info",
+                vec![k::span(
+                    "",
+                    "Configure secret `btn.api_key` in Settings → Secrets Vault to enable quota-guarded BTN H&R monitoring and intel feeds."
+                        .to_string(),
+                )],
+            ));
+        }
+
+        if !alerts.is_empty() {
+            let mut alert_kids = vec![k::strong(format!("Active BTN Alerts ({})", alerts.len()))];
+            for msg in alerts
+                .into_iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+            {
+                alert_kids.push(k::div_text("sensitive-text", msg));
+            }
+            kids.push(hk::div_role(
+                "ops-callout danger",
+                "",
+                "alert",
+                "",
+                vec![sk::el_s("stack", "gap:4px;", alert_kids)],
+            ));
+        }
+
+        kids.push(k::div(
+            "kpi-grid",
+            vec![
+                sk::kpi_card("User Class", user_class, "broadcasthe.net".to_string()),
+                hk::kpi_tone(
+                    "Active H&Rs",
+                    hnr_count.to_string(),
+                    if hnr_count == 0 {
+                        "Good standing".to_string()
+                    } else if hnr_count > 15 {
+                        "CRITICAL: >15 disables account".to_string()
+                    } else {
+                        "Halts BP earning until cleared".to_string()
+                    },
+                    if hnr_count > 15 {
+                        "danger"
+                    } else if hnr_count > 0 {
+                        "warn"
+                    } else {
+                        "ok"
+                    },
+                ),
+                sk::kpi_card(
+                    "Bonus Points",
+                    fmt_grouped_int(bonus_points.round() as i64),
+                    format!("{} lumens", fmt_grouped_int(lumens.round() as i64)),
+                ),
+                sk::kpi_card(
+                    "Recent Snatches",
+                    snatches.to_string(),
+                    "Tracked in Monarr DB".to_string(),
+                ),
+            ],
+        ));
+
+        k::div("stack", kids)
+    }));
+
+    // BTN Intel Feeds Panel
+    let intel_panel = k::dyn_v(Box::new(move || {
+        let intel = btn_intel_out.get();
+        if intel.is_null() {
+            return sk::empty();
+        }
+        let news = arr_field(&intel, &["news"]).to_vec();
+        let tv_news = arr_field(&intel, &["tv_news"]).to_vec();
+        let blog = arr_field(&intel, &["blog"]).to_vec();
+        let user_stats = arr_field(&intel, &["user_stats"]).to_vec();
+        let inbox_obj = intel.get("inbox").cloned().unwrap_or(Value::Null);
+        let unread = i_field(&inbox_obj, &["unread_count"]).max(0);
+        let convs = arr_field(&inbox_obj, &["conversations"]).to_vec();
+        let errors_map = intel
+            .get("errors")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let fetched_at = s_field(&intel, &["fetched_at"]).to_string();
+
+        let active_tab = intel_feed_tab.get();
+        let posts = match active_tab.as_str() {
+            "tv_news" => tv_news.clone(),
+            "blog" => blog.clone(),
+            _ => news.clone(),
+        };
+
+        let mut head_left = vec![sk::strong_s(
+            "font-size:var(--text-sm);",
+            "BTN Site Intel".to_string(),
+        )];
+        if !fetched_at.is_empty() {
+            head_left.push(k::span(
+                "field-hint mono",
+                format!("Fetched {}", short_iso_time(&fetched_at)),
+            ));
+        }
+
+        let seg_btns: Vec<AnyView> = [
+            ("news", format!("News ({})", news.len())),
+            ("tv_news", format!("TV News ({})", tv_news.len())),
+            ("blog", format!("Blog ({})", blog.len())),
+            ("inbox", format!("Inbox ({unread} unread)")),
+        ]
+        .into_iter()
+        .map(|(key, lbl)| {
+            sk::btn_dyn(
+                move || {
+                    if intel_feed_tab.get() == key {
+                        "seg-btn active"
+                    } else {
+                        "seg-btn"
+                    }
+                },
+                || false,
+                move || lbl.clone(),
+                move || intel_feed_tab.set(key.to_string()),
+            )
+        })
+        .collect();
+
+        let mut box_kids = vec![k::div(
+            "row",
+            vec![
+                k::div("flex wrap", head_left),
+                k::div("segmented", seg_btns),
+            ],
+        )];
+
+        if !errors_map.is_empty() {
+            let mut err_kids = vec![k::strong("Feed Warnings".to_string())];
+            for (ek, ev) in errors_map {
+                err_kids.push(k::div_text(
+                    "field-hint",
+                    format!("{}: {}", humanize_token(&ek), ev.as_str().unwrap_or("")),
+                ));
+            }
+            box_kids.push(k::div(
+                "ops-callout warn",
+                vec![sk::el_s("stack", "gap:4px;", err_kids)],
+            ));
+        }
+
+        let feed_body = if active_tab == "inbox" {
+            if convs.is_empty() {
+                k::div_text(
+                    "field-hint",
+                    "No BTN inbox conversations returned.".to_string(),
+                )
+            } else {
+                let rows: Vec<AnyView> = convs
+                    .into_iter()
+                    .map(|c| {
+                        let subj = s_field(&c, &["subject"]).to_string();
+                        let is_unread = b_field(&c, &["unread"]);
+                        let is_sys = b_field(&c, &["is_system_notice"]);
+                        let is_sticky = b_field(&c, &["sticky"]);
+                        let dt = c
+                            .get("date_unix")
+                            .and_then(Value::as_i64)
+                            .map(format_unix_ts)
+                            .unwrap_or_else(|| "—".to_string());
+                        let mut tags = Vec::new();
+                        if is_unread {
+                            tags.push(sk::status_badge("warn", "Unread".to_string()));
+                        }
+                        if is_sys {
+                            tags.push(k::span("badge info", "System Notice".to_string()));
+                        }
+                        if is_sticky {
+                            tags.push(k::span("badge", "Sticky".to_string()));
+                        }
+                        tags.push(k::span("field-hint mono", dt));
+                        k::div(
+                            "ops-job-row",
+                            vec![k::div(
+                                "row",
+                                vec![
+                                    sk::strong_cls("sensitive-text", subj),
+                                    k::div("flex wrap", tags),
+                                ],
+                            )],
+                        )
+                    })
+                    .collect();
+                k::div("ops-scroll-list", rows)
+            }
+        } else if posts.is_empty() {
+            k::div_text("field-hint", "No posts returned for this feed.".to_string())
+        } else {
+            let rows: Vec<AnyView> = posts
+                .into_iter()
+                .map(|p| {
+                    let title = s_field(&p, &["title"]).to_string();
+                    let excerpt = s_field(&p, &["excerpt"]).to_string();
+                    let author = s_field(&p, &["author"]).to_string();
+                    let ts = p
+                        .get("time_unix")
+                        .and_then(Value::as_i64)
+                        .map(format_unix_ts)
+                        .unwrap_or_default();
+                    let mut meta = Vec::new();
+                    if !author.is_empty() {
+                        meta.push(k::span("badge", author));
+                    }
+                    if !ts.is_empty() {
+                        meta.push(k::span("field-hint mono", ts));
+                    }
+                    let mut row_kids = vec![k::div(
+                        "row",
+                        vec![k::strong(title), k::div("flex wrap", meta)],
+                    )];
+                    if !excerpt.is_empty() {
+                        row_kids.push(k::div_text("field-hint", excerpt));
+                    }
+                    k::div("ops-job-row", row_kids)
+                })
+                .collect();
+            k::div("ops-scroll-list", rows)
+        };
+        box_kids.push(feed_body);
+
+        if !user_stats.is_empty() {
+            let mut stat_kids = vec![k::span("field-label", "Class Counts:".to_string())];
+            for us in user_stats {
+                let cls_name = s_field(&us, &["class"]).to_string();
+                let cnt = i_field(&us, &["count"]).max(0);
+                stat_kids.push(k::span("badge mono", format!("{cls_name}: {cnt}")));
+            }
+            box_kids.push(sk::el_s("flex wrap", "gap:6px;", stat_kids));
+        }
+
+        box_kids.push(hk::raw_json(intel, "Inspect raw BTN intel JSON"));
+        k::div("subbox stack", box_kids)
+    }));
+
+    // Pre-2023 BTN Infohash Cross-Seed Scanner
+    let xseed_card = k::div(
+        "card",
+        vec![
+            k::div(
+                "card-head",
+                vec![k::div(
+                    "",
+                    vec![
+                        k::div_text(
+                            "card-title",
+                            "Pre-2023 BTN Infohash Cross-Seed Scanner".to_string(),
+                        ),
+                        k::div_text(
+                            "card-sub",
+                            "Checks SHA-1 hashes via BTN RPC and flags cross-tracker collisions that require an isolated client"
+                                .to_string(),
+                        ),
+                    ],
+                )],
+            ),
+            k::div(
+                "ops-filter-bar",
+                vec![
+                    ok::input_aria(
+                        "text",
+                        "",
+                        "flex:1 1 280px;max-width:none;",
+                        "Optional 40-char SHA-1 hashes (comma-separated, leave blank to scan seeding transfers)...",
+                        "Infohashes to scan on BTN",
+                        btn_xseed_hashes,
+                    ),
+                    hk::btn_busy_lbl(
+                        "btn sm primary",
+                        "Scan Transfers",
+                        "Scanning...",
+                        Box::new(move || xseed_scanning.get()),
+                        Box::new(move || {
                             let h = btn_xseed_hashes.get_untracked();
                             xseed_scanning.set(true);
                             spawn_local(async move {
@@ -2625,7 +3321,11 @@ fn BtnSyncIntelTab(
                                     .filter(|s| !s.is_empty())
                                     .map(ToString::to_string)
                                     .collect();
-                                let res = api_post("/api/v1/crossseed/btn-hashes", json!({ "hashes": hashes })).await;
+                                let res = api_post(
+                                    "/api/v1/crossseed/btn-hashes",
+                                    json!({ "hashes": hashes }),
+                                )
+                                .await;
                                 let _ = xseed_scanning.try_set(false);
                                 match res {
                                     Ok(v) => {
@@ -2635,112 +3335,125 @@ fn BtnSyncIntelTab(
                                     Err(e) => app.toast("danger", e.to_string()),
                                 }
                             });
-                        }
-                    >
-                        {move || if xseed_scanning.get() { "Scanning..." } else { "Scan Transfers" }}
-                    </button>
-                </div>
+                        }),
+                    ),
+                ],
+            ),
+            k::dyn_v(Box::new(move || {
+                let out = btn_xseed_out.get();
+                if out.is_null() {
+                    return sk::empty_state(
+                        "Ready to scan BTN infohashes",
+                        "Enter 40-char SHA-1 infohashes above or run a full scan across active seeding transfers.",
+                    );
+                }
+                let queried = i_field(&out, &["queried_hashes"]).max(0);
+                let matched = i_field(&out, &["matched_on_btn"]).max(0);
+                let safe = i_field(&out, &["safe_candidates"]).max(0);
+                let snatched = i_field(&out, &["already_snatched"]).max(0);
+                let collisions = i_field(&out, &["collision_blocked"]).max(0);
+                let hits = arr_field(&out, &["hits"]).to_vec();
 
-                {move || {
-                    let out = btn_xseed_out.get();
-                    if out.is_null() {
-                        return view! {
-                            <EmptyState
-                                title="Ready to scan BTN infohashes".to_string()
-                                detail="Enter 40-char SHA-1 infohashes above or run a full scan across active seeding transfers.".to_string()
-                            />
-                        }.into_any();
-                    }
-                    let queried = i_field(&out, &["queried_hashes"]).max(0);
-                    let matched = i_field(&out, &["matched_on_btn"]).max(0);
-                    let safe = i_field(&out, &["safe_candidates"]).max(0);
-                    let snatched = i_field(&out, &["already_snatched"]).max(0);
-                    let collisions = i_field(&out, &["collision_blocked"]).max(0);
-                    let hits = arr_field(&out, &["hits"]).to_vec();
-
-                    view! {
-                        <div class="stack">
-                            <div class="flex wrap" style="gap:6px;">
-                                <span class="badge mono">{format!("Queried: {queried}")}</span>
-                                <span class="badge info mono">{format!("Matched: {matched}")}</span>
-                                <span class="badge ok mono">{format!("Safe Candidates: {safe}")}</span>
-                                <span class="badge mono">{format!("Already Snatched: {snatched}")}</span>
-                                <span class={if collisions > 0 { "badge danger mono" } else { "badge mono" }}>
-                                    {format!("Collisions Blocked: {collisions}")}
-                                </span>
-                            </div>
-
-                            {if hits.is_empty() {
-                                view! { <div class="field-hint">"No matching BTN releases found for the queried infohashes."</div> }.into_any()
+                let summary_badges = sk::el_s(
+                    "flex wrap",
+                    "gap:6px;",
+                    vec![
+                        k::span("badge mono", format!("Queried: {queried}")),
+                        k::span("badge info mono", format!("Matched: {matched}")),
+                        k::span("badge ok mono", format!("Safe Candidates: {safe}")),
+                        k::span("badge mono", format!("Already Snatched: {snatched}")),
+                        k::span(
+                            if collisions > 0 {
+                                "badge danger mono"
                             } else {
-                                view! {
-                                    <div class="table-wrap" style="max-height:340px;">
-                                        <table>
-                                            <thead>
-                                                <tr>
-                                                    <th>"Release / Series"</th>
-                                                    <th>"Infohash"</th>
-                                                    <th>"Size / Seeders"</th>
-                                                    <th>"Disposition"</th>
-                                                    <th>"Notes"</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody>
-                                                {hits.into_iter().map(|hit| {
-                                                    let rel = s_field(&hit, &["release_name", "series"]).to_string();
-                                                    let series = s_field(&hit, &["series"]).to_string();
-                                                    let ih = s_field(&hit, &["info_hash"]).to_string();
-                                                    let sz = fmt_bytes(i_field(&hit, &["size_bytes"]).max(0) as u64);
-                                                    let seeders = hit.get("seeders").and_then(Value::as_u64);
-                                                    let (d_tone, d_icon, d_lbl) = humanize_xseed_disposition(s_field(&hit, &["disposition"]));
-                                                    let note = s_field(&hit, &["note"]).to_string();
-                                                    let conflict_trk = s_field(&hit, &["conflicting_tracker"]).to_string();
-                                                    let conflict_bkd = s_field(&hit, &["conflicting_backend"]).to_string();
+                                "badge mono"
+                            },
+                            format!("Collisions Blocked: {collisions}"),
+                        ),
+                    ],
+                );
 
-                                                    view! {
-                                                        <tr>
-                                                            <td>
-                                                                <div class="stack" style="gap:2px;">
-                                                                    <SensitiveText text=rel />
-                                                                    {(!series.is_empty()).then(|| view! {
-                                                                        <span class="field-hint sensitive-text">{series}</span>
-                                                                    })}
-                                                                </div>
-                                                            </td>
-                                                            <td class="mono" title=ih.clone()>
-                                                                <SensitiveText text=short_hash_label(&ih) />
-                                                            </td>
-                                                            <td class="mono">
-                                                                {match seeders {
-                                                                    Some(s) => format!("{sz} · {s} seeders"),
-                                                                    None => sz,
-                                                                }}
-                                                            </td>
-                                                            <td><StatusBadge tone=d_tone icon=d_icon label=d_lbl /></td>
-                                                            <td>
-                                                                <div class="stack" style="gap:2px;">
-                                                                    {(!conflict_trk.is_empty()).then(|| view! {
-                                                                        <span class="badge danger sensitive-text">{format!("{conflict_trk} ({conflict_bkd})")}</span>
-                                                                    })}
-                                                                    <span class="field-hint sensitive-text">{note}</span>
-                                                                </div>
-                                                            </td>
-                                                        </tr>
-                                                    }
-                                                }).collect_view()}
-                                            </tbody>
-                                        </table>
-                                    </div>
-                                }.into_any()
-                            }}
+                let hits_view = if hits.is_empty() {
+                    k::div_text(
+                        "field-hint",
+                        "No matching BTN releases found for the queried infohashes.".to_string(),
+                    )
+                } else {
+                    let rows: Vec<AnyView> = hits
+                        .into_iter()
+                        .map(|hit| {
+                            let rel = s_field(&hit, &["release_name", "series"]).to_string();
+                            let series = s_field(&hit, &["series"]).to_string();
+                            let ih = s_field(&hit, &["info_hash"]).to_string();
+                            let sz = fmt_bytes(i_field(&hit, &["size_bytes"]).max(0) as u64);
+                            let seeders = hit.get("seeders").and_then(Value::as_u64);
+                            let (d_tone, d_icon, d_lbl) =
+                                humanize_xseed_disposition(s_field(&hit, &["disposition"]));
+                            let note = s_field(&hit, &["note"]).to_string();
+                            let conflict_trk = s_field(&hit, &["conflicting_tracker"]).to_string();
+                            let conflict_bkd = s_field(&hit, &["conflicting_backend"]).to_string();
 
-                            <RawJsonDetails value=out label="Inspect raw cross-seed scan JSON" />
-                        </div>
-                    }.into_any()
-                }}
-            </div>
-        </div>
-    }
+                            let mut rel_kids = vec![sk::sensitive(rel)];
+                            if !series.is_empty() {
+                                rel_kids.push(k::span("field-hint sensitive-text", series));
+                            }
+                            let mut note_kids = Vec::new();
+                            if !conflict_trk.is_empty() {
+                                note_kids.push(k::span(
+                                    "badge danger sensitive-text",
+                                    format!("{conflict_trk} ({conflict_bkd})"),
+                                ));
+                            }
+                            note_kids.push(k::span("field-hint sensitive-text", note));
+
+                            let short_ih = short_hash_label(&ih);
+                            sk::tr_cells(vec![
+                                sk::td_v("", sk::el_s("stack", "gap:2px;", rel_kids)),
+                                hk::td_ex("mono", "", ih, vec![sk::sensitive(short_ih)]),
+                                sk::td_t(
+                                    "mono",
+                                    match seeders {
+                                        Some(s) => format!("{sz} · {s} seeders"),
+                                        None => sz,
+                                    },
+                                ),
+                                sk::td_v("", hk::badge_icon(d_tone, d_lbl, d_icon)),
+                                sk::td_v("", sk::el_s("stack", "gap:2px;", note_kids)),
+                            ])
+                        })
+                        .collect();
+                    hk::table_raw(
+                        &[
+                            "Release / Series",
+                            "Infohash",
+                            "Size / Seeders",
+                            "Disposition",
+                            "Notes",
+                        ],
+                        "max-height:340px;",
+                        rows,
+                    )
+                };
+
+                k::div(
+                    "stack",
+                    vec![
+                        summary_badges,
+                        hits_view,
+                        hk::raw_json(out, "Inspect raw cross-seed scan JSON"),
+                    ],
+                )
+            })),
+        ],
+    );
+
+    k::div(
+        "stack",
+        vec![
+            k::div("card", vec![sync_card_head, account_summary, intel_panel]),
+            xseed_card,
+        ],
+    )
 }
 
 fn collect_proposals(audit: &Value) -> Vec<Value> {
@@ -3012,15 +3725,16 @@ fn fmt_grouped_int(n: i64) -> String {
 fn time_cell(raw: &str) -> AnyView {
     let (rel, local, tip) = format_local_time_parts(raw);
     if (rel.is_empty() || rel == "—") && local.is_empty() {
-        return view! { <span class="field-hint">"—"</span> }.into_any();
+        return k::span("field-hint", "—".to_string());
     }
-    view! {
-        <div class="time-cell" title=tip>
-            {(!rel.is_empty()).then(|| view! { <span class="time-rel">{rel}</span> })}
-            {(!local.is_empty()).then(|| view! { <span class="time-local">{local}</span> })}
-        </div>
+    let mut kids = Vec::new();
+    if !rel.is_empty() {
+        kids.push(k::span("time-rel", rel));
     }
-    .into_any()
+    if !local.is_empty() {
+        kids.push(k::span("time-local", local));
+    }
+    div_title("time-cell", tip, kids)
 }
 
 fn count_all_rules(raw: &Value) -> usize {

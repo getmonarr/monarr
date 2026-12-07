@@ -3451,6 +3451,37 @@ async fn api_kometa_rules_upsert(
     json_control_result(st.control.kometa_upsert_rule(req).await)
 }
 
+fn find_kometa_rule_by_id(list_val: &Value, id: &str) -> Option<Value> {
+    let rules = list_val
+        .get("rules")
+        .and_then(Value::as_array)
+        .or_else(|| list_val.as_array())?;
+    rules
+        .iter()
+        .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
+        .cloned()
+}
+
+fn merge_kometa_rule_update(existing: Option<Value>, patch: Value, id: &str) -> Value {
+    let merged = match (existing, patch) {
+        (Some(Value::Object(mut base)), Value::Object(updates)) => {
+            let caller_set_updated_at = updates.contains_key("updated_at");
+            for (k, v) in updates {
+                base.insert(k, v);
+            }
+            if !caller_set_updated_at {
+                base.insert(
+                    "updated_at".to_string(),
+                    json!(chrono::Utc::now().to_rfc3339()),
+                );
+            }
+            Value::Object(base)
+        }
+        (_, patch) => patch,
+    };
+    normalize_kometa_rule(merged, Some(id))
+}
+
 async fn api_kometa_rules_update(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -3460,7 +3491,14 @@ async fn api_kometa_rules_update(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let req = normalize_kometa_rule(body, Some(&id));
+    if !body.is_object() {
+        return json_err(StatusCode::BAD_REQUEST, "expected JSON object");
+    }
+    let existing = match st.control.kometa_list_rules().await {
+        Ok(val) => find_kometa_rule_by_id(&val, &id),
+        Err(e) => return json_control_result(Err(e)),
+    };
+    let req = merge_kometa_rule_update(existing, body, &id);
     json_control_result(st.control.kometa_upsert_rule(req).await)
 }
 

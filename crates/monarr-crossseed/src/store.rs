@@ -64,6 +64,8 @@ pub struct CrossSeedDbCounts {
     pub partial_count: usize,
     pub unique_trackers: usize,
     pub saved_bytes: u64,
+    pub crossseed_saved_bytes: u64,
+    pub library_hardlink_saved_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -281,7 +283,7 @@ pub async fn list_crossseed_records(
         let mut stmt = conn
             .prepare(&query_sql)
             .map_err(|e| MonarrError::Database(e.to_string()))?;
-        let rows = stmt
+        let raw_rows = stmt
             .query_map(params_from_iter(page_args.iter()), |row| {
                 let created_raw: String = row.get(7)?;
                 let matched_files = row.get::<_, i64>(13)?.max(0) as usize;
@@ -314,12 +316,116 @@ pub async fn list_crossseed_records(
             .map_err(|e| MonarrError::Database(e.to_string()))?;
 
         let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+        for r in raw_rows {
+            let mut rec = r.map_err(|e| MonarrError::Database(e.to_string()))?;
+            rec.matched_bytes = resolve_crossseed_record_bytes(
+                conn,
+                &rec.candidate_info_hash,
+                &rec.source_info_hash,
+                &rec.link_path,
+                &rec.source_path,
+                rec.missing_bytes,
+            )?;
+            out.push(rec);
         }
         Ok((out, total.max(0) as usize))
     })
     .await
+}
+
+fn sum_inode_bytes_under_path(conn: &monarr_db::rusqlite::Connection, path: &str) -> Result<u64> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    let normalized = if trimmed == "/" {
+        "/"
+    } else {
+        trimmed.trim_end_matches(&['/', '\\'][..])
+    };
+    if normalized.is_empty() {
+        return Ok(0);
+    }
+    let like_slash = if normalized == "/" {
+        "/%".to_string()
+    } else {
+        format!("{}/%", escape_like_pattern(normalized))
+    };
+    let like_backslash = format!("{}\\\\%", escape_like_pattern(normalized));
+    let sum: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(size_bytes), 0)
+             FROM inode_index
+             WHERE path = ?1
+                OR path LIKE ?2 ESCAPE '\\'
+                OR path LIKE ?3 ESCAPE '\\'",
+            params![normalized, like_slash, like_backslash],
+            |row| row.get(0),
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    Ok(sum.max(0) as u64)
+}
+
+fn transfer_total_bytes(conn: &monarr_db::rusqlite::Connection, info_hash: &str) -> Result<u64> {
+    let ih = info_hash.trim();
+    if ih.is_empty() || ih.eq_ignore_ascii_case("local-index") {
+        return Ok(0);
+    }
+    let total: Option<i64> = conn
+        .query_row(
+            "SELECT total_bytes FROM transfers WHERE LOWER(info_hash) = LOWER(?1) LIMIT 1",
+            params![ih],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    Ok(total.unwrap_or(0).max(0) as u64)
+}
+
+/// Resolve matched/saved bytes for a `crossseed_records` row without fabricating from
+/// unrelated library hardlinks: checks linked files under `link_path`, then the injected
+/// candidate transfer, then the matched `source_path` in `inode_index`/`crossseed_search_state`,
+/// and finally the source transfer.
+fn resolve_crossseed_record_bytes(
+    conn: &monarr_db::rusqlite::Connection,
+    candidate_info_hash: &str,
+    source_info_hash: &str,
+    link_path: &str,
+    source_path: &str,
+    missing_bytes: u64,
+) -> Result<u64> {
+    let linked_bytes = sum_inode_bytes_under_path(conn, link_path)?;
+    if linked_bytes > 0 {
+        return Ok(linked_bytes);
+    }
+    let cand_bytes = transfer_total_bytes(conn, candidate_info_hash)?;
+    if cand_bytes > 0 {
+        return Ok(cand_bytes.saturating_sub(missing_bytes));
+    }
+    let src_inode_bytes = sum_inode_bytes_under_path(conn, source_path)?;
+    if src_inode_bytes > 0 {
+        return Ok(src_inode_bytes);
+    }
+    let trimmed_src = source_path.trim();
+    if !trimmed_src.is_empty() {
+        let search_sz: Option<i64> = conn
+            .query_row(
+                "SELECT MAX(size_bytes) FROM crossseed_search_state WHERE source_path = ?1",
+                params![trimmed_src],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?
+            .flatten();
+        if let Some(sz) = search_sz.filter(|&v| v > 0) {
+            return Ok(sz as u64);
+        }
+    }
+    let src_tx_bytes = transfer_total_bytes(conn, source_info_hash)?;
+    if src_tx_bytes > 0 {
+        return Ok(src_tx_bytes.saturating_sub(missing_bytes));
+    }
+    Ok(0)
 }
 
 pub async fn get_crossseed_summary_counts(db: &Database) -> Result<CrossSeedDbCounts> {
@@ -347,15 +453,55 @@ pub async fn get_crossseed_summary_counts(db: &Database) -> Result<CrossSeedDbCo
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
 
-        let saved_bytes = (total_inode_bytes.max(0) as u64)
+        let library_hardlink_saved_bytes = (total_inode_bytes.max(0) as u64)
             .saturating_sub(unique_inode_bytes.max(0) as u64);
+
+        let crossseed_saved_bytes = if total_matched > 0 && injected_count > 0 {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT candidate_info_hash, source_info_hash, link_path, source_path, missing_bytes
+                     FROM crossseed_records
+                     WHERE injected = 1",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?.max(0) as u64,
+                    ))
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let mut total = 0u64;
+            for r in rows {
+                let (cand_ih, src_ih, link_path, source_path, missing_bytes) =
+                    r.map_err(|e| MonarrError::Database(e.to_string()))?;
+                let bytes = resolve_crossseed_record_bytes(
+                    conn,
+                    &cand_ih,
+                    &src_ih,
+                    &link_path,
+                    &source_path,
+                    missing_bytes,
+                )?;
+                total = total.saturating_add(bytes);
+            }
+            total
+        } else {
+            0
+        };
 
         Ok(CrossSeedDbCounts {
             total_matched: total_matched.max(0) as usize,
             injected_count: injected_count.max(0) as usize,
             partial_count: partial_count.max(0) as usize,
             unique_trackers: unique_trackers.max(0) as usize,
-            saved_bytes,
+            saved_bytes: crossseed_saved_bytes,
+            crossseed_saved_bytes,
+            library_hardlink_saved_bytes,
         })
     })
     .await
@@ -895,4 +1041,158 @@ pub async fn find_transfer_category_map(db: &Database) -> Result<HashMap<String,
         Ok(map)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn summary_counts_separate_library_hardlinks_from_crossseed_savings() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        db.with_conn({
+            let now = now.clone();
+            move |conn| {
+                // Two library hardlinks sharing (dev=1, ino=42) of 50 MiB each, zero cross-seeds.
+                conn.execute(
+                    "INSERT INTO inode_index (path, dev, ino, nlink, size_bytes, modified_at)
+                     VALUES (?1, 1, 42, 2, 50000000, ?2),
+                            (?3, 1, 42, 2, 50000000, ?2)",
+                    params!["/downloads/Movie.mkv", now, "/library/Movie.mkv"],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        let counts_zero = get_crossseed_summary_counts(&db).await.unwrap();
+        assert_eq!(counts_zero.total_matched, 0);
+        assert_eq!(counts_zero.injected_count, 0);
+        assert_eq!(counts_zero.crossseed_saved_bytes, 0);
+        assert_eq!(counts_zero.saved_bytes, 0);
+        assert_eq!(counts_zero.library_hardlink_saved_bytes, 50_000_000);
+
+        // Dry-run record (verified=true, injected=false) does not inflate disk savings.
+        record_crossseed_detailed(
+            &db,
+            &CrossSeedRecordRow {
+                id: "cs-dry".into(),
+                source_info_hash: "src111".into(),
+                candidate_info_hash: "cand-dry".into(),
+                tracker_domain: "btn".into(),
+                link_path: "/xseed/cand-dry".into(),
+                verified: true,
+                injected: false,
+                created_at: Utc::now(),
+                candidate_name: "Show.S01E01".into(),
+                source_path: "/downloads/Movie.mkv".into(),
+                link_type: "hardlink_strict".into(),
+                match_mode: "strict".into(),
+                trigger_source: "manual".into(),
+                matched_files: 1,
+                total_files: 1,
+                partial_match: false,
+                missing_bytes: 0,
+                reason: "dry_run".into(),
+                matched_bytes: 50_000_000,
+                skipped_files: 0,
+                size_diff_bytes: 0,
+            },
+        )
+        .await
+        .unwrap();
+
+        let counts_dry = get_crossseed_summary_counts(&db).await.unwrap();
+        assert_eq!(counts_dry.total_matched, 1);
+        assert_eq!(counts_dry.injected_count, 0);
+        assert_eq!(counts_dry.crossseed_saved_bytes, 0);
+        assert_eq!(counts_dry.saved_bytes, 0);
+
+        // Injected cross-seed with linked file in inode_index + another via transfers fallback.
+        db.with_conn({
+            let now = now.clone();
+            move |conn| {
+                conn.execute(
+                    "INSERT INTO inode_index (path, dev, ino, nlink, size_bytes, modified_at)
+                     VALUES (?1, 1, 99, 2, 20000000, ?2)",
+                    params!["/xseed/cand-live-1/Ep1.mkv", now],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                conn.execute(
+                    "INSERT INTO transfers (info_hash, name, backend, state, save_path, total_bytes, added_at, updated_at)
+                     VALUES (?1, 'Pack', 'qbit', 'seeding', '/xseed/cand-live-2', 35000000, ?2, ?2)",
+                    params!["cand-live-2", now],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        for (id, hash, link, missing) in [
+            ("cs-live-1", "cand-live-1", "/xseed/cand-live-1", 0u64),
+            (
+                "cs-live-2",
+                "cand-live-2",
+                "/xseed/cand-live-2",
+                5_000_000u64,
+            ),
+        ] {
+            record_crossseed_detailed(
+                &db,
+                &CrossSeedRecordRow {
+                    id: id.into(),
+                    source_info_hash: "src222".into(),
+                    candidate_info_hash: hash.into(),
+                    tracker_domain: "ptp".into(),
+                    link_path: link.into(),
+                    verified: true,
+                    injected: true,
+                    created_at: Utc::now(),
+                    candidate_name: id.into(),
+                    source_path: String::new(),
+                    link_type: "hardlink_strict".into(),
+                    match_mode: "flexible".into(),
+                    trigger_source: "rss".into(),
+                    matched_files: 1,
+                    total_files: 1,
+                    partial_match: missing > 0,
+                    missing_bytes: missing,
+                    reason: "injected".into(),
+                    matched_bytes: 0,
+                    skipped_files: 0,
+                    size_diff_bytes: missing,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        let counts_live = get_crossseed_summary_counts(&db).await.unwrap();
+        assert_eq!(counts_live.total_matched, 3);
+        assert_eq!(counts_live.injected_count, 2);
+        assert_eq!(counts_live.crossseed_saved_bytes, 50_000_000);
+        assert_eq!(counts_live.saved_bytes, 50_000_000);
+        assert_eq!(counts_live.library_hardlink_saved_bytes, 50_000_000);
+
+        let (rows, _) = list_crossseed_records(
+            &db,
+            &CrossSeedMatchFilter {
+                injected: Some(true),
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        let r1 = rows.iter().find(|r| r.id == "cs-live-1").unwrap();
+        let r2 = rows.iter().find(|r| r.id == "cs-live-2").unwrap();
+        assert_eq!(r1.matched_bytes, 20_000_000);
+        assert_eq!(r2.matched_bytes, 30_000_000);
+    }
 }

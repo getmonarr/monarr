@@ -3,146 +3,309 @@ use crate::api::{
     f_field, i_field, s_field, spawn_mutation, url_encode,
 };
 use crate::components::modals::ui_kit as k;
-use crate::components::primitives::{EmptyState, SensitiveText, StatusBadge};
 use crate::state::{AppState, DetailTarget, RequestsTab, Route};
+use crate::views::schedule::kit as sk;
+use crate::views::settings_setup::set_kit as hk;
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
 
-#[component]
-pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
-    let app = expect_context::<AppState>();
-    let is_admin = move || app.auth.get().is_admin;
-    let can_manage = move || {
-        let auth = app.auth.get();
-        auth.is_admin || auth.role.eq_ignore_ascii_case("manager")
-    };
-    let allow_4k = RwSignal::new(false);
-    let quota = RwSignal::new(Value::Null);
-    let discover_q = RwSignal::new(String::new());
-    let discover_items = RwSignal::new(Vec::<Value>::new());
-    let req_items = RwSignal::new(Vec::<Value>::new());
-    let issues = RwSignal::new(Vec::<Value>::new());
-    let users = RwSignal::new(Vec::<Value>::new());
-    let invites = RwSignal::new(Vec::<Value>::new());
+// ---------------------------------------------------------------------------
+// Local Non-Generic AnyView & Async Helpers (Zero Generic Monomorphization)
+// ---------------------------------------------------------------------------
 
-    let selected_item = RwSignal::new(Value::Null);
-    let detail_loading = RwSignal::new(false);
-    let detail_err = RwSignal::new(String::new());
-    let req_is_4k = RwSignal::new(false);
-    let req_submitting = RwSignal::new(false);
+mod rk {
+    use super::*;
 
-    let sync_busy = RwSignal::new(false);
-    let req_busy_id = RwSignal::new(Option::<String>::None);
-    let issue_title = RwSignal::new(String::new());
-    let issue_msg = RwSignal::new(String::new());
-    let issue_submitting = RwSignal::new(false);
-    let issue_busy_id = RwSignal::new(Option::<String>::None);
+    pub fn subnav_btn(
+        tab: Signal<RequestsTab>,
+        target: RequestsTab,
+        label: &'static str,
+        app: AppState,
+    ) -> AnyView {
+        view! {
+            <button
+                class=move || if tab.get() == target { "subnav-tab active" } else { "subnav-tab" }
+                type="button"
+                on:click=move |_| app.navigate(Route::Requests(target))
+            >{label}</button>
+        }
+        .into_any()
+    }
 
-    let import_plex_busy = RwSignal::new(false);
-    let user_busy_id = RwSignal::new(Option::<String>::None);
-    let inv_role = RwSignal::new("requester".to_string());
-    let inv_max_uses = RwSignal::new("5".to_string());
-    let inv_creating = RwSignal::new(false);
-    let inv_busy_id = RwSignal::new(Option::<String>::None);
+    pub fn poster_card(on_click: Box<dyn Fn()>, kids: Vec<AnyView>) -> AnyView {
+        view! { <div class="poster-card" on:click=move |_| on_click()>{kids}</div> }.into_any()
+    }
 
-    Effect::new(move |_| {
-        let _ = app.escape_tick.get();
-        if !req_submitting.get_untracked() {
-            selected_item.set(Value::Null);
+    pub fn img_el(cls: &'static str, src: String, alt: String, lazy: bool) -> AnyView {
+        let loading = lazy.then_some("lazy");
+        view! { <img class=cls src=src alt=alt loading=loading /> }.into_any()
+    }
+
+    pub fn btn_ex(
+        cls: &'static str,
+        disabled: Box<dyn Fn() -> bool + Send + Sync>,
+        title: Option<Box<dyn Fn() -> &'static str + Send + Sync>>,
+        label: Box<dyn Fn() -> &'static str + Send + Sync>,
+        on_click: Box<dyn Fn()>,
+    ) -> AnyView {
+        view! {
+            <button
+                class=cls
+                type="button"
+                disabled=disabled
+                title=move || title.as_ref().map(|f| f())
+                on:click=move |_| on_click()
+            >{move || label()}</button>
+        }
+        .into_any()
+    }
+
+    pub fn btn_disabled(cls: &'static str, label: &'static str) -> AnyView {
+        btn_ex(
+            cls,
+            Box::new(|| true),
+            None,
+            Box::new(move || label),
+            Box::new(|| {}),
+        )
+    }
+
+    pub fn select_aria_static(
+        cls: &'static str,
+        aria: &'static str,
+        sig: RwSignal<String>,
+        opts: &'static [(&'static str, &'static str)],
+    ) -> AnyView {
+        let opt_views: Vec<AnyView> = opts
+            .iter()
+            .map(|&(v, l)| view! { <option value=v>{l}</option> }.into_any())
+            .collect();
+        view! {
+            <select
+                class=cls
+                aria-label=aria
+                prop:value=move || sig.get()
+                on:change=move |ev| sig.set(event_target_value(&ev))
+            >{opt_views}</select>
+        }
+        .into_any()
+    }
+
+    pub fn num_input_ex(
+        cls: &'static str,
+        style: &'static str,
+        min: &'static str,
+        max: &'static str,
+        title: &'static str,
+        aria: &'static str,
+        sig: RwSignal<String>,
+    ) -> AnyView {
+        view! {
+            <input
+                type="number"
+                class=cls
+                style=style
+                min=min
+                max=max
+                title=title
+                aria-label=aria
+                prop:value=move || sig.get()
+                on:input=move |ev| sig.set(event_target_value(&ev))
+            />
+        }
+        .into_any()
+    }
+
+    pub fn p_cls(cls: &'static str, text: String) -> AnyView {
+        view! { <p class=cls>{text}</p> }.into_any()
+    }
+
+    pub fn ext_a(cls: &'static str, href: String, label: &'static str) -> AnyView {
+        view! {
+            <a class=cls href=href target="_blank" rel="noopener noreferrer">{label}</a>
+        }
+        .into_any()
+    }
+
+    pub fn detail_modal_shell(on_backdrop: Box<dyn Fn()>, kids: Vec<AnyView>) -> AnyView {
+        view! {
+            <div class="backdrop" on:click=move |_| on_backdrop()>
+                <div
+                    class="modal-card req-detail-modal"
+                    role="dialog"
+                    aria-modal="true"
+                    on:click=move |ev| ev.stop_propagation()
+                >{kids}</div>
+            </div>
+        }
+        .into_any()
+    }
+}
+
+fn fetch_json(
+    url: String,
+    on_ok: Box<dyn FnOnce(Value)>,
+    on_err: Option<Box<dyn FnOnce(String)>>,
+    on_finally: Option<Box<dyn FnOnce()>>,
+) {
+    spawn_local(async move {
+        match api_get(&url).await {
+            Ok(v) => on_ok(v),
+            Err(e) => {
+                if let Some(cb) = on_err {
+                    cb(e.to_string());
+                }
+            }
+        }
+        if let Some(fin) = on_finally {
+            fin();
         }
     });
+}
 
-    Effect::new(move |_| {
-        let _tick = app.refresh_tick.get();
-        let discover_ok = app.module_active("media-movies") || app.module_active("horizon");
-        let admin_now = app.auth.get().is_admin;
-        spawn_local(async move {
-            if admin_now {
-                let _ = allow_4k.try_set(true);
-            } else if let Ok(me) = api_get("/api/v1/auth/me").await {
-                let ok_4k = b_field(&me, &["is_admin"])
-                    || me
-                        .get("user")
-                        .is_some_and(|u| b_field(u, &["allow_4k_requests"]));
-                let _ = allow_4k.try_set(ok_4k);
-            }
-            if let Ok(v) = api_get("/api/v1/requests/quota").await {
-                let _ = quota.try_set(v);
-            }
-            if discover_ok {
-                if let Ok(v) = api_get("/api/v1/discover/trending").await {
-                    let arr = if let Some(a) = v.as_array() {
-                        a.clone()
-                    } else {
-                        arr_field(&v, &["results", "items", "candidates"]).to_vec()
-                    };
-                    let _ = discover_items.try_set(arr);
-                }
-            }
-        });
-    });
-
-    Effect::new(move |_| {
-        let _tick = app.refresh_tick.get();
-        if !app.module_active("requests") {
-            req_items.set(Vec::new());
-            issues.set(Vec::new());
-            return;
+fn run_api(
+    method: &'static str,
+    ep: String,
+    body: Value,
+    on_ok: Box<dyn FnOnce(Value)>,
+    on_err: Box<dyn FnOnce(String)>,
+    on_finally: Option<Box<dyn FnOnce()>>,
+) {
+    spawn_local(async move {
+        let res = match method {
+            "PUT" => api_put(&ep, body).await,
+            "PATCH" => api_patch(&ep, body).await,
+            "DELETE" => api_delete(&ep).await,
+            _ => api_post(&ep, body).await,
+        };
+        match res {
+            Ok(v) => on_ok(v),
+            Err(e) => on_err(e.to_string()),
         }
-        spawn_local(async move {
-            if let Ok(v) = api_get("/api/v1/request").await {
-                let _ =
-                    req_items.try_set(arr_field(&v, &["requests", "results", "items"]).to_vec());
-            }
-            if let Ok(v) = api_get("/api/v1/issues").await {
-                let _ = issues.try_set(arr_field(&v, &["issues", "items"]).to_vec());
-            }
-        });
+        if let Some(fin) = on_finally {
+            fin();
+        }
     });
+}
 
-    Effect::new(move |_| {
-        let _tick = app.refresh_tick.get();
-        let admin = app.auth.get().is_admin;
-        let inv_ok = app.is_module_compiled("requests");
-        spawn_local(async move {
-            if admin && inv_ok {
-                if let Ok(v) = api_get("/api/v1/auth/users").await {
-                    let _ = users.try_set(arr_field(&v, &["users", "items"]).to_vec());
-                }
-                if let Ok(v) = api_get("/api/v1/auth/invites").await {
-                    let _ = invites.try_set(arr_field(&v, &["invites", "items"]).to_vec());
-                }
-            } else {
-                let _ = users.try_set(Vec::new());
-                let _ = invites.try_set(Vec::new());
-            }
-        });
-    });
+fn run_toast_api(
+    app: AppState,
+    method: &'static str,
+    ep: String,
+    body: Value,
+    ok_msg: &'static str,
+    on_finally: Option<Box<dyn FnOnce()>>,
+) {
+    run_api(
+        method,
+        ep,
+        body,
+        Box::new(move |_| {
+            app.toast("ok", ok_msg);
+            app.trigger_refresh();
+        }),
+        Box::new(move |e| app.toast("danger", e)),
+        on_finally,
+    );
+}
 
-    let run_discover = move |_| {
-        let q = discover_q.get_untracked().trim().to_string();
-        spawn_local(async move {
-            let ep = if q.is_empty() {
-                "/api/v1/discover/trending".to_string()
-            } else {
-                format!("/api/v1/discover/search?q={}", url_encode(&q))
-            };
-            match api_get(&ep).await {
-                Ok(v) => {
-                    let arr = if let Some(a) = v.as_array() {
-                        a.clone()
-                    } else {
-                        arr_field(&v, &["results", "items", "candidates"]).to_vec()
-                    };
-                    let _ = discover_items.try_set(arr);
-                }
-                Err(e) => app.toast("danger", e.to_string()),
-            }
-        });
-    };
+fn is_admin(app: AppState) -> bool {
+    app.auth.get().is_admin
+}
 
-    let open_discover_detail = move |it: Value| {
+fn can_manage(app: AppState) -> bool {
+    let auth = app.auth.get();
+    auth.is_admin || auth.role.eq_ignore_ascii_case("manager")
+}
+
+fn extract_discover_arr(v: Value) -> Vec<Value> {
+    if let Some(a) = v.as_array() {
+        a.clone()
+    } else {
+        arr_field(&v, &["results", "items", "candidates"]).to_vec()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReqState {
+    allow_4k: RwSignal<bool>,
+    quota: RwSignal<Value>,
+    discover_q: RwSignal<String>,
+    discover_items: RwSignal<Vec<Value>>,
+    req_items: RwSignal<Vec<Value>>,
+    issues: RwSignal<Vec<Value>>,
+    users: RwSignal<Vec<Value>>,
+    invites: RwSignal<Vec<Value>>,
+    selected_item: RwSignal<Value>,
+    detail_loading: RwSignal<bool>,
+    detail_err: RwSignal<String>,
+    req_is_4k: RwSignal<bool>,
+    req_submitting: RwSignal<bool>,
+    sync_busy: RwSignal<bool>,
+    req_busy_id: RwSignal<Option<String>>,
+    issue_title: RwSignal<String>,
+    issue_msg: RwSignal<String>,
+    issue_submitting: RwSignal<bool>,
+    issue_busy_id: RwSignal<Option<String>>,
+    import_plex_busy: RwSignal<bool>,
+    user_busy_id: RwSignal<Option<String>>,
+    inv_role: RwSignal<String>,
+    inv_max_uses: RwSignal<String>,
+    inv_creating: RwSignal<bool>,
+    inv_busy_id: RwSignal<Option<String>>,
+}
+
+impl ReqState {
+    fn new() -> Self {
+        Self {
+            allow_4k: hk::sig_bool(false),
+            quota: hk::sig_null(),
+            discover_q: hk::sig_str(""),
+            discover_items: RwSignal::new(Vec::new()),
+            req_items: RwSignal::new(Vec::new()),
+            issues: RwSignal::new(Vec::new()),
+            users: RwSignal::new(Vec::new()),
+            invites: RwSignal::new(Vec::new()),
+            selected_item: hk::sig_null(),
+            detail_loading: hk::sig_bool(false),
+            detail_err: hk::sig_str(""),
+            req_is_4k: hk::sig_bool(false),
+            req_submitting: hk::sig_bool(false),
+            sync_busy: hk::sig_bool(false),
+            req_busy_id: RwSignal::new(None),
+            issue_title: hk::sig_str(""),
+            issue_msg: hk::sig_str(""),
+            issue_submitting: hk::sig_bool(false),
+            issue_busy_id: RwSignal::new(None),
+            import_plex_busy: hk::sig_bool(false),
+            user_busy_id: RwSignal::new(None),
+            inv_role: hk::sig_str("requester"),
+            inv_max_uses: hk::sig_str("5"),
+            inv_creating: hk::sig_bool(false),
+            inv_busy_id: RwSignal::new(None),
+        }
+    }
+
+    fn run_discover(&self, app: AppState) {
+        let q = self.discover_q.get_untracked().trim().to_string();
+        let ep = if q.is_empty() {
+            "/api/v1/discover/trending".to_string()
+        } else {
+            format!("/api/v1/discover/search?q={}", url_encode(&q))
+        };
+        let items = self.discover_items;
+        fetch_json(
+            ep,
+            Box::new(move |v| {
+                let _ = items.try_set(extract_discover_arr(v));
+            }),
+            Some(Box::new(move |e| app.toast("danger", e))),
+            None,
+        );
+    }
+
+    fn open_discover_detail(&self, it: Value) {
         let tid = i_field(&it, &["tmdb_id", "tmdbId", "id"]);
         let k_raw = s_field(&it, &["media_type", "kind"]);
         let kind = if k_raw.eq_ignore_ascii_case("tv") || k_raw.eq_ignore_ascii_case("series") {
@@ -150,591 +313,965 @@ pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
         } else {
             "movie"
         };
-        selected_item.set(it);
-        req_is_4k.set(false);
-        req_submitting.set(false);
-        detail_err.set(String::new());
+        self.selected_item.set(it);
+        self.req_is_4k.set(false);
+        self.req_submitting.set(false);
+        self.detail_err.set(String::new());
         if tid > 0 {
-            detail_loading.set(true);
-            spawn_local(async move {
-                match api_get(&format!("/api/v1/discover/{kind}/{tid}")).await {
-                    Ok(v) => {
-                        let detail = v
-                            .get("candidates")
-                            .and_then(|c| c.get(0))
-                            .cloned()
-                            .unwrap_or(v);
-                        if let Some(cur) = selected_item.try_get_untracked() {
-                            if !cur.is_null() && i_field(&cur, &["tmdb_id", "tmdbId", "id"]) == tid
-                            {
-                                let _ = selected_item.try_set(merge_detail_json(&cur, &detail));
-                            }
+            self.detail_loading.set(true);
+            let sel = self.selected_item;
+            let err_sig = self.detail_err;
+            let load_sig = self.detail_loading;
+            fetch_json(
+                format!("/api/v1/discover/{kind}/{tid}"),
+                Box::new(move |v| {
+                    let detail = v
+                        .get("candidates")
+                        .and_then(|c| c.get(0))
+                        .cloned()
+                        .unwrap_or(v);
+                    if let Some(cur) = sel.try_get_untracked() {
+                        if !cur.is_null() && i_field(&cur, &["tmdb_id", "tmdbId", "id"]) == tid {
+                            let _ = sel.try_set(merge_detail_json(&cur, &detail));
                         }
                     }
-                    Err(e) => {
-                        let _ = detail_err.try_set(e.to_string());
-                    }
-                }
-                let _ = detail_loading.try_set(false);
-            });
+                }),
+                Some(Box::new(move |e| {
+                    let _ = err_sig.try_set(e);
+                })),
+                Some(Box::new(move || {
+                    let _ = load_sig.try_set(false);
+                })),
+            );
         } else {
-            detail_loading.set(false);
+            self.detail_loading.set(false);
         }
-    };
-
-    view! {
-        <div>
-            <div class="subnav-bar">
-                <div class="subnav-tabs">
-                    <button class=move || if tab.get() == RequestsTab::Discover { "subnav-tab active" } else { "subnav-tab" } type="button" on:click=move |_| app.navigate(Route::Requests(RequestsTab::Discover))>"Discover"</button>
-                    <button class=move || if tab.get() == RequestsTab::Requests { "subnav-tab active" } else { "subnav-tab" } type="button" on:click=move |_| app.navigate(Route::Requests(RequestsTab::Requests))>"Requests"</button>
-                    <button class=move || if tab.get() == RequestsTab::Issues { "subnav-tab active" } else { "subnav-tab" } type="button" on:click=move |_| app.navigate(Route::Requests(RequestsTab::Issues))>"Issues"</button>
-                    <Show when=is_admin>
-                        <button class=move || if tab.get() == RequestsTab::Users { "subnav-tab active" } else { "subnav-tab" } type="button" on:click=move |_| app.navigate(Route::Requests(RequestsTab::Users))>"Users & Invites"</button>
-                        <button class=move || if tab.get() == RequestsTab::Notifications { "subnav-tab active" } else { "subnav-tab" } type="button" on:click=move |_| app.navigate(Route::Requests(RequestsTab::Notifications))>"Notifications"</button>
-                    </Show>
-                </div>
-                <div class="flex wrap portal-search-bar">
-                    <span class="badge info">
-                        {move || {
-                            let q = quota.get();
-                            if q.is_null() {
-                                "Quota: —".to_string()
-                            } else if b_field(&q, &["unlimited"]) {
-                                "Quota: Unlimited".to_string()
-                            } else {
-                                let mv_rem = i_field(&q, &["movie_remaining", "movies_remaining"]);
-                                let tv_rem = i_field(&q, &["tv_remaining"]);
-                                let mv_rem = if mv_rem > 0 { mv_rem } else { (i_field(&q, &["movie_limit"]) - i_field(&q, &["movie_used"])).max(0) };
-                                let tv_rem = if tv_rem > 0 { tv_rem } else { (i_field(&q, &["tv_limit"]) - i_field(&q, &["tv_used"])).max(0) };
-                                format!("Remaining: MV {mv_rem} · TV {tv_rem}")
-                            }
-                        }}
-                    </span>
-                    <input
-                        type="search"
-                        class="input-sm portal-search-input"
-                        placeholder="Search movies, series..."
-                        prop:value=move || discover_q.get()
-                        on:input=move |ev| discover_q.set(event_target_value(&ev))
-                        on:keydown=move |ev| { if ev.key() == "Enter" { run_discover(()); } }
-                    />
-                    <button class="btn sm primary" type="button" on:click=move |_| run_discover(())>"Search"</button>
-                </div>
-            </div>
-
-            <div class="page-wrap">
-                <Show when=move || tab.get() == RequestsTab::Discover>
-                    {move || {
-                        let list = discover_items.get();
-                        if list.is_empty() {
-                            return view! { <EmptyState title="Search or browse trending media".to_string() /> }.into_any();
-                        }
-                        view! {
-                            <div class="poster-grid">
-                                {list.into_iter().map(|it| {
-                                    let title = s_field(&it, &["title", "name"]).to_string();
-                                    let kind = s_field(&it, &["media_type", "kind"]).to_string();
-                                    let poster_src = tmdb_img(s_field(&it, &["poster_url", "poster_path"]), "w342");
-                                    let status = s_field(&it, &["monarr_status", "availability_status", "availability"]).to_string();
-                                    let show_status = !status.is_empty() && status != "not_requested";
-                                    let st_cls = format!("badge {}", request_status_tone(&status));
-                                    let it_c = it.clone();
-                                    view! {
-                                        <div class="poster-card" on:click=move |_| open_discover_detail(it_c.clone())>
-                                            <div class="poster-art">
-                                                {if poster_src.is_empty() {
-                                                    view! { <div class="poster-fallback">{title.clone()}</div> }.into_any()
-                                                } else {
-                                                    view! { <img src=poster_src alt=title.clone() loading="lazy" /> }.into_any()
-                                                }}
-                                                <div class="poster-corner">
-                                                    <span class="badge info">{if kind.is_empty() { "media".to_string() } else { kind }}</span>
-                                                    {show_status.then(|| view! { <span class=st_cls>{status}</span> })}
-                                                </div>
-                                            </div>
-                                            <div class="poster-meta">
-                                                <div class="poster-title">{title}</div>
-                                            </div>
-                                        </div>
-                                    }
-                                }).collect_view()}
-                            </div>
-                        }.into_any()
-                    }}
-                </Show>
-
-                <Show when=move || tab.get() == RequestsTab::Requests>
-                    <div class="card">
-                        <div class="card-head">
-                            <div class="card-title">"Media Requests"</div>
-                            <Show when=is_admin>
-                                <button
-                                    class="btn sm"
-                                    type="button"
-                                    disabled=move || sync_busy.get()
-                                    on:click=move |_| {
-                                        sync_busy.set(true);
-                                        spawn_local(async move {
-                                            match api_post("/api/v1/requests/sync-availability", json!({})).await {
-                                                Ok(_) => {
-                                                    app.toast("ok", "Synced availability");
-                                                    app.trigger_refresh();
-                                                }
-                                                Err(e) => app.toast("danger", e.to_string()),
-                                            }
-                                            let _ = sync_busy.try_set(false);
-                                        });
-                                    }
-                                >
-                                    {move || if sync_busy.get() { "Syncing..." } else { "Sync Availability" }}
-                                </button>
-                            </Show>
-                        </div>
-                        {move || {
-                            if !app.module_active("requests") {
-                                return view! {
-                                    <EmptyState
-                                        title="Requests module is disabled".to_string()
-                                        detail="Enable [modules] requests in Settings → Setup & Modules to manage media requests.".to_string()
-                                    />
-                                }.into_any();
-                            }
-                            let list = req_items.get();
-                            if list.is_empty() {
-                                return view! { <EmptyState title="No media requests yet".to_string() /> }.into_any();
-                            }
-                            view! {
-                                <div class="table-wrap">
-                                    <table>
-                                        <thead><tr><th>"Title"</th><th>"Kind"</th><th>"Requester"</th><th>"Status"</th><th>"Actions"</th></tr></thead>
-                                        <tbody>
-                                            {list.into_iter().map(|r| {
-                                                let id = s_field(&r, &["id"]).to_string();
-                                                let title = s_field(&r, &["title"]).to_string();
-                                                let kind = s_field(&r, &["kind", "media_type"]).to_string();
-                                                let user = s_field(&r, &["requested_by", "username"]).to_string();
-                                                let status = s_field(&r, &["status"]).to_string();
-                                                let reason = s_field(&r, &["declined_reason"]).to_string();
-                                                let st_lc = status.to_ascii_lowercase();
-                                                let show_approve = matches!(st_lc.as_str(), "pending" | "declined" | "failed");
-                                                let show_decline = !matches!(st_lc.as_str(), "declined" | "available");
-                                                let tone = request_status_tone(&status);
-                                                let id_a = StoredValue::new(id.clone());
-                                                let id_d = StoredValue::new(id.clone());
-                                                let id_x = StoredValue::new(id.clone());
-                                                let id_busy = StoredValue::new(id);
-                                                let row_busy = move || req_busy_id.get().is_some_and(|b| b == id_busy.get_value());
-                                                view! {
-                                                    <tr>
-                                                        <td>
-                                                            <SensitiveText text=title />
-                                                            {(!reason.is_empty()).then(|| view! { <div class="field-hint">{reason}</div> })}
-                                                        </td>
-                                                        <td><span class="badge">{kind}</span></td>
-                                                        <td class="sensitive-text">{user}</td>
-                                                        <td><StatusBadge tone=tone label=status /></td>
-                                                        <td>
-                                                            <div class="flex wrap">
-                                                                <Show when=can_manage>
-                                                                    {show_approve.then(|| view! {
-                                                                        <button
-                                                                            class="btn xs primary"
-                                                                            type="button"
-                                                                            disabled=row_busy
-                                                                            on:click=move |_| {
-                                                                                let i = id_a.get_value();
-                                                                                req_busy_id.set(Some(i.clone()));
-                                                                                spawn_local(async move {
-                                                                                    match api_post(&format!("/api/v1/request/{}/approve", url_encode(&i)), json!({})).await {
-                                                                                        Ok(_) => { app.toast("ok", "Request approved"); app.trigger_refresh(); }
-                                                                                        Err(e) => app.toast("danger", e.to_string()),
-                                                                                    }
-                                                                                    let _ = req_busy_id.try_set(None);
-                                                                                });
-                                                                            }
-                                                                        >{move || if row_busy() { "..." } else { "Approve" }}</button>
-                                                                    })}
-                                                                    {show_decline.then(|| view! {
-                                                                        <button
-                                                                            class="btn xs warning"
-                                                                            type="button"
-                                                                            disabled=row_busy
-                                                                            on:click=move |_| {
-                                                                                let i = id_d.get_value();
-                                                                                req_busy_id.set(Some(i.clone()));
-                                                                                spawn_local(async move {
-                                                                                    match api_post(&format!("/api/v1/request/{}/decline", url_encode(&i)), json!({})).await {
-                                                                                        Ok(_) => { app.toast("ok", "Request declined"); app.trigger_refresh(); }
-                                                                                        Err(e) => app.toast("danger", e.to_string()),
-                                                                                    }
-                                                                                    let _ = req_busy_id.try_set(None);
-                                                                                });
-                                                                            }
-                                                                        >"Decline"</button>
-                                                                    })}
-                                                                </Show>
-                                                                <button
-                                                                    class="btn xs danger"
-                                                                    type="button"
-                                                                    disabled=row_busy
-                                                                    on:click=move |_| {
-                                                                        let i = id_x.get_value();
-                                                                        req_busy_id.set(Some(i.clone()));
-                                                                        spawn_local(async move {
-                                                                            match api_delete(&format!("/api/v1/request/{}", url_encode(&i))).await {
-                                                                                Ok(_) => { app.toast("ok", "Request removed"); app.trigger_refresh(); }
-                                                                                Err(e) => app.toast("danger", e.to_string()),
-                                                                            }
-                                                                            let _ = req_busy_id.try_set(None);
-                                                                        });
-                                                                    }
-                                                                >"Remove"</button>
-                                                            </div>
-                                                        </td>
-                                                    </tr>
-                                                }
-                                            }).collect_view()}
-                                        </tbody>
-                                    </table>
-                                </div>
-                            }.into_any()
-                        }}
-                    </div>
-                </Show>
-
-                <Show when=move || tab.get() == RequestsTab::Issues>
-                    <div class="two-col">
-                        <div class="card">
-                            <div class="card-title">"Report Playback or Subtitle Issue"</div>
-                            <input type="text" placeholder="Title or episode affected" prop:value=move || issue_title.get() on:input=move |ev| issue_title.set(event_target_value(&ev)) />
-                            <textarea rows="3" placeholder="Describe missing audio, wrong video, or subtitle sync..." prop:value=move || issue_msg.get() on:input=move |ev| issue_msg.set(event_target_value(&ev))></textarea>
-                            <button class="btn primary" type="button" disabled=move || !app.module_active("requests") || issue_submitting.get() on:click=move |_| {
-                                let t = issue_title.get_untracked();
-                                let m = issue_msg.get_untracked();
-                                issue_submitting.set(true);
-                                spawn_local(async move {
-                                    match api_post("/api/v1/issues", json!({ "title": t, "message": m })).await {
-                                        Ok(_) => { let _ = issue_title.try_set(String::new()); let _ = issue_msg.try_set(String::new()); app.toast("ok", "Issue submitted"); app.trigger_refresh(); }
-                                        Err(e) => app.toast("danger", e.to_string()),
-                                    }
-                                    let _ = issue_submitting.try_set(false);
-                                });
-                            }>{move || if issue_submitting.get() { "Submitting..." } else { "Submit Issue" }}</button>
-                        </div>
-                        <div class="card">
-                            <div class="card-title">"Open & Resolved Issues"</div>
-                            {move || {
-                                if !app.module_active("requests") {
-                                    return view! {
-                                        <EmptyState
-                                            title="Requests module is disabled".to_string()
-                                            detail="Enable [modules] requests in Settings → Setup & Modules to track playback issues.".to_string()
-                                        />
-                                    }.into_any();
-                                }
-                                let list = issues.get();
-                                if list.is_empty() {
-                                    return view! { <EmptyState title="No issues reported".to_string() /> }.into_any();
-                                }
-                                list.into_iter().map(|is| {
-                                    let id = s_field(&is, &["id"]).to_string();
-                                    let t = s_field(&is, &["title"]).to_string();
-                                    let st = s_field(&is, &["status"]).to_string();
-                                    let msg = s_field(&is, &["message"]).to_string();
-                                    let is_resolved = st.eq_ignore_ascii_case("resolved");
-                                    let id_r = StoredValue::new(id.clone());
-                                    let id_b = StoredValue::new(id);
-                                    let row_busy = move || issue_busy_id.get().is_some_and(|b| b == id_b.get_value());
-                                    view! {
-                                        <div class="subbox row">
-                                            <div style="min-width:0;">
-                                                <div class="flex wrap">
-                                                    <strong>{t}</strong>
-                                                    <StatusBadge tone={if is_resolved { "ok" } else { "warn" }} label=st />
-                                                </div>
-                                                {(!msg.is_empty()).then(|| view! { <div class="field-hint">{msg}</div> })}
-                                            </div>
-                                            <Show when=move || can_manage() && !is_resolved>
-                                                <button
-                                                    class="btn xs primary"
-                                                    type="button"
-                                                    disabled=row_busy
-                                                    on:click=move |_| {
-                                                        let i = id_r.get_value();
-                                                        issue_busy_id.set(Some(i.clone()));
-                                                        spawn_local(async move {
-                                                            match api_post(&format!("/api/v1/issues/{}/resolve", url_encode(&i)), json!({})).await {
-                                                                Ok(_) => { app.toast("ok", "Issue resolved"); app.trigger_refresh(); }
-                                                                Err(e) => app.toast("danger", e.to_string()),
-                                                            }
-                                                            let _ = issue_busy_id.try_set(None);
-                                                        });
-                                                    }
-                                                >{move || if row_busy() { "Resolving..." } else { "Resolve" }}</button>
-                                            </Show>
-                                        </div>
-                                    }
-                                }).collect_view().into_any()
-                            }}
-                        </div>
-                    </div>
-                </Show>
-
-                <Show when=move || tab.get() == RequestsTab::Users && is_admin()>
-                    <div class="two-col">
-                        <div class="card">
-                            <div class="card-head">
-                                <div class="card-title">"Users & Quotas"</div>
-                                <button
-                                    class="btn sm"
-                                    type="button"
-                                    disabled=move || import_plex_busy.get()
-                                    on:click=move |_| {
-                                        import_plex_busy.set(true);
-                                        spawn_local(async move {
-                                            match api_post("/api/v1/auth/plex/import-friends", json!({})).await {
-                                                Ok(v) => {
-                                                    let cnt = i_field(&v, &["imported_count", "friends_imported"]);
-                                                    app.toast("ok", format!("Imported {cnt} Plex friend(s)"));
-                                                    app.trigger_refresh();
-                                                }
-                                                Err(e) => app.toast("danger", e.to_string()),
-                                            }
-                                            let _ = import_plex_busy.try_set(false);
-                                        });
-                                    }
-                                >
-                                    {move || if import_plex_busy.get() { "Importing..." } else { "Import Plex Friends" }}
-                                </button>
-                            </div>
-                            {move || {
-                                let list = users.get();
-                                if list.is_empty() {
-                                    return view! { <EmptyState title="No portal users yet".to_string() /> }.into_any();
-                                }
-                                list.into_iter().map(|u| {
-                                    let id = s_field(&u, &["id"]).to_string();
-                                    let name = s_field(&u, &["username", "email"]).to_string();
-                                    let role = s_field(&u, &["role"]).to_string();
-                                    let is_u_admin = role.eq_ignore_ascii_case("admin");
-                                    let aa_mv = b_field(&u, &["auto_approve_movies"]);
-                                    let aa_tv = b_field(&u, &["auto_approve_tv"]);
-                                    let aa_both = aa_mv && aa_tv;
-                                    let (aa_tone, aa_lbl) = if is_u_admin {
-                                        ("ok", "Auto-Approve: Admin (Always)")
-                                    } else if aa_both {
-                                        ("ok", "Auto-Approve: On")
-                                    } else if aa_mv || aa_tv {
-                                        ("info", "Auto-Approve: Partial")
-                                    } else {
-                                        ("info", "Auto-Approve: Off")
-                                    };
-                                    let mv_q = u.get("movie_quota_limit").and_then(Value::as_u64);
-                                    let tv_q = u.get("tv_quota_limit").and_then(Value::as_u64);
-                                    let q_summary = format!(
-                                        "Quota: MV {} · TV {}",
-                                        mv_q.map_or_else(|| "∞".to_string(), |n| n.to_string()),
-                                        tv_q.map_or_else(|| "∞".to_string(), |n| n.to_string()),
-                                    );
-                                    let id_u = StoredValue::new(id.clone());
-                                    let id_b = StoredValue::new(id);
-                                    let row_busy = move || user_busy_id.get().is_some_and(|b| b == id_b.get_value());
-                                    view! {
-                                        <div class="subbox row">
-                                            <div style="min-width:0;">
-                                                <div class="flex wrap">
-                                                    <strong class="sensitive-text">{name}</strong>
-                                                    <span class="badge">{role}</span>
-                                                    <StatusBadge tone=aa_tone label=aa_lbl.to_string() />
-                                                </div>
-                                                <div class="field-hint">{q_summary}</div>
-                                            </div>
-                                            {(!is_u_admin).then(|| view! {
-                                                <button
-                                                    class="btn xs"
-                                                    type="button"
-                                                    disabled=row_busy
-                                                    on:click=move |_| {
-                                                        let i = id_u.get_value();
-                                                        let next = !aa_both;
-                                                        user_busy_id.set(Some(i.clone()));
-                                                        spawn_local(async move {
-                                                            match api_patch(
-                                                                &format!("/api/v1/auth/users/{}", url_encode(&i)),
-                                                                json!({ "auto_approve_movies": next, "auto_approve_tv": next }),
-                                                            ).await {
-                                                                Ok(_) => {
-                                                                    app.toast("ok", if next { "Auto-approve enabled" } else { "Auto-approve disabled" });
-                                                                    app.trigger_refresh();
-                                                                }
-                                                                Err(e) => app.toast("danger", e.to_string()),
-                                                            }
-                                                            let _ = user_busy_id.try_set(None);
-                                                        });
-                                                    }
-                                                >{move || if row_busy() { "Saving..." } else { "Toggle Auto-Approve" }}</button>
-                                            })}
-                                        </div>
-                                    }
-                                }).collect_view().into_any()
-                            }}
-                        </div>
-                        <div class="card">
-                            <div class="card-head">
-                                <div>
-                                    <div class="card-title">"Invite Links"</div>
-                                    <div class="field-hint">"Share the link below — recipients open it to set a username & password."</div>
-                                </div>
-                                <div class="flex wrap">
-                                    <select
-                                        class="input-sm"
-                                        aria-label="Invite role"
-                                        prop:value=move || inv_role.get()
-                                        on:change=move |ev| inv_role.set(event_target_value(&ev))
-                                    >
-                                        <option value="requester">"Requester"</option>
-                                        <option value="manager">"Manager"</option>
-                                    </select>
-                                    <input
-                                        type="number"
-                                        class="input-sm"
-                                        min="1"
-                                        max="100"
-                                        style="width:74px;"
-                                        title="Max uses"
-                                        aria-label="Max uses"
-                                        prop:value=move || inv_max_uses.get()
-                                        on:input=move |ev| inv_max_uses.set(event_target_value(&ev))
-                                    />
-                                    <button
-                                        class="btn sm primary"
-                                        type="button"
-                                        disabled=move || !app.is_module_compiled("requests") || inv_creating.get()
-                                        title=move || if app.is_module_compiled("requests") { "Create invite link" } else { "Disabled: requests/auth invites not compiled in this build" }
-                                        on:click=move |_| {
-                                            let role = inv_role.get_untracked();
-                                            let max_uses = inv_max_uses
-                                                .get_untracked()
-                                                .trim()
-                                                .parse::<u32>()
-                                                .unwrap_or(5)
-                                                .clamp(1, 1000);
-                                            inv_creating.set(true);
-                                            spawn_local(async move {
-                                                match api_post(
-                                                    "/api/v1/auth/invites",
-                                                    json!({ "assigned_role": role, "max_uses": max_uses }),
-                                                ).await {
-                                                    Ok(_) => {
-                                                        app.toast("ok", "Created invite link");
-                                                        app.trigger_refresh();
-                                                    }
-                                                    Err(e) => app.toast("danger", e.to_string()),
-                                                }
-                                                let _ = inv_creating.try_set(false);
-                                            });
-                                        }
-                                    >{move || if inv_creating.get() { "Creating..." } else { "+ Create Invite" }}</button>
-                                </div>
-                            </div>
-                            {move || {
-                                if !app.is_module_compiled("requests") {
-                                    return view! { <EmptyState title="Invites not compiled in this build".to_string() /> }.into_any();
-                                }
-                                let list = invites.get();
-                                if list.is_empty() {
-                                    return view! {
-                                        <EmptyState
-                                            title="No active invite links".to_string()
-                                            detail="Create an invite link to onboard family or friends.".to_string()
-                                        />
-                                    }.into_any();
-                                }
-                                let origin = crate::api::window().location().origin().unwrap_or_default();
-                                list.into_iter().map(|inv| {
-                                    let code = s_field(&inv, &["code", "token"]).to_string();
-                                    let id = s_field(&inv, &["id"]).to_string();
-                                    let role = s_field(&inv, &["assigned_role", "role"]).to_string();
-                                    let uses = i_field(&inv, &["uses", "used_count", "use_count"]);
-                                    let max_uses = i_field(&inv, &["max_uses"]);
-                                    let share_url = format!("{origin}/requests?invite={}", url_encode(&code));
-                                    let link_copy = share_url.clone();
-                                    let code_copy = code.clone();
-                                    let id_d = StoredValue::new(id.clone());
-                                    let id_b = StoredValue::new(id);
-                                    let row_busy = move || inv_busy_id.get().is_some_and(|b| b == id_b.get_value());
-                                    let meta = if max_uses > 0 {
-                                        if role.is_empty() {
-                                            format!("{uses}/{max_uses} uses")
-                                        } else {
-                                            format!("{role} · {uses}/{max_uses} uses")
-                                        }
-                                    } else {
-                                        role
-                                    };
-                                    view! {
-                                        <div class="subbox row">
-                                            <div style="min-width:0;flex:1;">
-                                                <div class="flex wrap">
-                                                    <span class="mono sensitive-text">{code}</span>
-                                                    {(!meta.is_empty()).then(|| view! { <span class="field-hint">{meta}</span> })}
-                                                </div>
-                                                <div class="field-hint mono trunc sensitive-text">{share_url}</div>
-                                            </div>
-                                            <div class="flex wrap">
-                                                <button class="btn xs primary" type="button" on:click=move |_| {
-                                                    copy_to_clipboard(app, &link_copy, "Invite link copied");
-                                                }>"Copy Invite Link"</button>
-                                                <button class="btn xs" type="button" on:click=move |_| {
-                                                    copy_to_clipboard(app, &code_copy, "Invite code copied");
-                                                }>"Copy Code"</button>
-                                                <button
-                                                    class="btn xs danger"
-                                                    type="button"
-                                                    disabled=row_busy
-                                                    on:click=move |_| {
-                                                        let i = id_d.get_value();
-                                                        inv_busy_id.set(Some(i.clone()));
-                                                        spawn_local(async move {
-                                                            match api_delete(&format!("/api/v1/auth/invites/{}", url_encode(&i))).await {
-                                                                Ok(_) => {
-                                                                    app.toast("ok", "Invite revoked");
-                                                                    app.trigger_refresh();
-                                                                }
-                                                                Err(e) => app.toast("danger", e.to_string()),
-                                                            }
-                                                            let _ = inv_busy_id.try_set(None);
-                                                        });
-                                                    }
-                                                >{move || if row_busy() { "..." } else { "Revoke" }}</button>
-                                            </div>
-                                        </div>
-                                    }
-                                }).collect_view().into_any()
-                            }}
-                        </div>
-                    </div>
-                </Show>
-
-                {k::show_if(
-                    Box::new(move || tab.get() == RequestsTab::Notifications && is_admin()),
-                    Box::new(move || render_notifications_workspace(app)),
-                )}
-            </div>
-
-            {render_discover_detail_modal(
-                app,
-                selected_item,
-                detail_loading,
-                detail_err,
-                req_is_4k,
-                req_submitting,
-                allow_4k,
-                is_admin,
-            )}
-        </div>
     }
+}
+
+#[component]
+pub fn RequestsView(tab: Signal<RequestsTab>) -> impl IntoView {
+    let app = expect_context::<AppState>();
+    let st = ReqState::new();
+
+    Effect::new(move |_| {
+        let _ = app.escape_tick.get();
+        if !st.req_submitting.get_untracked() {
+            st.selected_item.set(Value::Null);
+        }
+    });
+
+    Effect::new(move |_| {
+        let _tick = app.refresh_tick.get();
+        let discover_ok = app.module_active("media-movies") || app.module_active("horizon");
+        if app.auth.get().is_admin {
+            let _ = st.allow_4k.try_set(true);
+        } else {
+            fetch_json(
+                "/api/v1/auth/me".to_string(),
+                Box::new(move |me| {
+                    let ok_4k = b_field(&me, &["is_admin"])
+                        || me
+                            .get("user")
+                            .is_some_and(|u| b_field(u, &["allow_4k_requests"]));
+                    let _ = st.allow_4k.try_set(ok_4k);
+                }),
+                None,
+                None,
+            );
+        }
+        fetch_json(
+            "/api/v1/requests/quota".to_string(),
+            Box::new(move |v| {
+                let _ = st.quota.try_set(v);
+            }),
+            None,
+            None,
+        );
+        if discover_ok {
+            fetch_json(
+                "/api/v1/discover/trending".to_string(),
+                Box::new(move |v| {
+                    let _ = st.discover_items.try_set(extract_discover_arr(v));
+                }),
+                None,
+                None,
+            );
+        }
+    });
+
+    Effect::new(move |_| {
+        let _tick = app.refresh_tick.get();
+        if !app.module_active("requests") {
+            st.req_items.set(Vec::new());
+            st.issues.set(Vec::new());
+            return;
+        }
+        fetch_json(
+            "/api/v1/request".to_string(),
+            Box::new(move |v| {
+                let _ = st
+                    .req_items
+                    .try_set(arr_field(&v, &["requests", "results", "items"]).to_vec());
+            }),
+            None,
+            None,
+        );
+        fetch_json(
+            "/api/v1/issues".to_string(),
+            Box::new(move |v| {
+                let _ = st
+                    .issues
+                    .try_set(arr_field(&v, &["issues", "items"]).to_vec());
+            }),
+            None,
+            None,
+        );
+    });
+
+    Effect::new(move |_| {
+        let _tick = app.refresh_tick.get();
+        let admin = app.auth.get().is_admin;
+        let inv_ok = app.is_module_compiled("requests");
+        if admin && inv_ok {
+            fetch_json(
+                "/api/v1/auth/users".to_string(),
+                Box::new(move |v| {
+                    let _ = st
+                        .users
+                        .try_set(arr_field(&v, &["users", "items"]).to_vec());
+                }),
+                None,
+                None,
+            );
+            fetch_json(
+                "/api/v1/auth/invites".to_string(),
+                Box::new(move |v| {
+                    let _ = st
+                        .invites
+                        .try_set(arr_field(&v, &["invites", "items"]).to_vec());
+                }),
+                None,
+                None,
+            );
+        } else {
+            let _ = st.users.try_set(Vec::new());
+            let _ = st.invites.try_set(Vec::new());
+        }
+    });
+
+    let subnav = k::div(
+        "subnav-bar",
+        vec![
+            k::dyn_v(Box::new(move || {
+                let mut btns = vec![
+                    rk::subnav_btn(tab, RequestsTab::Discover, "Discover", app),
+                    rk::subnav_btn(tab, RequestsTab::Requests, "Requests", app),
+                    rk::subnav_btn(tab, RequestsTab::Issues, "Issues", app),
+                ];
+                if is_admin(app) {
+                    btns.push(rk::subnav_btn(
+                        tab,
+                        RequestsTab::Users,
+                        "Users & Invites",
+                        app,
+                    ));
+                    btns.push(rk::subnav_btn(
+                        tab,
+                        RequestsTab::Notifications,
+                        "Notifications",
+                        app,
+                    ));
+                }
+                k::div("subnav-tabs", btns)
+            })),
+            k::div(
+                "flex wrap portal-search-bar",
+                vec![
+                    k::dyn_v(Box::new(move || {
+                        let q = st.quota.get();
+                        let txt = if q.is_null() {
+                            "Quota: —".to_string()
+                        } else if b_field(&q, &["unlimited"]) {
+                            "Quota: Unlimited".to_string()
+                        } else {
+                            let mv_rem = i_field(&q, &["movie_remaining", "movies_remaining"]);
+                            let tv_rem = i_field(&q, &["tv_remaining"]);
+                            let mv_rem = if mv_rem > 0 {
+                                mv_rem
+                            } else {
+                                (i_field(&q, &["movie_limit"]) - i_field(&q, &["movie_used"]))
+                                    .max(0)
+                            };
+                            let tv_rem = if tv_rem > 0 {
+                                tv_rem
+                            } else {
+                                (i_field(&q, &["tv_limit"]) - i_field(&q, &["tv_used"])).max(0)
+                            };
+                            format!("Remaining: MV {mv_rem} · TV {tv_rem}")
+                        };
+                        k::span("badge info", txt)
+                    })),
+                    hk::input_ex(hk::InputCfg {
+                        id: "",
+                        cls: "input-sm portal-search-input",
+                        style: "",
+                        min: "",
+                        step: "",
+                        ty: Box::new(|| "search"),
+                        placeholder: Box::new(|| "Search movies, series...".to_string()),
+                        value: Box::new(move || st.discover_q.get()),
+                        on_input: Box::new(move |v| st.discover_q.set(v)),
+                        on_enter: Some(Box::new(move || st.run_discover(app))),
+                    }),
+                    k::btn(
+                        "btn sm primary",
+                        "Search",
+                        Box::new(move || st.run_discover(app)),
+                    ),
+                ],
+            ),
+        ],
+    );
+
+    let page_wrap = k::div(
+        "page-wrap",
+        vec![
+            k::show_if(
+                Box::new(move || tab.get() == RequestsTab::Discover),
+                Box::new(move || render_discover_tab(st)),
+            ),
+            k::show_if(
+                Box::new(move || tab.get() == RequestsTab::Requests),
+                Box::new(move || render_requests_tab(app, st)),
+            ),
+            k::show_if(
+                Box::new(move || tab.get() == RequestsTab::Issues),
+                Box::new(move || render_issues_tab(app, st)),
+            ),
+            k::show_if(
+                Box::new(move || tab.get() == RequestsTab::Users && is_admin(app)),
+                Box::new(move || render_users_invites_tab(app, st)),
+            ),
+            k::show_if(
+                Box::new(move || tab.get() == RequestsTab::Notifications && is_admin(app)),
+                Box::new(move || render_notifications_workspace(app)),
+            ),
+        ],
+    );
+
+    k::div(
+        "",
+        vec![subnav, page_wrap, render_discover_detail_modal(app, st)],
+    )
+}
+
+fn render_discover_tab(st: ReqState) -> AnyView {
+    k::dyn_v(Box::new(move || {
+        let list = st.discover_items.get();
+        if list.is_empty() {
+            return sk::empty_state("Search or browse trending media", "");
+        }
+        let cards = list
+            .into_iter()
+            .map(|it| {
+                let title = s_field(&it, &["title", "name"]).to_string();
+                let kind = s_field(&it, &["media_type", "kind"]).to_string();
+                let poster_src = tmdb_img(s_field(&it, &["poster_url", "poster_path"]), "w342");
+                let status = s_field(
+                    &it,
+                    &["monarr_status", "availability_status", "availability"],
+                )
+                .to_string();
+                let show_status = !status.is_empty() && status != "not_requested";
+                let art = if poster_src.is_empty() {
+                    k::div_text("poster-fallback", title.clone())
+                } else {
+                    rk::img_el("", poster_src, title.clone(), true)
+                };
+                let mut corner = vec![k::span(
+                    "badge info",
+                    if kind.is_empty() {
+                        "media".to_string()
+                    } else {
+                        kind
+                    },
+                )];
+                if show_status {
+                    corner.push(k::span(status_badge_cls(&status), status));
+                }
+                rk::poster_card(
+                    Box::new(move || st.open_discover_detail(it.clone())),
+                    vec![
+                        k::div("poster-art", vec![art, k::div("poster-corner", corner)]),
+                        k::div("poster-meta", vec![k::div_text("poster-title", title)]),
+                    ],
+                )
+            })
+            .collect();
+        k::div("poster-grid", cards)
+    }))
+}
+
+fn render_requests_tab(app: AppState, st: ReqState) -> AnyView {
+    let sync_btn = k::show_if(
+        Box::new(move || is_admin(app)),
+        Box::new(move || {
+            rk::btn_ex(
+                "btn sm",
+                Box::new(move || st.sync_busy.get()),
+                None,
+                Box::new(move || {
+                    if st.sync_busy.get() {
+                        "Syncing..."
+                    } else {
+                        "Sync Availability"
+                    }
+                }),
+                Box::new(move || {
+                    st.sync_busy.set(true);
+                    run_toast_api(
+                        app,
+                        "POST",
+                        "/api/v1/requests/sync-availability".to_string(),
+                        json!({}),
+                        "Synced availability",
+                        Some(Box::new(move || {
+                            let _ = st.sync_busy.try_set(false);
+                        })),
+                    );
+                }),
+            )
+        }),
+    );
+
+    k::div(
+        "card",
+        vec![
+            k::card_head("Media Requests".to_string(), sync_btn),
+            k::dyn_v(Box::new(move || {
+                if !app.module_active("requests") {
+                    return sk::empty_state(
+                        "Requests module is disabled",
+                        "Enable [modules] requests in Settings → Setup & Modules to manage media requests.",
+                    );
+                }
+                let list = st.req_items.get();
+                if list.is_empty() {
+                    return sk::empty_state("No media requests yet", "");
+                }
+                let rows = list
+                    .into_iter()
+                    .map(|r| {
+                        let id = s_field(&r, &["id"]).to_string();
+                        let title = s_field(&r, &["title"]).to_string();
+                        let kind = s_field(&r, &["kind", "media_type"]).to_string();
+                        let user = s_field(&r, &["requested_by", "username"]).to_string();
+                        let status = s_field(&r, &["status"]).to_string();
+                        let reason = s_field(&r, &["declined_reason"]).to_string();
+                        let st_lc = status.to_ascii_lowercase();
+                        let show_approve =
+                            matches!(st_lc.as_str(), "pending" | "declined" | "failed");
+                        let show_decline = !matches!(st_lc.as_str(), "declined" | "available");
+                        let tone = request_status_tone(&status);
+                        let id_sv = StoredValue::new(id);
+
+                        let mut title_cell = vec![k::span("sensitive-text", title)];
+                        if !reason.is_empty() {
+                            title_cell.push(k::div_text("field-hint", reason));
+                        }
+
+                        let actions = k::dyn_v(Box::new(move || {
+                            let mut btns = Vec::new();
+                            if can_manage(app) {
+                                if show_approve {
+                                    btns.push(rk::btn_ex(
+                                        "btn xs primary",
+                                        Box::new(move || {
+                                            st.req_busy_id
+                                                .get()
+                                                .is_some_and(|b| b == id_sv.get_value())
+                                        }),
+                                        None,
+                                        Box::new(move || {
+                                            if st
+                                                .req_busy_id
+                                                .get()
+                                                .is_some_and(|b| b == id_sv.get_value())
+                                            {
+                                                "..."
+                                            } else {
+                                                "Approve"
+                                            }
+                                        }),
+                                        Box::new(move || {
+                                            let i = id_sv.get_value();
+                                            st.req_busy_id.set(Some(i.clone()));
+                                            run_toast_api(
+                                                app,
+                                                "POST",
+                                                format!(
+                                                    "/api/v1/request/{}/approve",
+                                                    url_encode(&i)
+                                                ),
+                                                json!({}),
+                                                "Request approved",
+                                                Some(Box::new(move || {
+                                                    let _ = st.req_busy_id.try_set(None);
+                                                })),
+                                            );
+                                        }),
+                                    ));
+                                }
+                                if show_decline {
+                                    btns.push(rk::btn_ex(
+                                        "btn xs warning",
+                                        Box::new(move || {
+                                            st.req_busy_id
+                                                .get()
+                                                .is_some_and(|b| b == id_sv.get_value())
+                                        }),
+                                        None,
+                                        Box::new(|| "Decline"),
+                                        Box::new(move || {
+                                            let i = id_sv.get_value();
+                                            st.req_busy_id.set(Some(i.clone()));
+                                            run_toast_api(
+                                                app,
+                                                "POST",
+                                                format!(
+                                                    "/api/v1/request/{}/decline",
+                                                    url_encode(&i)
+                                                ),
+                                                json!({}),
+                                                "Request declined",
+                                                Some(Box::new(move || {
+                                                    let _ = st.req_busy_id.try_set(None);
+                                                })),
+                                            );
+                                        }),
+                                    ));
+                                }
+                            }
+                            btns.push(rk::btn_ex(
+                                "btn xs danger",
+                                Box::new(move || {
+                                    st.req_busy_id.get().is_some_and(|b| b == id_sv.get_value())
+                                }),
+                                None,
+                                Box::new(|| "Remove"),
+                                Box::new(move || {
+                                    let i = id_sv.get_value();
+                                    st.req_busy_id.set(Some(i.clone()));
+                                    run_toast_api(
+                                        app,
+                                        "DELETE",
+                                        format!("/api/v1/request/{}", url_encode(&i)),
+                                        Value::Null,
+                                        "Request removed",
+                                        Some(Box::new(move || {
+                                            let _ = st.req_busy_id.try_set(None);
+                                        })),
+                                    );
+                                }),
+                            ));
+                            k::div("flex wrap", btns)
+                        }));
+
+                        sk::tr_cells(vec![
+                            hk::td_ex("", "", String::new(), title_cell),
+                            sk::td_v("", k::span("badge", kind)),
+                            sk::td_t("sensitive-text", user),
+                            sk::td_v("", sk::status_badge(tone, status)),
+                            sk::td_v("", actions),
+                        ])
+                    })
+                    .collect();
+                sk::table_view(&["Title", "Kind", "Requester", "Status", "Actions"], rows)
+            })),
+        ],
+    )
+}
+
+fn render_issues_tab(app: AppState, st: ReqState) -> AnyView {
+    let report_card = k::div(
+        "card",
+        vec![
+            k::div_text(
+                "card-title",
+                "Report Playback or Subtitle Issue".to_string(),
+            ),
+            sk::input_sig("text", "", "", "Title or episode affected", st.issue_title),
+            sk::textarea_sig(
+                "3",
+                "",
+                "Describe missing audio, wrong video, or subtitle sync...",
+                st.issue_msg,
+            ),
+            rk::btn_ex(
+                "btn primary",
+                Box::new(move || !app.module_active("requests") || st.issue_submitting.get()),
+                None,
+                Box::new(move || {
+                    if st.issue_submitting.get() {
+                        "Submitting..."
+                    } else {
+                        "Submit Issue"
+                    }
+                }),
+                Box::new(move || {
+                    let t = st.issue_title.get_untracked();
+                    let m = st.issue_msg.get_untracked();
+                    st.issue_submitting.set(true);
+                    run_api(
+                        "POST",
+                        "/api/v1/issues".to_string(),
+                        json!({ "title": t, "message": m }),
+                        Box::new(move |_| {
+                            let _ = st.issue_title.try_set(String::new());
+                            let _ = st.issue_msg.try_set(String::new());
+                            app.toast("ok", "Issue submitted");
+                            app.trigger_refresh();
+                        }),
+                        Box::new(move |e| app.toast("danger", e)),
+                        Some(Box::new(move || {
+                            let _ = st.issue_submitting.try_set(false);
+                        })),
+                    );
+                }),
+            ),
+        ],
+    );
+
+    let list_card = k::div(
+        "card",
+        vec![
+            k::div_text("card-title", "Open & Resolved Issues".to_string()),
+            k::dyn_v(Box::new(move || {
+                if !app.module_active("requests") {
+                    return sk::empty_state(
+                        "Requests module is disabled",
+                        "Enable [modules] requests in Settings → Setup & Modules to track playback issues.",
+                    );
+                }
+                let list = st.issues.get();
+                if list.is_empty() {
+                    return sk::empty_state("No issues reported", "");
+                }
+                let rows = list
+                    .into_iter()
+                    .map(|is| {
+                        let id = s_field(&is, &["id"]).to_string();
+                        let t = s_field(&is, &["title"]).to_string();
+                        let status = s_field(&is, &["status"]).to_string();
+                        let msg = s_field(&is, &["message"]).to_string();
+                        let is_resolved = status.eq_ignore_ascii_case("resolved");
+                        let id_sv = StoredValue::new(id);
+
+                        let mut left = vec![k::div(
+                            "flex wrap",
+                            vec![
+                                k::strong(t),
+                                sk::status_badge(if is_resolved { "ok" } else { "warn" }, status),
+                            ],
+                        )];
+                        if !msg.is_empty() {
+                            left.push(k::div_text("field-hint", msg));
+                        }
+                        let resolve_btn = k::show_if(
+                            Box::new(move || can_manage(app) && !is_resolved),
+                            Box::new(move || {
+                                rk::btn_ex(
+                                    "btn xs primary",
+                                    Box::new(move || {
+                                        st.issue_busy_id
+                                            .get()
+                                            .is_some_and(|b| b == id_sv.get_value())
+                                    }),
+                                    None,
+                                    Box::new(move || {
+                                        if st
+                                            .issue_busy_id
+                                            .get()
+                                            .is_some_and(|b| b == id_sv.get_value())
+                                        {
+                                            "Resolving..."
+                                        } else {
+                                            "Resolve"
+                                        }
+                                    }),
+                                    Box::new(move || {
+                                        let i = id_sv.get_value();
+                                        st.issue_busy_id.set(Some(i.clone()));
+                                        run_toast_api(
+                                            app,
+                                            "POST",
+                                            format!("/api/v1/issues/{}/resolve", url_encode(&i)),
+                                            json!({}),
+                                            "Issue resolved",
+                                            Some(Box::new(move || {
+                                                let _ = st.issue_busy_id.try_set(None);
+                                            })),
+                                        );
+                                    }),
+                                )
+                            }),
+                        );
+                        k::div(
+                            "subbox row",
+                            vec![sk::el_s("", "min-width:0;", left), resolve_btn],
+                        )
+                    })
+                    .collect();
+                k::div("stack", rows)
+            })),
+        ],
+    );
+
+    k::div("two-col", vec![report_card, list_card])
+}
+
+fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
+    let users_card = k::div(
+        "card",
+        vec![
+            k::card_head(
+                "Users & Quotas".to_string(),
+                rk::btn_ex(
+                    "btn sm",
+                    Box::new(move || st.import_plex_busy.get()),
+                    None,
+                    Box::new(move || {
+                        if st.import_plex_busy.get() {
+                            "Importing..."
+                        } else {
+                            "Import Plex Friends"
+                        }
+                    }),
+                    Box::new(move || {
+                        st.import_plex_busy.set(true);
+                        run_api(
+                            "POST",
+                            "/api/v1/auth/plex/import-friends".to_string(),
+                            json!({}),
+                            Box::new(move |v| {
+                                let cnt = i_field(&v, &["imported_count", "friends_imported"]);
+                                app.toast("ok", format!("Imported {cnt} Plex friend(s)"));
+                                app.trigger_refresh();
+                            }),
+                            Box::new(move |e| app.toast("danger", e)),
+                            Some(Box::new(move || {
+                                let _ = st.import_plex_busy.try_set(false);
+                            })),
+                        );
+                    }),
+                ),
+            ),
+            k::dyn_v(Box::new(move || {
+                let list = st.users.get();
+                if list.is_empty() {
+                    return sk::empty_state("No portal users yet", "");
+                }
+                let rows = list
+                    .into_iter()
+                    .map(|u| {
+                        let id = s_field(&u, &["id"]).to_string();
+                        let name = s_field(&u, &["username", "email"]).to_string();
+                        let role = s_field(&u, &["role"]).to_string();
+                        let is_u_admin = role.eq_ignore_ascii_case("admin");
+                        let aa_mv = b_field(&u, &["auto_approve_movies"]);
+                        let aa_tv = b_field(&u, &["auto_approve_tv"]);
+                        let aa_both = aa_mv && aa_tv;
+                        let (aa_tone, aa_lbl) = if is_u_admin {
+                            ("ok", "Auto-Approve: Admin (Always)")
+                        } else if aa_both {
+                            ("ok", "Auto-Approve: On")
+                        } else if aa_mv || aa_tv {
+                            ("info", "Auto-Approve: Partial")
+                        } else {
+                            ("info", "Auto-Approve: Off")
+                        };
+                        let mv_q = u.get("movie_quota_limit").and_then(Value::as_u64);
+                        let tv_q = u.get("tv_quota_limit").and_then(Value::as_u64);
+                        let q_summary = format!(
+                            "Quota: MV {} · TV {}",
+                            mv_q.map_or_else(|| "∞".to_string(), |n| n.to_string()),
+                            tv_q.map_or_else(|| "∞".to_string(), |n| n.to_string()),
+                        );
+                        let id_sv = StoredValue::new(id);
+
+                        let mut kids = vec![sk::el_s(
+                            "",
+                            "min-width:0;",
+                            vec![
+                                k::div(
+                                    "flex wrap",
+                                    vec![
+                                        sk::strong_cls("sensitive-text", name),
+                                        k::span("badge", role),
+                                        sk::status_badge(aa_tone, aa_lbl.to_string()),
+                                    ],
+                                ),
+                                k::div_text("field-hint", q_summary),
+                            ],
+                        )];
+                        if !is_u_admin {
+                            kids.push(rk::btn_ex(
+                                "btn xs",
+                                Box::new(move || {
+                                    st.user_busy_id
+                                        .get()
+                                        .is_some_and(|b| b == id_sv.get_value())
+                                }),
+                                None,
+                                Box::new(move || {
+                                    if st
+                                        .user_busy_id
+                                        .get()
+                                        .is_some_and(|b| b == id_sv.get_value())
+                                    {
+                                        "Saving..."
+                                    } else {
+                                        "Toggle Auto-Approve"
+                                    }
+                                }),
+                                Box::new(move || {
+                                    let i = id_sv.get_value();
+                                    let next = !aa_both;
+                                    st.user_busy_id.set(Some(i.clone()));
+                                    run_toast_api(
+                                        app,
+                                        "PATCH",
+                                        format!("/api/v1/auth/users/{}", url_encode(&i)),
+                                        json!({
+                                            "auto_approve_movies": next,
+                                            "auto_approve_tv": next
+                                        }),
+                                        if next {
+                                            "Auto-approve enabled"
+                                        } else {
+                                            "Auto-approve disabled"
+                                        },
+                                        Some(Box::new(move || {
+                                            let _ = st.user_busy_id.try_set(None);
+                                        })),
+                                    );
+                                }),
+                            ));
+                        }
+                        k::div("subbox row", kids)
+                    })
+                    .collect();
+                k::div("stack", rows)
+            })),
+        ],
+    );
+
+    let invites_card = k::div(
+        "card",
+        vec![
+            k::div(
+                "card-head",
+                vec![
+                    k::div(
+                        "",
+                        vec![
+                            k::div_text("card-title", "Invite Links".to_string()),
+                            k::div_text(
+                                "field-hint",
+                                "Share the link below — recipients open it to set a username & password.".to_string(),
+                            ),
+                        ],
+                    ),
+                    k::div(
+                        "flex wrap",
+                        vec![
+                            rk::select_aria_static(
+                                "input-sm",
+                                "Invite role",
+                                st.inv_role,
+                                &[("requester", "Requester"), ("manager", "Manager")],
+                            ),
+                            rk::num_input_ex(
+                                "input-sm",
+                                "width:74px;",
+                                "1",
+                                "100",
+                                "Max uses",
+                                "Max uses",
+                                st.inv_max_uses,
+                            ),
+                            rk::btn_ex(
+                                "btn sm primary",
+                                Box::new(move || {
+                                    !app.is_module_compiled("requests") || st.inv_creating.get()
+                                }),
+                                Some(Box::new(move || {
+                                    if app.is_module_compiled("requests") {
+                                        "Create invite link"
+                                    } else {
+                                        "Disabled: requests/auth invites not compiled in this build"
+                                    }
+                                })),
+                                Box::new(move || {
+                                    if st.inv_creating.get() {
+                                        "Creating..."
+                                    } else {
+                                        "+ Create Invite"
+                                    }
+                                }),
+                                Box::new(move || {
+                                    let role = st.inv_role.get_untracked();
+                                    let max_uses = st
+                                        .inv_max_uses
+                                        .get_untracked()
+                                        .trim()
+                                        .parse::<u32>()
+                                        .unwrap_or(5)
+                                        .clamp(1, 1000);
+                                    st.inv_creating.set(true);
+                                    run_toast_api(
+                                        app,
+                                        "POST",
+                                        "/api/v1/auth/invites".to_string(),
+                                        json!({ "assigned_role": role, "max_uses": max_uses }),
+                                        "Created invite link",
+                                        Some(Box::new(move || {
+                                            let _ = st.inv_creating.try_set(false);
+                                        })),
+                                    );
+                                }),
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+            k::dyn_v(Box::new(move || {
+                if !app.is_module_compiled("requests") {
+                    return sk::empty_state("Invites not compiled in this build", "");
+                }
+                let list = st.invites.get();
+                if list.is_empty() {
+                    return sk::empty_state(
+                        "No active invite links",
+                        "Create an invite link to onboard family or friends.",
+                    );
+                }
+                let origin = crate::api::window().location().origin().unwrap_or_default();
+                let rows = list
+                    .into_iter()
+                    .map(|inv| {
+                        let code = s_field(&inv, &["code", "token"]).to_string();
+                        let id = s_field(&inv, &["id"]).to_string();
+                        let role = s_field(&inv, &["assigned_role", "role"]).to_string();
+                        let uses = i_field(&inv, &["uses", "used_count", "use_count"]);
+                        let max_uses = i_field(&inv, &["max_uses"]);
+                        let share_url = format!("{origin}/requests?invite={}", url_encode(&code));
+                        let link_copy = share_url.clone();
+                        let code_copy = code.clone();
+                        let id_sv = StoredValue::new(id);
+                        let meta = if max_uses > 0 {
+                            if role.is_empty() {
+                                format!("{uses}/{max_uses} uses")
+                            } else {
+                                format!("{role} · {uses}/{max_uses} uses")
+                            }
+                        } else {
+                            role
+                        };
+
+                        let mut top = vec![k::span("mono sensitive-text", code)];
+                        if !meta.is_empty() {
+                            top.push(k::span("field-hint", meta));
+                        }
+                        k::div(
+                            "subbox row",
+                            vec![
+                                sk::el_s(
+                                    "",
+                                    "min-width:0;flex:1;",
+                                    vec![
+                                        k::div("flex wrap", top),
+                                        k::div_text(
+                                            "field-hint mono trunc sensitive-text",
+                                            share_url,
+                                        ),
+                                    ],
+                                ),
+                                k::div(
+                                    "flex wrap",
+                                    vec![
+                                        k::btn(
+                                            "btn xs primary",
+                                            "Copy Invite Link",
+                                            Box::new(move || {
+                                                copy_to_clipboard(
+                                                    app,
+                                                    &link_copy,
+                                                    "Invite link copied",
+                                                );
+                                            }),
+                                        ),
+                                        k::btn(
+                                            "btn xs",
+                                            "Copy Code",
+                                            Box::new(move || {
+                                                copy_to_clipboard(
+                                                    app,
+                                                    &code_copy,
+                                                    "Invite code copied",
+                                                );
+                                            }),
+                                        ),
+                                        rk::btn_ex(
+                                            "btn xs danger",
+                                            Box::new(move || {
+                                                st.inv_busy_id
+                                                    .get()
+                                                    .is_some_and(|b| b == id_sv.get_value())
+                                            }),
+                                            None,
+                                            Box::new(move || {
+                                                if st
+                                                    .inv_busy_id
+                                                    .get()
+                                                    .is_some_and(|b| b == id_sv.get_value())
+                                                {
+                                                    "..."
+                                                } else {
+                                                    "Revoke"
+                                                }
+                                            }),
+                                            Box::new(move || {
+                                                let i = id_sv.get_value();
+                                                st.inv_busy_id.set(Some(i.clone()));
+                                                run_toast_api(
+                                                    app,
+                                                    "DELETE",
+                                                    format!(
+                                                        "/api/v1/auth/invites/{}",
+                                                        url_encode(&i)
+                                                    ),
+                                                    Value::Null,
+                                                    "Invite revoked",
+                                                    Some(Box::new(move || {
+                                                        let _ = st.inv_busy_id.try_set(None);
+                                                    })),
+                                                );
+                                            }),
+                                        ),
+                                    ],
+                                ),
+                            ],
+                        )
+                    })
+                    .collect();
+                k::div("stack", rows)
+            })),
+        ],
+    );
+
+    k::div("two-col", vec![users_card, invites_card])
 }
 
 fn split_csv(raw: &str) -> Vec<String> {
@@ -762,6 +1299,15 @@ fn request_status_tone(status: &str) -> &'static str {
         "pending" => "warn",
         "declined" | "failed" => "danger",
         _ => "info",
+    }
+}
+
+fn status_badge_cls(status: &str) -> &'static str {
+    match request_status_tone(status) {
+        "ok" => "badge ok",
+        "warn" => "badge warn",
+        "danger" => "badge danger",
+        _ => "badge info",
     }
 }
 
@@ -818,225 +1364,304 @@ fn modal_status_label(status: &str) -> &'static str {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_discover_detail_modal(
-    app: AppState,
-    selected_item: RwSignal<Value>,
-    detail_loading: RwSignal<bool>,
-    detail_err: RwSignal<String>,
-    req_is_4k: RwSignal<bool>,
-    req_submitting: RwSignal<bool>,
-    allow_4k: RwSignal<bool>,
-    is_admin: impl Fn() -> bool + Copy + Send + Sync + 'static,
-) -> AnyView {
-    view! {
-        <Show when=move || !selected_item.get().is_null()>
-            {move || {
-                let it = selected_item.get();
-                let title = s_field(&it, &["title", "name"]).to_string();
-                let year = extract_year(&it);
-                let kind_raw = s_field(&it, &["media_type", "kind"]);
-                let kind = if kind_raw.eq_ignore_ascii_case("tv") || kind_raw.eq_ignore_ascii_case("series") {
+fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
+    k::show_if(
+        Box::new(move || !st.selected_item.get().is_null()),
+        Box::new(move || {
+            let it = st.selected_item.get();
+            let title = s_field(&it, &["title", "name"]).to_string();
+            let year = extract_year(&it);
+            let kind_raw = s_field(&it, &["media_type", "kind"]);
+            let kind =
+                if kind_raw.eq_ignore_ascii_case("tv") || kind_raw.eq_ignore_ascii_case("series") {
                     "tv"
                 } else {
                     "movie"
                 };
-                let tmdb_id = i_field(&it, &["tmdb_id", "tmdbId", "id"]);
-                let poster_src = tmdb_img(s_field(&it, &["poster_url", "poster_path"]), "w342");
-                let backdrop_src = tmdb_img(s_field(&it, &["backdrop_url", "backdrop_path", "fanart_url"]), "w780");
-                let vote = f_field(&it, &["vote_average"]);
-                let runtime = i_field(&it, &["runtime"]);
-                let seasons = i_field(&it, &["number_of_seasons"]);
-                let tmdb_status = s_field(&it, &["status"]).to_string();
-                let tagline = s_field(&it, &["tagline"]).to_string();
-                let overview = s_field(&it, &["overview", "description"]).to_string();
-                let catalog_item_id = s_field(&it, &["catalog_item_id"]).to_string();
+            let tmdb_id = i_field(&it, &["tmdb_id", "tmdbId", "id"]);
+            let poster_src = tmdb_img(s_field(&it, &["poster_url", "poster_path"]), "w342");
+            let backdrop_src = tmdb_img(
+                s_field(&it, &["backdrop_url", "backdrop_path", "fanart_url"]),
+                "w780",
+            );
+            let vote = f_field(&it, &["vote_average"]);
+            let runtime = i_field(&it, &["runtime"]);
+            let seasons = i_field(&it, &["number_of_seasons"]);
+            let tmdb_status = s_field(&it, &["status"]).to_string();
+            let tagline = s_field(&it, &["tagline"]).to_string();
+            let overview = s_field(&it, &["overview", "description"]).to_string();
+            let catalog_item_id = s_field(&it, &["catalog_item_id"]).to_string();
 
-                let imdb_raw = {
-                    let top = s_field(&it, &["imdb_id"]);
-                    if !top.is_empty() {
-                        top.to_string()
-                    } else {
-                        it.pointer("/external_ids/imdb_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string()
-                    }
-                };
-                let imdb_id = valid_imdb_id(&imdb_raw);
-
-                let monarr_status = {
-                    let s = s_field(&it, &["monarr_status", "availability_status", "availability", "request_status"])
-                        .trim()
-                        .to_ascii_lowercase();
-                    if !s.is_empty() {
-                        s
-                    } else if b_field(&it, &["in_library", "available_on_plex"]) {
-                        "available".to_string()
-                    } else {
-                        "not_requested".to_string()
-                    }
-                };
-                let is_available = monarr_status == "available";
-                let is_requested = matches!(monarr_status.as_str(), "pending" | "approved" | "processing");
-
-                let genres: Vec<String> = arr_field(&it, &["genres"])
-                    .iter()
-                    .filter_map(|g| {
-                        g.as_str()
-                            .or_else(|| g.get("name").and_then(Value::as_str))
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToOwned::to_owned)
-                    })
-                    .take(6)
-                    .collect();
-
-                let heading = if year > 0 { format!("{title} ({year})") } else { title.clone() };
-                let runtime_lbl = if kind == "tv" && seasons > 0 {
-                    format!("{seasons} Season{}", if seasons == 1 { "" } else { "s" })
-                } else if runtime > 0 {
-                    fmt_runtime(runtime)
+            let imdb_raw = {
+                let top = s_field(&it, &["imdb_id"]);
+                if !top.is_empty() {
+                    top.to_string()
                 } else {
-                    String::new()
-                };
-                let poster_req = poster_src.clone();
-                let title_req = title.clone();
-
-                view! {
-                    <div class="backdrop" on:click=move |_| if !req_submitting.get_untracked() { selected_item.set(Value::Null); }>
-                        <div class="modal-card req-detail-modal" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
-                            <div class="req-detail-hero">
-                                {(!backdrop_src.is_empty()).then(|| view! {
-                                    <img class="req-detail-backdrop" src=backdrop_src alt="" />
-                                })}
-                                {if poster_src.is_empty() {
-                                    view! { <div class="req-detail-poster poster-fallback">{title.clone()}</div> }.into_any()
-                                } else {
-                                    view! { <img class="req-detail-poster" src=poster_src alt=title.clone() /> }.into_any()
-                                }}
-                                <div class="req-detail-head-meta">
-                                    <div class="row">
-                                        <h3>{heading}</h3>
-                                        <button class="btn sm" type="button" disabled=move || req_submitting.get() on:click=move |_| selected_item.set(Value::Null)>"Close"</button>
-                                    </div>
-                                    <div class="flex wrap">
-                                        <span class="badge accent">{if kind == "tv" { "TV Series" } else { "Movie" }}</span>
-                                        {(vote > 0.0).then(|| view! { <span class="badge info">{format!("★ {vote:.1}")}</span> })}
-                                        {(!runtime_lbl.is_empty()).then(|| view! { <span class="badge">{runtime_lbl}</span> })}
-                                        {(!tmdb_status.is_empty()).then(|| view! { <span class="badge">{tmdb_status}</span> })}
-                                        <StatusBadge tone=request_status_tone(&monarr_status) label=modal_status_label(&monarr_status).to_string() />
-                                    </div>
-                                    {(!tagline.is_empty()).then(|| view! { <div class="req-detail-tagline">{tagline}</div> })}
-                                    {(!genres.is_empty()).then(|| view! {
-                                        <div class="flex wrap">
-                                            {genres.into_iter().map(|g| view! { <span class="badge">{g}</span> }).collect_view()}
-                                        </div>
-                                    })}
-                                </div>
-                            </div>
-                            <div class="modal-body">
-                                <Show when=move || detail_loading.get()>
-                                    <div class="field-hint">"Loading TMDB details..."</div>
-                                </Show>
-                                <Show when=move || !detail_err.get().is_empty()>
-                                    <div class="field-hint">{move || detail_err.get()}</div>
-                                </Show>
-                                <p class="req-detail-overview">{if overview.is_empty() { "No synopsis available.".to_string() } else { overview }}</p>
-                                <div class="req-detail-links">
-                                    {(tmdb_id > 0).then(|| {
-                                        let url = format!("https://www.themoviedb.org/{kind}/{tmdb_id}");
-                                        view! { <a class="btn xs" href=url target="_blank" rel="noopener noreferrer">"TMDB"</a> }
-                                    })}
-                                    {imdb_id.map(|id| {
-                                        let url = format!("https://www.imdb.com/title/{id}/");
-                                        view! { <a class="btn xs" href=url target="_blank" rel="noopener noreferrer">"IMDb"</a> }
-                                    })}
-                                    {(!catalog_item_id.is_empty() && is_admin()).then(|| {
-                                        let cid = catalog_item_id.clone();
-                                        view! {
-                                            <button
-                                                class="btn xs"
-                                                type="button"
-                                                on:click=move |_| {
-                                                    selected_item.set(Value::Null);
-                                                    app.detail_target.set(Some(DetailTarget {
-                                                        item_id: cid.clone(),
-                                                        initial_tab: "overview".to_string(),
-                                                    }));
-                                                }
-                                            >"Open in Library"</button>
-                                        }
-                                    })}
-                                </div>
-                                <Show when=move || (allow_4k.get() || is_admin()) && !is_available && !is_requested>
-                                    <label class="check-row">
-                                        <input
-                                            type="checkbox"
-                                            prop:checked=move || req_is_4k.get()
-                                            on:change=move |ev| req_is_4k.set(event_target_checked(&ev))
-                                        />
-                                        <span>"Request 4K quality"</span>
-                                    </label>
-                                </Show>
-                            </div>
-                            <div class="modal-foot">
-                                <button class="btn" type="button" disabled=move || req_submitting.get() on:click=move |_| selected_item.set(Value::Null)>"Cancel"</button>
-                                {if is_available {
-                                    view! { <button class="btn" type="button" disabled=true>"Already Available"</button> }.into_any()
-                                } else if is_requested {
-                                    view! { <button class="btn" type="button" disabled=true>"Already Requested"</button> }.into_any()
-                                } else {
-                                    view! {
-                                        <button
-                                            class="btn primary"
-                                            type="button"
-                                            disabled=move || req_submitting.get()
-                                            on:click=move |_| {
-                                                let t = title_req.clone();
-                                                let k_s = kind.to_string();
-                                                let p_s = poster_req.clone();
-                                                let is_4k = req_is_4k.get_untracked();
-                                                req_submitting.set(true);
-                                                let mut body = json!({
-                                                    "title": t,
-                                                    "kind": k_s,
-                                                    "is_4k": is_4k,
-                                                });
-                                                if let Some(o) = body.as_object_mut() {
-                                                    if tmdb_id > 0 {
-                                                        o.insert("tmdb_id".into(), json!(tmdb_id));
-                                                    }
-                                                    if year > 0 {
-                                                        o.insert("year".into(), json!(year));
-                                                    }
-                                                    if !p_s.is_empty() {
-                                                        o.insert("poster_url".into(), json!(p_s));
-                                                    }
-                                                }
-                                                spawn_local(async move {
-                                                    match api_post("/api/v1/request", body).await {
-                                                        Ok(_) => {
-                                                            let _ = selected_item.try_set(Value::Null);
-                                                            app.toast("ok", "Request submitted");
-                                                            app.trigger_refresh();
-                                                        }
-                                                        Err(e) => app.toast("danger", e.to_string()),
-                                                    }
-                                                    let _ = req_submitting.try_set(false);
-                                                });
-                                            }
-                                        >{move || if req_submitting.get() { "Submitting..." } else { "Submit Request" }}</button>
-                                    }.into_any()
-                                }}
-                            </div>
-                        </div>
-                    </div>
+                    it.pointer("/external_ids/imdb_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
                 }
-            }}
-        </Show>
-    }
-    .into_any()
+            };
+            let imdb_id = valid_imdb_id(&imdb_raw);
+
+            let monarr_status = {
+                let s = s_field(
+                    &it,
+                    &[
+                        "monarr_status",
+                        "availability_status",
+                        "availability",
+                        "request_status",
+                    ],
+                )
+                .trim()
+                .to_ascii_lowercase();
+                if !s.is_empty() {
+                    s
+                } else if b_field(&it, &["in_library", "available_on_plex"]) {
+                    "available".to_string()
+                } else {
+                    "not_requested".to_string()
+                }
+            };
+            let is_available = monarr_status == "available";
+            let is_requested = matches!(
+                monarr_status.as_str(),
+                "pending" | "approved" | "processing"
+            );
+
+            let genres: Vec<String> = arr_field(&it, &["genres"])
+                .iter()
+                .filter_map(|g| {
+                    g.as_str()
+                        .or_else(|| g.get("name").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+                .take(6)
+                .collect();
+
+            let heading = if year > 0 {
+                format!("{title} ({year})")
+            } else {
+                title.clone()
+            };
+            let runtime_lbl = if kind == "tv" && seasons > 0 {
+                format!("{seasons} Season{}", if seasons == 1 { "" } else { "s" })
+            } else if runtime > 0 {
+                fmt_runtime(runtime)
+            } else {
+                String::new()
+            };
+            let poster_req = poster_src.clone();
+            let title_req = title.clone();
+
+            let mut hero_kids = Vec::new();
+            if !backdrop_src.is_empty() {
+                hero_kids.push(rk::img_el(
+                    "req-detail-backdrop",
+                    backdrop_src,
+                    String::new(),
+                    false,
+                ));
+            }
+            if poster_src.is_empty() {
+                hero_kids.push(k::div_text(
+                    "req-detail-poster poster-fallback",
+                    title.clone(),
+                ));
+            } else {
+                hero_kids.push(rk::img_el("req-detail-poster", poster_src, title, false));
+            }
+
+            let mut meta_badges = vec![k::span(
+                "badge accent",
+                if kind == "tv" {
+                    "TV Series".to_string()
+                } else {
+                    "Movie".to_string()
+                },
+            )];
+            if vote > 0.0 {
+                meta_badges.push(k::span("badge info", format!("★ {vote:.1}")));
+            }
+            if !runtime_lbl.is_empty() {
+                meta_badges.push(k::span("badge", runtime_lbl));
+            }
+            if !tmdb_status.is_empty() {
+                meta_badges.push(k::span("badge", tmdb_status));
+            }
+            meta_badges.push(sk::status_badge(
+                request_status_tone(&monarr_status),
+                modal_status_label(&monarr_status).to_string(),
+            ));
+
+            let mut head_meta = vec![
+                k::div(
+                    "row",
+                    vec![
+                        hk::h3_dyn(Box::new(move || heading.clone())),
+                        rk::btn_ex(
+                            "btn sm",
+                            Box::new(move || st.req_submitting.get()),
+                            None,
+                            Box::new(|| "Close"),
+                            Box::new(move || st.selected_item.set(Value::Null)),
+                        ),
+                    ],
+                ),
+                k::div("flex wrap", meta_badges),
+            ];
+            if !tagline.is_empty() {
+                head_meta.push(k::div_text("req-detail-tagline", tagline));
+            }
+            if !genres.is_empty() {
+                let genre_badges = genres.into_iter().map(|g| k::span("badge", g)).collect();
+                head_meta.push(k::div("flex wrap", genre_badges));
+            }
+            hero_kids.push(k::div("req-detail-head-meta", head_meta));
+
+            let mut link_kids = Vec::new();
+            if tmdb_id > 0 {
+                link_kids.push(rk::ext_a(
+                    "btn xs",
+                    format!("https://www.themoviedb.org/{kind}/{tmdb_id}"),
+                    "TMDB",
+                ));
+            }
+            if let Some(id) = imdb_id {
+                link_kids.push(rk::ext_a(
+                    "btn xs",
+                    format!("https://www.imdb.com/title/{id}/"),
+                    "IMDb",
+                ));
+            }
+            if !catalog_item_id.is_empty() && is_admin(app) {
+                link_kids.push(k::btn(
+                    "btn xs",
+                    "Open in Library",
+                    Box::new(move || {
+                        st.selected_item.set(Value::Null);
+                        app.detail_target.set(Some(DetailTarget {
+                            item_id: catalog_item_id.clone(),
+                            initial_tab: "overview".to_string(),
+                        }));
+                    }),
+                ));
+            }
+
+            let body = k::div(
+                "modal-body",
+                vec![
+                    k::show_if(
+                        Box::new(move || st.detail_loading.get()),
+                        Box::new(|| {
+                            k::div_text("field-hint", "Loading TMDB details...".to_string())
+                        }),
+                    ),
+                    k::show_if(
+                        Box::new(move || !st.detail_err.get().is_empty()),
+                        Box::new(move || k::div_text("field-hint", st.detail_err.get())),
+                    ),
+                    rk::p_cls(
+                        "req-detail-overview",
+                        if overview.is_empty() {
+                            "No synopsis available.".to_string()
+                        } else {
+                            overview
+                        },
+                    ),
+                    k::div("req-detail-links", link_kids),
+                    k::show_if(
+                        Box::new(move || {
+                            (st.allow_4k.get() || is_admin(app)) && !is_available && !is_requested
+                        }),
+                        Box::new(move || k::check("Request 4K quality", st.req_is_4k)),
+                    ),
+                ],
+            );
+
+            let primary_action = if is_available {
+                rk::btn_disabled("btn", "Already Available")
+            } else if is_requested {
+                rk::btn_disabled("btn", "Already Requested")
+            } else {
+                rk::btn_ex(
+                    "btn primary",
+                    Box::new(move || st.req_submitting.get()),
+                    None,
+                    Box::new(move || {
+                        if st.req_submitting.get() {
+                            "Submitting..."
+                        } else {
+                            "Submit Request"
+                        }
+                    }),
+                    Box::new(move || {
+                        let t = title_req.clone();
+                        let p_s = poster_req.clone();
+                        let is_4k = st.req_is_4k.get_untracked();
+                        st.req_submitting.set(true);
+                        let mut body = json!({
+                            "title": t,
+                            "kind": kind,
+                            "is_4k": is_4k,
+                        });
+                        if let Some(o) = body.as_object_mut() {
+                            if tmdb_id > 0 {
+                                o.insert("tmdb_id".into(), json!(tmdb_id));
+                            }
+                            if year > 0 {
+                                o.insert("year".into(), json!(year));
+                            }
+                            if !p_s.is_empty() {
+                                o.insert("poster_url".into(), json!(p_s));
+                            }
+                        }
+                        run_api(
+                            "POST",
+                            "/api/v1/request".to_string(),
+                            body,
+                            Box::new(move |_| {
+                                let _ = st.selected_item.try_set(Value::Null);
+                                app.toast("ok", "Request submitted");
+                                app.trigger_refresh();
+                            }),
+                            Box::new(move |e| app.toast("danger", e)),
+                            Some(Box::new(move || {
+                                let _ = st.req_submitting.try_set(false);
+                            })),
+                        );
+                    }),
+                )
+            };
+
+            let foot = k::div(
+                "modal-foot",
+                vec![
+                    rk::btn_ex(
+                        "btn",
+                        Box::new(move || st.req_submitting.get()),
+                        None,
+                        Box::new(|| "Cancel"),
+                        Box::new(move || st.selected_item.set(Value::Null)),
+                    ),
+                    primary_action,
+                ],
+            );
+
+            rk::detail_modal_shell(
+                Box::new(move || {
+                    if !st.req_submitting.get_untracked() {
+                        st.selected_item.set(Value::Null);
+                    }
+                }),
+                vec![k::div("req-detail-hero", hero_kids), body, foot],
+            )
+        }),
+    )
 }
 
 fn busy_btn(
@@ -1047,27 +1672,28 @@ fn busy_btn(
     busy_sig: RwSignal<Option<&'static str>>,
     cb: Box<dyn Fn()>,
 ) -> AnyView {
-    view! {
-        <button
-            class=cls
-            type="button"
-            disabled=move || busy_sig.get().is_some()
-            on:click=move |_| cb()
-        >
-            {move || if busy_sig.get() == Some(busy_key) { busy_lbl } else { idle_lbl }}
-        </button>
-    }
-    .into_any()
+    rk::btn_ex(
+        cls,
+        Box::new(move || busy_sig.get().is_some()),
+        None,
+        Box::new(move || {
+            if busy_sig.get() == Some(busy_key) {
+                busy_lbl
+            } else {
+                idle_lbl
+            }
+        }),
+        cb,
+    )
 }
 
 fn render_email_feedback(fb_sig: RwSignal<Value>) -> AnyView {
     k::dyn_v(Box::new(move || {
         let fb = fb_sig.get();
         if fb.is_null() {
-            return view! { <span></span> }.into_any();
+            return sk::empty();
         }
-        let tone = s_field(&fb, &["tone"]);
-        let cls = match tone {
+        let cls = match s_field(&fb, &["tone"]) {
             "ok" => "banner ok stack",
             "danger" => "banner danger stack",
             "warn" => "banner warn stack",
@@ -1076,65 +1702,74 @@ fn render_email_feedback(fb_sig: RwSignal<Value>) -> AnyView {
         let title = s_field(&fb, &["title"]).to_string();
         let detail = s_field(&fb, &["detail"]).to_string();
         let checks = arr_field(&fb, &["checks"]).to_vec();
-        view! {
-            <div class=cls role="status">
-                <div class="row" style="width:100%;">
-                    <strong>{title}</strong>
-                    {(!detail.is_empty()).then(|| view! { <span class="field-hint">{detail}</span> })}
-                </div>
-                {(!checks.is_empty()).then(|| view! {
-                    <div class="stack" style="width:100%;gap:6px;">
-                        {checks.into_iter().map(|c| {
-                            let ok = b_field(&c, &["ok"]);
-                            let lbl = s_field(&c, &["label", "name"]).to_string();
-                            let det = s_field(&c, &["detail"]).to_string();
-                            view! {
-                                <div class="flex wrap" style="font-size:12.5px;">
-                                    <StatusBadge tone={if ok { "ok" } else { "danger" }} label={if ok { "PASS".to_string() } else { "FAIL".to_string() }} />
-                                    <strong>{lbl}</strong>
-                                    {(!det.is_empty()).then(|| view! { <span class="field-hint">{det}</span> })}
-                                </div>
-                            }
-                        }).collect_view()}
-                    </div>
-                })}
-            </div>
-        }.into_any()
+
+        let mut head = vec![k::strong(title)];
+        if !detail.is_empty() {
+            head.push(k::span("field-hint", detail));
+        }
+        let mut kids = vec![sk::el_s("row", "width:100%;", head)];
+        if !checks.is_empty() {
+            let check_rows = checks
+                .into_iter()
+                .map(|c| {
+                    let ok = b_field(&c, &["ok"]);
+                    let lbl = s_field(&c, &["label", "name"]).to_string();
+                    let det = s_field(&c, &["detail"]).to_string();
+                    let mut row = vec![
+                        sk::status_badge(
+                            if ok { "ok" } else { "danger" },
+                            if ok {
+                                "PASS".to_string()
+                            } else {
+                                "FAIL".to_string()
+                            },
+                        ),
+                        k::strong(lbl),
+                    ];
+                    if !det.is_empty() {
+                        row.push(k::span("field-hint", det));
+                    }
+                    sk::el_s("flex wrap", "font-size:12.5px;", row)
+                })
+                .collect();
+            kids.push(sk::el_s("stack", "width:100%;gap:6px;", check_rows));
+        }
+        hk::div_role(cls, "", "status", "", kids)
     }))
 }
 
 fn render_notifications_workspace(app: AppState) -> AnyView {
-    let email_st = RwSignal::new(Value::Null);
+    let email_st = hk::sig_null();
     let email_busy = RwSignal::new(Option::<&'static str>::None);
-    let email_feedback = RwSignal::new(Value::Null);
-    let em_enabled = RwSignal::new(false);
-    let em_notify = RwSignal::new(true);
-    let em_mode = RwSignal::new("imap_pop".to_string());
-    let em_addr = RwSignal::new(String::new());
-    let em_name = RwSignal::new(String::new());
-    let em_to = RwSignal::new(String::new());
-    let em_user = RwSignal::new(String::new());
-    let em_pass = RwSignal::new(String::new());
-    let em_smtp_host = RwSignal::new(String::new());
-    let em_smtp_port = RwSignal::new("587".to_string());
-    let em_smtp_tls = RwSignal::new(true);
-    let em_in_proto = RwSignal::new("imap".to_string());
-    let em_in_host = RwSignal::new(String::new());
-    let em_in_port = RwSignal::new("993".to_string());
-    let em_in_tls = RwSignal::new(true);
-    let em_mm_url = RwSignal::new(String::new());
-    let em_mm_domain = RwSignal::new(String::new());
-    let em_mm_tok = RwSignal::new(String::new());
+    let email_feedback = hk::sig_null();
+    let em_enabled = hk::sig_bool(false);
+    let em_notify = hk::sig_bool(true);
+    let em_mode = hk::sig_str("imap_pop");
+    let em_addr = hk::sig_str("");
+    let em_name = hk::sig_str("");
+    let em_to = hk::sig_str("");
+    let em_user = hk::sig_str("");
+    let em_pass = hk::sig_str("");
+    let em_smtp_host = hk::sig_str("");
+    let em_smtp_port = hk::sig_str("587");
+    let em_smtp_tls = hk::sig_bool(true);
+    let em_in_proto = hk::sig_str("imap");
+    let em_in_host = hk::sig_str("");
+    let em_in_port = hk::sig_str("993");
+    let em_in_tls = hk::sig_bool(true);
+    let em_mm_url = hk::sig_str("");
+    let em_mm_domain = hk::sig_str("");
+    let em_mm_tok = hk::sig_str("");
 
-    let send_to = RwSignal::new(String::new());
-    let send_subj = RwSignal::new("Monarr Test Alert".to_string());
-    let send_body = RwSignal::new("Test notification from Monarr.".to_string());
+    let send_to = hk::sig_str("");
+    let send_subj = hk::sig_str("Monarr Test Alert");
+    let send_body = hk::sig_str("Test notification from Monarr.");
 
-    let channels = RwSignal::new(Vec::<Value>::new());
-    let ch_name = RwSignal::new(String::new());
-    let ch_kind = RwSignal::new("discord".to_string());
-    let ch_target = RwSignal::new(String::new());
-    let ch_secret = RwSignal::new(String::new());
+    let channels = hk::sig_vals();
+    let ch_name = hk::sig_str("");
+    let ch_kind = hk::sig_str("discord");
+    let ch_target = hk::sig_str("");
+    let ch_secret = hk::sig_str("");
 
     let local_tick = RwSignal::new(0u64);
 
@@ -1190,22 +1825,28 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
         let _t = app.refresh_tick.get();
         let _lt = local_tick.get();
         let notif_ok = app.is_module_running("notifications");
-        spawn_local(async move {
-            match api_get("/api/v1/email/status").await {
-                Ok(v) => hydrate_email(&v),
-                Err(e) => app.toast("danger", format!("Email status failed: {e}")),
-            }
-            if notif_ok {
-                match api_get("/api/v1/notifications/channels").await {
-                    Ok(v) => {
-                        let _ = channels.try_set(arr_field(&v, &["channels", "items"]).to_vec());
-                    }
-                    Err(e) => app.toast("danger", format!("Channels load failed: {e}")),
-                }
-            } else {
-                let _ = channels.try_set(Vec::new());
-            }
-        });
+        fetch_json(
+            "/api/v1/email/status".to_string(),
+            Box::new(move |v| hydrate_email(&v)),
+            Some(Box::new(move |e| {
+                app.toast("danger", format!("Email status failed: {e}"));
+            })),
+            None,
+        );
+        if notif_ok {
+            fetch_json(
+                "/api/v1/notifications/channels".to_string(),
+                Box::new(move |v| {
+                    let _ = channels.try_set(arr_field(&v, &["channels", "items"]).to_vec());
+                }),
+                Some(Box::new(move |e| {
+                    app.toast("danger", format!("Channels load failed: {e}"));
+                })),
+                None,
+            );
+        } else {
+            let _ = channels.try_set(Vec::new());
+        }
     });
 
     let save_email = move || {
@@ -1266,32 +1907,33 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
         }
         email_busy.set(Some("save"));
         email_feedback.set(json!({ "tone": "info", "title": "Saving email configuration..." }));
-        spawn_local(async move {
-            match api_put("/api/v1/email/config", body).await {
-                Ok(v) => {
-                    let _ = em_pass.try_set(String::new());
-                    let _ = em_mm_tok.try_set(String::new());
-                    hydrate_email(&v);
-                    let detail = format!(
-                        "Mode: {} · From: {}",
-                        s_field(&v, &["mode"]),
-                        s_field(&v, &["address"])
-                    );
-                    let _ = email_feedback.try_set(
-                        json!({ "tone": "ok", "title": "Email configuration saved", "detail": detail }),
-                    );
-                    app.toast("ok", "Email configuration saved");
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    let _ = email_feedback.try_set(
-                        json!({ "tone": "danger", "title": "Save failed", "detail": &msg }),
-                    );
-                    app.toast("danger", msg);
-                }
-            }
-            let _ = email_busy.try_set(None);
-        });
+        run_api(
+            "PUT",
+            "/api/v1/email/config".to_string(),
+            body,
+            Box::new(move |v| {
+                let _ = em_pass.try_set(String::new());
+                let _ = em_mm_tok.try_set(String::new());
+                hydrate_email(&v);
+                let detail = format!(
+                    "Mode: {} · From: {}",
+                    s_field(&v, &["mode"]),
+                    s_field(&v, &["address"])
+                );
+                let _ = email_feedback.try_set(
+                    json!({ "tone": "ok", "title": "Email configuration saved", "detail": detail }),
+                );
+                app.toast("ok", "Email configuration saved");
+            }),
+            Box::new(move |msg| {
+                let _ = email_feedback
+                    .try_set(json!({ "tone": "danger", "title": "Save failed", "detail": &msg }));
+                app.toast("danger", msg);
+            }),
+            Some(Box::new(move || {
+                let _ = email_busy.try_set(None);
+            })),
+        );
     };
 
     let mode_panel = k::dyn_v(Box::new(move || {
@@ -1342,41 +1984,43 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                                 }
                             }
                             email_busy.set(Some("provision"));
-                            email_feedback.set(
-                                json!({ "tone": "info", "title": "Provisioning MuddleMail mailbox..." }),
+                            email_feedback.set(json!({
+                                "tone": "info",
+                                "title": "Provisioning MuddleMail mailbox..."
+                            }));
+                            run_api(
+                                "POST",
+                                "/api/v1/email/provision".to_string(),
+                                payload,
+                                Box::new(move |v| {
+                                    let _ = em_mm_tok.try_set(String::new());
+                                    let em = v.get("email").unwrap_or(&v);
+                                    hydrate_email(em);
+                                    let addr = s_field(em, &["address"]);
+                                    let smtp = s_field(em, &["smtp_host"]);
+                                    let imap = s_field(em, &["imap_host"]);
+                                    let summary =
+                                        format!("Mailbox: {addr} · IMAP: {imap} · SMTP: {smtp}");
+                                    let _ = email_feedback.try_set(json!({
+                                        "tone": "ok",
+                                        "title": "MuddleMail mailbox provisioned",
+                                        "detail": summary,
+                                    }));
+                                    app.toast("ok", format!("Provisioned {addr}"));
+                                    local_tick.update(|n| *n += 1);
+                                }),
+                                Box::new(move |msg| {
+                                    let _ = email_feedback.try_set(json!({
+                                        "tone": "danger",
+                                        "title": "MuddleMail provisioning failed",
+                                        "detail": &msg,
+                                    }));
+                                    app.toast("danger", msg);
+                                }),
+                                Some(Box::new(move || {
+                                    let _ = email_busy.try_set(None);
+                                })),
                             );
-                            spawn_local(async move {
-                                match api_post("/api/v1/email/provision", payload).await {
-                                    Ok(v) => {
-                                        let _ = em_mm_tok.try_set(String::new());
-                                        let em = v.get("email").unwrap_or(&v);
-                                        hydrate_email(em);
-                                        let addr = s_field(em, &["address"]);
-                                        let smtp = s_field(em, &["smtp_host"]);
-                                        let imap = s_field(em, &["imap_host"]);
-                                        let summary = format!(
-                                            "Mailbox: {addr} · IMAP: {imap} · SMTP: {smtp}"
-                                        );
-                                        let _ = email_feedback.try_set(json!({
-                                            "tone": "ok",
-                                            "title": "MuddleMail mailbox provisioned",
-                                            "detail": summary,
-                                        }));
-                                        app.toast("ok", format!("Provisioned {addr}"));
-                                        local_tick.update(|n| *n += 1);
-                                    }
-                                    Err(e) => {
-                                        let msg = e.to_string();
-                                        let _ = email_feedback.try_set(json!({
-                                            "tone": "danger",
-                                            "title": "MuddleMail provisioning failed",
-                                            "detail": &msg,
-                                        }));
-                                        app.toast("danger", msg);
-                                    }
-                                }
-                                let _ = email_busy.try_set(None);
-                            });
                         }),
                     ),
                 ],
@@ -1529,63 +2173,63 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                         email_busy,
                         Box::new(move || {
                             email_busy.set(Some("test"));
-                            email_feedback.set(
-                                json!({ "tone": "info", "title": "Testing email connection..." }),
-                            );
-                            spawn_local(async move {
-                                match api_post("/api/v1/email/test", json!({})).await {
-                                    Ok(v) => {
-                                        let ok =
-                                            v.get("ok").and_then(Value::as_bool).unwrap_or(true);
-                                        let checks = arr_field(&v, &["checks"]).to_vec();
-                                        let summary =
-                                            s_field(&v, &["summary", "error", "message", "detail"])
-                                                .to_string();
-                                        if ok {
-                                            let msg = if summary.is_empty() {
-                                                "Email connection test passed".to_string()
-                                            } else {
-                                                summary
-                                            };
-                                            let _ = email_feedback.try_set(json!({
-                                                "tone": "ok",
-                                                "title": "Connection test passed",
-                                                "detail": &msg,
-                                                "checks": checks,
-                                            }));
-                                            app.toast("ok", msg);
-                                        } else {
-                                            let err = s_field(
-                                                &v,
-                                                &["error", "summary", "message", "detail"],
-                                            )
+                            email_feedback.set(json!({
+                                "tone": "info",
+                                "title": "Testing email connection..."
+                            }));
+                            run_api(
+                                "POST",
+                                "/api/v1/email/test".to_string(),
+                                json!({}),
+                                Box::new(move |v| {
+                                    let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                                    let checks = arr_field(&v, &["checks"]).to_vec();
+                                    let summary =
+                                        s_field(&v, &["summary", "error", "message", "detail"])
                                             .to_string();
-                                            let msg = if err.is_empty() {
-                                                "Email connection test failed".to_string()
-                                            } else {
-                                                err
-                                            };
-                                            let _ = email_feedback.try_set(json!({
-                                                "tone": "danger",
-                                                "title": "Connection test failed",
-                                                "detail": &msg,
-                                                "checks": checks,
-                                            }));
-                                            app.toast("danger", msg);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let msg = e.to_string();
+                                    if ok {
+                                        let msg = if summary.is_empty() {
+                                            "Email connection test passed".to_string()
+                                        } else {
+                                            summary
+                                        };
+                                        let _ = email_feedback.try_set(json!({
+                                            "tone": "ok",
+                                            "title": "Connection test passed",
+                                            "detail": &msg,
+                                            "checks": checks,
+                                        }));
+                                        app.toast("ok", msg);
+                                    } else {
+                                        let err =
+                                            s_field(&v, &["error", "summary", "message", "detail"])
+                                                .to_string();
+                                        let msg = if err.is_empty() {
+                                            "Email connection test failed".to_string()
+                                        } else {
+                                            err
+                                        };
                                         let _ = email_feedback.try_set(json!({
                                             "tone": "danger",
                                             "title": "Connection test failed",
                                             "detail": &msg,
+                                            "checks": checks,
                                         }));
                                         app.toast("danger", msg);
                                     }
-                                }
-                                let _ = email_busy.try_set(None);
-                            });
+                                }),
+                                Box::new(move |msg| {
+                                    let _ = email_feedback.try_set(json!({
+                                        "tone": "danger",
+                                        "title": "Connection test failed",
+                                        "detail": &msg,
+                                    }));
+                                    app.toast("danger", msg);
+                                }),
+                                Some(Box::new(move || {
+                                    let _ = email_busy.try_set(None);
+                                })),
+                            );
                         }),
                     ),
                 ],
@@ -1623,40 +2267,42 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                             email_busy.set(Some("send"));
                             email_feedback
                                 .set(json!({ "tone": "info", "title": "Sending test email..." }));
-                            spawn_local(async move {
-                                match api_post("/api/v1/email/send", payload).await {
-                                    Ok(v) => {
-                                        let to_csv = arr_field(&v, &["to"])
-                                            .iter()
-                                            .filter_map(Value::as_str)
-                                            .collect::<Vec<_>>()
-                                            .join(", ");
-                                        let reply = s_field(&v, &["smtp_reply"]);
-                                        let detail = if reply.is_empty() {
-                                            format!("Delivered to {to_csv}")
-                                        } else {
-                                            format!("To: {to_csv} · {reply}")
-                                        };
-                                        let _ = email_feedback.try_set(json!({
-                                            "tone": "ok",
-                                            "title": "Test email sent",
-                                            "detail": detail,
-                                        }));
-                                        app.toast("ok", format!("Test email sent to {to_csv}"));
-                                        local_tick.update(|n| *n += 1);
-                                    }
-                                    Err(e) => {
-                                        let msg = e.to_string();
-                                        let _ = email_feedback.try_set(json!({
-                                            "tone": "danger",
-                                            "title": "Send test email failed",
-                                            "detail": &msg,
-                                        }));
-                                        app.toast("danger", msg);
-                                    }
-                                }
-                                let _ = email_busy.try_set(None);
-                            });
+                            run_api(
+                                "POST",
+                                "/api/v1/email/send".to_string(),
+                                payload,
+                                Box::new(move |v| {
+                                    let to_csv = arr_field(&v, &["to"])
+                                        .iter()
+                                        .filter_map(Value::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    let reply = s_field(&v, &["smtp_reply"]);
+                                    let detail = if reply.is_empty() {
+                                        format!("Delivered to {to_csv}")
+                                    } else {
+                                        format!("To: {to_csv} · {reply}")
+                                    };
+                                    let _ = email_feedback.try_set(json!({
+                                        "tone": "ok",
+                                        "title": "Test email sent",
+                                        "detail": detail,
+                                    }));
+                                    app.toast("ok", format!("Test email sent to {to_csv}"));
+                                    local_tick.update(|n| *n += 1);
+                                }),
+                                Box::new(move |msg| {
+                                    let _ = email_feedback.try_set(json!({
+                                        "tone": "danger",
+                                        "title": "Send test email failed",
+                                        "detail": &msg,
+                                    }));
+                                    app.toast("danger", msg);
+                                }),
+                                Some(Box::new(move || {
+                                    let _ = email_busy.try_set(None);
+                                })),
+                            );
                         }),
                     ),
                 ],
@@ -1674,16 +2320,18 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
             k::dyn_v(Box::new(move || {
                 if !app.is_module_running("notifications") {
                     let compiled = app.is_module_compiled("notifications");
-                    return view! {
-                        <EmptyState
-                            title=if compiled { "Notifications module disabled".to_string() } else { "Webhook/push module not compiled".to_string() }
-                            detail=if compiled {
-                                "Enable the notifications module in Settings -> Setup to manage Discord/Webhook/Push channels. Email Alerts on the left remain active.".to_string()
-                            } else {
-                                "Built without the notifications feature; use Email Alerts on the left for outbound alerts.".to_string()
-                            }
-                        />
-                    }.into_any();
+                    return sk::empty_state(
+                        if compiled {
+                            "Notifications module disabled"
+                        } else {
+                            "Webhook/push module not compiled"
+                        },
+                        if compiled {
+                            "Enable the notifications module in Settings -> Setup to manage Discord/Webhook/Push channels. Email Alerts on the left remain active."
+                        } else {
+                            "Built without the notifications feature; use Email Alerts on the left for outbound alerts."
+                        },
+                    );
                 }
                 let add_form = k::div(
                     "subbox stack",
@@ -1749,8 +2397,7 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                 );
                 let list = channels.get();
                 let items = if list.is_empty() {
-                    view! { <EmptyState title="No notification channels configured".to_string() /> }
-                        .into_any()
+                    sk::empty_state("No notification channels configured", "")
                 } else {
                     let rows: Vec<AnyView> = list
                         .into_iter()
@@ -1797,20 +2444,16 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                                         "btn xs",
                                         "Test",
                                         Box::new(move || {
-                                            let i = id_t.clone();
-                                            spawn_local(async move {
-                                                match api_post(
-                                                    &format!(
-                                                        "/api/v1/notifications/channels/{}/test",
-                                                        url_encode(&i)
-                                                    ),
-                                                    json!({}),
-                                                )
-                                                .await
-                                                {
-                                                    Ok(v)
-                                                        if s_field(&v, &["status"])
-                                                            .eq_ignore_ascii_case("failed") =>
+                                            run_api(
+                                                "POST",
+                                                format!(
+                                                    "/api/v1/notifications/channels/{}/test",
+                                                    url_encode(&id_t)
+                                                ),
+                                                json!({}),
+                                                Box::new(move |v| {
+                                                    if s_field(&v, &["status"])
+                                                        .eq_ignore_ascii_case("failed")
                                                     {
                                                         let err = s_field(
                                                             &v,
@@ -1824,13 +2467,13 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                                                                 err
                                                             },
                                                         );
+                                                    } else {
+                                                        app.toast("ok", "Test notification sent");
                                                     }
-                                                    Ok(_) => {
-                                                        app.toast("ok", "Test notification sent")
-                                                    }
-                                                    Err(e) => app.toast("danger", e.to_string()),
-                                                }
-                                            });
+                                                }),
+                                                Box::new(move |e| app.toast("danger", e)),
+                                                None,
+                                            );
                                         }),
                                     ),
                                     k::btn(

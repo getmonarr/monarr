@@ -7,4 +7,8 @@ pub mod pipeline;
 pub mod requests;
 pub mod schedule;
 pub mod settings;
+pub mod settings_indexers;
+pub mod settings_profiles;
+pub mod settings_setup;
+pub mod settings_system;
 pub mod transition;

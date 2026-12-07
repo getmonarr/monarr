@@ -527,9 +527,21 @@ fn modal_narrow_boxed(
     )
 }
 
-pub fn fire_post(app: AppState, ep: String, body: Value, ok_msg: &'static str, refresh: bool) {
+fn fire_json(
+    app: AppState,
+    use_put: bool,
+    ep: String,
+    body: Value,
+    ok_msg: &'static str,
+    refresh: bool,
+) {
     spawn_local(async move {
-        match api_post(&ep, body).await {
+        let res = if use_put {
+            api_put(&ep, body).await
+        } else {
+            api_post(&ep, body).await
+        };
+        match res {
             Ok(_) => {
                 if !ok_msg.is_empty() {
                     app.toast("ok", ok_msg);
@@ -543,6 +555,10 @@ pub fn fire_post(app: AppState, ep: String, body: Value, ok_msg: &'static str, r
     });
 }
 
+pub fn fire_post(app: AppState, ep: String, body: Value, ok_msg: &'static str, refresh: bool) {
+    fire_json(app, false, ep, body, ok_msg, refresh);
+}
+
 pub fn fire_post_silent(
     app: AppState,
     ep: String,
@@ -550,23 +566,10 @@ pub fn fire_post_silent(
     ok_msg: &'static str,
     refresh: bool,
 ) {
-    spawn_local(async move {
-        let _ = api_post(&ep, body).await;
-        if !ok_msg.is_empty() {
-            app.toast("ok", ok_msg);
-        }
-        if refresh {
-            app.trigger_refresh();
-        }
-    });
+    fire_json(app, false, ep, body, ok_msg, refresh);
 }
 
 #[allow(dead_code)]
 pub fn fire_put_silent(app: AppState, ep: String, body: Value, refresh: bool) {
-    spawn_local(async move {
-        let _ = api_put(&ep, body).await;
-        if refresh {
-            app.trigger_refresh();
-        }
-    });
+    fire_json(app, true, ep, body, "", refresh);
 }

@@ -1009,6 +1009,9 @@ impl MonarrRuntime {
                 extra_params: ni.extra_params.clone(),
                 created_at: now,
                 updated_at: now,
+                seed_ratio: None,
+                seed_time_mins: None,
+                flaresolverr_enabled: false,
             };
             self.db.upsert_native_indexer(&row).await?;
             upserted_indexers += 1;
@@ -2508,6 +2511,9 @@ mod tests {
             extra_params: std::collections::BTreeMap::new(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            seed_ratio: None,
+            seed_time_mins: None,
+            flaresolverr_enabled: false,
         };
         rt.db.upsert_native_indexer(&extra_row).await.unwrap();
         rt.db

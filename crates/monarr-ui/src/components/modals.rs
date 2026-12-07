@@ -2,29 +2,157 @@ use crate::api::{
     api_delete, api_get, api_patch, api_post, api_post_form, arr_field, b_field, fmt_bytes,
     i_field, item_fanart_url, item_poster_url, s_field, spawn_mutation, url_encode,
 };
-use crate::components::icons::{Icon, IconKind};
+use crate::components::icons::IconKind;
 use crate::components::overlays::safe_http_url;
-use crate::components::primitives::{SensitiveText, StatusBadge, StructuredData};
 use crate::state::{AppState, ISearchTarget};
+use crate::views::schedule::kit as sk;
 use leptos::prelude::*;
 use serde_json::{json, Value};
+use ui_kit as k;
 use wasm_bindgen_futures::spawn_local;
 
 #[component]
 pub fn GlobalModals() -> impl IntoView {
-    view! {
-        <DetailDrawer />
-        <InteractiveSearchModal />
-        <HelpAssistantModal />
-        <PrMergeModal />
-        <UnifiedDeleteModal />
-        <TransferRemoveModal />
-    }
+    let app = expect_context::<AppState>();
+    vec![
+        detail_drawer(app),
+        interactive_search_modal(app),
+        help_assistant_modal(app),
+        pr_merge_modal(app),
+        unified_delete_modal(app),
+        transfer_remove_modal(app),
+    ]
+    .into_any()
 }
 
-#[component]
-fn DetailDrawer() -> impl IntoView {
-    let app = expect_context::<AppState>();
+fn drawer_shell(on_close: Box<dyn Fn()>, kids: Vec<AnyView>) -> AnyView {
+    view! {
+        <div class="drawer-backdrop" on:click=move |_| on_close()>
+            <aside
+                class="drawer-panel wide"
+                role="dialog"
+                aria-modal="true"
+                on:click=move |ev| ev.stop_propagation()
+            >{kids}</aside>
+        </div>
+    }
+    .into_any()
+}
+
+fn modal_shell(
+    backdrop_cls: &'static str,
+    card_cls: &'static str,
+    aria_label: &'static str,
+    on_backdrop: Box<dyn Fn()>,
+    head: Vec<AnyView>,
+    body: Vec<AnyView>,
+    foot: Option<Vec<AnyView>>,
+) -> AnyView {
+    let aria_opt = (!aria_label.is_empty()).then_some(aria_label);
+    let foot_v = foot.map(|f| k::div("modal-foot", f));
+    view! {
+        <div class=backdrop_cls on:click=move |_| on_backdrop()>
+            <div
+                class=card_cls
+                role="dialog"
+                aria-modal="true"
+                aria-label=aria_opt
+                on:click=move |ev| ev.stop_propagation()
+            >
+                <div class="modal-head">{head}</div>
+                <div class="modal-body">{body}</div>
+                {foot_v}
+            </div>
+        </div>
+    }
+    .into_any()
+}
+
+fn h2_el(style: &'static str, kids: Vec<AnyView>) -> AnyView {
+    view! { <h2 style=style>{kids}</h2> }.into_any()
+}
+
+fn h3_el(cls: &'static str, text: String) -> AnyView {
+    view! { <h3 class=cls>{text}</h3> }.into_any()
+}
+
+fn img_el(cls: &'static str, src: String, alt: String) -> AnyView {
+    view! { <img class=cls src=src alt=alt /> }.into_any()
+}
+
+fn bg_div(cls: &'static str, style: String) -> AnyView {
+    view! { <div class=cls style=style></div> }.into_any()
+}
+
+fn div_role(cls: &'static str, role: &'static str, kids: Vec<AnyView>) -> AnyView {
+    view! { <div class=cls role=role>{kids}</div> }.into_any()
+}
+
+fn ext_link_btn(href: String, label: &'static str) -> AnyView {
+    view! {
+        <a class="btn xs" href=href target="_blank" rel="noopener noreferrer">{label}</a>
+    }
+    .into_any()
+}
+
+fn input_ph_str(ph: String, sig: RwSignal<String>) -> AnyView {
+    view! {
+        <input
+            type="text"
+            placeholder=ph
+            prop:value=move || sig.get()
+            on:input=move |ev| sig.set(event_target_value(&ev))
+        />
+    }
+    .into_any()
+}
+
+fn radio_row(
+    name: &'static str,
+    val: &'static str,
+    sig: RwSignal<String>,
+    label: Vec<AnyView>,
+) -> AnyView {
+    view! {
+        <label class="check-row">
+            <input
+                type="radio"
+                name=name
+                value=val
+                prop:checked=move || sig.get() == val
+                on:change=move |_| sig.set(val.to_string())
+            />
+            <span>{label}</span>
+        </label>
+    }
+    .into_any()
+}
+
+fn check_dyn(sig: RwSignal<bool>, label: Box<dyn Fn() -> String + Send + Sync>) -> AnyView {
+    view! {
+        <label class="check-row">
+            <input
+                type="checkbox"
+                prop:checked=move || sig.get()
+                on:change=move |ev| sig.set(event_target_checked(&ev))
+            />
+            <span>{move || label()}</span>
+        </label>
+    }
+    .into_any()
+}
+
+fn prov_step(done_cls: &'static str, label: &'static str, hint: String) -> AnyView {
+    k::div(
+        done_cls,
+        vec![
+            k::span("field-label", label.to_string()),
+            k::span("field-hint", hint),
+        ],
+    )
+}
+
+fn detail_drawer(app: AppState) -> AnyView {
     let prov = RwSignal::new(Value::Null);
     let rename_out = RwSignal::new(Value::Null);
     let art_candidates = RwSignal::new(Value::Null);
@@ -62,15 +190,22 @@ fn DetailDrawer() -> impl IntoView {
         }
     });
 
-    view! {
-        <Show when=move || app.detail_target.get().is_some()>
-            {move || {
-                let target = app.detail_target.get().unwrap();
+    k::show_if(
+        Box::new(move || app.detail_target.get().is_some()),
+        Box::new(move || {
+            k::dyn_v(Box::new(move || {
+                let Some(target) = app.detail_target.get() else {
+                    return sk::empty();
+                };
                 let item_id = target.item_id.clone();
                 let data = prov.get();
                 let item = data.get("item").cloned().unwrap_or(Value::Null);
                 let title = s_field(&item, &["title"]).to_string();
-                let display_title = if title.is_empty() { item_id.clone() } else { title.clone() };
+                let display_title = if title.is_empty() {
+                    item_id.clone()
+                } else {
+                    title
+                };
                 let kind = s_field(&item, &["kind"]).to_string();
                 let year = i_field(&item, &["year"]);
                 let poster = item_poster_url(&item);
@@ -90,7 +225,8 @@ fn DetailDrawer() -> impl IntoView {
 
                 let ext_ids = arr_field(&data, &["external_ids"]).to_vec();
                 let nodes = arr_field(&data, &["nodes"]).to_vec();
-                let bindings = arr_field(&data, &["transfer_bindings", "bindings", "transfers"]).to_vec();
+                let bindings =
+                    arr_field(&data, &["transfer_bindings", "bindings", "transfers"]).to_vec();
                 let grabs = arr_field(&data, &["grab_history"]).to_vec();
                 let files = arr_field(&data, &["media_files", "files"]).to_vec();
                 let hnr_locked = b_field(&data, &["hnr_protected"])
@@ -109,428 +245,623 @@ fn DetailDrawer() -> impl IntoView {
                 let id_for_save = StoredValue::new(item_id.clone());
                 let ext_ids_sv = StoredValue::new(ext_ids.clone());
 
-                view! {
-                    <div class="drawer-backdrop" on:click=move |_| app.detail_target.set(None)>
-                        <aside class="drawer-panel wide" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
-                            <div class="drawer-head">
-                                <div style="min-width:0;">
-                                    <h2 style="font-size:17px;">
-                                        <SensitiveText text=display_title.clone() />
-                                    </h2>
-                                    <div class="card-sub">
-                                        {format!("{kind} · {year}")}
-                                    </div>
-                                </div>
-                                <div class="flex wrap">
-                                    <button
-                                        class="btn sm primary"
-                                        type="button"
-                                        on:click=move |_| {
-                                            app.isearch_target.set(Some(ISearchTarget {
-                                                item_id: id_for_search.clone(),
-                                                title: title_for_search.clone(),
-                                                query: title_for_search.clone(),
-                                                node_id: None,
-                                            }));
-                                        }
-                                    >
-                                        <Icon kind=IconKind::Search size=14 />
-                                        <span>"Interactive Search"</span>
-                                    </button>
-                                    <button
-                                        class="btn sm danger"
-                                        type="button"
-                                        on:click=move |_| {
-                                            app.delete_target.set(Some(crate::state::DeleteTarget {
-                                                ids: vec![id_for_del.clone()],
-                                                label: title_for_del.clone(),
-                                            }));
-                                        }
-                                    >
-                                        <Icon kind=IconKind::Trash size=14 />
-                                        <span>"Delete"</span>
-                                    </button>
-                                    <button class="btn sm" type="button" on:click=move |_| app.detail_target.set(None)>
-                                        "Close"
-                                    </button>
-                                </div>
-                            </div>
+                let head = k::div(
+                    "drawer-head",
+                    vec![
+                        sk::el_s(
+                            "",
+                            "min-width:0;",
+                            vec![
+                                h2_el(
+                                    "font-size:17px;",
+                                    vec![sk::sensitive(display_title.clone())],
+                                ),
+                                k::div_text("card-sub", format!("{kind} · {year}")),
+                            ],
+                        ),
+                        k::div(
+                            "flex wrap",
+                            vec![
+                                sk::btn_icon(
+                                    "btn sm primary",
+                                    IconKind::Search,
+                                    14,
+                                    "Interactive Search",
+                                    move || {
+                                        app.isearch_target.set(Some(ISearchTarget {
+                                            item_id: id_for_search.clone(),
+                                            title: title_for_search.clone(),
+                                            query: title_for_search.clone(),
+                                            node_id: None,
+                                        }));
+                                    },
+                                ),
+                                sk::btn_icon(
+                                    "btn sm danger",
+                                    IconKind::Trash,
+                                    14,
+                                    "Delete",
+                                    move || {
+                                        app.delete_target.set(Some(crate::state::DeleteTarget {
+                                            ids: vec![id_for_del.clone()],
+                                            label: title_for_del.clone(),
+                                        }));
+                                    },
+                                ),
+                                k::btn(
+                                    "btn sm",
+                                    "Close",
+                                    Box::new(move || app.detail_target.set(None)),
+                                ),
+                            ],
+                        ),
+                    ],
+                );
 
-                            <div class="subnav-bar" style="padding:8px 20px;">
-                                <div class="subnav-tabs">
-                                    {["overview", "transfers", "files", "artwork", "edit"].into_iter().map(|t| {
-                                        let t_s = t.to_string();
-                                        let t_cmp = t_s.clone();
-                                        let label = match t {
-                                            "overview" => "Provenance & Nodes",
-                                            "transfers" => "Transfers & History",
-                                            "files" => "Files & Rename",
-                                            "artwork" => "Artwork Picker",
-                                            _ => "Edit & External IDs",
-                                        };
-                                        let id_art = id_for_art.get_value();
-                                        let id_ren = id_for_art.get_value();
-                                        view! {
-                                            <button
-                                                class=move || if active_tab.get() == t_cmp { "subnav-tab active" } else { "subnav-tab" }
-                                                type="button"
-                                                on:click=move |_| {
-                                                    active_tab.set(t_s.clone());
-                                                    if t_s == "artwork" && art_candidates.get_untracked().is_null() {
-                                                        let id = id_art.clone();
-                                                        spawn_local(async move {
-                                                            if let Ok(v) = api_get(&format!("/api/v1/library/{}/artwork/candidates", url_encode(&id))).await {
-                                                                art_candidates.set(v);
-                                                            }
-                                                        });
-                                                    } else if t_s == "files" && rename_out.get_untracked().is_null() {
-                                                        let id = id_ren.clone();
-                                                        spawn_local(async move {
-                                                            if let Ok(v) = api_get(&format!("/api/v1/library/{}/rename-preview", url_encode(&id))).await {
-                                                                rename_out.set(v);
-                                                            }
-                                                        });
-                                                    }
-                                                }
-                                            >
-                                                {label}
-                                            </button>
-                                        }
-                                    }).collect_view()}
-                                    <Show when=move || app.is_module_compiled("media-subtitles")>
-                                        <button
-                                            class=move || if active_tab.get() == "subtitles" { "subnav-tab active" } else { "subnav-tab" }
-                                            type="button"
-                                            on:click=move |_| active_tab.set("subtitles".to_string())
-                                        >
-                                            "Subtitles"
-                                        </button>
-                                    </Show>
-                                </div>
-                            </div>
+                let mut tab_btns: Vec<AnyView> = [
+                    ("overview", "Provenance & Nodes"),
+                    ("transfers", "Transfers & History"),
+                    ("files", "Files & Rename"),
+                    ("artwork", "Artwork Picker"),
+                    ("edit", "Edit & External IDs"),
+                ]
+                .into_iter()
+                .map(|(t, label)| {
+                    let id_art = id_for_art.get_value();
+                    let id_ren = id_for_art.get_value();
+                    sk::btn_dyn(
+                        move || {
+                            if active_tab.get() == t {
+                                "subnav-tab active"
+                            } else {
+                                "subnav-tab"
+                            }
+                        },
+                        || false,
+                        move || label.to_string(),
+                        move || {
+                            active_tab.set(t.to_string());
+                            if t == "artwork" && art_candidates.get_untracked().is_null() {
+                                let id = id_art.clone();
+                                spawn_local(async move {
+                                    if let Ok(v) = api_get(&format!(
+                                        "/api/v1/library/{}/artwork/candidates",
+                                        url_encode(&id)
+                                    ))
+                                    .await
+                                    {
+                                        art_candidates.set(v);
+                                    }
+                                });
+                            } else if t == "files" && rename_out.get_untracked().is_null() {
+                                let id = id_ren.clone();
+                                spawn_local(async move {
+                                    if let Ok(v) = api_get(&format!(
+                                        "/api/v1/library/{}/rename-preview",
+                                        url_encode(&id)
+                                    ))
+                                    .await
+                                    {
+                                        rename_out.set(v);
+                                    }
+                                });
+                            }
+                        },
+                    )
+                })
+                .collect();
 
-                            <div class="drawer-body">
-                                <Show when=move || loading.get()>
-                                    <div class="skeleton" style="height:120px;"></div>
-                                </Show>
+                tab_btns.push(k::show_if(
+                    Box::new(move || app.is_module_compiled("media-subtitles")),
+                    Box::new(move || {
+                        sk::btn_dyn(
+                            move || {
+                                if active_tab.get() == "subtitles" {
+                                    "subnav-tab active"
+                                } else {
+                                    "subnav-tab"
+                                }
+                            },
+                            || false,
+                            || "Subtitles".to_string(),
+                            move || active_tab.set("subtitles".to_string()),
+                        )
+                    }),
+                ));
 
-                                // Hero + End-to-End Provenance Stepper
-                                <div class="detail-hero">
-                                    {(!fanart.is_empty() || !poster.is_empty()).then(|| {
-                                        let bg = if !fanart.is_empty() { fanart.clone() } else { poster.clone() };
-                                        let style = format!("background-image:url('{bg}');");
-                                        view! { <div class="detail-hero-bg" style=style></div> }
-                                    })}
-                                    {(!poster.is_empty()).then(|| view! {
-                                        <img class="detail-hero-poster" src=poster.clone() alt=display_title.clone() />
-                                    })}
-                                    <div class="detail-hero-body">
-                                        <div class="flex wrap">
-                                            <StatusBadge
-                                                tone={if monitored { "ok" } else { "info" }}
-                                                label={if monitored { "Monitored".to_string() } else { "Unmonitored".to_string() }}
-                                            />
-                                            <StatusBadge
-                                                tone={if hnr_locked { "warn" } else { "ok" }}
-                                                label={if hnr_locked { "HnR Protected".to_string() } else { "No HnR Lock".to_string() }}
-                                            />
-                                            <StatusBadge
-                                                tone={if max_nlink > 1 { "accent" } else { "info" }}
-                                                label=format!("Max nlink: {max_nlink}")
-                                            />
-                                        </div>
-                                        {(!path.is_empty()).then(|| view! {
-                                            <div class="mono field-hint sensitive-text">{path.clone()}</div>
-                                        })}
-                                        <div class="prov-stepper">
-                                            <div class="prov-step done">
-                                                <span class="field-label">"1. Catalog"</span>
-                                                <span class="field-hint">{format!("{} IDs", ext_ids.len())}</span>
-                                            </div>
-                                            <div class=if nodes.is_empty() { "prov-step" } else { "prov-step done" }>
-                                                <span class="field-label">"2. Nodes"</span>
-                                                <span class="field-hint">{format!("{} items", nodes.len())}</span>
-                                            </div>
-                                            <div class=if bindings.is_empty() { "prov-step" } else { "prov-step active" }>
-                                                <span class="field-label">"3. Transfers"</span>
-                                                <span class="field-hint">{format!("{} bound", bindings.len())}</span>
-                                            </div>
-                                            <div class=if files.is_empty() { "prov-step" } else { "prov-step done" }>
-                                                <span class="field-label">"4. Hardlinks"</span>
-                                                <span class="field-hint">{format!("{} files", files.len())}</span>
-                                            </div>
-                                            <div class=if grabs.is_empty() { "prov-step" } else { "prov-step done" }>
-                                                <span class="field-label">"5. Grab Log"</span>
-                                                <span class="field-hint">{format!("{} grabs", grabs.len())}</span>
-                                            </div>
-                                        </div>
-                                    </div>
-                                </div>
+                let subnav = sk::el_s(
+                    "subnav-bar",
+                    "padding:8px 20px;",
+                    vec![k::div("subnav-tabs", tab_btns)],
+                );
 
-                                <Show when=move || active_tab.get() == "overview">
-                                    <div class="stack">
-                                        <div class="card">
-                                            <div class="card-head">
-                                                <div class="card-title">"Episodes / Nodes"</div>
-                                                <span class="badge">{format!("{} total", nodes.len())}</span>
-                                            </div>
-                                            {if nodes.is_empty() {
-                                                view! { <div class="field-hint">"No child nodes recorded for this item."</div> }.into_any()
-                                            } else {
-                                                view! {
-                                                    <div class="table-wrap" style="max-height:320px;">
-                                                        <table>
-                                                            <thead><tr><th>"Node"</th><th>"Title"</th><th>"Air / Date"</th><th>"Status"</th><th>"Action"</th></tr></thead>
-                                                            <tbody>
-                                                                {nodes.iter().take(120).map(|n| {
-                                                                    let nid = s_field(n, &["id"]).to_string();
-                                                                    let ntitle = s_field(n, &["title"]).to_string();
-                                                                    let label = s_field(n, &["code", "label"]).to_string();
-                                                                    let label_disp = if label.is_empty() {
-                                                                        format!("S{:02}E{:02}", i_field(n, &["season"]), i_field(n, &["episode", "number"]))
-                                                                    } else { label };
-                                                                    let date = s_field(n, &["air_date", "release_date"]).to_string();
-                                                                    let avail = b_field(n, &["has_file", "available"]) || s_field(n, &["status"]).eq_ignore_ascii_case("available");
-                                                                    let id_s = item_id.clone();
-                                                                    let t_s = ntitle.clone();
-                                                                    let nid_s = nid.clone();
-                                                                    view! {
-                                                                        <tr>
-                                                                            <td class="mono">{label_disp}</td>
-                                                                            <td><SensitiveText text=ntitle /></td>
-                                                                            <td class="mono">{date}</td>
-                                                                            <td>
-                                                                                <StatusBadge
-                                                                                    tone=if avail { "ok" } else { "warn" }
-                                                                                    label=if avail { "Available".to_string() } else { "Missing".to_string() }
-                                                                                />
-                                                                            </td>
-                                                                            <td>
-                                                                                <button
-                                                                                    class="btn xs"
-                                                                                    type="button"
-                                                                                    on:click=move |_| {
-                                                                                        app.isearch_target.set(Some(ISearchTarget {
-                                                                                            item_id: id_s.clone(),
-                                                                                            title: t_s.clone(),
-                                                                                            query: t_s.clone(),
-                                                                                            node_id: Some(nid_s.clone()),
-                                                                                        }));
-                                                                                    }
-                                                                                >
-                                                                                    "Search"
-                                                                                </button>
-                                                                            </td>
-                                                                        </tr>
-                                                                    }
-                                                                }).collect_view()}
-                                                            </tbody>
-                                                        </table>
-                                                    </div>
-                                                }.into_any()
-                                            }}
-                                        </div>
-                                    </div>
-                                </Show>
-
-                                <Show when=move || active_tab.get() == "transfers">
-                                    <div class="stack">
-                                        <div class="card">
-                                            <div class="card-title">"Bound Transfers"</div>
-                                            {if bindings.is_empty() {
-                                                view! { <div class="field-hint">"No active or historical transfer bindings."</div> }.into_any()
-                                            } else {
-                                                view! {
-                                                    <div class="table-wrap">
-                                                        <table>
-                                                            <thead><tr><th>"Release / Hash"</th><th>"State"</th><th>"HnR Lock"</th></tr></thead>
-                                                            <tbody>
-                                                                {bindings.iter().map(|b| {
-                                                                    let name = s_field(b, &["release_title", "name", "info_hash"]).to_string();
-                                                                    let state = s_field(b, &["state"]).to_string();
-                                                                    let hnr = b_field(b, &["hnr_protected"]);
-                                                                    view! {
-                                                                        <tr>
-                                                                            <td><SensitiveText text=name /></td>
-                                                                            <td><span class="badge info">{state}</span></td>
-                                                                            <td>{if hnr { "Locked" } else { "Clear" }}</td>
-                                                                        </tr>
-                                                                    }
-                                                                }).collect_view()}
-                                                            </tbody>
-                                                        </table>
-                                                    </div>
-                                                }.into_any()
-                                            }}
-                                        </div>
-                                        <div class="card">
-                                            <div class="card-title">"Grab History"</div>
-                                            {if grabs.is_empty() {
-                                                view! { <div class="field-hint">"No grabs logged."</div> }.into_any()
-                                            } else {
-                                                view! {
-                                                    <div class="table-wrap">
-                                                        <table>
-                                                            <thead><tr><th>"Release"</th><th>"Indexer"</th><th>"Score"</th><th>"At"</th></tr></thead>
-                                                            <tbody>
-                                                                {grabs.iter().map(|g| {
-                                                                    view! {
-                                                                        <tr>
-                                                                            <td><SensitiveText text=s_field(g, &["release_title", "title"]).to_string() /></td>
-                                                                            <td>{s_field(g, &["indexer_name", "indexer_id"]).to_string()}</td>
-                                                                            <td class="mono">{i_field(g, &["score"]).to_string()}</td>
-                                                                            <td class="mono">{s_field(g, &["grabbed_at", "created_at"]).to_string()}</td>
-                                                                        </tr>
-                                                                    }
-                                                                }).collect_view()}
-                                                            </tbody>
-                                                        </table>
-                                                    </div>
-                                                }.into_any()
-                                            }}
-                                        </div>
-                                    </div>
-                                </Show>
-
-                                <Show when=move || active_tab.get() == "files">
-                                    <div class="stack">
-                                        <div class="card">
-                                            <div class="card-title">"Media Files & Hardlink Inodes"</div>
-                                            {if files.is_empty() {
-                                                view! { <div class="field-hint">"No files linked on disk yet."</div> }.into_any()
-                                            } else {
-                                                view! {
-                                                    <div class="table-wrap">
-                                                        <table>
-                                                            <thead><tr><th>"Path"</th><th>"Size"</th><th>"nlink"</th></tr></thead>
-                                                            <tbody>
-                                                                {files.iter().map(|f| {
-                                                                    let p = s_field(f, &["path", "relative_path"]).to_string();
-                                                                    let sz = fmt_bytes(i_field(f, &["size_bytes", "size"]).max(0) as u64);
-                                                                    let nl = i_field(f, &["nlink"]);
-                                                                    view! {
-                                                                        <tr>
-                                                                            <td class="mono sensitive-text">{p}</td>
-                                                                            <td class="mono">{sz}</td>
-                                                                            <td class="mono">{nl.to_string()}</td>
-                                                                        </tr>
-                                                                    }
-                                                                }).collect_view()}
-                                                            </tbody>
-                                                        </table>
-                                                    </div>
-                                                }.into_any()
-                                            }}
-                                        </div>
-                                        <div class="card">
-                                            <div class="card-title">"Organizer Rename Preview"</div>
-                                            {move || view! { <StructuredData value=rename_out.get() empty_hint="Click Preview Rename above to compute destination paths.".to_string() /> }}
-                                        </div>
-                                    </div>
-                                </Show>
-
-                                <Show when=move || active_tab.get() == "artwork">
-                                    <div class="card">
-                                        <div class="card-title">"Artwork Candidates (Pin Poster / Fanart)"</div>
-                                        {move || {
-                                            let cands = arr_field(&art_candidates.get(), &["posters", "candidates", "items"]).to_vec();
-                                            if cands.is_empty() {
-                                                return view! { <div class="field-hint">"No alternate artwork candidates returned."</div> }.into_any();
-                                            }
-                                            view! {
-                                                <div class="poster-grid">
-                                                    {cands.into_iter().map(|c| {
-                                                        let u = s_field(&c, &["url", "thumbnail_url"]).to_string();
-                                                        let u_pin = u.clone();
-                                                        let id_pin = id_for_art.get_value();
-                                                        view! {
-                                                            <div class="poster-card">
-                                                                <div class="poster-art"><img src=u.clone() alt="Artwork" /></div>
-                                                                <div class="poster-meta">
-                                                                    <button
-                                                                        class="btn xs primary"
-                                                                        type="button"
-                                                                        on:click=move |_| {
-                                                                            let id_p = id_pin.clone();
-                                                                            let url_p = u_pin.clone();
-                                                                            spawn_local(async move {
-                                                                                match api_post(&format!("/api/v1/library/{}/artwork/pin", url_encode(&id_p)), json!({ "kind": "poster", "url": url_p })).await {
-                                                                                    Ok(_) => { app.toast("ok", "Poster pinned"); app.trigger_refresh(); }
-                                                                                    Err(e) => app.toast("danger", e.to_string()),
-                                                                                }
-                                                                            });
-                                                                        }
-                                                                    >"Pin Poster"</button>
-                                                                </div>
-                                                            </div>
-                                                        }
-                                                    }).collect_view()}
-                                                </div>
-                                            }.into_any()
-                                        }}
-                                    </div>
-                                </Show>
-
-                                <Show when=move || active_tab.get() == "edit">
-                                    <div class="card">
-                                        <div class="card-title">"Edit Monitoring & Quality Profile"</div>
-                                        <label class="check-row">
-                                            <input
-                                                type="checkbox"
-                                                prop:checked=move || mon_edit.get()
-                                                on:change=move |ev| mon_edit.set(event_target_checked(&ev))
-                                            />
-                                            <span>"Monitored for automated acquisition & upgrades"</span>
-                                        </label>
-                                        <div class="field">
-                                            <label class="field-label">"Quality Profile"</label>
-                                            <input
-                                                type="text"
-                                                prop:value=move || prof_edit.get()
-                                                on:input=move |ev| prof_edit.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                        <div class="flex">
-                                            <button
-                                                class="btn primary"
-                                                type="button"
-                                                on:click=move |_| {
-                                                    let id_s = id_for_save.get_value();
-                                                    let mon = mon_edit.get_untracked();
-                                                    let qp = prof_edit.get_untracked();
-                                                    spawn_local(async move {
-                                                        match api_patch(&format!("/api/v1/tv/{}", url_encode(&id_s)), json!({ "monitored": mon, "quality_profile": qp })).await {
-                                                            Ok(_) => { app.toast("ok", "Item updated"); app.trigger_refresh(); }
-                                                            Err(e) => app.toast("danger", e.to_string()),
-                                                        }
-                                                    });
-                                                }
-                                            >"Save Changes"</button>
-                                        </div>
-                                        <div class="subbox">
-                                            <div class="field-label" style="margin-bottom:6px;">"External IDs"</div>
-                                            <div class="flex wrap">
-                                                {ext_ids_sv.get_value().iter().map(|e| {
-                                                    let prov_name = s_field(e, &["provider", "source"]);
-                                                    let val = s_field(e, &["external_id", "value", "id"]);
-                                                    view! { <span class="badge mono">{format!("{prov_name}: {val}")}</span> }
-                                                }).collect_view()}
-                                            </div>
-                                        </div>
-                                    </div>
-                                </Show>
-
-                                {ui_kit::show_if(
-                                    Box::new(move || active_tab.get() == "subtitles" && app.is_module_compiled("media-subtitles")),
-                                    Box::new(move || render_subtitles_drawer_tab(app, id_for_art.get_value())),
-                                )}
-                            </div>
-                        </aside>
-                    </div>
+                let mut hero_kids = Vec::new();
+                if !fanart.is_empty() || !poster.is_empty() {
+                    let bg = if !fanart.is_empty() {
+                        fanart
+                    } else {
+                        poster.clone()
+                    };
+                    hero_kids.push(bg_div(
+                        "detail-hero-bg",
+                        format!("background-image:url('{bg}');"),
+                    ));
                 }
-            }}
-        </Show>
-    }
+                if !poster.is_empty() {
+                    hero_kids.push(img_el("detail-hero-poster", poster, display_title));
+                }
+                let mut hero_body_kids = vec![k::div(
+                    "flex wrap",
+                    vec![
+                        sk::status_badge(
+                            if monitored { "ok" } else { "info" },
+                            if monitored {
+                                "Monitored"
+                            } else {
+                                "Unmonitored"
+                            }
+                            .to_string(),
+                        ),
+                        sk::status_badge(
+                            if hnr_locked { "warn" } else { "ok" },
+                            if hnr_locked {
+                                "HnR Protected"
+                            } else {
+                                "No HnR Lock"
+                            }
+                            .to_string(),
+                        ),
+                        sk::status_badge(
+                            if max_nlink > 1 { "accent" } else { "info" },
+                            format!("Max nlink: {max_nlink}"),
+                        ),
+                    ],
+                )];
+                if !path.is_empty() {
+                    hero_body_kids.push(k::div_text("mono field-hint sensitive-text", path));
+                }
+                hero_body_kids.push(k::div(
+                    "prov-stepper",
+                    vec![
+                        prov_step(
+                            "prov-step done",
+                            "1. Catalog",
+                            format!("{} IDs", ext_ids.len()),
+                        ),
+                        prov_step(
+                            if nodes.is_empty() {
+                                "prov-step"
+                            } else {
+                                "prov-step done"
+                            },
+                            "2. Nodes",
+                            format!("{} items", nodes.len()),
+                        ),
+                        prov_step(
+                            if bindings.is_empty() {
+                                "prov-step"
+                            } else {
+                                "prov-step active"
+                            },
+                            "3. Transfers",
+                            format!("{} bound", bindings.len()),
+                        ),
+                        prov_step(
+                            if files.is_empty() {
+                                "prov-step"
+                            } else {
+                                "prov-step done"
+                            },
+                            "4. Hardlinks",
+                            format!("{} files", files.len()),
+                        ),
+                        prov_step(
+                            if grabs.is_empty() {
+                                "prov-step"
+                            } else {
+                                "prov-step done"
+                            },
+                            "5. Grab Log",
+                            format!("{} grabs", grabs.len()),
+                        ),
+                    ],
+                ));
+                hero_kids.push(k::div("detail-hero-body", hero_body_kids));
+
+                let nodes_sv = StoredValue::new(nodes);
+                let item_id_sv = StoredValue::new(item_id);
+                let bindings_sv = StoredValue::new(bindings);
+                let grabs_sv = StoredValue::new(grabs);
+                let files_sv = StoredValue::new(files);
+
+                let tab_overview = k::show_if(
+                    Box::new(move || active_tab.get() == "overview"),
+                    Box::new(move || {
+                        let ns = nodes_sv.get_value();
+                        let total = ns.len();
+                        let iid = item_id_sv.get_value();
+                        let content = if ns.is_empty() {
+                            k::div_text(
+                                "field-hint",
+                                "No child nodes recorded for this item.".to_string(),
+                            )
+                        } else {
+                            let rows: Vec<Vec<AnyView>> = ns
+                                .iter()
+                                .take(120)
+                                .map(|n| {
+                                    let nid = s_field(n, &["id"]).to_string();
+                                    let ntitle = s_field(n, &["title"]).to_string();
+                                    let label = s_field(n, &["code", "label"]).to_string();
+                                    let label_disp = if label.is_empty() {
+                                        format!(
+                                            "S{:02}E{:02}",
+                                            i_field(n, &["season"]),
+                                            i_field(n, &["episode", "number"])
+                                        )
+                                    } else {
+                                        label
+                                    };
+                                    let date =
+                                        s_field(n, &["air_date", "release_date"]).to_string();
+                                    let avail = b_field(n, &["has_file", "available"])
+                                        || s_field(n, &["status"])
+                                            .eq_ignore_ascii_case("available");
+                                    let id_s = iid.clone();
+                                    let t_s = ntitle.clone();
+                                    vec![
+                                        k::span("mono", label_disp),
+                                        sk::sensitive(ntitle),
+                                        k::span("mono", date),
+                                        sk::status_badge(
+                                            if avail { "ok" } else { "warn" },
+                                            if avail { "Available" } else { "Missing" }.to_string(),
+                                        ),
+                                        k::btn(
+                                            "btn xs",
+                                            "Search",
+                                            Box::new(move || {
+                                                app.isearch_target.set(Some(ISearchTarget {
+                                                    item_id: id_s.clone(),
+                                                    title: t_s.clone(),
+                                                    query: t_s.clone(),
+                                                    node_id: Some(nid.clone()),
+                                                }));
+                                            }),
+                                        ),
+                                    ]
+                                })
+                                .collect();
+                            k::table(
+                                &["Node", "Title", "Air / Date", "Status", "Action"],
+                                rows,
+                                "max-height:320px;",
+                            )
+                        };
+                        k::div(
+                            "stack",
+                            vec![k::div(
+                                "card",
+                                vec![
+                                    k::card_head(
+                                        "Episodes / Nodes".to_string(),
+                                        k::span("badge", format!("{total} total")),
+                                    ),
+                                    content,
+                                ],
+                            )],
+                        )
+                    }),
+                );
+
+                let tab_transfers = k::show_if(
+                    Box::new(move || active_tab.get() == "transfers"),
+                    Box::new(move || {
+                        let bs = bindings_sv.get_value();
+                        let gs = grabs_sv.get_value();
+                        let b_body = if bs.is_empty() {
+                            k::div_text(
+                                "field-hint",
+                                "No active or historical transfer bindings.".to_string(),
+                            )
+                        } else {
+                            let rows: Vec<Vec<AnyView>> = bs
+                                .iter()
+                                .map(|b| {
+                                    let name = s_field(b, &["release_title", "name", "info_hash"])
+                                        .to_string();
+                                    let state = s_field(b, &["state"]).to_string();
+                                    let hnr = b_field(b, &["hnr_protected"]);
+                                    vec![
+                                        sk::sensitive(name),
+                                        k::span("badge info", state),
+                                        sk::text(if hnr { "Locked" } else { "Clear" }),
+                                    ]
+                                })
+                                .collect();
+                            k::table(&["Release / Hash", "State", "HnR Lock"], rows, "")
+                        };
+                        let g_body = if gs.is_empty() {
+                            k::div_text("field-hint", "No grabs logged.".to_string())
+                        } else {
+                            let rows: Vec<Vec<AnyView>> = gs
+                                .iter()
+                                .map(|g| {
+                                    vec![
+                                        sk::sensitive(
+                                            s_field(g, &["release_title", "title"]).to_string(),
+                                        ),
+                                        s_field(g, &["indexer_name", "indexer_id"])
+                                            .to_string()
+                                            .into_any(),
+                                        k::span("mono", i_field(g, &["score"]).to_string()),
+                                        k::span(
+                                            "mono",
+                                            s_field(g, &["grabbed_at", "created_at"]).to_string(),
+                                        ),
+                                    ]
+                                })
+                                .collect();
+                            k::table(&["Release", "Indexer", "Score", "At"], rows, "")
+                        };
+                        k::div(
+                            "stack",
+                            vec![
+                                k::div(
+                                    "card",
+                                    vec![
+                                        k::div_text("card-title", "Bound Transfers".to_string()),
+                                        b_body,
+                                    ],
+                                ),
+                                k::div(
+                                    "card",
+                                    vec![
+                                        k::div_text("card-title", "Grab History".to_string()),
+                                        g_body,
+                                    ],
+                                ),
+                            ],
+                        )
+                    }),
+                );
+
+                let tab_files = k::show_if(
+                    Box::new(move || active_tab.get() == "files"),
+                    Box::new(move || {
+                        let fs = files_sv.get_value();
+                        let f_body = if fs.is_empty() {
+                            k::div_text("field-hint", "No files linked on disk yet.".to_string())
+                        } else {
+                            let rows: Vec<Vec<AnyView>> = fs
+                                .iter()
+                                .map(|f| {
+                                    let p = s_field(f, &["path", "relative_path"]).to_string();
+                                    let sz = fmt_bytes(
+                                        i_field(f, &["size_bytes", "size"]).max(0) as u64
+                                    );
+                                    let nl = i_field(f, &["nlink"]);
+                                    vec![
+                                        k::span("mono sensitive-text", p),
+                                        k::span("mono", sz),
+                                        k::span("mono", nl.to_string()),
+                                    ]
+                                })
+                                .collect();
+                            k::table(&["Path", "Size", "nlink"], rows, "")
+                        };
+                        k::div(
+                            "stack",
+                            vec![
+                                k::div(
+                                    "card",
+                                    vec![
+                                        k::div_text(
+                                            "card-title",
+                                            "Media Files & Hardlink Inodes".to_string(),
+                                        ),
+                                        f_body,
+                                    ],
+                                ),
+                                k::div(
+                                    "card",
+                                    vec![
+                                        k::div_text(
+                                            "card-title",
+                                            "Organizer Rename Preview".to_string(),
+                                        ),
+                                        k::dyn_v(Box::new(move || {
+                                            sk::structured(
+                                                rename_out.get(),
+                                                "Click Preview Rename above to compute destination paths.",
+                                                true,
+                                            )
+                                        })),
+                                    ],
+                                ),
+                            ],
+                        )
+                    }),
+                );
+
+                let tab_artwork = k::show_if(
+                    Box::new(move || active_tab.get() == "artwork"),
+                    Box::new(move || {
+                        k::div(
+                            "card",
+                            vec![
+                                k::div_text(
+                                    "card-title",
+                                    "Artwork Candidates (Pin Poster / Fanart)".to_string(),
+                                ),
+                                k::dyn_v(Box::new(move || {
+                                    let cands = arr_field(
+                                        &art_candidates.get(),
+                                        &["posters", "candidates", "items"],
+                                    )
+                                    .to_vec();
+                                    if cands.is_empty() {
+                                        return k::div_text(
+                                            "field-hint",
+                                            "No alternate artwork candidates returned.".to_string(),
+                                        );
+                                    }
+                                    let cards: Vec<AnyView> = cands
+                                        .into_iter()
+                                        .map(|c| {
+                                            let u =
+                                                s_field(&c, &["url", "thumbnail_url"]).to_string();
+                                            let u_pin = u.clone();
+                                            let id_pin = id_for_art.get_value();
+                                            k::div(
+                                                "poster-card",
+                                                vec![
+                                                    k::div(
+                                                        "poster-art",
+                                                        vec![img_el("", u, "Artwork".to_string())],
+                                                    ),
+                                                    k::div(
+                                                        "poster-meta",
+                                                        vec![k::btn(
+                                                            "btn xs primary",
+                                                            "Pin Poster",
+                                                            Box::new(move || {
+                                                                let id_p = id_pin.clone();
+                                                                let url_p = u_pin.clone();
+                                                                spawn_local(async move {
+                                                                    match api_post(
+                                                                        &format!(
+                                                                            "/api/v1/library/{}/artwork/pin",
+                                                                            url_encode(&id_p)
+                                                                        ),
+                                                                        json!({ "kind": "poster", "url": url_p }),
+                                                                    )
+                                                                    .await
+                                                                    {
+                                                                        Ok(_) => {
+                                                                            app.toast(
+                                                                                "ok",
+                                                                                "Poster pinned",
+                                                                            );
+                                                                            app.trigger_refresh();
+                                                                        }
+                                                                        Err(e) => app.toast(
+                                                                            "danger",
+                                                                            e.to_string(),
+                                                                        ),
+                                                                    }
+                                                                });
+                                                            }),
+                                                        )],
+                                                    ),
+                                                ],
+                                            )
+                                        })
+                                        .collect();
+                                    k::div("poster-grid", cards)
+                                })),
+                            ],
+                        )
+                    }),
+                );
+
+                let tab_edit = k::show_if(
+                    Box::new(move || active_tab.get() == "edit"),
+                    Box::new(move || {
+                        let ext_badges: Vec<AnyView> = ext_ids_sv
+                            .get_value()
+                            .iter()
+                            .map(|e| {
+                                let prov_name = s_field(e, &["provider", "source"]);
+                                let val = s_field(e, &["external_id", "value", "id"]);
+                                k::span("badge mono", format!("{prov_name}: {val}"))
+                            })
+                            .collect();
+                        k::div(
+                            "card",
+                            vec![
+                                k::div_text(
+                                    "card-title",
+                                    "Edit Monitoring & Quality Profile".to_string(),
+                                ),
+                                k::check(
+                                    "Monitored for automated acquisition & upgrades",
+                                    mon_edit,
+                                ),
+                                k::input("Quality Profile", "text", "", prof_edit),
+                                k::div(
+                                    "flex",
+                                    vec![k::btn(
+                                        "btn primary",
+                                        "Save Changes",
+                                        Box::new(move || {
+                                            let id_s = id_for_save.get_value();
+                                            let mon = mon_edit.get_untracked();
+                                            let qp = prof_edit.get_untracked();
+                                            spawn_local(async move {
+                                                match api_patch(
+                                                    &format!("/api/v1/tv/{}", url_encode(&id_s)),
+                                                    json!({ "monitored": mon, "quality_profile": qp }),
+                                                )
+                                                .await
+                                                {
+                                                    Ok(_) => {
+                                                        app.toast("ok", "Item updated");
+                                                        app.trigger_refresh();
+                                                    }
+                                                    Err(e) => app.toast("danger", e.to_string()),
+                                                }
+                                            });
+                                        }),
+                                    )],
+                                ),
+                                k::div(
+                                    "subbox",
+                                    vec![
+                                        sk::div_ts(
+                                            "field-label",
+                                            "margin-bottom:6px;",
+                                            "External IDs".to_string(),
+                                        ),
+                                        k::div("flex wrap", ext_badges),
+                                    ],
+                                ),
+                            ],
+                        )
+                    }),
+                );
+
+                let tab_subs = k::show_if(
+                    Box::new(move || {
+                        active_tab.get() == "subtitles" && app.is_module_compiled("media-subtitles")
+                    }),
+                    Box::new(move || render_subtitles_drawer_tab(app, id_for_art.get_value())),
+                );
+
+                let body = k::div(
+                    "drawer-body",
+                    vec![
+                        k::show_if(
+                            Box::new(move || loading.get()),
+                            Box::new(|| sk::el_s("skeleton", "height:120px;", vec![])),
+                        ),
+                        k::div("detail-hero", hero_kids),
+                        tab_overview,
+                        tab_transfers,
+                        tab_files,
+                        tab_artwork,
+                        tab_edit,
+                        tab_subs,
+                    ],
+                );
+
+                drawer_shell(
+                    Box::new(move || app.detail_target.set(None)),
+                    vec![head, subnav, body],
+                )
+            }))
+        }),
+    )
 }
 
 pub(crate) mod ui_kit {
@@ -792,7 +1123,6 @@ pub(crate) mod ui_kit {
 }
 
 fn render_subtitles_drawer_tab(app: AppState, item_id: String) -> AnyView {
-    use ui_kit as k;
     let id_sv = StoredValue::new(item_id);
     let data = RwSignal::new(Value::Null);
     let profiles = RwSignal::new(Vec::<Value>::new());
@@ -948,7 +1278,7 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String) -> AnyView {
             k::dyn_v(Box::new(move || {
                 let sr = search_res.get();
                 if sr.is_null() {
-                    return ().into_any();
+                    return sk::empty();
                 }
                 let heading = format!(
                     "Search Candidates ({})",
@@ -1003,7 +1333,7 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String) -> AnyView {
                                 format!(" · {missing}")
                             }
                         );
-                        let fid_s = fid.clone();
+                        let fid_s = fid;
                         let tracks_view = if tracks.is_empty() {
                             k::div_text("field-hint", "No sidecar subtitle tracks stored.".to_string())
                         } else {
@@ -1198,9 +1528,7 @@ fn render_subtitles_drawer_tab(app: AppState, item_id: String) -> AnyView {
     )
 }
 
-#[component]
-fn InteractiveSearchModal() -> impl IntoView {
-    let app = expect_context::<AppState>();
+fn interactive_search_modal(app: AppState) -> AnyView {
     let results = RwSignal::new(Vec::<Value>::new());
     let loading = RwSignal::new(false);
     let filter_mode = RwSignal::new("all".to_string());
@@ -1235,124 +1563,193 @@ fn InteractiveSearchModal() -> impl IntoView {
         }
     });
 
-    view! {
-        <Show when=move || app.isearch_target.get().is_some()>
-            {move || {
-                let target = app.isearch_target.get().unwrap();
+    k::show_if(
+        Box::new(move || app.isearch_target.get().is_some()),
+        Box::new(move || {
+            k::dyn_v(Box::new(move || {
+                let Some(target) = app.isearch_target.get() else {
+                    return sk::empty();
+                };
                 let item_id = StoredValue::new(target.item_id.clone());
-                view! {
-                    <div class="backdrop" on:click=move |_| app.isearch_target.set(None)>
-                        <div class="modal-card wide" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
-                            <div class="modal-head">
-                                <div>
-                                    <h3>{format!("Interactive Search — {}", target.title)}</h3>
-                                    <div class="card-sub">"Exact quality parsing, custom-format scoring & rejection reasons"</div>
-                                </div>
-                                <button class="btn sm" type="button" on:click=move |_| app.isearch_target.set(None)>"Close"</button>
-                            </div>
-                            <div class="modal-body">
-                                <div class="chip-bar">
-                                    {["all", "approved", "rejected"].into_iter().map(|m| {
-                                        let m_s = m.to_string();
-                                        let m_cmp = m_s.clone();
-                                        let lbl = match m { "approved" => "Approved Only", "rejected" => "Rejected Only", _ => "All Releases" };
-                                        view! {
-                                            <button
-                                                class=move || if filter_mode.get() == m_cmp { "chip active" } else { "chip" }
-                                                type="button"
-                                                on:click=move |_| filter_mode.set(m_s.clone())
-                                            >{lbl}</button>
-                                        }
-                                    }).collect_view()}
-                                </div>
+                let chips: Vec<AnyView> = [
+                    ("all", "All Releases"),
+                    ("approved", "Approved Only"),
+                    ("rejected", "Rejected Only"),
+                ]
+                .into_iter()
+                .map(|(m, lbl)| {
+                    sk::btn_dyn(
+                        move || {
+                            if filter_mode.get() == m {
+                                "chip active"
+                            } else {
+                                "chip"
+                            }
+                        },
+                        || false,
+                        move || lbl.to_string(),
+                        move || filter_mode.set(m.to_string()),
+                    )
+                })
+                .collect();
 
-                                <Show when=move || loading.get()>
-                                    <div class="skeleton" style="height:140px;"></div>
-                                </Show>
-
-                                <Show when=move || !loading.get()>
-                                    {move || {
-                                        let fm = filter_mode.get();
-                                        let rows: Vec<Value> = results.get().into_iter().filter(|r| {
-                                            let rejected = !arr_field(r, &["rejections"]).is_empty() || b_field(r, &["rejected"]);
-                                            match fm.as_str() {
-                                                "approved" => !rejected,
-                                                "rejected" => rejected,
-                                                _ => true,
-                                            }
-                                        }).collect();
-                                        if rows.is_empty() {
-                                            return view! { <div class="empty-state">"No releases matched."</div> }.into_any();
+                let body = vec![
+                    k::div("chip-bar", chips),
+                    k::show_if(
+                        Box::new(move || loading.get()),
+                        Box::new(|| sk::el_s("skeleton", "height:140px;", vec![])),
+                    ),
+                    k::show_if(
+                        Box::new(move || !loading.get()),
+                        Box::new(move || {
+                            k::dyn_v(Box::new(move || {
+                                let fm = filter_mode.get();
+                                let rows: Vec<Value> = results
+                                    .get()
+                                    .into_iter()
+                                    .filter(|r| {
+                                        let rejected = !arr_field(r, &["rejections"]).is_empty()
+                                            || b_field(r, &["rejected"]);
+                                        match fm.as_str() {
+                                            "approved" => !rejected,
+                                            "rejected" => rejected,
+                                            _ => true,
                                         }
-                                        view! {
-                                            <div class="table-wrap" style="max-height:480px;">
-                                                <table>
-                                                    <thead><tr><th>"Decision"</th><th>"Release"</th><th>"Quality"</th><th>"Score"</th><th>"Indexer / Size"</th><th>"Action"</th></tr></thead>
-                                                    <tbody>
-                                                        {rows.into_iter().map(|r| {
-                                                            let r_title = s_field(&r, &["title", "release_title"]).to_string();
-                                                            let rejs = arr_field(&r, &["rejections"]).iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ");
-                                                            let approved = rejs.is_empty() && !b_field(&r, &["rejected"]);
-                                                            let qual = s_field(&r, &["quality_name", "quality"]).to_string();
-                                                            let score = i_field(&r, &["custom_format_score", "score"]);
-                                                            let idx = s_field(&r, &["indexer", "indexer_name"]).to_string();
-                                                            let sz = fmt_bytes(i_field(&r, &["size_bytes", "size"]).max(0) as u64);
-                                                            let id_g = item_id.get_value();
-                                                            let cand = r.clone();
-                                                            view! {
-                                                                <tr>
-                                                                    <td>
-                                                                        <StatusBadge
-                                                                            tone=if approved { "ok" } else { "danger" }
-                                                                            label=if approved { "Approved".to_string() } else { "Rejected".to_string() }
-                                                                        />
-                                                                    </td>
-                                                                    <td>
-                                                                        <div class="sensitive-text" style="font-weight:600;">{r_title}</div>
-                                                                        {(!rejs.is_empty()).then(|| view! { <div class="field-hint" style="color:var(--danger-fg);">{rejs}</div> })}
-                                                                    </td>
-                                                                    <td><span class="badge">{qual}</span></td>
-                                                                    <td class="mono">{score.to_string()}</td>
-                                                                    <td class="mono">{format!("{idx} · {sz}")}</td>
-                                                                    <td>
-                                                                        <button
-                                                                            class=if approved { "btn xs primary" } else { "btn xs warning" }
-                                                                            type="button"
-                                                                            on:click=move |_| {
-                                                                                let id_p = id_g.clone();
-                                                                                let c = cand.clone();
-                                                                                spawn_local(async move {
-                                                                                    match api_post(&format!("/api/v1/library/{}/grab", url_encode(&id_p)), json!({ "candidate": c, "force": !approved })).await {
-                                                                                        Ok(_) => app.toast("ok", "Release grabbed & queued"),
-                                                                                        Err(e) => app.toast("danger", format!("Grab failed: {e}")),
-                                                                                    }
-                                                                                });
-                                                                            }
-                                                                        >
-                                                                            {if approved { "Grab" } else { "Force Grab" }}
-                                                                        </button>
-                                                                    </td>
-                                                                </tr>
-                                                            }
-                                                        }).collect_view()}
-                                                    </tbody>
-                                                </table>
-                                            </div>
-                                        }.into_any()
-                                    }}
-                                </Show>
-                            </div>
-                        </div>
-                    </div>
-                }
-            }}
-        </Show>
-    }
+                                    })
+                                    .collect();
+                                if rows.is_empty() {
+                                    return k::div_text(
+                                        "empty-state",
+                                        "No releases matched.".to_string(),
+                                    );
+                                }
+                                let tbl_rows: Vec<Vec<AnyView>> = rows
+                                    .into_iter()
+                                    .map(|r| {
+                                        let r_title =
+                                            s_field(&r, &["title", "release_title"]).to_string();
+                                        let rejs = arr_field(&r, &["rejections"])
+                                            .iter()
+                                            .filter_map(|x| x.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(", ");
+                                        let approved =
+                                            rejs.is_empty() && !b_field(&r, &["rejected"]);
+                                        let qual =
+                                            s_field(&r, &["quality_name", "quality"]).to_string();
+                                        let score = i_field(&r, &["custom_format_score", "score"]);
+                                        let idx =
+                                            s_field(&r, &["indexer", "indexer_name"]).to_string();
+                                        let sz = fmt_bytes(
+                                            i_field(&r, &["size_bytes", "size"]).max(0) as u64,
+                                        );
+                                        let id_g = item_id.get_value();
+                                        let cand = r;
+                                        let mut rel_kids = vec![sk::div_ts(
+                                            "sensitive-text",
+                                            "font-weight:600;",
+                                            r_title,
+                                        )];
+                                        if !rejs.is_empty() {
+                                            rel_kids.push(sk::div_ts(
+                                                "field-hint",
+                                                "color:var(--danger-fg);",
+                                                rejs,
+                                            ));
+                                        }
+                                        vec![
+                                            sk::status_badge(
+                                                if approved { "ok" } else { "danger" },
+                                                if approved { "Approved" } else { "Rejected" }
+                                                    .to_string(),
+                                            ),
+                                            k::div("", rel_kids),
+                                            k::span("badge", qual),
+                                            k::span("mono", score.to_string()),
+                                            k::span("mono", format!("{idx} · {sz}")),
+                                            k::btn(
+                                                if approved {
+                                                    "btn xs primary"
+                                                } else {
+                                                    "btn xs warning"
+                                                },
+                                                if approved { "Grab" } else { "Force Grab" },
+                                                Box::new(move || {
+                                                    let id_p = id_g.clone();
+                                                    let c = cand.clone();
+                                                    spawn_local(async move {
+                                                        match api_post(
+                                                            &format!(
+                                                                "/api/v1/library/{}/grab",
+                                                                url_encode(&id_p)
+                                                            ),
+                                                            json!({ "candidate": c, "force": !approved }),
+                                                        )
+                                                        .await
+                                                        {
+                                                            Ok(_) => app.toast(
+                                                                "ok",
+                                                                "Release grabbed & queued",
+                                                            ),
+                                                            Err(e) => app.toast(
+                                                                "danger",
+                                                                format!("Grab failed: {e}"),
+                                                            ),
+                                                        }
+                                                    });
+                                                }),
+                                            ),
+                                        ]
+                                    })
+                                    .collect();
+                                k::table(
+                                    &[
+                                        "Decision",
+                                        "Release",
+                                        "Quality",
+                                        "Score",
+                                        "Indexer / Size",
+                                        "Action",
+                                    ],
+                                    tbl_rows,
+                                    "max-height:480px;",
+                                )
+                            }))
+                        }),
+                    ),
+                ];
+
+                modal_shell(
+                    "backdrop",
+                    "modal-card wide",
+                    "",
+                    Box::new(move || app.isearch_target.set(None)),
+                    vec![
+                        k::div(
+                            "",
+                            vec![
+                                h3_el("", format!("Interactive Search — {}", target.title)),
+                                k::div_text(
+                                    "card-sub",
+                                    "Exact quality parsing, custom-format scoring & rejection reasons".to_string(),
+                                ),
+                            ],
+                        ),
+                        k::btn(
+                            "btn sm",
+                            "Close",
+                            Box::new(move || app.isearch_target.set(None)),
+                        ),
+                    ],
+                    body,
+                    None,
+                )
+            }))
+        }),
+    )
 }
 
-#[component]
-fn HelpAssistantModal() -> impl IntoView {
-    let app = expect_context::<AppState>();
+fn help_assistant_modal(app: AppState) -> AnyView {
     let status = RwSignal::new(Value::Null);
     let note = RwSignal::new(String::new());
     let output = RwSignal::new(String::new());
@@ -1369,103 +1766,125 @@ fn HelpAssistantModal() -> impl IntoView {
         }
     });
 
-    view! {
-        <Show when=move || app.help_ctx.get().is_some()>
-            {move || {
-                let ctx = app.help_ctx.get().unwrap();
+    let run_assistant = move |ep: &'static str, topic: String| {
+        busy.set(true);
+        let n = note.get_untracked();
+        spawn_local(async move {
+            let res = api_post(ep, json!({ "topic": topic, "note": n })).await;
+            busy.set(false);
+            match res {
+                Ok(v) => output.set(serde_json::to_string_pretty(&v).unwrap_or_default()),
+                Err(e) => output.set(format!("Error: {e}")),
+            }
+        });
+    };
+
+    k::show_if(
+        Box::new(move || app.help_ctx.get().is_some()),
+        Box::new(move || {
+            k::dyn_v(Box::new(move || {
+                let Some(ctx) = app.help_ctx.get() else {
+                    return sk::empty();
+                };
                 let topic = ctx.topic.clone();
                 let summary = ctx.summary.clone();
                 let topic_d = topic.clone();
                 let topic_r = topic.clone();
                 let topic_tv = topic.clone();
 
-                view! {
-                    <div class="backdrop" on:click=move |_| app.help_ctx.set(None)>
-                        <div class="modal-card narrow" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
-                            <div class="modal-head">
-                                <div>
-                                    <h3>{format!("Help & AI Assistant — {topic}")}</h3>
-                                    <div class="card-sub">"Contextual diagnostics & remediation"</div>
-                                </div>
-                                <button class="btn sm" type="button" on:click=move |_| app.help_ctx.set(None)>"Close"</button>
-                            </div>
-                            <div class="modal-body">
-                                <div class="subbox">{summary}</div>
-                                <div class="field-hint">
-                                    {move || {
-                                        let st = status.get();
-                                        let ready = b_field(&st, &["ready", "active_ready"]);
-                                        let backend = s_field(&st, &["active_backend", "backend"]);
-                                        if st.is_null() { "Checking assistant status...".to_string() }
-                                        else { format!("Sidecar: {backend} · ready={ready}") }
-                                    }}
-                                </div>
-                                <input
-                                    type="text"
-                                    placeholder="Optional question or diagnostic note..."
-                                    prop:value=move || note.get()
-                                    on:input=move |ev| note.set(event_target_value(&ev))
-                                />
-                                <div class="flex wrap">
-                                    <button
-                                        class="btn primary"
-                                        type="button"
-                                        disabled=move || busy.get()
-                                        on:click=move |_| {
-                                            busy.set(true);
-                                            let t = topic_d.clone();
-                                            let n = note.get_untracked();
-                                            spawn_local(async move {
-                                                let res = api_post("/api/v1/assistant/diagnose", json!({ "topic": t, "note": n })).await;
-                                                busy.set(false);
-                                                match res {
-                                                    Ok(v) => output.set(serde_json::to_string_pretty(&v).unwrap_or_default()),
-                                                    Err(e) => output.set(format!("Error: {e}")),
-                                                }
-                                            });
-                                        }
-                                    >"Diagnose with AI"</button>
-                                    <button
-                                        class="btn"
-                                        type="button"
-                                        disabled=move || busy.get()
-                                        on:click=move |_| {
-                                            busy.set(true);
-                                            let t = topic_r.clone();
-                                            let n = note.get_untracked();
-                                            spawn_local(async move {
-                                                let res = api_post("/api/v1/assistant/repair", json!({ "topic": t, "note": n })).await;
-                                                busy.set(false);
-                                                match res {
-                                                    Ok(v) => output.set(serde_json::to_string_pretty(&v).unwrap_or_default()),
-                                                    Err(e) => output.set(format!("Error: {e}")),
-                                                }
-                                            });
-                                        }
-                                    >"Propose Fix + TV Alert"</button>
-                                    <button
-                                        class="btn"
-                                        type="button"
-                                        on:click=move |_| {
-                                            let t = topic_tv.clone();
-                                            let n = note.get_untracked();
-                                            spawn_local(async move {
-                                                let _ = api_post("/api/v1/tv-alerts", json!({ "title": t, "message": n })).await;
-                                                app.toast("ok", "TV Alert sent");
-                                            });
-                                        }
-                                    >"Send TV Alert"</button>
-                                </div>
-                                {move || (!output.get().is_empty()).then(|| view! {
-                                    <pre class="code-block">{output.get()}</pre>
-                                })}
-                            </div>
-                        </div>
-                    </div>
-                }
-            }}
-        </Show>
-    }
+                let body = vec![
+                    k::div_text("subbox", summary),
+                    k::dyn_v(Box::new(move || {
+                        let st = status.get();
+                        let ready = b_field(&st, &["ready", "active_ready"]);
+                        let backend = s_field(&st, &["active_backend", "backend"]);
+                        let txt = if st.is_null() {
+                            "Checking assistant status...".to_string()
+                        } else {
+                            format!("Sidecar: {backend} · ready={ready}")
+                        };
+                        k::div_text("field-hint", txt)
+                    })),
+                    sk::input_sig(
+                        "text",
+                        "",
+                        "",
+                        "Optional question or diagnostic note...",
+                        note,
+                    ),
+                    k::div(
+                        "flex wrap",
+                        vec![
+                            k::btn_dis(
+                                "btn primary",
+                                "Diagnose with AI",
+                                Box::new(move || busy.get()),
+                                "",
+                                Box::new(move || {
+                                    run_assistant("/api/v1/assistant/diagnose", topic_d.clone())
+                                }),
+                            ),
+                            k::btn_dis(
+                                "btn",
+                                "Propose Fix + TV Alert",
+                                Box::new(move || busy.get()),
+                                "",
+                                Box::new(move || {
+                                    run_assistant("/api/v1/assistant/repair", topic_r.clone())
+                                }),
+                            ),
+                            k::btn(
+                                "btn",
+                                "Send TV Alert",
+                                Box::new(move || {
+                                    let t = topic_tv.clone();
+                                    let n = note.get_untracked();
+                                    spawn_local(async move {
+                                        let _ = api_post(
+                                            "/api/v1/tv-alerts",
+                                            json!({ "title": t, "message": n }),
+                                        )
+                                        .await;
+                                        app.toast("ok", "TV Alert sent");
+                                    });
+                                }),
+                            ),
+                        ],
+                    ),
+                    k::dyn_v(Box::new(move || {
+                        let out = output.get();
+                        if out.is_empty() {
+                            sk::empty()
+                        } else {
+                            sk::pre_code(out)
+                        }
+                    })),
+                ];
+
+                modal_shell(
+                    "backdrop",
+                    "modal-card narrow",
+                    "",
+                    Box::new(move || app.help_ctx.set(None)),
+                    vec![
+                        k::div(
+                            "",
+                            vec![
+                                h3_el("", format!("Help & AI Assistant — {topic}")),
+                                k::div_text(
+                                    "card-sub",
+                                    "Contextual diagnostics & remediation".to_string(),
+                                ),
+                            ],
+                        ),
+                        k::btn("btn sm", "Close", Box::new(move || app.help_ctx.set(None))),
+                    ],
+                    body,
+                    None,
+                )
+            }))
+        }),
+    )
 }
 
 pub(crate) fn incident_str<'a>(inc: &'a Value, key: &str) -> &'a str {
@@ -1514,9 +1933,7 @@ pub(crate) fn is_reviewable_pr(status: &str, has_pr: bool) -> bool {
         )
 }
 
-#[component]
-fn PrMergeModal() -> impl IntoView {
-    let app = expect_context::<AppState>();
+fn pr_merge_modal(app: AppState) -> AnyView {
     let busy = RwSignal::new(false);
     let ack = RwSignal::new(false);
     let phrase = RwSignal::new(String::new());
@@ -1529,212 +1946,241 @@ fn PrMergeModal() -> impl IntoView {
         }
     });
 
-    view! {
-        {move || app.pr_merge_target.get().map(|inc| {
-            let id = s_field(&inc, &["id"]).to_string();
-            let title = s_field(&inc, &["title", "summary", "error"]).to_string();
-            let status = s_field(&inc, &["status"]).to_string();
-            let branch = {
-                let b = incident_str(&inc, "pr_branch");
-                if b.is_empty() { incident_str(&inc, "branch").to_string() } else { b.to_string() }
-            };
-            let (pr_url, pr_number, has_pr) = incident_has_pr(&inc);
-            let safe_pr_url = safe_http_url(&pr_url);
-            let head_sha = incident_str(&inc, "head_sha").to_string();
-            let blast_radius = incident_str(&inc, "blast_radius").to_string();
-            let ver = inc.get("verification");
-            let ver_status = ver.map(|v| s_field(v, &["status"])).unwrap_or("").to_string();
-            let ver_summary = ver.map(|v| s_field(v, &["summary"])).unwrap_or("").to_string();
-            let root_cause = inc
-                .get("verdict")
-                .map(|v| s_field(v, &["root_cause"]))
-                .unwrap_or("")
-                .to_string();
-
-            let reviewable = is_reviewable_pr(&status, has_pr);
-            let modal_title = if reviewable {
-                "Review & Merge Remediation PR"
+    k::dyn_v(Box::new(move || {
+        let Some(inc) = app.pr_merge_target.get() else {
+            return sk::empty();
+        };
+        let id = s_field(&inc, &["id"]).to_string();
+        let title = s_field(&inc, &["title", "summary", "error"]).to_string();
+        let status = s_field(&inc, &["status"]).to_string();
+        let branch = {
+            let b = incident_str(&inc, "pr_branch");
+            if b.is_empty() {
+                incident_str(&inc, "branch").to_string()
             } else {
-                "Incident Diagnosis & Details"
-            };
-            let status_badge_cls = match status.as_str() {
-                "verified_pass" | "pr_merged" | "deployed" | "resolved" => "badge ok",
-                "pr_open" | "verifying" | "queued" | "researching" | "remediating" => "badge info",
-                "failed" | "verified_fail" => "badge danger",
-                _ => "badge warn",
-            };
-            let status_lbl = if status == "pr_merged" {
-                "Merged · awaiting deploy".to_string()
-            } else {
-                format!("Status: {status}")
-            };
-            let blast_cls = match blast_radius.as_str() {
-                "high" => "badge danger",
-                "medium" => "badge warn",
-                _ => "badge info",
-            };
-
-            let can_retry = matches!(
-                status.as_str(),
-                "diagnosed" | "failed" | "verified_fail" | "needs_repo_auth"
-            );
-            let can_merge = has_pr && status == "verified_pass" && !head_sha.is_empty();
-            let high_blast = can_merge && blast_radius == "high" && pr_number > 0;
-            let expected_phrase = format!("merge #{pr_number}");
-            let expected_for_btn = expected_phrase.clone();
-            let wait_hint = if status == "pr_merged" {
-                Some("PR merged; awaiting NAS build & deploy.")
-            } else if has_pr && !can_merge {
-                Some("Awaiting Mac PR verifier pass attestation before merge.")
-            } else {
-                None
-            };
-
-            let id_retry = id.clone();
-            let id_merge = id;
-            let sha_merge = head_sha;
-
-            view! {
-                <div
-                    class="backdrop confirm-layer"
-                    on:click=move |_| {
-                        if !busy.get_untracked() {
-                            app.pr_merge_target.set(None);
-                        }
-                    }
-                >
-                    <div class="modal-card narrow" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
-                        <div class="modal-head">
-                            <div>
-                                <h3>{modal_title}</h3>
-                                {(!branch.is_empty()).then(|| view! { <div class="card-sub">{branch}</div> })}
-                            </div>
-                            <button class="btn sm" type="button" on:click=move |_| app.pr_merge_target.set(None)>"Close"</button>
-                        </div>
-                        <div class="modal-body">
-                            <div class="subbox stack">
-                                {(!title.is_empty()).then(|| view! { <strong>{title}</strong> })}
-                                <div class="flex wrap">
-                                    <span class=status_badge_cls>{status_lbl}</span>
-                                    {(!blast_radius.is_empty()).then(|| view! {
-                                        <span class=blast_cls>{format!("Blast: {blast_radius}")}</span>
-                                    })}
-                                    {(!ver_status.is_empty()).then(|| view! {
-                                        <span class="badge mono">{format!("Verifier: {ver_status}")}</span>
-                                    })}
-                                    {safe_pr_url.map(|url| view! {
-                                        <a class="btn xs" href=url target="_blank" rel="noopener noreferrer">"Open PR"</a>
-                                    })}
-                                </div>
-                                {(!root_cause.is_empty()).then(|| view! {
-                                    <div class="field-hint">{format!("Root cause: {root_cause}")}</div>
-                                })}
-                                {(!ver_summary.is_empty()).then(|| view! {
-                                    <div class="field-hint">{format!("Verification: {ver_summary}")}</div>
-                                })}
-                            </div>
-                            <StructuredData value=inc />
-                            {wait_hint.map(|hint| view! {
-                                <div class="banner info"><span>{hint}</span></div>
-                            })}
-                            {can_merge.then(|| view! {
-                                <div class="stack">
-                                    <label class="check-row">
-                                        <input
-                                            type="checkbox"
-                                            prop:checked=move || ack.get()
-                                            on:change=move |ev| ack.set(event_target_checked(&ev))
-                                        />
-                                        <span>"Confirm verification & blast-radius review before merging"</span>
-                                    </label>
-                                    {high_blast.then(|| view! {
-                                        <div class="field">
-                                            <label class="field-label">{format!("High blast-radius guard — type \"{expected_phrase}\" to confirm")}</label>
-                                            <input
-                                                type="text"
-                                                placeholder=expected_phrase
-                                                prop:value=move || phrase.get()
-                                                on:input=move |ev| phrase.set(event_target_value(&ev))
-                                            />
-                                        </div>
-                                    })}
-                                </div>
-                            })}
-                        </div>
-                        {(can_retry || can_merge).then(|| view! {
-                            <div class="modal-foot">
-                                {can_retry.then(|| {
-                                    let id_r = id_retry.clone();
-                                    view! {
-                                        <button
-                                            class="btn"
-                                            type="button"
-                                            disabled=move || busy.get()
-                                            on:click=move |_| {
-                                                busy.set(true);
-                                                let id_p = id_r.clone();
-                                                spawn_local(async move {
-                                                    let res = api_post("/api/v1/assistant/incidents/retry", json!({ "id": id_p })).await;
-                                                    busy.set(false);
-                                                    match res {
-                                                        Ok(_) => {
-                                                            app.pr_merge_target.set(None);
-                                                            app.toast("ok", "Auto-repair queued");
-                                                            app.trigger_refresh();
-                                                        }
-                                                        Err(e) => app.toast("danger", e.to_string()),
-                                                    }
-                                                });
-                                            }
-                                        >"Retry Auto-Repair"</button>
-                                    }
-                                })}
-                                {can_merge.then(|| {
-                                    let id_m = id_merge.clone();
-                                    let sha_m = sha_merge.clone();
-                                    let exp = expected_for_btn.clone();
-                                    view! {
-                                        <button
-                                            class="btn primary"
-                                            type="button"
-                                            disabled=move || !ack.get() || busy.get() || (high_blast && phrase.get().trim() != exp)
-                                            on:click=move |_| {
-                                                busy.set(true);
-                                                let id_p = id_m.clone();
-                                                let sha_p = sha_m.clone();
-                                                let phrase_val = phrase.get_untracked().trim().to_string();
-                                                spawn_local(async move {
-                                                    let mut body = json!({ "head_sha": sha_p });
-                                                    if !phrase_val.is_empty() {
-                                                        body["confirm_phrase"] = json!(phrase_val);
-                                                    }
-                                                    let res = api_post(&format!("/api/v1/assistant/incidents/{}/merge", url_encode(&id_p)), body).await;
-                                                    busy.set(false);
-                                                    match res {
-                                                        Ok(_) => {
-                                                            app.pr_merge_target.set(None);
-                                                            app.toast("ok", "PR merged");
-                                                            app.trigger_refresh();
-                                                        }
-                                                        Err(e) => app.toast("danger", e.to_string()),
-                                                    }
-                                                });
-                                            }
-                                        >"Approve & Merge"</button>
-                                    }
-                                })}
-                            </div>
-                        })}
-                    </div>
-                </div>
+                b.to_string()
             }
-        })}
-    }
+        };
+        let (pr_url, pr_number, has_pr) = incident_has_pr(&inc);
+        let safe_pr_url = safe_http_url(&pr_url);
+        let head_sha = incident_str(&inc, "head_sha").to_string();
+        let blast_radius = incident_str(&inc, "blast_radius").to_string();
+        let ver = inc.get("verification");
+        let ver_status = ver
+            .map(|v| s_field(v, &["status"]))
+            .unwrap_or("")
+            .to_string();
+        let ver_summary = ver
+            .map(|v| s_field(v, &["summary"]))
+            .unwrap_or("")
+            .to_string();
+        let root_cause = inc
+            .get("verdict")
+            .map(|v| s_field(v, &["root_cause"]))
+            .unwrap_or("")
+            .to_string();
+
+        let reviewable = is_reviewable_pr(&status, has_pr);
+        let modal_title = if reviewable {
+            "Review & Merge Remediation PR"
+        } else {
+            "Incident Diagnosis & Details"
+        };
+        let status_badge_cls = match status.as_str() {
+            "verified_pass" | "pr_merged" | "deployed" | "resolved" => "badge ok",
+            "pr_open" | "verifying" | "queued" | "researching" | "remediating" => "badge info",
+            "failed" | "verified_fail" => "badge danger",
+            _ => "badge warn",
+        };
+        let status_lbl = if status == "pr_merged" {
+            "Merged · awaiting deploy".to_string()
+        } else {
+            format!("Status: {status}")
+        };
+        let blast_cls = match blast_radius.as_str() {
+            "high" => "badge danger",
+            "medium" => "badge warn",
+            _ => "badge info",
+        };
+
+        let can_retry = matches!(
+            status.as_str(),
+            "diagnosed" | "failed" | "verified_fail" | "needs_repo_auth"
+        );
+        let can_merge = has_pr && status == "verified_pass" && !head_sha.is_empty();
+        let high_blast = can_merge && blast_radius == "high" && pr_number > 0;
+        let expected_phrase = format!("merge #{pr_number}");
+        let expected_for_btn = expected_phrase.clone();
+        let wait_hint = if status == "pr_merged" {
+            Some("PR merged; awaiting NAS build & deploy.")
+        } else if has_pr && !can_merge {
+            Some("Awaiting Mac PR verifier pass attestation before merge.")
+        } else {
+            None
+        };
+
+        let id_retry = id.clone();
+        let id_merge = id;
+        let sha_merge = head_sha;
+
+        let mut head_left = vec![h3_el("", modal_title.to_string())];
+        if !branch.is_empty() {
+            head_left.push(k::div_text("card-sub", branch));
+        }
+
+        let mut summary_badges = vec![k::span(status_badge_cls, status_lbl)];
+        if !blast_radius.is_empty() {
+            summary_badges.push(k::span(blast_cls, format!("Blast: {blast_radius}")));
+        }
+        if !ver_status.is_empty() {
+            summary_badges.push(k::span("badge mono", format!("Verifier: {ver_status}")));
+        }
+        if let Some(url) = safe_pr_url {
+            summary_badges.push(ext_link_btn(url, "Open PR"));
+        }
+
+        let mut summary_kids = Vec::new();
+        if !title.is_empty() {
+            summary_kids.push(k::strong(title));
+        }
+        summary_kids.push(k::div("flex wrap", summary_badges));
+        if !root_cause.is_empty() {
+            summary_kids.push(k::div_text(
+                "field-hint",
+                format!("Root cause: {root_cause}"),
+            ));
+        }
+        if !ver_summary.is_empty() {
+            summary_kids.push(k::div_text(
+                "field-hint",
+                format!("Verification: {ver_summary}"),
+            ));
+        }
+
+        let mut body = vec![
+            k::div("subbox stack", summary_kids),
+            sk::structured(inc, "", true),
+        ];
+        if let Some(hint) = wait_hint {
+            body.push(k::div("banner info", vec![k::span("", hint.to_string())]));
+        }
+        if can_merge {
+            let mut merge_kids = vec![k::check(
+                "Confirm verification & blast-radius review before merging",
+                ack,
+            )];
+            if high_blast {
+                merge_kids.push(k::div(
+                    "field",
+                    vec![
+                        k::span(
+                            "field-label",
+                            format!(
+                                "High blast-radius guard — type \"{expected_phrase}\" to confirm"
+                            ),
+                        ),
+                        input_ph_str(expected_phrase, phrase),
+                    ],
+                ));
+            }
+            body.push(k::div("stack", merge_kids));
+        }
+
+        let foot = (can_retry || can_merge).then(|| {
+            let mut btns = Vec::new();
+            if can_retry {
+                btns.push(k::btn_dis(
+                    "btn",
+                    "Retry Auto-Repair",
+                    Box::new(move || busy.get()),
+                    "",
+                    Box::new(move || {
+                        busy.set(true);
+                        let id_p = id_retry.clone();
+                        spawn_local(async move {
+                            let res = api_post(
+                                "/api/v1/assistant/incidents/retry",
+                                json!({ "id": id_p }),
+                            )
+                            .await;
+                            busy.set(false);
+                            match res {
+                                Ok(_) => {
+                                    app.pr_merge_target.set(None);
+                                    app.toast("ok", "Auto-repair queued");
+                                    app.trigger_refresh();
+                                }
+                                Err(e) => app.toast("danger", e.to_string()),
+                            }
+                        });
+                    }),
+                ));
+            }
+            if can_merge {
+                btns.push(k::btn_dis(
+                    "btn primary",
+                    "Approve & Merge",
+                    Box::new(move || {
+                        !ack.get()
+                            || busy.get()
+                            || (high_blast && phrase.get().trim() != expected_for_btn)
+                    }),
+                    "",
+                    Box::new(move || {
+                        busy.set(true);
+                        let id_p = id_merge.clone();
+                        let sha_p = sha_merge.clone();
+                        let phrase_val = phrase.get_untracked().trim().to_string();
+                        spawn_local(async move {
+                            let mut body = json!({ "head_sha": sha_p });
+                            if !phrase_val.is_empty() {
+                                body["confirm_phrase"] = json!(phrase_val);
+                            }
+                            let res = api_post(
+                                &format!("/api/v1/assistant/incidents/{}/merge", url_encode(&id_p)),
+                                body,
+                            )
+                            .await;
+                            busy.set(false);
+                            match res {
+                                Ok(_) => {
+                                    app.pr_merge_target.set(None);
+                                    app.toast("ok", "PR merged");
+                                    app.trigger_refresh();
+                                }
+                                Err(e) => app.toast("danger", e.to_string()),
+                            }
+                        });
+                    }),
+                ));
+            }
+            btns
+        });
+
+        modal_shell(
+            "backdrop confirm-layer",
+            "modal-card narrow",
+            "",
+            Box::new(move || {
+                if !busy.get_untracked() {
+                    app.pr_merge_target.set(None);
+                }
+            }),
+            vec![
+                k::div("", head_left),
+                k::btn(
+                    "btn sm",
+                    "Close",
+                    Box::new(move || app.pr_merge_target.set(None)),
+                ),
+            ],
+            body,
+            foot,
+        )
+    }))
 }
 
-#[component]
-fn UnifiedDeleteModal() -> impl IntoView {
-    let app = expect_context::<AppState>();
+fn unified_delete_modal(app: AppState) -> AnyView {
     let preview = RwSignal::new(Value::Null);
     let delete_files = RwSignal::new(false);
     let add_exclusion = RwSignal::new(false);
@@ -1763,99 +2209,110 @@ fn UnifiedDeleteModal() -> impl IntoView {
         }
     });
 
-    view! {
-        <Show when=move || app.delete_target.get().is_some()>
-            {move || {
-                let target = app.delete_target.get().unwrap();
+    k::show_if(
+        Box::new(move || app.delete_target.get().is_some()),
+        Box::new(move || {
+            k::dyn_v(Box::new(move || {
+                let Some(target) = app.delete_target.get() else {
+                    return sk::empty();
+                };
                 let ids = target.ids.clone();
                 let label = target.label.clone();
+                let cnt = ids.len();
 
-                view! {
-                    <div class="backdrop confirm-layer" on:click=move |_| app.delete_target.set(None)>
-                        <div class="modal-card narrow" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
-                            <div class="modal-head">
-                                <div>
-                                    <h3>{format!("Delete — {label}")}</h3>
-                                    <div class="card-sub">{format!("{} catalog item(s) selected", ids.len())}</div>
-                                </div>
-                                <button class="btn sm" type="button" on:click=move |_| app.delete_target.set(None)>"Close"</button>
-                            </div>
-                            <div class="modal-body">
-                                {move || {
-                                    let p = preview.get();
-                                    if p.is_null() {
-                                        view! { <div class="subbox field-hint">"Catalog removal preserves disk files unless checked below. Hardlinked seeding files are always checked for HnR/nlink safety."</div> }.into_any()
-                                    } else {
-                                        view! { <StructuredData value=p /> }.into_any()
+                let body = vec![
+                    k::dyn_v(Box::new(move || {
+                        let p = preview.get();
+                        if p.is_null() {
+                            k::div_text(
+                                "subbox field-hint",
+                                "Catalog removal preserves disk files unless checked below. Hardlinked seeding files are always checked for HnR/nlink safety.".to_string(),
+                            )
+                        } else {
+                            sk::structured(p, "", true)
+                        }
+                    })),
+                    k::check(
+                        "Also delete linked media files on disk (respects HnR/hardlink safety)",
+                        delete_files,
+                    ),
+                    k::check("Add to import exclusion list", add_exclusion),
+                    k::check("Confirm permanent removal from Monarr library", ack),
+                ];
+
+                let foot = vec![
+                    k::btn(
+                        "btn",
+                        "Cancel",
+                        Box::new(move || app.delete_target.set(None)),
+                    ),
+                    k::btn_dis(
+                        "btn danger",
+                        "Delete Permanently",
+                        Box::new(move || !ack.get() || busy.get()),
+                        "",
+                        Box::new(move || {
+                            busy.set(true);
+                            let ids_c = ids.clone();
+                            let df = delete_files.get_untracked();
+                            let ex = add_exclusion.get_untracked();
+                            spawn_local(async move {
+                                let res = if ids_c.len() == 1 {
+                                    api_delete(&format!(
+                                        "/api/v1/library/{}?delete_files={df}&add_exclusion={ex}",
+                                        url_encode(&ids_c[0])
+                                    ))
+                                    .await
+                                } else {
+                                    api_post(
+                                        "/api/v1/library/bulk-delete",
+                                        json!({ "ids": ids_c, "delete_files": df, "add_exclusion": ex }),
+                                    )
+                                    .await
+                                };
+                                busy.set(false);
+                                match res {
+                                    Ok(_) => {
+                                        app.delete_target.set(None);
+                                        app.detail_target.set(None);
+                                        app.toast("ok", "Deleted from library");
+                                        app.trigger_refresh();
                                     }
-                                }}
-                                <label class="check-row">
-                                    <input
-                                        type="checkbox"
-                                        prop:checked=move || delete_files.get()
-                                        on:change=move |ev| delete_files.set(event_target_checked(&ev))
-                                    />
-                                    <span>"Also delete linked media files on disk (respects HnR/hardlink safety)"</span>
-                                </label>
-                                <label class="check-row">
-                                    <input
-                                        type="checkbox"
-                                        prop:checked=move || add_exclusion.get()
-                                        on:change=move |ev| add_exclusion.set(event_target_checked(&ev))
-                                    />
-                                    <span>"Add to import exclusion list"</span>
-                                </label>
-                                <label class="check-row">
-                                    <input
-                                        type="checkbox"
-                                        prop:checked=move || ack.get()
-                                        on:change=move |ev| ack.set(event_target_checked(&ev))
-                                    />
-                                    <span>"Confirm permanent removal from Monarr library"</span>
-                                </label>
-                            </div>
-                            <div class="modal-foot">
-                                <button class="btn" type="button" on:click=move |_| app.delete_target.set(None)>"Cancel"</button>
-                                <button
-                                    class="btn danger"
-                                    type="button"
-                                    disabled=move || !ack.get() || busy.get()
-                                    on:click=move |_| {
-                                        busy.set(true);
-                                        let ids_c = ids.clone();
-                                        let df = delete_files.get_untracked();
-                                        let ex = add_exclusion.get_untracked();
-                                        spawn_local(async move {
-                                            let res = if ids_c.len() == 1 {
-                                                api_delete(&format!("/api/v1/library/{}?delete_files={df}&add_exclusion={ex}", url_encode(&ids_c[0]))).await
-                                            } else {
-                                                api_post("/api/v1/library/bulk-delete", json!({ "ids": ids_c, "delete_files": df, "add_exclusion": ex })).await
-                                            };
-                                            busy.set(false);
-                                            match res {
-                                                Ok(_) => {
-                                                    app.delete_target.set(None);
-                                                    app.detail_target.set(None);
-                                                    app.toast("ok", "Deleted from library");
-                                                    app.trigger_refresh();
-                                                }
-                                                Err(e) => app.toast("danger", format!("Delete failed: {e}")),
-                                            }
-                                        });
-                                    }
-                                >"Delete Permanently"</button>
-                            </div>
-                        </div>
-                    </div>
-                }
-            }}
-        </Show>
-    }
+                                    Err(e) => app.toast("danger", format!("Delete failed: {e}")),
+                                }
+                            });
+                        }),
+                    ),
+                ];
+
+                modal_shell(
+                    "backdrop confirm-layer",
+                    "modal-card narrow",
+                    "",
+                    Box::new(move || app.delete_target.set(None)),
+                    vec![
+                        k::div(
+                            "",
+                            vec![
+                                h3_el("", format!("Delete — {label}")),
+                                k::div_text("card-sub", format!("{cnt} catalog item(s) selected")),
+                            ],
+                        ),
+                        k::btn(
+                            "btn sm",
+                            "Close",
+                            Box::new(move || app.delete_target.set(None)),
+                        ),
+                    ],
+                    body,
+                    Some(foot),
+                )
+            }))
+        }),
+    )
 }
 
-#[component]
-fn TransferRemoveModal() -> impl IntoView {
-    let app = expect_context::<AppState>();
+fn transfer_remove_modal(app: AppState) -> AnyView {
     let delete_policy = RwSignal::new("torrent_only".to_string());
     let ack = RwSignal::new(false);
     let busy = RwSignal::new(false);
@@ -1887,173 +2344,235 @@ fn TransferRemoveModal() -> impl IntoView {
         }
     });
 
-    view! {
-        <Show when=move || app.transfer_remove_target.get().is_some()>
-            {move || {
-                let target = app.transfer_remove_target.get().unwrap();
+    k::show_if(
+        Box::new(move || app.transfer_remove_target.get().is_some()),
+        Box::new(move || {
+            k::dyn_v(Box::new(move || {
+                let Some(target) = app.transfer_remove_target.get() else {
+                    return sk::empty();
+                };
                 let hashes = target.hashes.clone();
                 let label = target.label.clone();
                 let tracker = target.tracker.clone();
                 let is_private = target.is_private;
                 let count = hashes.len();
 
-                view! {
-                    <div class="backdrop confirm-layer" on:click=move |_| app.transfer_remove_target.set(None)>
-                        <div class="modal-card narrow" role="dialog" aria-modal="true" aria-label="Remove Transfer Confirmation" on:click=move |ev| ev.stop_propagation()>
-                            <div class="modal-head">
-                                <div style="min-width:0;">
-                                    <h3 class="sensitive-text trunc">{format!("Remove Transfer — {label}")}</h3>
-                                    <div class="card-sub sensitive-text">
-                                        {format!("{count} transfer(s) · {tracker}{}", if is_private { " · Private Tracker" } else { "" })}
-                                    </div>
-                                </div>
-                                <button class="btn sm" type="button" on:click=move |_| app.transfer_remove_target.set(None)>"Close"</button>
-                            </div>
-                            <div class="modal-body">
-                                // Phase 1: Dry-run Hardlink (nlink > 1) & HnR Safety Context
-                                {move || {
-                                    if audit_loading.get() {
-                                        return view! { <div class="subbox field-hint">"Checking HnR obligations & hardlink (nlink > 1) safety..."</div> }.into_any();
-                                    }
-                                    let rows = audit_matches.get();
-                                    let hnr_count = rows
-                                        .iter()
-                                        .filter(|r| s_field(r, &["classification"]).contains("hn_r"))
-                                        .count();
-                                    let hardlink_files: i64 = rows
-                                        .iter()
-                                        .map(|r| i_field(r, &["shared_hardlinks"]).max(0))
-                                        .sum();
-                                    let hl_torrents = rows
-                                        .iter()
-                                        .filter(|r| {
-                                            i_field(r, &["shared_hardlinks"]) > 0
-                                                || s_field(r, &["classification"]).contains("hardlink")
-                                        })
-                                        .count();
-                                    view! {
-                                        <div class="stack" style="gap:8px;">
-                                            {(hnr_count > 0).then(|| view! {
-                                                <div class="banner danger" role="alert">
-                                                    <StatusBadge tone="danger" label=format!("HnR Risk ({hnr_count})") />
-                                                    <span>"Active Hit-and-Run obligation detected! Removing before meeting seed time/ratio may incur tracker penalties."</span>
-                                                </div>
-                                            })}
-                                            {(hardlink_files > 0 || hl_torrents > 0).then(|| view! {
-                                                <div class="banner warn" role="status">
-                                                    <StatusBadge tone="warn" label=format!("Hardlinks nlink > 1 ({hardlink_files} files)") />
-                                                    <span>"Shared library / cross-seed hardlinks detected. safe_hardlink preserves shared inodes (nlink > 1); torrent_only leaves all disk files untouched."</span>
-                                                </div>
-                                            })}
-                                            {(!rows.is_empty()).then(|| view! {
-                                                <div class="subbox stack" style="gap:4px;">
-                                                    <div class="field-label">"Guardian Safety Verdict"</div>
-                                                    {rows.into_iter().take(6).map(|r| {
-                                                        let nm = s_field(&r, &["name"]).to_string();
-                                                        let cls = s_field(&r, &["classification"]).to_string();
-                                                        let reason = s_field(&r, &["reason"]).to_string();
-                                                        let hl = i_field(&r, &["shared_hardlinks"]).max(0);
-                                                        let tone = if cls.contains("hn_r") { "danger" } else if cls.contains("hardlink") || hl > 0 { "warn" } else if cls.contains("eligible") { "ok" } else { "info" };
-                                                        view! {
-                                                            <div class="row" style="font-size:12px;">
-                                                                <span class="sensitive-text trunc" style="flex:1;">{nm}</span>
-                                                                <StatusBadge tone=tone label=format!("{cls} · nlink>1: {hl}") />
-                                                            </div>
-                                                            {(!reason.is_empty()).then(|| view! { <div class="field-hint sensitive-text">{reason}</div> })}
-                                                        }
-                                                    }).collect_view()}
-                                                </div>
-                                            })}
-                                            {(hnr_count == 0 && hardlink_files == 0 && hl_torrents == 0).then(|| view! {
-                                                <div class="subbox field-hint">"No active HnR lock or shared hardlink (nlink > 1) conflicts reported. Default policy keeps all files on disk."</div>
-                                            })}
-                                        </div>
-                                    }.into_any()
-                                }}
+                let safety_ctx = k::dyn_v(Box::new(move || {
+                    if audit_loading.get() {
+                        return k::div_text(
+                            "subbox field-hint",
+                            "Checking HnR obligations & hardlink (nlink > 1) safety...".to_string(),
+                        );
+                    }
+                    let rows = audit_matches.get();
+                    let hnr_count = rows
+                        .iter()
+                        .filter(|r| s_field(r, &["classification"]).contains("hn_r"))
+                        .count();
+                    let hardlink_files: i64 = rows
+                        .iter()
+                        .map(|r| i_field(r, &["shared_hardlinks"]).max(0))
+                        .sum();
+                    let hl_torrents = rows
+                        .iter()
+                        .filter(|r| {
+                            i_field(r, &["shared_hardlinks"]) > 0
+                                || s_field(r, &["classification"]).contains("hardlink")
+                        })
+                        .count();
 
-                                // Explicit Policy Radio Choice
-                                <div class="subbox stack" style="gap:8px;">
-                                    <div class="field-label">"Delete Policy"</div>
-                                    <label class="check-row">
-                                        <input
-                                            type="radio"
-                                            name="transfer_remove_policy"
-                                            value="torrent_only"
-                                            prop:checked=move || delete_policy.get() == "torrent_only"
-                                            on:change=move |_| delete_policy.set("torrent_only".to_string())
-                                        />
-                                        <span><strong>"Remove torrent only — keep disk files"</strong>" (torrent_only · default)"</span>
-                                    </label>
-                                    <label class="check-row">
-                                        <input
-                                            type="radio"
-                                            name="transfer_remove_policy"
-                                            value="safe_hardlink"
-                                            prop:checked=move || delete_policy.get() == "safe_hardlink"
-                                            on:change=move |_| delete_policy.set("safe_hardlink".to_string())
-                                        />
-                                        <span><strong>"Remove torrent + unshared files"</strong>" (safe_hardlink — preserves nlink > 1 inodes)"</span>
-                                    </label>
-                                </div>
+                    let mut kids = Vec::new();
+                    if hnr_count > 0 {
+                        kids.push(div_role(
+                            "banner danger",
+                            "alert",
+                            vec![
+                                sk::status_badge("danger", format!("HnR Risk ({hnr_count})")),
+                                k::span(
+                                    "",
+                                    "Active Hit-and-Run obligation detected! Removing before meeting seed time/ratio may incur tracker penalties.".to_string(),
+                                ),
+                            ],
+                        ));
+                    }
+                    if hardlink_files > 0 || hl_torrents > 0 {
+                        kids.push(div_role(
+                            "banner warn",
+                            "status",
+                            vec![
+                                sk::status_badge(
+                                    "warn",
+                                    format!("Hardlinks nlink > 1 ({hardlink_files} files)"),
+                                ),
+                                k::span(
+                                    "",
+                                    "Shared library / cross-seed hardlinks detected. safe_hardlink preserves shared inodes (nlink > 1); torrent_only leaves all disk files untouched.".to_string(),
+                                ),
+                            ],
+                        ));
+                    }
+                    if !rows.is_empty() {
+                        let mut verdict_kids = vec![k::div_text(
+                            "field-label",
+                            "Guardian Safety Verdict".to_string(),
+                        )];
+                        for r in rows.into_iter().take(6) {
+                            let nm = s_field(&r, &["name"]).to_string();
+                            let cls = s_field(&r, &["classification"]).to_string();
+                            let reason = s_field(&r, &["reason"]).to_string();
+                            let hl = i_field(&r, &["shared_hardlinks"]).max(0);
+                            let tone = if cls.contains("hn_r") {
+                                "danger"
+                            } else if cls.contains("hardlink") || hl > 0 {
+                                "warn"
+                            } else if cls.contains("eligible") {
+                                "ok"
+                            } else {
+                                "info"
+                            };
+                            verdict_kids.push(sk::el_s(
+                                "row",
+                                "font-size:12px;",
+                                vec![
+                                    sk::div_ts("sensitive-text trunc", "flex:1;", nm),
+                                    sk::status_badge(tone, format!("{cls} · nlink>1: {hl}")),
+                                ],
+                            ));
+                            if !reason.is_empty() {
+                                verdict_kids.push(k::div_text("field-hint sensitive-text", reason));
+                            }
+                        }
+                        kids.push(sk::el_s("subbox stack", "gap:4px;", verdict_kids));
+                    }
+                    if hnr_count == 0 && hardlink_files == 0 && hl_torrents == 0 {
+                        kids.push(k::div_text(
+                            "subbox field-hint",
+                            "No active HnR lock or shared hardlink (nlink > 1) conflicts reported. Default policy keeps all files on disk.".to_string(),
+                        ));
+                    }
+                    sk::el_s("stack", "gap:8px;", kids)
+                }));
 
-                                // Phase 2 Confirm Gate
-                                <label class="check-row">
-                                    <input
-                                        type="checkbox"
-                                        prop:checked=move || ack.get()
-                                        on:change=move |ev| ack.set(event_target_checked(&ev))
-                                    />
-                                    <span>
-                                        {move || format!(
-                                            "Phase-2 Confirm: remove {count} transfer(s) using policy '{}'",
-                                            delete_policy.get()
-                                        )}
-                                    </span>
-                                </label>
-                            </div>
-                            <div class="modal-foot">
-                                <button class="btn" type="button" on:click=move |_| app.transfer_remove_target.set(None)>"Cancel"</button>
-                                <button
-                                    class="btn danger"
-                                    type="button"
-                                    disabled=move || !ack.get() || busy.get() || audit_loading.get()
-                                    on:click=move |_| {
-                                        busy.set(true);
-                                        let list = hashes.clone();
-                                        let pol = delete_policy.get_untracked();
-                                        spawn_local(async move {
-                                            let mut ok = 0usize;
-                                            let mut first_err: Option<String> = None;
-                                            for h in &list {
-                                                match api_post(
-                                                    &format!("/api/v1/transfers/{}/control", url_encode(h)),
-                                                    json!({ "action": "remove", "delete_policy": pol }),
-                                                ).await {
-                                                    Ok(_) => ok += 1,
-                                                    Err(e) => {
-                                                        if first_err.is_none() {
-                                                            first_err = Some(e.to_string());
-                                                        }
-                                                    }
-                                                }
+                let policy_box = sk::el_s(
+                    "subbox stack",
+                    "gap:8px;",
+                    vec![
+                        k::div_text("field-label", "Delete Policy".to_string()),
+                        radio_row(
+                            "transfer_remove_policy",
+                            "torrent_only",
+                            delete_policy,
+                            vec![
+                                k::strong("Remove torrent only — keep disk files".to_string()),
+                                sk::text(" (torrent_only · default)"),
+                            ],
+                        ),
+                        radio_row(
+                            "transfer_remove_policy",
+                            "safe_hardlink",
+                            delete_policy,
+                            vec![
+                                k::strong("Remove torrent + unshared files".to_string()),
+                                sk::text(" (safe_hardlink — preserves nlink > 1 inodes)"),
+                            ],
+                        ),
+                    ],
+                );
+
+                let phase2 = check_dyn(
+                    ack,
+                    Box::new(move || {
+                        format!(
+                            "Phase-2 Confirm: remove {count} transfer(s) using policy '{}'",
+                            delete_policy.get()
+                        )
+                    }),
+                );
+
+                let foot = vec![
+                    k::btn(
+                        "btn",
+                        "Cancel",
+                        Box::new(move || app.transfer_remove_target.set(None)),
+                    ),
+                    k::btn_dis(
+                        "btn danger",
+                        "Remove Transfer",
+                        Box::new(move || !ack.get() || busy.get() || audit_loading.get()),
+                        "",
+                        Box::new(move || {
+                            busy.set(true);
+                            let list = hashes.clone();
+                            let pol = delete_policy.get_untracked();
+                            spawn_local(async move {
+                                let mut ok = 0usize;
+                                let mut first_err: Option<String> = None;
+                                for h in &list {
+                                    match api_post(
+                                        &format!("/api/v1/transfers/{}/control", url_encode(h)),
+                                        json!({ "action": "remove", "delete_policy": pol }),
+                                    )
+                                    .await
+                                    {
+                                        Ok(_) => ok += 1,
+                                        Err(e) => {
+                                            if first_err.is_none() {
+                                                first_err = Some(e.to_string());
                                             }
-                                            busy.set(false);
-                                            if let Some(err) = first_err {
-                                                app.toast("danger", format!("Removed {ok}/{}; error: {err}", list.len()));
-                                            } else {
-                                                app.transfer_remove_target.set(None);
-                                                app.escape_tick.update(|n| *n += 1);
-                                                app.toast("ok", format!("Removed {ok} transfer(s) ({pol})"));
-                                            }
-                                            app.trigger_refresh();
-                                        });
+                                        }
                                     }
-                                >"Remove Transfer"</button>
-                            </div>
-                        </div>
-                    </div>
-                }
-            }}
-        </Show>
-    }
+                                }
+                                busy.set(false);
+                                if let Some(err) = first_err {
+                                    app.toast(
+                                        "danger",
+                                        format!("Removed {ok}/{}; error: {err}", list.len()),
+                                    );
+                                } else {
+                                    app.transfer_remove_target.set(None);
+                                    app.escape_tick.update(|n| *n += 1);
+                                    app.toast("ok", format!("Removed {ok} transfer(s) ({pol})"));
+                                }
+                                app.trigger_refresh();
+                            });
+                        }),
+                    ),
+                ];
+
+                modal_shell(
+                    "backdrop confirm-layer",
+                    "modal-card narrow",
+                    "Remove Transfer Confirmation",
+                    Box::new(move || app.transfer_remove_target.set(None)),
+                    vec![
+                        sk::el_s(
+                            "",
+                            "min-width:0;",
+                            vec![
+                                h3_el("sensitive-text trunc", format!("Remove Transfer — {label}")),
+                                k::div_text(
+                                    "card-sub sensitive-text",
+                                    format!(
+                                        "{count} transfer(s) · {tracker}{}",
+                                        if is_private {
+                                            " · Private Tracker"
+                                        } else {
+                                            ""
+                                        }
+                                    ),
+                                ),
+                            ],
+                        ),
+                        k::btn(
+                            "btn sm",
+                            "Close",
+                            Box::new(move || app.transfer_remove_target.set(None)),
+                        ),
+                    ],
+                    vec![safety_ctx, policy_box, phase2],
+                    Some(foot),
+                )
+            }))
+        }),
+    )
 }

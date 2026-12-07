@@ -5,39 +5,22 @@ mod plex;
 use crate::components::modals::ui_kit as k;
 use crate::state::{AppState, LiveTvSubTab, OpsTab, Route, SettingsTab};
 use crate::views::schedule::kit as sk;
+use crate::views::settings_setup::set_kit as hk;
 use automation::AutomationWorkspace;
 use guardian::GuardianWorkspace;
 use leptos::prelude::*;
 use plex::PlexWorkspace;
 
 /// Shared non-generic `AnyView` leaf helpers for `views/ops/*` complementing
-/// `modals::ui_kit` and `schedule::kit`.
+/// `modals::ui_kit`, `schedule::kit`, and `settings_setup::set_kit`.
 pub(super) mod ops_kit {
     use crate::components::icons::{Icon, IconKind};
     use crate::components::modals::ui_kit as k;
     use crate::views::schedule::kit as sk;
+    use crate::views::settings_setup::set_kit as hk;
     use leptos::prelude::*;
     use std::sync::Arc;
 
-    pub fn div_role(
-        cls: &'static str,
-        style: &'static str,
-        role: &'static str,
-        aria_label: &'static str,
-        kids: Vec<AnyView>,
-    ) -> AnyView {
-        let r = (!role.is_empty()).then_some(role);
-        let a = (!aria_label.is_empty()).then_some(aria_label);
-        view! { <div class=cls style=style role=r aria-label=a>{kids}</div> }.into_any()
-    }
-
-    #[allow(dead_code)]
-    pub fn label_for(for_id: &'static str, text: String) -> AnyView {
-        let f = (!for_id.is_empty()).then_some(for_id);
-        view! { <label class="field-label" for=f>{text}</label> }.into_any()
-    }
-
-    #[allow(dead_code)]
     pub fn ext_link(cls: &'static str, href: String, label: &'static str) -> AnyView {
         view! {
             <a class=cls href=href target="_blank" rel="noopener noreferrer">{label}</a>
@@ -45,7 +28,6 @@ pub(super) mod ops_kit {
         .into_any()
     }
 
-    #[allow(dead_code)]
     pub fn tab_btn_dyn(
         selected: Box<dyn Fn() -> bool + Send + Sync>,
         label: Box<dyn Fn() -> String + Send + Sync>,
@@ -65,25 +47,6 @@ pub(super) mod ops_kit {
         .into_any()
     }
 
-    #[allow(dead_code)]
-    pub fn btn_expanded(
-        cls: &'static str,
-        expanded: Box<dyn Fn() -> bool + Send + Sync>,
-        label: Box<dyn Fn() -> String + Send + Sync>,
-        on_click: Box<dyn Fn()>,
-    ) -> AnyView {
-        view! {
-            <button
-                class=cls
-                type="button"
-                aria-expanded=move || if expanded() { "true" } else { "false" }
-                on:click=move |_| on_click()
-            >{move || label()}</button>
-        }
-        .into_any()
-    }
-
-    #[allow(dead_code)]
     pub fn input_aria(
         kind: &'static str,
         cls: &'static str,
@@ -107,12 +70,10 @@ pub(super) mod ops_kit {
         .into_any()
     }
 
-    #[allow(dead_code)]
     pub fn span_dyn(cls: &'static str, text: Box<dyn Fn() -> String + Send + Sync>) -> AnyView {
         view! { <span class=cls>{move || text()}</span> }.into_any()
     }
 
-    #[allow(dead_code)]
     pub fn btn_icon_dis(
         cls: &'static str,
         ico: IconKind,
@@ -149,9 +110,11 @@ pub(super) mod ops_kit {
         )
     }
 
-    #[allow(dead_code)]
     pub fn label_field(for_id: &'static str, label: &'static str, control: AnyView) -> AnyView {
-        k::div("field", vec![label_for(for_id, label.to_string()), control])
+        k::div(
+            "field",
+            vec![hk::label_for(for_id, label.to_string()), control],
+        )
     }
 }
 
@@ -203,7 +166,7 @@ pub fn OpsView(tab: Signal<OpsTab>) -> impl IntoView {
                 return k::div(
                     "page-wrap",
                     vec![
-                        ops_kit::div_role(
+                        hk::div_role(
                             "banner warn",
                             "",
                             "alert",

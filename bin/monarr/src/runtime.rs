@@ -2630,13 +2630,19 @@ impl MonarrRuntime {
                     interactive_reserve: row.interactive_reserve,
                     hunt_enabled: row.hunt_enabled,
                     ignore_env_proxy: Some(row.privacy.eq_ignore_ascii_case("private")),
+                    seed_ratio: row.seed_ratio,
+                    seed_time_mins: row.seed_time_mins,
+                    flaresolverr_enabled: !monarr_indexers::flaresolverr::is_flaresolverr_forbidden(
+                        kind, &row.url, &row.name,
+                    ) && row.flaresolverr_enabled,
                     ..Default::default()
                 };
                 self.indexers
-                    .upsert_runtime_indexer_with_meta(
+                    .upsert_runtime_indexer_with_preset(
                         cfg,
                         "native",
                         Some(row.privacy.clone()),
+                        row.preset_id.clone(),
                         row.preset_id.clone(),
                     )
                     .await;
@@ -3645,13 +3651,13 @@ impl ControlPlane for MonarrRuntime {
         self.ensure_mutations_allowed("upsert_native_indexer")
             .await?;
 
-        let preset_id = req
+        let req_preset_id = req
             .get("preset_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let preset_spec = preset_id
+        let req_preset_spec = req_preset_id
             .as_deref()
             .and_then(monarr_indexers::presets::find_preset);
 
@@ -3660,7 +3666,7 @@ impl ControlPlane for MonarrRuntime {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| preset_spec.as_ref().map(|p| p.name))
+            .or_else(|| req_preset_spec.as_ref().map(|p| p.name))
             .ok_or_else(|| MonarrError::Parse("indexer `name` is required".into()))?
             .to_string();
 
@@ -3670,7 +3676,7 @@ impl ControlPlane for MonarrRuntime {
                 serde_json::from_value::<monarr_core::config::IndexerKind>(other.clone())
                     .map_err(|e| MonarrError::Parse(format!("invalid indexer `kind`: {e}")))?
             }
-            None => preset_spec
+            None => req_preset_spec
                 .as_ref()
                 .map(|p| p.kind)
                 .ok_or_else(|| MonarrError::Parse("indexer `kind` is required".into()))?,
@@ -3682,7 +3688,7 @@ impl ControlPlane for MonarrRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                preset_spec
+                req_preset_spec
                     .as_ref()
                     .map(|p| p.default_url)
                     .filter(|s| !s.is_empty())
@@ -3703,12 +3709,17 @@ impl ControlPlane for MonarrRuntime {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| {
-                let source = preset_id.as_deref().unwrap_or(name.as_str());
+                let source = req_preset_id.as_deref().unwrap_or(name.as_str());
                 normalize_indexer_slug(source)
             });
         let id = validate_secret_key(&raw_id)?;
 
         let existing = self.db.get_native_indexer(&id).await?;
+        let preset_id =
+            req_preset_id.or_else(|| existing.as_ref().and_then(|r| r.preset_id.clone()));
+        let preset_spec = preset_id
+            .as_deref()
+            .and_then(monarr_indexers::presets::find_preset);
 
         let enabled = req
             .get("enabled")
@@ -3806,51 +3817,104 @@ impl ControlPlane for MonarrRuntime {
                 }
             });
 
-        let extra_params: std::collections::BTreeMap<String, String> =
-            if let Some(obj) = req.get("extra_params").and_then(Value::as_object) {
-                let mut map = std::collections::BTreeMap::new();
-                for (k, v) in obj {
-                    let k = k.trim();
-                    if k.is_empty() {
+        let mut extra_params: std::collections::BTreeMap<String, String> = if let Some(obj) =
+            req.get("extra_params").and_then(Value::as_object)
+        {
+            let mut map = std::collections::BTreeMap::new();
+            for (k, v) in obj {
+                let k = k.trim();
+                if k.is_empty() {
+                    continue;
+                }
+                let parsed_val = match v {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::Bool(b) => Some(b.to_string()),
+                    _ => None,
+                };
+                if let Some(val_str) = parsed_val {
+                    if monarr_indexers::is_sensitive_extra_param_key(k) && val_str.trim() == "***" {
+                        if let Some(prev) = existing.as_ref().and_then(|r| r.extra_params.get(k)) {
+                            map.insert(k.to_string(), prev.clone());
+                        }
                         continue;
                     }
-                    match v {
-                        Value::String(s) => {
-                            map.insert(k.to_string(), s.clone());
-                        }
-                        Value::Number(n) => {
-                            map.insert(k.to_string(), n.to_string());
-                        }
-                        Value::Bool(b) => {
-                            map.insert(k.to_string(), b.to_string());
-                        }
-                        _ => {}
-                    }
-                }
-                map
-            } else {
-                existing
-                    .as_ref()
-                    .map(|r| r.extra_params.clone())
-                    .unwrap_or_default()
-            };
-
-        let verify = req.get("verify").and_then(Value::as_bool).unwrap_or(false);
-        let creds = req.get("credentials").and_then(Value::as_object);
-        let extract_cred = |keys: &[&str]| -> Option<String> {
-            let obj = creds?;
-            for k in keys {
-                if let Some(val) = obj
-                    .get(*k)
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(val.to_string());
+                    map.insert(k.to_string(), val_str);
                 }
             }
+            map
+        } else {
+            existing
+                .as_ref()
+                .map(|r| r.extra_params.clone())
+                .unwrap_or_default()
+        };
+
+        let seed_ratio = match req.get("seed_ratio") {
+            Some(Value::Null) => None,
+            Some(v) => v.as_f64().filter(|r| r.is_finite() && *r > 0.0),
+            None => existing.as_ref().and_then(|r| r.seed_ratio),
+        };
+        let seed_time_mins = match req.get("seed_time_mins") {
+            Some(Value::Null) => None,
+            Some(v) => v.as_u64().filter(|&m| m > 0),
+            None => existing.as_ref().and_then(|r| r.seed_time_mins),
+        };
+        let flaresolverr_enabled = req
+            .get("flaresolverr_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| {
+                existing
+                    .as_ref()
+                    .map(|r| r.flaresolverr_enabled)
+                    .unwrap_or(false)
+            });
+        if flaresolverr_enabled
+            && monarr_indexers::flaresolverr::is_flaresolverr_forbidden(kind, &url, &name)
+        {
+            return Err(MonarrError::Policy(format!(
+                "FlareSolverr is strictly forbidden for private compliance tracker '{id}'"
+            )));
+        }
+
+        let verify = req.get("verify").and_then(Value::as_bool).unwrap_or(false);
+        let is_avistaz = kind == monarr_core::config::IndexerKind::Avistaz;
+        let avz_pid_extra = if is_avistaz {
+            take_non_redacted_extra(&mut extra_params, "pid").or_else(|| {
+                existing
+                    .as_ref()
+                    .filter(|r| r.api_key_slot.is_none())
+                    .and_then(|r| r.extra_params.get("pid"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && s != "***")
+            })
+        } else {
             None
         };
+        let avz_user_extra = if is_avistaz {
+            take_non_redacted_extra(&mut extra_params, "username")
+        } else {
+            None
+        };
+        let avz_pass_extra = if is_avistaz {
+            take_non_redacted_extra(&mut extra_params, "password")
+        } else {
+            None
+        };
+
+        let api_key_in = extract_cred_from_req(
+            &req,
+            if is_avistaz {
+                &["api_key", "pid"]
+            } else {
+                &["api_key"]
+            },
+        )
+        .or(avz_pid_extra);
+        let api_user_in = extract_cred_from_req(&req, &["api_user", "username"]).or(avz_user_extra);
+        let passkey_in =
+            extract_cred_from_req(&req, &["passkey", "rss_key", "password"]).or(avz_pass_extra);
+        let cookie_in = extract_cred_from_req(&req, &["cookie"]);
 
         let slots = canonical_slots_for_indexer(&id, preset_id.as_deref(), kind);
         let api_key_slot = self
@@ -3858,7 +3922,7 @@ impl ControlPlane for MonarrRuntime {
                 &name,
                 "api_key",
                 &slots.api_key,
-                extract_cred(&["api_key"]),
+                api_key_in,
                 existing.as_ref().and_then(|r| r.api_key_slot.as_deref()),
             )
             .await?;
@@ -3867,7 +3931,7 @@ impl ControlPlane for MonarrRuntime {
                 &name,
                 "api_user",
                 &slots.api_user,
-                extract_cred(&["api_user", "username"]),
+                api_user_in,
                 existing.as_ref().and_then(|r| r.api_user_slot.as_deref()),
             )
             .await?;
@@ -3876,7 +3940,7 @@ impl ControlPlane for MonarrRuntime {
                 &name,
                 "passkey",
                 &slots.passkey,
-                extract_cred(&["passkey", "rss_key"]),
+                passkey_in,
                 existing.as_ref().and_then(|r| r.passkey_slot.as_deref()),
             )
             .await?;
@@ -3885,7 +3949,7 @@ impl ControlPlane for MonarrRuntime {
                 &name,
                 "cookie",
                 &slots.cookie,
-                extract_cred(&["cookie"]),
+                cookie_in,
                 existing.as_ref().and_then(|r| r.cookie_slot.as_deref()),
             )
             .await?;
@@ -3913,6 +3977,9 @@ impl ControlPlane for MonarrRuntime {
             extra_params,
             created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(now),
             updated_at: now,
+            seed_ratio,
+            seed_time_mins,
+            flaresolverr_enabled,
         };
         self.db.upsert_native_indexer(&row).await?;
 
@@ -11077,9 +11144,182 @@ impl ControlPlane for MonarrRuntime {
         self.gate(ModuleId::Indexers)?;
         self.ensure_mutations_allowed("patch_runtime_indexer")
             .await?;
-        let parsed: monarr_indexers::RuntimeIndexerPatch = serde_json::from_value(patch)
-            .map_err(|e| MonarrError::Parse(format!("invalid indexer patch: {e}")))?;
-        let st = self.indexers.patch_runtime_indexer(id, parsed).await?;
+
+        let existing_db = self.db.get_native_indexer(id).await?;
+        let before_snap = self.indexers.runtime_indexer_snapshot(id).await;
+        let is_avistaz = before_snap
+            .as_ref()
+            .is_some_and(|s| s.cfg.kind == monarr_core::config::IndexerKind::Avistaz)
+            || existing_db
+                .as_ref()
+                .is_some_and(|r| r.kind.eq_ignore_ascii_case("avistaz"));
+
+        let mut parsed: monarr_indexers::RuntimeIndexerPatch =
+            serde_json::from_value(patch.clone())
+                .map_err(|e| MonarrError::Parse(format!("invalid indexer patch: {e}")))?;
+
+        if let Some(k) = extract_cred_from_req(
+            &patch,
+            if is_avistaz {
+                &["api_key", "pid"]
+            } else {
+                &["api_key"]
+            },
+        ) {
+            parsed.api_key = Some(SecretString::new(k));
+        }
+        if let Some(u) = extract_cred_from_req(&patch, &["api_user", "username"]) {
+            parsed.api_user = Some(SecretString::new(u));
+        }
+        if let Some(p) = extract_cred_from_req(&patch, &["passkey", "rss_key", "password"]) {
+            parsed.passkey = Some(SecretString::new(p));
+        }
+        if let Some(c) = extract_cred_from_req(&patch, &["cookie"]) {
+            parsed.cookie = Some(SecretString::new(c));
+        }
+
+        if is_avistaz {
+            if let Some(ref mut extra) = parsed.extra_params {
+                if let Some(pid) = take_non_redacted_extra(extra, "pid") {
+                    if parsed.api_key.is_none() {
+                        parsed.api_key = Some(SecretString::new(pid));
+                    }
+                }
+                if let Some(user) = take_non_redacted_extra(extra, "username") {
+                    if parsed.api_user.is_none() {
+                        parsed.api_user = Some(SecretString::new(user));
+                    }
+                }
+                if let Some(pass) = take_non_redacted_extra(extra, "password") {
+                    if parsed.passkey.is_none() {
+                        parsed.passkey = Some(SecretString::new(pass));
+                    }
+                }
+            }
+        }
+
+        let st = self
+            .indexers
+            .patch_runtime_indexer(id, parsed.clone())
+            .await?;
+        let snap = self
+            .indexers
+            .runtime_indexer_snapshot(id)
+            .await
+            .ok_or_else(|| MonarrError::NotFound(format!("indexer '{id}' not found")))?;
+
+        let preset_id = snap
+            .preset_id
+            .clone()
+            .or_else(|| existing_db.as_ref().and_then(|r| r.preset_id.clone()));
+        let slots = canonical_slots_for_indexer(id, preset_id.as_deref(), snap.cfg.kind);
+        let secret_str = |opt: &Option<SecretString>| -> Option<String> {
+            opt.as_ref()
+                .map(|s| s.expose_secret().trim().to_string())
+                .filter(|s| !s.is_empty() && s != "***")
+        };
+
+        let api_key_in = secret_str(&parsed.api_key);
+        let api_user_in = secret_str(&parsed.api_user);
+        let passkey_in = secret_str(&parsed.passkey);
+        let cookie_in = secret_str(&parsed.cookie);
+
+        let api_key_slot = self
+            .seal_or_preserve_slot(
+                &snap.cfg.name,
+                "api_key",
+                &slots.api_key,
+                api_key_in.clone(),
+                existing_db.as_ref().and_then(|r| r.api_key_slot.as_deref()),
+            )
+            .await?;
+        let api_user_slot = self
+            .seal_or_preserve_slot(
+                &snap.cfg.name,
+                "api_user",
+                &slots.api_user,
+                api_user_in.clone(),
+                existing_db
+                    .as_ref()
+                    .and_then(|r| r.api_user_slot.as_deref()),
+            )
+            .await?;
+        let passkey_slot = self
+            .seal_or_preserve_slot(
+                &snap.cfg.name,
+                "passkey",
+                &slots.passkey,
+                passkey_in,
+                existing_db.as_ref().and_then(|r| r.passkey_slot.as_deref()),
+            )
+            .await?;
+        let cookie_slot = self
+            .seal_or_preserve_slot(
+                &snap.cfg.name,
+                "cookie",
+                &slots.cookie,
+                cookie_in,
+                existing_db.as_ref().and_then(|r| r.cookie_slot.as_deref()),
+            )
+            .await?;
+
+        let privacy = snap
+            .privacy
+            .clone()
+            .or_else(|| existing_db.as_ref().map(|r| r.privacy.clone()))
+            .unwrap_or_else(|| {
+                if snap.cfg.kind == monarr_core::config::IndexerKind::Nyaa {
+                    "public".to_string()
+                } else {
+                    "private".to_string()
+                }
+            });
+        let now = chrono::Utc::now();
+        let row = monarr_db::NativeIndexerRow {
+            id: id.to_string(),
+            name: snap.cfg.name.clone(),
+            preset_id: preset_id.clone(),
+            kind: indexer_kind_str(snap.cfg.kind).to_string(),
+            url: snap.cfg.url.clone(),
+            enabled: snap.cfg.enabled,
+            priority: snap.cfg.priority,
+            categories: snap.cfg.categories.clone(),
+            requests_per_minute: snap.cfg.requests_per_minute,
+            burst: snap.cfg.burst,
+            max_queries_per_hour: snap.cfg.max_queries_per_hour,
+            interactive_reserve: snap.cfg.interactive_reserve,
+            hunt_enabled: snap.cfg.hunt_enabled,
+            privacy,
+            api_key_slot,
+            api_user_slot,
+            passkey_slot,
+            cookie_slot,
+            extra_params: snap.cfg.extra_params.clone(),
+            created_at: existing_db.as_ref().map(|r| r.created_at).unwrap_or(now),
+            updated_at: now,
+            seed_ratio: snap.cfg.seed_ratio,
+            seed_time_mins: snap.cfg.seed_time_mins,
+            flaresolverr_enabled: snap.cfg.flaresolverr_enabled,
+        };
+        self.db.upsert_native_indexer(&row).await?;
+
+        if api_key_in.is_some()
+            && (preset_id
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case("btn"))
+                || snap.cfg.kind == monarr_core::config::IndexerKind::BtnJsonRpc)
+        {
+            let _ = self.wire_btn_secret().await?;
+        }
+        if (api_key_in.is_some() || api_user_in.is_some())
+            && (preset_id
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case("ptp"))
+                || snap.cfg.kind == monarr_core::config::IndexerKind::Ptp)
+        {
+            let _ = self.wire_ptp_secret().await?;
+        }
+
         serde_json::to_value(st).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -19421,6 +19661,40 @@ pub(crate) fn merge_json_overlay(target: &mut Value, patch: &Value) {
 }
 
 #[cfg(feature = "indexers")]
+fn extract_cred_from_req(req: &Value, keys: &[&str]) -> Option<String> {
+    let read_from_map = |obj: &serde_json::Map<String, Value>| -> Option<String> {
+        for k in keys {
+            if let Some(val) = obj
+                .get(*k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "***")
+            {
+                return Some(val.to_string());
+            }
+        }
+        None
+    };
+    if let Some(creds) = req.get("credentials").and_then(Value::as_object) {
+        if let Some(val) = read_from_map(creds) {
+            return Some(val);
+        }
+    }
+    req.as_object().and_then(read_from_map)
+}
+
+#[cfg(feature = "indexers")]
+fn take_non_redacted_extra(
+    extra: &mut std::collections::BTreeMap<String, String>,
+    key: &str,
+) -> Option<String> {
+    extra
+        .remove(key)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "***")
+}
+
+#[cfg(feature = "indexers")]
 fn parse_indexer_kind(raw: &str) -> Result<monarr_core::config::IndexerKind> {
     use monarr_core::config::IndexerKind;
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -20362,6 +20636,363 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[cfg(all(feature = "indexers", feature = "web"))]
+    #[tokio::test]
+    async fn full_indexer_persistence_avistaz_flaresolverr_naming_patch_and_mcp_audit_e2e() {
+        let tmp = TempDirGuard::new("monarr-idx-e2e");
+        let mut cfg = test_monarr_config(&tmp.0);
+        cfg.web.auth_token = Some(monarr_core::SecretString::new("e2e-web-secret"));
+        let rt = MonarrRuntime::build(cfg.clone())
+            .await
+            .expect("build runtime");
+        rt.toggle_module(ModuleId::Indexers, true)
+            .await
+            .expect("enable indexers");
+        rt.toggle_module(ModuleId::MediaTv, true)
+            .await
+            .expect("enable media-tv");
+
+        let free_port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free port");
+            probe.local_addr().unwrap().port()
+        };
+        let mut web_cfg = cfg.web.clone();
+        web_cfg.bind_addr = format!("127.0.0.1:{free_port}");
+
+        let web_mod = WebServerModule::with_live_config(
+            WebAppState {
+                cfg: web_cfg,
+                control: rt.clone(),
+                mcp: None,
+                events: rt.events.clone(),
+            },
+            None,
+            Arc::clone(&rt.live_web_cfg),
+        );
+        let cancel = CancellationToken::new();
+        let cancel_srv = cancel.clone();
+        let srv = tokio::spawn(async move {
+            let _ = monarr_core::Module::run(&web_mod, cancel_srv).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("reqwest client");
+        let base = format!("http://127.0.0.1:{free_port}");
+        let auth = "Bearer e2e-web-secret";
+
+        let mut ready = false;
+        for _ in 0..40 {
+            if let Ok(r) = client.get(format!("{base}/healthz")).send().await {
+                if r.status().is_success() {
+                    ready = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(ready, "test web server did not become ready on {base}");
+
+        // 1. POST /api/v1/indexers with credentials + seeding/FlareSolverr + preset_id
+        let post_resp = client
+            .post(format!("{base}/api/v1/indexers"))
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .json(&json!({
+                "preset_id": "torznab-generic",
+                "name": "Custom Tracker",
+                "kind": "torznab",
+                "url": "https://tracker.example.org/api",
+                "priority": 18,
+                "categories": [2000, 5000],
+                "requests_per_minute": 24,
+                "burst": 6,
+                "max_queries_per_hour": 240,
+                "interactive_reserve": 20,
+                "seed_ratio": 2.25,
+                "seed_time_mins": 2880,
+                "flaresolverr_enabled": true,
+                "credentials": {
+                    "api_key": "nested-secret-key-111"
+                },
+                "api_key": "top-level-ignored-key"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_resp.status(), reqwest::StatusCode::OK);
+        let post_body: Value = post_resp.json().await.unwrap();
+        assert!(!post_body.to_string().contains("nested-secret-key-111"));
+        assert_eq!(post_body["indexer"]["preset_id"], "torznab-generic");
+        assert_eq!(post_body["indexer"]["burst"], 6);
+        assert_eq!(post_body["indexer"]["max_queries_per_hour"], 240);
+        assert_eq!(post_body["indexer"]["interactive_reserve"], 20);
+        assert_eq!(post_body["indexer"]["seed_ratio"], 2.25);
+        assert_eq!(post_body["indexer"]["seed_time_mins"], 2880);
+        assert_eq!(post_body["indexer"]["flaresolverr_enabled"], true);
+        assert_eq!(post_body["indexer"]["flaresolverr_forbidden"], false);
+        assert_eq!(
+            post_body["indexer"]["configured_credentials"]["api_key"],
+            true
+        );
+
+        let opened_key = rt
+            .open_vault_secret_opt("indexer.torznab-generic.api_key")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened_key.expose_secret(), "nested-secret-key-111");
+
+        // Top-level api_key fallback works when credentials object does not provide it.
+        let legacy_resp = client
+            .post(format!("{base}/api/v1/indexers"))
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .json(&json!({
+                "id": "legacy-torznab",
+                "name": "Legacy Torznab",
+                "kind": "torznab",
+                "url": "https://legacy.example.org/api",
+                "api_key": "legacy-top-secret-222"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(legacy_resp.status(), reqwest::StatusCode::OK);
+        let legacy_opened = rt
+            .open_vault_secret_opt("indexer.legacy-torznab.api_key")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy_opened.expose_secret(), "legacy-top-secret-222");
+
+        // AvistaZ seals pid into Vault api_key slot without leaking raw pid in extra_json or status.
+        let avz_resp = client
+            .post(format!("{base}/api/v1/indexers"))
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .json(&json!({
+                "preset_id": "avistaz",
+                "credentials": {
+                    "api_user": "avz-user-secret",
+                    "passkey": "avz-pass-secret"
+                },
+                "extra_params": {
+                    "pid": "avz-pid-secret-32chars",
+                    "freeleech_only": "true"
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(avz_resp.status(), reqwest::StatusCode::OK);
+        let avz_json: Value = avz_resp.json().await.unwrap();
+        assert!(!avz_json.to_string().contains("avz-pid-secret-32chars"));
+        assert!(!avz_json.to_string().contains("avz-pass-secret"));
+        assert_eq!(
+            avz_json["indexer"]["configured_credentials"]["api_key"],
+            true
+        );
+        assert_eq!(
+            avz_json["indexer"]["configured_credentials"]["api_user"],
+            true
+        );
+        assert_eq!(
+            avz_json["indexer"]["configured_credentials"]["passkey"],
+            true
+        );
+        let avz_row = rt.db.get_native_indexer("avistaz").await.unwrap().unwrap();
+        assert!(!avz_row.extra_params.contains_key("pid"));
+        assert_eq!(
+            rt.open_vault_secret_opt("indexer.avistaz.api_key")
+                .await
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            "avz-pid-secret-32chars"
+        );
+
+        // Updating AvistaZ with redacted pid ("***") and omitted passkey preserves Vault secrets.
+        let avz_edit_resp = client
+            .post(format!("{base}/api/v1/indexers"))
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .json(&json!({
+                "id": "avistaz",
+                "preset_id": "avistaz",
+                "name": "AvistaZ",
+                "kind": "avistaz",
+                "url": "https://avistaz.to",
+                "priority": 12,
+                "extra_params": {
+                    "pid": "***",
+                    "freeleech_only": "false"
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(avz_edit_resp.status(), reqwest::StatusCode::OK);
+        let avz_edit_json: Value = avz_edit_resp.json().await.unwrap();
+        assert_eq!(
+            avz_edit_json["indexer"]["configured_credentials"]["api_key"],
+            true
+        );
+        assert_eq!(
+            avz_edit_json["indexer"]["configured_credentials"]["passkey"],
+            true
+        );
+        assert_eq!(
+            avz_edit_json["indexer"]["extra_params"]["freeleech_only"],
+            "false"
+        );
+        assert_eq!(
+            rt.open_vault_secret_opt("indexer.avistaz.api_key")
+                .await
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            "avz-pid-secret-32chars"
+        );
+        assert_eq!(
+            rt.open_vault_secret_opt("indexer.avistaz.passkey")
+                .await
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            "avz-pass-secret"
+        );
+
+        // 2. FlareSolverr policy rejection on BTN and PTP (403 Forbidden).
+        for (pid, kind, url) in [
+            ("btn", "btn_json_rpc", "https://api.broadcasthe.net/"),
+            ("ptp", "ptp", "https://passthepopcorn.me"),
+        ] {
+            let rej = client
+                .post(format!("{base}/api/v1/indexers"))
+                .header(reqwest::header::AUTHORIZATION, auth)
+                .json(&json!({
+                    "preset_id": pid,
+                    "kind": kind,
+                    "url": url,
+                    "flaresolverr_enabled": true
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                rej.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "expected 403 for {pid}"
+            );
+        }
+
+        // 3. PATCH /api/v1/indexers/{id} persists edits + rotated Vault credential across reload.
+        let patch_resp = client
+            .patch(format!("{base}/api/v1/indexers/torznab-generic"))
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .json(&json!({
+                "name": "Custom Tracker Edited",
+                "priority": 7,
+                "requests_per_minute": 30,
+                "burst": 9,
+                "max_queries_per_hour": 360,
+                "interactive_reserve": 35,
+                "categories": [5000, 5070],
+                "seed_ratio": 3.0,
+                "seed_time_mins": 4320,
+                "flaresolverr_enabled": false,
+                "privacy": "semi-private",
+                "api_key": "rotated-secret-key-333"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(patch_resp.status(), reqwest::StatusCode::OK);
+        let patch_body: Value = patch_resp.json().await.unwrap();
+        assert_eq!(patch_body["name"], "Custom Tracker Edited");
+        assert_eq!(patch_body["burst"], 9);
+        assert_eq!(patch_body["flaresolverr_enabled"], false);
+        assert!(!patch_body.to_string().contains("rotated-secret-key-333"));
+
+        let db_after_patch = rt
+            .db
+            .get_native_indexer("torznab-generic")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(db_after_patch.name, "Custom Tracker Edited");
+        assert_eq!(db_after_patch.priority, 7);
+        assert_eq!(db_after_patch.requests_per_minute, 30);
+        assert_eq!(db_after_patch.burst, 9);
+        assert_eq!(db_after_patch.max_queries_per_hour, Some(360));
+        assert_eq!(db_after_patch.interactive_reserve, Some(35));
+        assert_eq!(db_after_patch.categories, vec![5000, 5070]);
+        assert_eq!(db_after_patch.seed_ratio, Some(3.0));
+        assert_eq!(db_after_patch.seed_time_mins, Some(4320));
+        assert!(!db_after_patch.flaresolverr_enabled);
+        assert_eq!(db_after_patch.privacy, "semi-private");
+        assert_eq!(
+            rt.open_vault_secret_opt("indexer.torznab-generic.api_key")
+                .await
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            "rotated-secret-key-333"
+        );
+
+        // Simulate restart hydration from DB onto IndexerHub.
+        assert!(rt.indexers.remove_runtime_indexer("torznab-generic").await);
+        rt.load_native_indexers_from_db().await.unwrap();
+        let reloaded = rt
+            .indexers
+            .list_status()
+            .await
+            .into_iter()
+            .find(|s| s.id == "torznab-generic")
+            .unwrap();
+        assert_eq!(reloaded.name, "Custom Tracker Edited");
+        assert_eq!(reloaded.preset_id.as_deref(), Some("torznab-generic"));
+        assert_eq!(reloaded.burst, 9);
+        assert_eq!(reloaded.seed_ratio, Some(3.0));
+        assert_eq!(reloaded.seed_time_mins, Some(4320));
+        assert!(!reloaded.flaresolverr_enabled);
+        assert!(reloaded.configured_credentials.api_key);
+
+        // 4. PATCH /api/v1/naming/tv returns 200 (not 405).
+        let naming_patch = client
+            .patch(format!("{base}/api/v1/naming/tv"))
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .json(&json!({ "renameEpisodes": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(naming_patch.status(), reqwest::StatusCode::OK);
+
+        // 5. GET /api/v1/mcp/audit enforces 401 unauth and 200 authed with SQLite rows.
+        rt.db
+            .record_mcp_audit("monarr_status", "read", true, false, "ok", "test row")
+            .await
+            .unwrap();
+        let audit_unauth = client
+            .get(format!("{base}/api/v1/mcp/audit"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(audit_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let audit_auth = client
+            .get(format!("{base}/api/v1/mcp/audit?limit=10"))
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(audit_auth.status(), reqwest::StatusCode::OK);
+        let audit_json: Value = audit_auth.json().await.unwrap();
+        assert_eq!(audit_json["items"][0]["tool"], "monarr_status");
+
+        cancel.cancel();
+        let _ = srv.await;
+        let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
     }
 
     #[tokio::test]

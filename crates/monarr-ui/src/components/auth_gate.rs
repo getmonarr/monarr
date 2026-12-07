@@ -1,9 +1,36 @@
 use crate::api::{api_get, api_post, b_field, s_field, set_token};
-use crate::components::icons::{Icon, IconKind};
+use crate::components::icons::IconKind;
 use crate::state::{AppState, AuthSession, Route};
+use crate::views::schedule::kit as sk;
+use crate::views::settings_setup::set_kit as hk;
 use leptos::prelude::*;
 use serde_json::json;
 use wasm_bindgen_futures::spawn_local;
+
+#[inline(never)]
+fn enter_input(
+    ty: Box<dyn Fn() -> &'static str + Send + Sync>,
+    style: &'static str,
+    ph: &'static str,
+    sig: RwSignal<String>,
+    on_enter: Box<dyn Fn()>,
+) -> AnyView {
+    view! {
+        <input
+            type=ty
+            style=style
+            placeholder=ph
+            prop:value=move || sig.get()
+            on:input=move |ev| sig.set(event_target_value(&ev))
+            on:keydown=move |ev| {
+                if ev.key() == "Enter" {
+                    on_enter();
+                }
+            }
+        />
+    }
+    .into_any()
+}
 
 fn parse_invite_query() -> Option<String> {
     let search = crate::api::window().location().search().ok()?;
@@ -28,27 +55,27 @@ fn parse_invite_query() -> Option<String> {
 pub fn AuthGate(on_unlocked: Callback<()>) -> impl IntoView {
     let app = expect_context::<AppState>();
     let initial_invite = parse_invite_query();
-    let invite_prefilled = RwSignal::new(initial_invite.is_some());
-    let mode = RwSignal::new(if initial_invite.is_some() {
-        "invite".to_string()
+    let invite_prefilled = hk::sig_bool(initial_invite.is_some());
+    let mode = hk::sig_str(if initial_invite.is_some() {
+        "invite"
     } else {
-        "token".to_string()
+        "token"
     });
-    let token_in = RwSignal::new(String::new());
-    let reveal_tok = RwSignal::new(false);
-    let remember = RwSignal::new(true);
+    let token_in = hk::sig_str("");
+    let reveal_tok = hk::sig_bool(false);
+    let remember = hk::sig_bool(true);
 
-    let user_in = RwSignal::new(String::new());
-    let pass_in = RwSignal::new(String::new());
+    let user_in = hk::sig_str("");
+    let pass_in = hk::sig_str("");
 
     let invite_code = RwSignal::new(initial_invite.unwrap_or_default());
-    let invite_user = RwSignal::new(String::new());
-    let invite_pass = RwSignal::new(String::new());
+    let invite_user = hk::sig_str("");
+    let invite_pass = hk::sig_str("");
 
-    let plex_status = RwSignal::new(String::new());
-    let plex_code = RwSignal::new(String::new());
-    let error_msg = RwSignal::new(String::new());
-    let busy = RwSignal::new(false);
+    let plex_status = hk::sig_str("");
+    let plex_code = hk::sig_str("");
+    let error_msg = hk::sig_str("");
+    let busy = hk::sig_bool(false);
 
     let complete_unlock = move |me: serde_json::Value| {
         let is_admin = b_field(&me, &["is_admin"]);
@@ -77,7 +104,7 @@ pub fn AuthGate(on_unlocked: Callback<()>) -> impl IntoView {
         on_unlocked.run(());
     };
 
-    let submit_token = move |_| {
+    let submit_token = move || {
         let tok = token_in.get_untracked().trim().to_string();
         if tok.is_empty() {
             error_msg.set("Enter an access token.".to_string());
@@ -97,7 +124,7 @@ pub fn AuthGate(on_unlocked: Callback<()>) -> impl IntoView {
         });
     };
 
-    let submit_password = move |_| {
+    let submit_password = move || {
         let u = user_in.get_untracked().trim().to_string();
         let p = pass_in.get_untracked();
         if u.is_empty() || p.is_empty() {
@@ -126,7 +153,7 @@ pub fn AuthGate(on_unlocked: Callback<()>) -> impl IntoView {
         });
     };
 
-    let start_plex = move |_| {
+    let start_plex = move || {
         busy.set(true);
         error_msg.set(String::new());
         plex_status.set("Creating Plex PIN...".to_string());
@@ -142,7 +169,6 @@ pub fn AuthGate(on_unlocked: Callback<()>) -> impl IntoView {
                     if !url.is_empty() {
                         let _ = crate::api::window().open_with_url_and_target(&url, "_blank");
                     }
-                    // Poll up to 40 times
                     for _ in 0..40 {
                         gloo_wait_ms(2500).await;
                         if let Ok(chk) = api_get(&format!("/api/v1/auth/plex/pin/{id}")).await {
@@ -166,7 +192,7 @@ pub fn AuthGate(on_unlocked: Callback<()>) -> impl IntoView {
         });
     };
 
-    let submit_invite = move |_| {
+    let submit_invite = move || {
         let code = invite_code.get_untracked().trim().to_string();
         let u = invite_user.get_untracked().trim().to_string();
         let p = invite_pass.get_untracked();
@@ -195,158 +221,168 @@ pub fn AuthGate(on_unlocked: Callback<()>) -> impl IntoView {
         });
     };
 
-    view! {
-        <div class="auth-gate">
-            <div class="auth-card">
-                <div class="flex">
-                    <span class="brand-badge">
-                        <Icon kind=IconKind::Brand size=18 />
-                    </span>
-                    <div>
-                        <div class="brand-title">"MONARR"</div>
-                        <div class="field-hint">"Unified Media, Acquisition & HnR Control Plane"</div>
-                    </div>
-                </div>
+    let mode_tabs = sk::el_s(
+        "segmented",
+        "width:100%;justify-content:center;",
+        [
+            ("token", "Token"),
+            ("password", "Password"),
+            ("plex", "Plex PIN"),
+            ("invite", "Invite"),
+        ]
+        .into_iter()
+        .map(|(m, lbl)| {
+            sk::btn_dyn(
+                move || {
+                    if mode.get() == m {
+                        "seg-btn active"
+                    } else {
+                        "seg-btn"
+                    }
+                },
+                || false,
+                move || lbl.to_string(),
+                move || mode.set(m.to_string()),
+            )
+        })
+        .collect(),
+    );
 
-                <div class="segmented" style="width:100%;justify-content:center;">
-                    <button
-                        class=move || if mode.get() == "token" { "seg-btn active" } else { "seg-btn" }
-                        type="button"
-                        on:click=move |_| mode.set("token".to_string())
-                    >"Token"</button>
-                    <button
-                        class=move || if mode.get() == "password" { "seg-btn active" } else { "seg-btn" }
-                        type="button"
-                        on:click=move |_| mode.set("password".to_string())
-                    >"Password"</button>
-                    <button
-                        class=move || if mode.get() == "plex" { "seg-btn active" } else { "seg-btn" }
-                        type="button"
-                        on:click=move |_| mode.set("plex".to_string())
-                    >"Plex PIN"</button>
-                    <button
-                        class=move || if mode.get() == "invite" { "seg-btn active" } else { "seg-btn" }
-                        type="button"
-                        on:click=move |_| mode.set("invite".to_string())
-                    >"Invite"</button>
-                </div>
+    let panel = sk::dyn_v(move || match mode.get().as_str() {
+        "password" => sk::el(
+            "stack",
+            vec![
+                sk::input_sig("text", "", "", "Username or email", user_in),
+                enter_input(
+                    Box::new(|| "password"),
+                    "",
+                    "Password",
+                    pass_in,
+                    Box::new(submit_password),
+                ),
+                sk::btn_busy("btn primary", "Sign In", busy, submit_password),
+            ],
+        ),
+        "plex" => sk::el(
+            "stack",
+            vec![
+                sk::btn_busy("btn primary", "Sign in with Plex", busy, start_plex),
+                sk::dyn_v(move || {
+                    let c = plex_code.get();
+                    if c.is_empty() {
+                        sk::empty()
+                    } else {
+                        sk::div_ts(
+                            "subbox mono",
+                            "text-align:center;font-size:18px;font-weight:700;",
+                            c,
+                        )
+                    }
+                }),
+                sk::dyn_v(move || {
+                    let s = plex_status.get();
+                    if s.is_empty() {
+                        sk::empty()
+                    } else {
+                        sk::div_t("field-hint", s)
+                    }
+                }),
+            ],
+        ),
+        "invite" => sk::el(
+            "stack",
+            vec![
+                sk::show_if(
+                    move || invite_prefilled.get(),
+                    || {
+                        sk::div_t(
+                            "banner info",
+                            "Invite code loaded — set a username & password to join".to_string(),
+                        )
+                    },
+                ),
+                sk::input_sig("text", "", "", "Invite code", invite_code),
+                sk::input_sig("text", "", "", "Choose username", invite_user),
+                enter_input(
+                    Box::new(|| "password"),
+                    "",
+                    "Choose password",
+                    invite_pass,
+                    Box::new(submit_invite),
+                ),
+                sk::btn_busy(
+                    "btn primary",
+                    "Redeem Invite & Sign In",
+                    busy,
+                    submit_invite,
+                ),
+            ],
+        ),
+        _ => sk::el(
+            "stack",
+            vec![
+                sk::el(
+                    "flex",
+                    vec![
+                        enter_input(
+                            Box::new(move || if reveal_tok.get() { "text" } else { "password" }),
+                            "flex:1;",
+                            "Access token from monarr.toml...",
+                            token_in,
+                            Box::new(submit_token),
+                        ),
+                        sk::btn_dyn(
+                            || "btn",
+                            || false,
+                            move || if reveal_tok.get() { "Hide" } else { "Show" }.to_string(),
+                            move || reveal_tok.update(|v| *v = !*v),
+                        ),
+                        sk::btn_busy("btn primary", "Unlock", busy, submit_token),
+                    ],
+                ),
+                sk::checkbox_row("check-row", "Keep unlocked in this browser", remember),
+            ],
+        ),
+    });
 
-                <Show when=move || mode.get() == "token">
-                    <div class="stack">
-                        <div class="flex">
-                            <input
-                                type=move || if reveal_tok.get() { "text" } else { "password" }
-                                placeholder="Access token from monarr.toml..."
-                                style="flex:1;"
-                                prop:value=move || token_in.get()
-                                on:input=move |ev| token_in.set(event_target_value(&ev))
-                                on:keydown=move |ev| {
-                                    if ev.key() == "Enter" {
-                                        submit_token(());
-                                    }
-                                }
-                            />
-                            <button class="btn" type="button" on:click=move |_| reveal_tok.update(|v| *v = !*v)>
-                                {move || if reveal_tok.get() { "Hide" } else { "Show" }}
-                            </button>
-                            <button class="btn primary" type="button" disabled=move || busy.get() on:click=move |_| submit_token(())>
-                                "Unlock"
-                            </button>
-                        </div>
-                        <label class="check-row">
-                            <input
-                                type="checkbox"
-                                prop:checked=move || remember.get()
-                                on:change=move |ev| remember.set(event_target_checked(&ev))
-                            />
-                            <span>"Keep unlocked in this browser"</span>
-                        </label>
-                    </div>
-                </Show>
-
-                <Show when=move || mode.get() == "password">
-                    <div class="stack">
-                        <input
-                            type="text"
-                            placeholder="Username or email"
-                            prop:value=move || user_in.get()
-                            on:input=move |ev| user_in.set(event_target_value(&ev))
-                        />
-                        <input
-                            type="password"
-                            placeholder="Password"
-                            prop:value=move || pass_in.get()
-                            on:input=move |ev| pass_in.set(event_target_value(&ev))
-                            on:keydown=move |ev| {
-                                if ev.key() == "Enter" {
-                                    submit_password(());
-                                }
-                            }
-                        />
-                        <button class="btn primary" type="button" disabled=move || busy.get() on:click=move |_| submit_password(())>
-                            "Sign In"
-                        </button>
-                    </div>
-                </Show>
-
-                <Show when=move || mode.get() == "plex">
-                    <div class="stack">
-                        <button class="btn primary" type="button" disabled=move || busy.get() on:click=move |_| start_plex(())>
-                            "Sign in with Plex"
-                        </button>
-                        {move || (!plex_code.get().is_empty()).then(|| view! {
-                            <div class="subbox mono" style="text-align:center;font-size:18px;font-weight:700;">{plex_code.get()}</div>
-                        })}
-                        {move || (!plex_status.get().is_empty()).then(|| view! {
-                            <div class="field-hint">{plex_status.get()}</div>
-                        })}
-                    </div>
-                </Show>
-
-                <Show when=move || mode.get() == "invite">
-                    <div class="stack">
-                        <Show when=move || invite_prefilled.get()>
-                            <div class="banner info">"Invite code loaded — set a username & password to join"</div>
-                        </Show>
-                        <input
-                            type="text"
-                            placeholder="Invite code"
-                            prop:value=move || invite_code.get()
-                            on:input=move |ev| invite_code.set(event_target_value(&ev))
-                        />
-                        <input
-                            type="text"
-                            placeholder="Choose username"
-                            prop:value=move || invite_user.get()
-                            on:input=move |ev| invite_user.set(event_target_value(&ev))
-                        />
-                        <input
-                            type="password"
-                            placeholder="Choose password"
-                            prop:value=move || invite_pass.get()
-                            on:input=move |ev| invite_pass.set(event_target_value(&ev))
-                            on:keydown=move |ev| {
-                                if ev.key() == "Enter" {
-                                    submit_invite(());
-                                }
-                            }
-                        />
-                        <button class="btn primary" type="button" disabled=move || busy.get() on:click=move |_| submit_invite(())>
-                            "Redeem Invite & Sign In"
-                        </button>
-                    </div>
-                </Show>
-
-                <Show when=move || !error_msg.get().is_empty()>
-                    <div class="banner danger">{move || error_msg.get()}</div>
-                </Show>
-
-                <div class="subbox field-hint">
-                    "Admins: use your token from monarr.toml (web.auth_token). Household members: sign in with Plex, local account, or an invite link."
-                </div>
-            </div>
-        </div>
-    }
+    sk::el(
+        "auth-gate",
+        vec![sk::el(
+            "auth-card",
+            vec![
+                sk::el(
+                    "flex",
+                    vec![
+                        sk::span_kids("brand-badge", vec![sk::icon(IconKind::Brand, 18)]),
+                        sk::el(
+                            "",
+                            vec![
+                                sk::div_t("brand-title", "MONARR".to_string()),
+                                sk::div_t(
+                                    "field-hint",
+                                    "Unified Media, Acquisition & HnR Control Plane".to_string(),
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                mode_tabs,
+                panel,
+                sk::dyn_v(move || {
+                    let e = error_msg.get();
+                    if e.is_empty() {
+                        sk::empty()
+                    } else {
+                        sk::div_t("banner danger", e)
+                    }
+                }),
+                sk::div_t(
+                    "subbox field-hint",
+                    "Admins: use your token from monarr.toml (web.auth_token). Household members: sign in with Plex, local account, or an invite link.".to_string(),
+                ),
+            ],
+        )],
+    )
 }
 
 async fn gloo_wait_ms(ms: i32) {

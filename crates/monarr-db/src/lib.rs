@@ -8936,7 +8936,8 @@ impl Database {
                     "SELECT id, name, preset_id, kind, url, enabled, priority, categories_json,
                             requests_per_minute, burst, max_queries_per_hour, interactive_reserve,
                             hunt_enabled, privacy, api_key_slot, api_user_slot, passkey_slot,
-                            cookie_slot, extra_json, created_at, updated_at
+                            cookie_slot, extra_json, created_at, updated_at,
+                            seed_ratio, seed_time_mins, flaresolverr_enabled
                      FROM native_indexers
                      ORDER BY priority ASC, name ASC",
                 )
@@ -8960,7 +8961,8 @@ impl Database {
                 "SELECT id, name, preset_id, kind, url, enabled, priority, categories_json,
                         requests_per_minute, burst, max_queries_per_hour, interactive_reserve,
                         hunt_enabled, privacy, api_key_slot, api_user_slot, passkey_slot,
-                        cookie_slot, extra_json, created_at, updated_at
+                        cookie_slot, extra_json, created_at, updated_at,
+                        seed_ratio, seed_time_mins, flaresolverr_enabled
                  FROM native_indexers WHERE id = ?1",
                 params![idx_id],
                 map_native_indexer_row,
@@ -8985,10 +8987,12 @@ impl Database {
                     id, name, preset_id, kind, url, enabled, priority, categories_json,
                     requests_per_minute, burst, max_queries_per_hour, interactive_reserve,
                     hunt_enabled, privacy, api_key_slot, api_user_slot, passkey_slot,
-                    cookie_slot, extra_json, created_at, updated_at
+                    cookie_slot, extra_json, created_at, updated_at,
+                    seed_ratio, seed_time_mins, flaresolverr_enabled
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                    ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
+                    ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
+                    ?22, ?23, ?24
                  )
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
@@ -9009,7 +9013,10 @@ impl Database {
                     passkey_slot = excluded.passkey_slot,
                     cookie_slot = excluded.cookie_slot,
                     extra_json = excluded.extra_json,
-                    updated_at = excluded.updated_at",
+                    updated_at = excluded.updated_at,
+                    seed_ratio = excluded.seed_ratio,
+                    seed_time_mins = excluded.seed_time_mins,
+                    flaresolverr_enabled = excluded.flaresolverr_enabled",
                 params![
                     r.id,
                     r.name,
@@ -9032,6 +9039,9 @@ impl Database {
                     extra_json,
                     created_s,
                     updated_s,
+                    r.seed_ratio,
+                    r.seed_time_mins.and_then(|v| i64::try_from(v).ok()),
+                    if r.flaresolverr_enabled { 1i64 } else { 0i64 },
                 ],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -9537,6 +9547,11 @@ fn map_native_indexer_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NativeInd
         extra_params: serde_json::from_str(&extra_s).unwrap_or_default(),
         created_at: parse_dt(&cr_s),
         updated_at: parse_dt(&up_s),
+        seed_ratio: row.get(21)?,
+        seed_time_mins: row
+            .get::<_, Option<i64>>(22)?
+            .and_then(|v| u64::try_from(v).ok()),
+        flaresolverr_enabled: row.get::<_, i64>(23)? != 0,
     })
 }
 
@@ -9956,6 +9971,12 @@ pub struct NativeIndexerRow {
     pub extra_params: std::collections::BTreeMap<String, String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub seed_ratio: Option<f64>,
+    #[serde(default)]
+    pub seed_time_mins: Option<u64>,
+    #[serde(default)]
+    pub flaresolverr_enabled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -11481,12 +11502,18 @@ mod tests {
             extra_params,
             created_at: now,
             updated_at: now,
+            seed_ratio: Some(2.5),
+            seed_time_mins: Some(1440),
+            flaresolverr_enabled: true,
         };
         db.upsert_native_indexer(&row).await.unwrap();
         let fetched = db.get_native_indexer("ptp-native").await.unwrap().unwrap();
         assert_eq!(fetched.name, "PassThePopcorn");
         assert_eq!(fetched.kind, "ptp");
         assert_eq!(fetched.api_key_slot.as_deref(), Some("ptp.api_key"));
+        assert_eq!(fetched.seed_ratio, Some(2.5));
+        assert_eq!(fetched.seed_time_mins, Some(1440));
+        assert!(fetched.flaresolverr_enabled);
         assert_eq!(
             fetched
                 .extra_params
@@ -11497,6 +11524,9 @@ mod tests {
 
         let list = db.list_native_indexers().await.unwrap();
         assert_eq!(list.len(), 1);
+        assert_eq!(list[0].seed_ratio, Some(2.5));
+        assert_eq!(list[0].seed_time_mins, Some(1440));
+        assert!(list[0].flaresolverr_enabled);
         assert!(db.delete_native_indexer("ptp-native").await.unwrap());
         assert!(!db.delete_native_indexer("ptp-native").await.unwrap());
         assert!(db.list_native_indexers().await.unwrap().is_empty());

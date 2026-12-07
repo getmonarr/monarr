@@ -3317,3 +3317,217 @@ async fn guardian_orphans_get_uses_fast_db_list_and_supports_refresh_and_paginat
     assert_eq!(s, StatusCode::OK);
     assert_eq!(ctrl.scan_calls.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn kometa_rule_partial_update_preserves_existing_fields_and_falls_back_for_new_id() {
+    use std::sync::Mutex as StdMutex;
+
+    struct KometaRuleMockControl {
+        rules: StdMutex<Vec<Value>>,
+        array_shape: bool,
+    }
+
+    #[async_trait]
+    impl ControlPlane for KometaRuleMockControl {
+        async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
+            Ok(())
+        }
+        async fn require_any_module_enabled(&self, _ids: &[ModuleId]) -> Result<()> {
+            Ok(())
+        }
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            vec![]
+        }
+        async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+            Ok(ModuleDescriptor {
+                id,
+                display_name: "mock".to_string(),
+                description: "mock".to_string(),
+                compiled: true,
+                enabled,
+                state: ModuleState::Running,
+                last_error: None,
+            })
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, patch: Value) -> Result<Value> {
+            Ok(patch)
+        }
+        async fn kometa_list_rules(&self) -> Result<Value> {
+            let guard = self.rules.lock().unwrap();
+            if self.array_shape {
+                Ok(Value::Array(guard.clone()))
+            } else {
+                Ok(json!({ "count": guard.len(), "rules": guard.clone() }))
+            }
+        }
+        async fn kometa_upsert_rule(&self, rule: Value) -> Result<Value> {
+            let mut guard = self.rules.lock().unwrap();
+            let id = rule
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if let Some(pos) = guard
+                .iter()
+                .position(|r| r.get("id").and_then(Value::as_str) == Some(id.as_str()))
+            {
+                guard[pos] = rule.clone();
+            } else {
+                guard.push(rule.clone());
+            }
+            Ok(rule)
+        }
+    }
+
+    let initial_rule = json!({
+        "id": "rule-imdb",
+        "name": "IMDb Top 250",
+        "rule_kind": "collection",
+        "media_kind": "movie",
+        "enabled": true,
+        "priority": 20,
+        "plex_section_keys": ["1"],
+        "include_channel_feeds": false,
+        "builder_type": "tmdb_chart",
+        "builder_config_json": { "chart": "top_250", "limit": 250 },
+        "presentation_json": { "sync_mode": "sync" },
+        "overlay_style_json": {},
+        "schedule_cron": null,
+        "source_yaml_hash": null,
+        "created_at": "2026-12-01T00:00:00Z",
+        "updated_at": "2026-12-01T00:00:00Z"
+    });
+
+    let ctrl = Arc::new(KometaRuleMockControl {
+        rules: StdMutex::new(vec![initial_rule]),
+        array_shape: false,
+    });
+    let cfg = WebConfig {
+        auth_token: Some(SecretString::new("adm-tok".to_string())),
+        auth_bypass_local_lan: false,
+        ..Default::default()
+    };
+    let app = build_router(
+        WebAppState {
+            cfg,
+            control: ctrl.clone(),
+            mcp: None,
+            events: EventBus::default(),
+        },
+        None,
+    );
+
+    // 1. Partial PUT toggle preserves name, builder_config_json, priority, and created_at.
+    let (s, body) = send(
+        &app,
+        "PUT",
+        "/api/v1/collections/rules/rule-imdb",
+        Some("adm-tok"),
+        None,
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body["id"], "rule-imdb");
+    assert_eq!(body["enabled"], false);
+    assert_eq!(body["name"], "IMDb Top 250");
+    assert_eq!(body["priority"], 20);
+    assert_eq!(body["builder_type"], "tmdb_chart");
+    assert_eq!(
+        body["builder_config_json"],
+        json!({ "chart": "top_250", "limit": 250 })
+    );
+    assert_eq!(body["presentation_json"], json!({ "sync_mode": "sync" }));
+    assert_eq!(body["created_at"], "2026-12-01T00:00:00Z");
+    assert_ne!(body["updated_at"], "2026-12-01T00:00:00Z");
+
+    // 2. Partial PATCH preserves previous toggle state while updating priority.
+    let (s, body) = send(
+        &app,
+        "PATCH",
+        "/api/v1/collections/rules/rule-imdb",
+        Some("adm-tok"),
+        None,
+        Some(json!({ "priority": 42 })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body["enabled"], false);
+    assert_eq!(body["name"], "IMDb Top 250");
+    assert_eq!(body["priority"], 42);
+    assert_eq!(
+        body["builder_config_json"],
+        json!({ "chart": "top_250", "limit": 250 })
+    );
+
+    // 3. Unknown ID falls back to normalized defaults cleanly.
+    let (s, body) = send(
+        &app,
+        "PUT",
+        "/api/v1/collections/rules/rule-new",
+        Some("adm-tok"),
+        None,
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body["id"], "rule-new");
+    assert_eq!(body["enabled"], false);
+    assert_eq!(body["name"], "Collection Rule");
+    assert_eq!(body["builder_config_json"], json!({}));
+
+    // 4. Non-object payload returns 400 Bad Request.
+    let (s, _) = send(
+        &app,
+        "PUT",
+        "/api/v1/collections/rules/rule-imdb",
+        Some("adm-tok"),
+        None,
+        Some(json!(["bad"])),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // 5. Legacy bare array response from kometa_list_rules also merges safely.
+    let ctrl_arr = Arc::new(KometaRuleMockControl {
+        rules: StdMutex::new(vec![json!({
+            "id": "km-arr",
+            "name": "4K HDR Showcase",
+            "enabled": true,
+            "builder_config_json": { "resolution": "4k" }
+        })]),
+        array_shape: true,
+    });
+    let app_arr = build_router(
+        WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("adm-tok".to_string())),
+                auth_bypass_local_lan: false,
+                ..Default::default()
+            },
+            control: ctrl_arr,
+            mcp: None,
+            events: EventBus::default(),
+        },
+        None,
+    );
+    let (s, body) = send(
+        &app_arr,
+        "PUT",
+        "/api/v1/collections/rules/km-arr",
+        Some("adm-tok"),
+        None,
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body["name"], "4K HDR Showcase");
+    assert_eq!(body["enabled"], false);
+    assert_eq!(body["builder_config_json"], json!({ "resolution": "4k" }));
+}

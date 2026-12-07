@@ -1,5 +1,6 @@
 use super::kit::{
-    btn, btn_dyn, div_t, el, empty, empty_state, segmented_cb, sensitive, span_t, status_badge,
+    self as sk, btn_dyn, div_t, el, empty, empty_state, segmented_cb, sensitive, span_t,
+    status_badge,
 };
 use super::model::{
     is_weekend_col, month_grid_days, normalize_card_size, parse_calendar_event, sort_day_events,
@@ -9,14 +10,178 @@ use super::model::{
 use crate::api::{
     api_post, arr_field, b_field, i_field, s_field, schedule_date_str, set_stored, url_encode,
 };
-use crate::components::icons::{Icon, IconKind};
-use crate::components::primitives::RawJsonDetails;
+use crate::components::icons::IconKind;
+use crate::components::modals::ui_kit as k;
 use crate::state::{AppState, DetailTarget, ISearchTarget};
+use crate::views::settings_setup::set_kit as hk;
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use wasm_bindgen_futures::spawn_local;
+
+/// Local non-generic `AnyView` leaf helpers for HTML shapes specific to `schedule/views.rs`.
+mod sv {
+    use super::*;
+
+    pub fn div_dyn(cls: String, title: String, kids: Vec<AnyView>) -> AnyView {
+        let t = (!title.is_empty()).then_some(title);
+        view! { <div class=cls title=t>{kids}</div> }.into_any()
+    }
+
+    pub fn div_aria(
+        cls: &'static str,
+        role: &'static str,
+        aria_label: String,
+        aria_hidden: bool,
+        kids: Vec<AnyView>,
+    ) -> AnyView {
+        let r = (!role.is_empty()).then_some(role);
+        let a = (!aria_label.is_empty()).then_some(aria_label);
+        let h = aria_hidden.then_some("true");
+        view! { <div class=cls role=r aria-label=a aria-hidden=h>{kids}</div> }.into_any()
+    }
+
+    pub fn span_dyn(cls: String, aria_hidden: bool, text: String) -> AnyView {
+        let h = aria_hidden.then_some("true");
+        view! { <span class=cls aria-hidden=h>{text}</span> }.into_any()
+    }
+
+    pub fn span_kids_s(cls: &'static str, style: &'static str, kids: Vec<AnyView>) -> AnyView {
+        view! { <span class=cls style=style>{kids}</span> }.into_any()
+    }
+
+    pub fn gridcell_btn(
+        cls: String,
+        aria_selected: &'static str,
+        aria_current: Option<&'static str>,
+        aria_label: String,
+        on_click: Box<dyn Fn()>,
+        kids: Vec<AnyView>,
+    ) -> AnyView {
+        view! {
+            <button
+                type="button"
+                class=cls
+                role="gridcell"
+                tabindex="0"
+                aria-selected=aria_selected
+                aria-current=aria_current
+                aria-label=aria_label
+                on:click=move |_| on_click()
+            >{kids}</button>
+        }
+        .into_any()
+    }
+
+    pub fn week_card(cls: String, on_activate: Arc<dyn Fn()>, kids: Vec<AnyView>) -> AnyView {
+        let on_key = on_activate.clone();
+        view! {
+            <div
+                class=cls
+                role="button"
+                tabindex="0"
+                on:click=move |e| {
+                    e.stop_propagation();
+                    on_activate();
+                }
+                on:keydown=move |e| {
+                    let key = e.key();
+                    if key == "Enter" || key == " " {
+                        e.prevent_default();
+                        e.stop_propagation();
+                        on_key();
+                    }
+                }
+            >{kids}</div>
+        }
+        .into_any()
+    }
+
+    pub fn week_col(
+        cls: String,
+        aria_label: String,
+        on_click: Box<dyn Fn()>,
+        kids: Vec<AnyView>,
+    ) -> AnyView {
+        view! {
+            <div
+                class=cls
+                role="group"
+                tabindex="0"
+                aria-label=aria_label
+                on:click=move |_| on_click()
+            >{kids}</div>
+        }
+        .into_any()
+    }
+
+    pub fn img_lazy(cls: &'static str, src: String) -> AnyView {
+        view! { <img class=cls src=src alt="" loading="lazy" /> }.into_any()
+    }
+
+    pub fn aside_card(cls: &'static str, aria_label: &'static str, kids: Vec<AnyView>) -> AnyView {
+        view! { <aside class=cls aria-label=aria_label>{kids}</aside> }.into_any()
+    }
+
+    pub fn section(cls: &'static str, kids: Vec<AnyView>) -> AnyView {
+        view! { <section class=cls>{kids}</section> }.into_any()
+    }
+
+    pub fn article(cls: &'static str, kids: Vec<AnyView>) -> AnyView {
+        view! { <article class=cls>{kids}</article> }.into_any()
+    }
+
+    pub fn h3_s(style: &'static str, text: &'static str) -> AnyView {
+        view! { <h3 style=style>{text}</h3> }.into_any()
+    }
+
+    pub fn premieres_wrap(card_size: RwSignal<String>, kids: Vec<AnyView>) -> AnyView {
+        view! {
+            <div class="cal-premieres-wrap" data-card-size=move || card_size.get()>{kids}</div>
+        }
+        .into_any()
+    }
+
+    pub fn ext_link(cls: &'static str, href: String, label: &'static str) -> AnyView {
+        view! {
+            <a class=cls href=href target="_blank" rel="noopener noreferrer">{label}</a>
+        }
+        .into_any()
+    }
+
+    pub fn radar_drawer(
+        open: RwSignal<bool>,
+        head_right: Vec<AnyView>,
+        tabs: Vec<AnyView>,
+        body: AnyView,
+    ) -> AnyView {
+        view! {
+            <div class="drawer-backdrop" on:click=move |_| open.set(false)>
+                <aside
+                    class="drawer-panel wide"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label="Horizon Radar Ops"
+                    on:click=move |ev| ev.stop_propagation()
+                >
+                    <div class="drawer-head">
+                        <div>
+                            <h3>"Horizon Radar Ops"</h3>
+                            <div class="card-sub">"Recent discoveries, source conflicts & curation"</div>
+                        </div>
+                        <div class="flex wrap" style="gap:6px;">{head_right}</div>
+                    </div>
+                    <div class="subnav-bar" style="padding:8px 20px;">
+                        <div class="subnav-tabs">{tabs}</div>
+                    </div>
+                    <div class="drawer-body">{body}</div>
+                </aside>
+            </div>
+        }
+        .into_any()
+    }
+}
 
 fn media_icon_kind(kind: &str) -> IconKind {
     if kind.eq_ignore_ascii_case("movie") {
@@ -105,6 +270,36 @@ fn spawn_horizon_post(
     });
 }
 
+fn spawn_curate(
+    app: AppState,
+    dry_run: bool,
+    drawer_busy: RwSignal<Option<String>>,
+    curate_preview: RwSignal<Option<Value>>,
+) {
+    let key = if dry_run {
+        "curate:dry"
+    } else {
+        "curate:apply"
+    };
+    drawer_busy.set(Some(key.to_string()));
+    spawn_local(async move {
+        let res = api_post("/api/v1/horizon/curate", json!({ "dry_run": dry_run })).await;
+        drawer_busy.set(None);
+        match res {
+            Ok(val) => {
+                curate_preview.set(Some(val));
+                if dry_run {
+                    app.toast("ok", "Curate dry-run complete");
+                } else {
+                    app.toast("ok", "Curate applied");
+                    app.trigger_refresh();
+                }
+            }
+            Err(e) => app.toast("danger", e.to_string()),
+        }
+    });
+}
+
 fn render_event_actions(
     app: AppState,
     ev: &CalendarEvent,
@@ -114,12 +309,16 @@ fn render_event_actions(
 
     if let Some(cid) = &ev.catalog_item_id {
         let cid_det = cid.clone();
-        actions.push(btn("btn xs", "Details", move || {
-            app.detail_target.set(Some(DetailTarget {
-                item_id: cid_det.clone(),
-                initial_tab: "overview".to_string(),
-            }));
-        }));
+        actions.push(k::btn(
+            "btn xs",
+            "Details",
+            Box::new(move || {
+                app.detail_target.set(Some(DetailTarget {
+                    item_id: cid_det.clone(),
+                    initial_tab: "overview".to_string(),
+                }));
+            }),
+        ));
 
         if !ev.has_file {
             let cid_src = cid.clone();
@@ -130,14 +329,18 @@ fn render_event_actions(
             };
             let search_query = search_label.clone();
             let node_id = ev.node_id.clone();
-            actions.push(btn("btn xs primary", "Search", move || {
-                app.isearch_target.set(Some(ISearchTarget {
-                    item_id: cid_src.clone(),
-                    title: search_label.clone(),
-                    query: search_query.clone(),
-                    node_id: node_id.clone(),
-                }));
-            }));
+            actions.push(k::btn(
+                "btn xs primary",
+                "Search",
+                Box::new(move || {
+                    app.isearch_target.set(Some(ISearchTarget {
+                        item_id: cid_src.clone(),
+                        title: search_label.clone(),
+                        query: search_query.clone(),
+                        node_id: node_id.clone(),
+                    }));
+                }),
+            ));
         }
     }
 
@@ -146,11 +349,12 @@ fn render_event_actions(
             let tid_track = tid.clone();
             let key_track = format!("track:{tid_track}");
             let key_track_cmp = key_track.clone();
-            actions.push(btn_dyn(
-                || "btn xs primary",
-                move || on_action_busy.get().as_deref() == Some(&key_track_cmp),
-                || "Track".to_string(),
-                move || {
+            actions.push(k::btn_dis(
+                "btn xs primary",
+                "Track",
+                Box::new(move || on_action_busy.get().as_deref() == Some(&key_track_cmp)),
+                "",
+                Box::new(move || {
                     let ep = format!("/api/v1/horizon/titles/{}/track", url_encode(&tid_track));
                     spawn_horizon_post(
                         app,
@@ -160,17 +364,18 @@ fn render_event_actions(
                         "Tracked title added to library",
                         on_action_busy,
                     );
-                },
+                }),
             ));
 
             let tid_ign = tid.clone();
             let key_ign = format!("ignore:{tid_ign}");
             let key_ign_cmp = key_ign.clone();
-            actions.push(btn_dyn(
-                || "btn xs",
-                move || on_action_busy.get().as_deref() == Some(&key_ign_cmp),
-                || "Ignore".to_string(),
-                move || {
+            actions.push(k::btn_dis(
+                "btn xs",
+                "Ignore",
+                Box::new(move || on_action_busy.get().as_deref() == Some(&key_ign_cmp)),
+                "",
+                Box::new(move || {
                     let ep = format!("/api/v1/horizon/titles/{}/state", url_encode(&tid_ign));
                     spawn_horizon_post(
                         app,
@@ -180,7 +385,7 @@ fn render_event_actions(
                         "Horizon title ignored",
                         on_action_busy,
                     );
-                },
+                }),
             ));
         }
     }
@@ -190,7 +395,7 @@ fn render_event_actions(
 
 fn render_premiere_tag(tag: Option<&'static str>) -> AnyView {
     match tag {
-        Some(t) => view! { <span class="cal-pill-tag">{t}</span> }.into_any(),
+        Some(t) => span_t("cal-pill-tag", t.to_string()),
         None => empty(),
     }
 }
@@ -209,7 +414,7 @@ pub fn render_month_grid(
     let (by_day, _) = group_by_date(events);
     let max_pills = if compact { 4 } else { 3 };
 
-    let header_views: Vec<AnyView> = headers
+    let mut grid_kids: Vec<AnyView> = headers
         .iter()
         .enumerate()
         .map(|(col_idx, dow)| {
@@ -218,143 +423,122 @@ pub fn render_month_grid(
             } else {
                 "cal-dow"
             };
-            view! {
-                <div class=cls role="columnheader">{*dow}</div>
-            }
-            .into_any()
+            sv::div_aria(
+                cls,
+                "columnheader",
+                String::new(),
+                false,
+                vec![sk::text(dow)],
+            )
         })
         .collect();
 
-    let cell_views: Vec<AnyView> = grid_days
-        .into_iter()
-        .map(|d| {
-            let day_events = by_day.get(&d).map(Vec::as_slice).unwrap_or(&[]);
-            let count = day_events.len();
-            let is_outside = d.month != anchor.month || d.year != anchor.year;
-            let is_today = d == today;
-            let is_selected = d == selected_day;
+    for d in grid_days {
+        let day_events = by_day.get(&d).map(Vec::as_slice).unwrap_or(&[]);
+        let count = day_events.len();
+        let is_outside = d.month != anchor.month || d.year != anchor.year;
+        let is_today = d == today;
+        let is_selected = d == selected_day;
 
-            let mut cls = String::from("cal-cell");
-            if is_outside {
-                cls.push_str(" outside");
-            }
-            if d.is_weekend() {
-                cls.push_str(" weekend");
-            }
-            if is_today {
-                cls.push_str(" today");
-            }
-            if is_selected {
-                cls.push_str(" selected");
-            }
+        let mut cls = String::from("cal-cell");
+        if is_outside {
+            cls.push_str(" outside");
+        }
+        if d.is_weekend() {
+            cls.push_str(" weekend");
+        }
+        if is_today {
+            cls.push_str(" today");
+        }
+        if is_selected {
+            cls.push_str(" selected");
+        }
 
-            let aria_label = format!(
-                "{} {}, {}, {} {}",
-                d.month_name(),
-                d.day,
-                d.year,
-                count,
-                if count == 1 { "release" } else { "releases" }
-            );
+        let aria_label = format!(
+            "{} {}, {}, {} {}",
+            d.month_name(),
+            d.day,
+            d.year,
+            count,
+            if count == 1 { "release" } else { "releases" }
+        );
 
-            let num_cls = if is_today {
-                "cal-day-num today-badge"
-            } else {
-                "cal-day-num"
-            };
-            let month_tag = if d.day == 1 {
-                view! { <span class="cal-day-month-tag">{d.month_short()}</span> }.into_any()
-            } else {
-                empty()
-            };
-            let count_badge = if count > 0 {
-                view! { <span class="cal-day-count">{count.to_string()}</span> }.into_any()
-            } else {
-                empty()
-            };
+        let num_cls = if is_today {
+            "cal-day-num today-badge"
+        } else {
+            "cal-day-num"
+        };
+        let month_tag = if d.day == 1 {
+            span_t("cal-day-month-tag", d.month_short().to_string())
+        } else {
+            empty()
+        };
+        let count_badge = if count > 0 {
+            span_t("cal-day-count", count.to_string())
+        } else {
+            empty()
+        };
 
-            let pills: Vec<AnyView> = day_events
-                .iter()
-                .take(max_pills)
-                .map(|ev| {
-                    let pill_cls = ev.status.pill_class();
-                    let sym = ev.status.symbol();
-                    let tip = pill_tooltip(ev);
-                    let code_view = match &ev.episode_code {
-                        Some(code) => {
-                            view! { <span class="cal-pill-code mono">{code.clone()}</span> }.into_any()
-                        }
-                        None => empty(),
-                    };
-                    let tag_view = render_premiere_tag(ev.premiere_tag);
-                    view! {
-                        <div class=pill_cls title=tip>
-                            <span class="cal-pill-sym" aria-hidden="true">{sym}</span>
-                            {code_view}
-                            <span class="cal-pill-title sensitive-text">{ev.display_title.clone()}</span>
-                            {tag_view}
-                        </div>
-                    }
-                    .into_any()
-                })
-                .collect();
+        let mut pill_kids: Vec<AnyView> = day_events
+            .iter()
+            .take(max_pills)
+            .map(|ev| {
+                let pill_cls = ev.status.pill_class().to_string();
+                let sym = ev.status.symbol().to_string();
+                let tip = pill_tooltip(ev);
+                let code_view = match &ev.episode_code {
+                    Some(code) => span_t("cal-pill-code mono", code.clone()),
+                    None => empty(),
+                };
+                sv::div_dyn(
+                    pill_cls,
+                    tip,
+                    vec![
+                        sv::span_dyn("cal-pill-sym".to_string(), true, sym),
+                        code_view,
+                        span_t("cal-pill-title sensitive-text", ev.display_title.clone()),
+                        render_premiere_tag(ev.premiere_tag),
+                    ],
+                )
+            })
+            .collect();
 
-            let more_view = if count > max_pills {
-                view! { <div class="cal-more">{format!("+{} more", count - max_pills)}</div> }
-                    .into_any()
-            } else {
-                empty()
-            };
+        if count > max_pills {
+            pill_kids.push(div_t("cal-more", format!("+{} more", count - max_pills)));
+        }
 
-            let dots: Vec<AnyView> = day_events
-                .iter()
-                .take(5)
-                .map(|ev| view! { <span class=ev.status.dot_class()></span> }.into_any())
-                .collect();
+        let dots: Vec<AnyView> = day_events
+            .iter()
+            .take(5)
+            .map(|ev| span_t(ev.status.dot_class(), String::new()))
+            .collect();
 
-            let select_cb = on_select.clone();
-            let aria_selected = if is_selected { "true" } else { "false" };
-            let aria_current = is_today.then_some("date");
+        let select_cb = on_select.clone();
+        let aria_selected = if is_selected { "true" } else { "false" };
+        let aria_current = is_today.then_some("date");
 
-            view! {
-                <button
-                    type="button"
-                    class=cls
-                    role="gridcell"
-                    tabindex="0"
-                    aria-selected=aria_selected
-                    aria-current=aria_current
-                    aria-label=aria_label
-                    on:click=move |_| select_cb(d)
-                >
-                    <div class="cal-cell-head">
-                        <span class=num_cls>
-                            {month_tag}
-                            <span>{d.day.to_string()}</span>
-                        </span>
-                        {count_badge}
-                    </div>
-                    <div class="cal-cell-pills">
-                        {pills}
-                        {more_view}
-                    </div>
-                    <div class="cal-cell-dots" aria-hidden="true">
-                        {dots}
-                    </div>
-                </button>
-            }
-            .into_any()
-        })
-        .collect();
+        grid_kids.push(sv::gridcell_btn(
+            cls,
+            aria_selected,
+            aria_current,
+            aria_label,
+            Box::new(move || select_cb(d)),
+            vec![
+                el(
+                    "cal-cell-head",
+                    vec![
+                        sk::span_kids(num_cls, vec![month_tag, span_t("", d.day.to_string())]),
+                        count_badge,
+                    ],
+                ),
+                el("cal-cell-pills", pill_kids),
+                sv::div_aria("cal-cell-dots", "", String::new(), true, dots),
+            ],
+        ));
+    }
 
     let grid_label = format!("{} {} calendar", anchor.month_name(), anchor.year);
-    view! {
-        <div class="cal-grid" role="grid" aria-label=grid_label>
-            {header_views}
-            {cell_views}
-        </div>
-    }
-    .into_any()
+    sv::div_aria("cal-grid", "grid", grid_label, false, grid_kids)
 }
 
 pub fn render_week_board(
@@ -389,13 +573,13 @@ pub fn render_week_board(
             }
 
             let count_view = if count > 0 {
-                view! { <span class="cal-day-count">{count.to_string()}</span> }.into_any()
+                span_t("cal-day-count", count.to_string())
             } else {
                 empty()
             };
 
             let body_views: Vec<AnyView> = if day_events.is_empty() {
-                vec![view! { <div class="cal-week-empty">"No releases"</div> }.into_any()]
+                vec![div_t("cal-week-empty", "No releases".to_string())]
             } else {
                 day_events
                     .iter()
@@ -407,7 +591,12 @@ pub fn render_week_board(
                             .or_else(|| ev.milestone_label.clone())
                             .unwrap_or_default();
                         let time_view = if !time_or_ms.is_empty() {
-                            view! { <span class="mono" style="font-size:11px;color:var(--ink-3);">{time_or_ms}</span> }.into_any()
+                            hk::span_ex(
+                                "mono",
+                                "font-size:11px;color:var(--ink-3);",
+                                String::new(),
+                                time_or_ms,
+                            )
                         } else {
                             empty()
                         };
@@ -428,7 +617,7 @@ pub fn render_week_board(
                         }
                         let meta_str = meta_parts.join(" · ");
                         let meta_view = if !meta_str.is_empty() {
-                            view! { <div class="cal-week-card-meta">{meta_str}</div> }.into_any()
+                            div_t("cal-week-card-meta", meta_str)
                         } else {
                             empty()
                         };
@@ -441,97 +630,84 @@ pub fn render_week_board(
                             String::new()
                         };
                         let net_view = if !net_str.is_empty() {
-                            view! { <span class="trunc">{net_str}</span> }.into_any()
+                            span_t("trunc", net_str)
                         } else {
                             empty()
                         };
 
                         let badge_cls = format!("badge {}", ev.status.badge_tone());
                         let status_text = format!("{} {}", ev.status.symbol(), ev.status.label());
-                        let tag_view = render_premiere_tag(ev.premiere_tag);
                         let ico = media_icon_kind(&ev.kind);
 
                         let sel_cb = on_select.clone();
                         let detail_cb = on_open_detail.clone();
                         let cid_opt = ev.catalog_item_id.clone();
-                        let sel_cb_key = on_select.clone();
-                        let detail_cb_key = on_open_detail.clone();
-                        let cid_opt_key = ev.catalog_item_id.clone();
+                        let on_act: Arc<dyn Fn()> = Arc::new(move || {
+                            sel_cb(d);
+                            if let Some(cid) = &cid_opt {
+                                detail_cb(cid.clone());
+                            }
+                        });
 
-                        view! {
-                            <div
-                                class=card_cls
-                                role="button"
-                                tabindex="0"
-                                on:click=move |e| {
-                                    e.stop_propagation();
-                                    sel_cb(d);
-                                    if let Some(cid) = &cid_opt {
-                                        detail_cb(cid.clone());
-                                    }
-                                }
-                                on:keydown=move |e| {
-                                    let k = e.key();
-                                    if k == "Enter" || k == " " {
-                                        e.prevent_default();
-                                        e.stop_propagation();
-                                        sel_cb_key(d);
-                                        if let Some(cid) = &cid_opt_key {
-                                            detail_cb_key(cid.clone());
-                                        }
-                                    }
-                                }
-                            >
-                                <div class="row" style="gap:4px;">
-                                    <span class="flex" style="gap:4px;min-width:0;">
-                                        <Icon kind=ico size=12 />
-                                        {time_view}
-                                    </span>
-                                    {tag_view}
-                                </div>
-                                <div class="cal-week-card-title sensitive-text">{ev.display_title.clone()}</div>
-                                {meta_view}
-                                <div class="cal-week-card-foot">
-                                    {net_view}
-                                    <span class=badge_cls>{status_text}</span>
-                                </div>
-                            </div>
-                        }
-                        .into_any()
+                        sv::week_card(
+                            card_cls,
+                            on_act,
+                            vec![
+                                sk::el_s(
+                                    "row",
+                                    "gap:4px;",
+                                    vec![
+                                        sv::span_kids_s(
+                                            "flex",
+                                            "gap:4px;min-width:0;",
+                                            vec![sk::icon(ico, 12), time_view],
+                                        ),
+                                        render_premiere_tag(ev.premiere_tag),
+                                    ],
+                                ),
+                                div_t(
+                                    "cal-week-card-title sensitive-text",
+                                    ev.display_title.clone(),
+                                ),
+                                meta_view,
+                                el(
+                                    "cal-week-card-foot",
+                                    vec![net_view, sv::span_dyn(badge_cls, false, status_text)],
+                                ),
+                            ],
+                        )
                     })
                     .collect()
             };
 
             let sel_col = on_select.clone();
             let col_label = format!("{} {} {}", d.weekday_full(), d.month_short(), d.day);
-            view! {
-                <div
-                    class=cls
-                    role="group"
-                    tabindex="0"
-                    aria-label=col_label
-                    on:click=move |_| sel_col(d)
-                >
-                    <div class="cal-week-col-head">
-                        <div class="cal-week-col-dow">{format!("{} · {}", d.weekday_short(), d.month_short())}</div>
-                        <div class="flex" style="gap:6px;">
-                            <span class="cal-week-col-num">{d.day.to_string()}</span>
-                            {count_view}
-                        </div>
-                    </div>
-                    <div class="cal-week-col-body">
-                        {body_views}
-                    </div>
-                </div>
-            }
-            .into_any()
+            sv::week_col(
+                cls,
+                col_label,
+                Box::new(move || sel_col(d)),
+                vec![
+                    el(
+                        "cal-week-col-head",
+                        vec![
+                            div_t(
+                                "cal-week-col-dow",
+                                format!("{} · {}", d.weekday_short(), d.month_short()),
+                            ),
+                            sk::el_s(
+                                "flex",
+                                "gap:6px;",
+                                vec![span_t("cal-week-col-num", d.day.to_string()), count_view],
+                            ),
+                        ],
+                    ),
+                    el("cal-week-col-body", body_views),
+                ],
+            )
         })
         .collect();
 
-    view! {
-        <div class="cal-week-grid">{cols}</div>
-    }
-    .into_any()
+    el("cal-week-grid", cols)
 }
 
 pub fn render_day_inspector(
@@ -570,10 +746,13 @@ pub fn render_day_inspector(
     }
     let total = day_events.len();
 
-    let mut summary_chips: Vec<AnyView> = vec![view! {
-        <span class="badge mono">{format!("{total} {}", if total == 1 { "release" } else { "releases" })}</span>
-    }
-    .into_any()];
+    let mut summary_chips: Vec<AnyView> = vec![span_t(
+        "badge mono",
+        format!(
+            "{total} {}",
+            if total == 1 { "release" } else { "releases" }
+        ),
+    )];
     for st in [
         EventStatus::Missing,
         EventStatus::AiringToday,
@@ -597,95 +776,96 @@ pub fn render_day_inspector(
                     next_d.month_short(),
                     next_d.day
                 );
-                view! {
-                    <div style="margin-top:8px;">
-                        <button class="btn sm primary" type="button" on:click=move |_| cb(next_d)>
-                            {lbl}
-                        </button>
-                    </div>
-                }
-                .into_any()
+                sk::el_s(
+                    "",
+                    "margin-top:8px;",
+                    vec![sk::btn_s("btn sm primary", lbl, move || cb(next_d))],
+                )
             }
             None => empty(),
         };
-        view! {
-            <div class="empty-state" style="padding:24px 14px;">
-                <Icon kind=IconKind::Schedule size=20 />
-                <div style="font-weight:600;color:var(--ink-1);">"No releases on this day"</div>
-                <div class="field-hint">"Select another day in the calendar or adjust filters."</div>
-                {jump_btn}
-            </div>
-        }
-        .into_any()
+        sk::el_s(
+            "empty-state",
+            "padding:24px 14px;",
+            vec![
+                sk::icon(IconKind::Schedule, 20),
+                sk::div_ts(
+                    "",
+                    "font-weight:600;color:var(--ink-1);",
+                    "No releases on this day".to_string(),
+                ),
+                div_t(
+                    "field-hint",
+                    "Select another day in the calendar or adjust filters.".to_string(),
+                ),
+                jump_btn,
+            ],
+        )
     } else {
         let items: Vec<AnyView> = day_events
             .iter()
             .map(|ev| {
                 let item_cls = format!("cal-insp-item {}", ev.status.css_modifier());
                 let thumb_view = match &ev.poster_url {
-                    Some(url) => view! {
-                        <img class="cal-insp-thumb" src=url.clone() alt="" loading="lazy" />
-                    }
-                    .into_any(),
+                    Some(url) => sv::img_lazy("cal-insp-thumb", url.clone()),
                     None => empty(),
                 };
                 let ico = media_icon_kind(&ev.kind);
-                let tag_view = render_premiere_tag(ev.premiere_tag);
-                let badge = status_badge(ev.status.badge_tone(), ev.status.label().to_string());
                 let meta_line = event_meta_line(ev);
-                let meta_view = if !meta_line.is_empty() {
-                    view! { <div class="cal-insp-meta">{meta_line}</div> }.into_any()
-                } else {
-                    empty()
-                };
-                let overview_view = if !ev.overview.is_empty() {
-                    view! { <div class="cal-insp-overview sensitive-text">{ev.overview.clone()}</div> }
-                        .into_any()
-                } else {
-                    empty()
-                };
                 let actions = render_event_actions(app, ev, on_action_busy);
-                let actions_view = if !actions.is_empty() {
-                    view! { <div class="cal-insp-actions">{actions}</div> }.into_any()
-                } else {
-                    empty()
-                };
 
-                view! {
-                    <div class=item_cls>
-                        <div class="cal-insp-item-top">
-                            {thumb_view}
-                            <div class="cal-insp-title">
-                                <span class="flex" style="gap:5px;flex-wrap:wrap;">
-                                    <Icon kind=ico size=14 />
-                                    {sensitive(ev.display_title.clone())}
-                                    {tag_view}
-                                </span>
-                            </div>
-                            {badge}
-                        </div>
-                        {meta_view}
-                        {overview_view}
-                        {actions_view}
-                    </div>
+                let mut kids = vec![el(
+                    "cal-insp-item-top",
+                    vec![
+                        thumb_view,
+                        el(
+                            "cal-insp-title",
+                            vec![sv::span_kids_s(
+                                "flex",
+                                "gap:5px;flex-wrap:wrap;",
+                                vec![
+                                    sk::icon(ico, 14),
+                                    sensitive(ev.display_title.clone()),
+                                    render_premiere_tag(ev.premiere_tag),
+                                ],
+                            )],
+                        ),
+                        status_badge(ev.status.badge_tone(), ev.status.label().to_string()),
+                    ],
+                )];
+                if !meta_line.is_empty() {
+                    kids.push(div_t("cal-insp-meta", meta_line));
                 }
-                .into_any()
+                if !ev.overview.is_empty() {
+                    kids.push(div_t(
+                        "cal-insp-overview sensitive-text",
+                        ev.overview.clone(),
+                    ));
+                }
+                if !actions.is_empty() {
+                    kids.push(el("cal-insp-actions", actions));
+                }
+                sv::div_dyn(item_cls, String::new(), kids)
             })
             .collect();
-        view! { <div class="cal-insp-list">{items}</div> }.into_any()
+        el("cal-insp-list", items)
     };
 
-    view! {
-        <aside class="card cal-inspector" aria-label="Day Inspector">
-            <div class="cal-insp-head">
-                <div class="cal-insp-date">{full_date}</div>
-                {status_badge(rel_tone, rel_label)}
-                <div class="cal-insp-summary">{summary_chips}</div>
-            </div>
-            {body_view}
-        </aside>
-    }
-    .into_any()
+    sv::aside_card(
+        "card cal-inspector",
+        "Day Inspector",
+        vec![
+            el(
+                "cal-insp-head",
+                vec![
+                    div_t("cal-insp-date", full_date),
+                    status_badge(rel_tone, rel_label),
+                    el("cal-insp-summary", summary_chips),
+                ],
+            ),
+            body_view,
+        ],
+    )
 }
 
 fn render_agenda_day_block(
@@ -715,66 +895,69 @@ fn render_agenda_day_block(
         None => empty(),
     };
 
-    let rows: Vec<AnyView> = items
-        .iter()
-        .map(|ev| {
-            let time_str = ev.local_hm.clone().unwrap_or_else(|| "All day".to_string());
-            let ico = media_icon_kind(&ev.kind);
-            let kind_lbl = if ev.kind.eq_ignore_ascii_case("movie") {
-                "Movie"
-            } else {
-                "TV"
-            };
-            let code_view = match &ev.episode_code {
-                Some(code) => view! { <span class="badge mono">{code.clone()}</span> }.into_any(),
-                None => empty(),
-            };
-            let tag_view = render_premiere_tag(ev.premiere_tag);
-            let meta_line = event_meta_line(ev);
-            let sub_view = if !meta_line.is_empty() {
-                view! { <div class="cal-agenda-sub">{meta_line}</div> }.into_any()
-            } else {
-                empty()
-            };
-            let badge = status_badge(ev.status.badge_tone(), ev.status.label().to_string());
-            let actions = render_event_actions(app, ev, on_action_busy);
+    let mut kids = vec![el(
+        "cal-agenda-day-head",
+        vec![
+            sv::span_kids_s(
+                "flex wrap",
+                "gap:8px;",
+                vec![span_t("", header_title), rel_view],
+            ),
+            span_t("badge mono", count_lbl),
+        ],
+    )];
 
-            view! {
-                <div class="cal-agenda-row">
-                    <div class="cal-agenda-time">{time_str}</div>
-                    <div class="cal-agenda-kind">
-                        <Icon kind=ico size=14 />
-                        <span>{kind_lbl}</span>
-                    </div>
-                    <div class="cal-agenda-main">
-                        <div class="cal-agenda-title flex wrap" style="gap:6px;">
-                            {sensitive(ev.display_title.clone())}
-                            {code_view}
-                            {tag_view}
-                        </div>
-                        {sub_view}
-                    </div>
-                    {badge}
-                    <div class="cal-agenda-actions">{actions}</div>
-                </div>
-            }
-            .into_any()
-        })
-        .collect();
-
-    view! {
-        <section class=day_cls>
-            <div class="cal-agenda-day-head">
-                <span class="flex wrap" style="gap:8px;">
-                    <span>{header_title}</span>
-                    {rel_view}
-                </span>
-                <span class="badge mono">{count_lbl}</span>
-            </div>
-            {rows}
-        </section>
+    for ev in &items {
+        let time_str = ev.local_hm.clone().unwrap_or_else(|| "All day".to_string());
+        let ico = media_icon_kind(&ev.kind);
+        let kind_lbl = if ev.kind.eq_ignore_ascii_case("movie") {
+            "Movie"
+        } else {
+            "TV"
+        };
+        let code_view = match &ev.episode_code {
+            Some(code) => span_t("badge mono", code.clone()),
+            None => empty(),
+        };
+        let meta_line = event_meta_line(ev);
+        let sub_view = if !meta_line.is_empty() {
+            div_t("cal-agenda-sub", meta_line)
+        } else {
+            empty()
+        };
+        kids.push(el(
+            "cal-agenda-row",
+            vec![
+                div_t("cal-agenda-time", time_str),
+                el(
+                    "cal-agenda-kind",
+                    vec![sk::icon(ico, 14), span_t("", kind_lbl.to_string())],
+                ),
+                el(
+                    "cal-agenda-main",
+                    vec![
+                        sk::el_s(
+                            "cal-agenda-title flex wrap",
+                            "gap:6px;",
+                            vec![
+                                sensitive(ev.display_title.clone()),
+                                code_view,
+                                render_premiere_tag(ev.premiere_tag),
+                            ],
+                        ),
+                        sub_view,
+                    ],
+                ),
+                status_badge(ev.status.badge_tone(), ev.status.label().to_string()),
+                el(
+                    "cal-agenda-actions",
+                    render_event_actions(app, ev, on_action_busy),
+                ),
+            ],
+        ));
     }
-    .into_any()
+
+    sv::section(day_cls, kids)
 }
 
 pub fn render_agenda_view(
@@ -829,10 +1012,7 @@ pub fn render_agenda_view(
         ));
     }
 
-    view! {
-        <div class="cal-agenda-list">{blocks}</div>
-    }
-    .into_any()
+    el("cal-agenda-list", blocks)
 }
 
 fn filter_premiere_bucket(
@@ -881,80 +1061,73 @@ fn render_premiere_section(
         .map(|ev| {
             let ico = media_icon_kind(&ev.kind);
             let poster_view = match &ev.poster_url {
-                Some(url) => view! {
-                    <img class="cal-premiere-poster" src=url.clone() alt="" loading="lazy" />
-                }
-                .into_any(),
-                None => view! {
-                    <div class="cal-premiere-poster">
-                        <Icon kind=ico size=20 />
-                    </div>
-                }
-                .into_any(),
+                Some(url) => sv::img_lazy("cal-premiere-poster", url.clone()),
+                None => el("cal-premiere-poster", vec![sk::icon(ico, 20)]),
             };
 
             let date_lbl = ev
                 .date
                 .map(|d| format!("{} {}", d.month_short(), d.day))
                 .unwrap_or_else(|| "TBD".to_string());
-            let heat_view = if ev.heat_score > 0 {
-                status_badge("violet", format!("Heat {}", ev.heat_score))
-            } else {
-                empty()
-            };
-            let net_view = if !ev.network.is_empty() {
-                view! { <span class="badge">{ev.network.clone()}</span> }.into_any()
-            } else if ev.is_streaming {
-                view! { <span class="badge info">"Streaming"</span> }.into_any()
-            } else {
-                empty()
-            };
-            let rating_view = match ev.rating {
-                Some(r) if r > 0.0 => view! { <span class="badge mono">{format!("★ {r:.1}")}</span> }.into_any(),
-                _ => empty(),
-            };
-            let tag_view = render_premiere_tag(ev.premiere_tag);
-            let overview_view = if !ev.overview.is_empty() {
-                view! { <div class="cal-premiere-overview sensitive-text">{ev.overview.clone()}</div> }
-                    .into_any()
-            } else {
-                empty()
-            };
-            let actions = render_event_actions(app, ev, on_action_busy);
-
-            view! {
-                <article class="cal-premiere-card">
-                    {poster_view}
-                    <div class="cal-premiere-body">
-                        <div class="cal-premiere-title flex wrap" style="gap:6px;">
-                            {sensitive(ev.display_title.clone())}
-                            {tag_view}
-                        </div>
-                        <div class="cal-premiere-meta">
-                            <span class="badge mono">{date_lbl}</span>
-                            {heat_view}
-                            {net_view}
-                            {rating_view}
-                        </div>
-                        {overview_view}
-                        <div class="cal-premiere-actions">{actions}</div>
-                    </div>
-                </article>
+            let mut meta = vec![span_t("badge mono", date_lbl)];
+            if ev.heat_score > 0 {
+                meta.push(status_badge("violet", format!("Heat {}", ev.heat_score)));
             }
-            .into_any()
+            if !ev.network.is_empty() {
+                meta.push(span_t("badge", ev.network.clone()));
+            } else if ev.is_streaming {
+                meta.push(span_t("badge info", "Streaming".to_string()));
+            }
+            if let Some(r) = ev.rating.filter(|&v| v > 0.0) {
+                meta.push(span_t("badge mono", format!("★ {r:.1}")));
+            }
+            let overview_view = if !ev.overview.is_empty() {
+                div_t("cal-premiere-overview sensitive-text", ev.overview.clone())
+            } else {
+                empty()
+            };
+
+            sv::article(
+                "cal-premiere-card",
+                vec![
+                    poster_view,
+                    el(
+                        "cal-premiere-body",
+                        vec![
+                            sk::el_s(
+                                "cal-premiere-title flex wrap",
+                                "gap:6px;",
+                                vec![
+                                    sensitive(ev.display_title.clone()),
+                                    render_premiere_tag(ev.premiere_tag),
+                                ],
+                            ),
+                            el("cal-premiere-meta", meta),
+                            overview_view,
+                            el(
+                                "cal-premiere-actions",
+                                render_event_actions(app, ev, on_action_busy),
+                            ),
+                        ],
+                    ),
+                ],
+            )
         })
         .collect();
 
-    view! {
-        <section class="cal-premieres-section">
-            <div class="cal-premieres-head">
-                <h3 style="margin:0;font-size:15px;">{heading}</h3>
-                <span class="badge mono">{count.to_string()}</span>
-            </div>
-            <div class="cal-premieres-grid">{cards}</div>
-        </section>
-    }
-    .into_any()
+    sv::section(
+        "cal-premieres-section",
+        vec![
+            el(
+                "cal-premieres-head",
+                vec![
+                    sv::h3_s("margin:0;font-size:15px;", heading),
+                    span_t("badge mono", count.to_string()),
+                ],
+            ),
+            el("cal-premieres-grid", cards),
+        ],
+    )
 }
 
 pub struct PremieresFilterOpts<'a> {
@@ -1039,22 +1212,41 @@ pub fn render_premieres_view(
     );
 
     let month_heading = format!("{} {} Premieres", anchor.month_name(), anchor.year);
-    view! {
-        <div class="cal-premieres-wrap" data-card-size=move || card_size.get()>
-            <div class="row">
-                <div class="flex wrap" style="gap:8px;">
-                    <div class="card-title">{month_heading}</div>
-                    <span class="field-hint">"Horizon tracked premieres by category"</span>
-                </div>
-                <div class="flex" style="gap:6px;">
-                    <span class="field-hint" style="font-weight:600;">"Card Size"</span>
-                    {size_ctl}
-                </div>
-            </div>
-            {body}
-        </div>
-    }
-    .into_any()
+    sv::premieres_wrap(
+        card_size,
+        vec![
+            el(
+                "row",
+                vec![
+                    sk::el_s(
+                        "flex wrap",
+                        "gap:8px;",
+                        vec![
+                            div_t("card-title", month_heading),
+                            span_t(
+                                "field-hint",
+                                "Horizon tracked premieres by category".to_string(),
+                            ),
+                        ],
+                    ),
+                    sk::el_s(
+                        "flex",
+                        "gap:6px;",
+                        vec![
+                            hk::span_ex(
+                                "field-hint",
+                                "font-weight:600;",
+                                String::new(),
+                                "Card Size".to_string(),
+                            ),
+                            size_ctl,
+                        ],
+                    ),
+                ],
+            ),
+            body,
+        ],
+    )
 }
 
 fn render_curate_preview_banner(curate_preview: RwSignal<Option<Value>>) -> AnyView {
@@ -1072,9 +1264,13 @@ fn render_curate_preview_banner(curate_preview: RwSignal<Option<Value>>) -> AnyV
     let rejected = i_field(&report, &["rejected"]);
     let mode_lbl = if is_dry { "Dry Run" } else { "Applied" };
     let header_line = if backend.is_empty() {
-        format!("Curator {mode_lbl}: processed {processed}, applied {applied}, deferred {deferred}, rejected {rejected}")
+        format!(
+            "Curator {mode_lbl}: processed {processed}, applied {applied}, deferred {deferred}, rejected {rejected}"
+        )
     } else {
-        format!("Curator {mode_lbl} ({backend}): processed {processed}, applied {applied}, deferred {deferred}, rejected {rejected}")
+        format!(
+            "Curator {mode_lbl} ({backend}): processed {processed}, applied {applied}, deferred {deferred}, rejected {rejected}"
+        )
     };
 
     let item_rows: Vec<AnyView> = arr_field(&report, &["items"])
@@ -1103,28 +1299,37 @@ fn render_curate_preview_banner(curate_preview: RwSignal<Option<Value>>) -> AnyV
             } else {
                 dec
             };
-            view! {
-                <div class="row" style="font-size:12px;gap:8px;">
-                    <span class="mono">{cid.to_string()}</span>
-                    <span class="badge info">{outcome.to_string()}</span>
-                    {(!detail.is_empty()).then(|| view! { <span class="field-hint trunc">{detail}</span> })}
-                </div>
+            let mut row_kids = vec![
+                span_t("mono", cid.to_string()),
+                span_t("badge info", outcome.to_string()),
+            ];
+            if !detail.is_empty() {
+                row_kids.push(span_t("field-hint trunc", detail));
             }
-            .into_any()
+            sk::el_s("row", "font-size:12px;gap:8px;", row_kids)
         })
         .collect();
 
-    view! {
-        <div class="banner info" role="status">
-            <div class="stack" style="flex:1;min-width:0;gap:6px;">
-                <strong>{header_line}</strong>
-                {(!item_rows.is_empty()).then(|| view! { <div class="stack" style="gap:4px;">{item_rows}</div> })}
-                <RawJsonDetails value=report label="Inspect curate report JSON" />
-            </div>
-            {btn("btn xs", "Clear", move || curate_preview.set(None))}
-        </div>
+    let mut stack = vec![k::strong(header_line)];
+    if !item_rows.is_empty() {
+        stack.push(sk::el_s("stack", "gap:4px;", item_rows));
     }
-    .into_any()
+    stack.push(hk::raw_json(report, "Inspect curate report JSON"));
+
+    hk::div_role(
+        "banner info",
+        "",
+        "status",
+        "",
+        vec![
+            sk::el_s("stack", "flex:1;min-width:0;gap:6px;", stack),
+            k::btn(
+                "btn xs",
+                "Clear",
+                Box::new(move || curate_preview.set(None)),
+            ),
+        ],
+    )
 }
 
 fn render_radar_card(
@@ -1136,16 +1341,8 @@ fn render_radar_card(
 ) -> AnyView {
     let ico = media_icon_kind(&ev.kind);
     let poster = match &ev.poster_url {
-        Some(url) => view! {
-            <img class="radar-card-poster" src=url.clone() alt="" loading="lazy" />
-        }
-        .into_any(),
-        None => view! {
-            <div class="radar-card-poster empty">
-                <Icon kind=ico size=20 />
-            </div>
-        }
-        .into_any(),
+        Some(url) => sv::img_lazy("radar-card-poster", url.clone()),
+        None => el("radar-card-poster empty", vec![sk::icon(ico, 20)]),
     };
 
     let type_badge = if ev.kind.eq_ignore_ascii_case("movie") {
@@ -1195,37 +1392,50 @@ fn render_radar_card(
     let links: Vec<AnyView> = ev
         .external_links()
         .into_iter()
-        .map(|(lbl, href)| {
-            view! {
-                <a class="radar-ext-link" href=href target="_blank" rel="noopener noreferrer">{lbl}</a>
-            }
-            .into_any()
-        })
+        .map(|(lbl, href)| sv::ext_link("radar-ext-link", href, lbl))
         .collect();
     let actions = render_event_actions(app, &ev, drawer_busy);
 
-    view! {
-        <article class="card radar-card">
-            <div class="radar-card-main">
-                {poster}
-                <div class="radar-card-body">
-                    <div class="radar-card-head">
-                        <div class="flex wrap" style="gap:6px;min-width:0;">
-                            <strong class="sensitive-text">{ev.display_title.clone()}</strong>
-                            {type_badge}
-                        </div>
-                        {status_chip}
-                    </div>
-                    {(!meta.is_empty()).then(|| el("radar-card-meta", meta))}
-                    {(!ev.overview.is_empty()).then(|| div_t("radar-card-overview sensitive-text", ev.overview.clone()))}
-                    {(!links.is_empty()).then(|| el("radar-card-links", links))}
-                    {(!actions.is_empty()).then(|| el("radar-card-actions", actions))}
-                </div>
-            </div>
-            <RawJsonDetails value=it />
-        </article>
+    let mut body_kids = vec![el(
+        "radar-card-head",
+        vec![
+            sk::el_s(
+                "flex wrap",
+                "gap:6px;min-width:0;",
+                vec![
+                    sk::strong_cls("sensitive-text", ev.display_title.clone()),
+                    type_badge,
+                ],
+            ),
+            status_chip,
+        ],
+    )];
+    if !meta.is_empty() {
+        body_kids.push(el("radar-card-meta", meta));
     }
-    .into_any()
+    if !ev.overview.is_empty() {
+        body_kids.push(div_t(
+            "radar-card-overview sensitive-text",
+            ev.overview.clone(),
+        ));
+    }
+    if !links.is_empty() {
+        body_kids.push(el("radar-card-links", links));
+    }
+    if !actions.is_empty() {
+        body_kids.push(el("radar-card-actions", actions));
+    }
+
+    sv::article(
+        "card radar-card",
+        vec![
+            el(
+                "radar-card-main",
+                vec![poster, el("radar-card-body", body_kids)],
+            ),
+            hk::raw_json(it, "Inspect raw JSON"),
+        ],
+    )
 }
 
 pub fn render_radar_drawer(
@@ -1239,109 +1449,74 @@ pub fn render_radar_drawer(
 ) -> AnyView {
     let drawer_busy = RwSignal::new(Option::<String>::None);
 
-    let open_memo = Memo::new(move |_| open.get());
-    (move || {
-        if !open_memo.get() {
-            return empty();
-        }
-        let today = super::model::local_today();
+    k::show_if(
+        Box::new(move || open.get()),
+        Box::new(move || {
+            let today = super::model::local_today();
 
-        let curate_dry_btn = btn_dyn(
-            || "btn sm",
-            move || drawer_busy.get().is_some(),
-            move || {
-                if drawer_busy.get().as_deref() == Some("curate:dry") {
-                    "Running Dry...".to_string()
-                } else {
-                    "Curate Dry".to_string()
-                }
-            },
-            move || {
-                drawer_busy.set(Some("curate:dry".to_string()));
-                spawn_local(async move {
-                    let res = api_post("/api/v1/horizon/curate", json!({ "dry_run": true })).await;
-                    drawer_busy.set(None);
-                    match res {
-                        Ok(val) => {
-                            curate_preview.set(Some(val));
-                            app.toast("ok", "Curate dry-run complete");
-                        }
-                        Err(e) => app.toast("danger", e.to_string()),
+            let curate_dry_btn = hk::btn_busy_dis(
+                "btn sm",
+                "Curate Dry",
+                "Running Dry...",
+                Box::new(move || drawer_busy.get().as_deref() == Some("curate:dry")),
+                Box::new(move || drawer_busy.get().is_some()),
+                Box::new(move || spawn_curate(app, true, drawer_busy, curate_preview)),
+            );
+
+            let curate_apply_btn = hk::btn_busy_dis(
+                "btn sm primary",
+                "Curate Apply",
+                "Applying...",
+                Box::new(move || drawer_busy.get().as_deref() == Some("curate:apply")),
+                Box::new(move || drawer_busy.get().is_some()),
+                Box::new(move || spawn_curate(app, false, drawer_busy, curate_preview)),
+            );
+
+            let close_btn = k::btn("btn sm", "Close", Box::new(move || open.set(false)));
+
+            let recent_tab_btn = btn_dyn(
+                move || {
+                    if tab.get() != "conflicts" {
+                        "subnav-tab active"
+                    } else {
+                        "subnav-tab"
                     }
-                });
-            },
-        );
-
-        let curate_apply_btn = btn_dyn(
-            || "btn sm primary",
-            move || drawer_busy.get().is_some(),
-            move || {
-                if drawer_busy.get().as_deref() == Some("curate:apply") {
-                    "Applying...".to_string()
-                } else {
-                    "Curate Apply".to_string()
-                }
-            },
-            move || {
-                drawer_busy.set(Some("curate:apply".to_string()));
-                spawn_local(async move {
-                    let res = api_post("/api/v1/horizon/curate", json!({ "dry_run": false })).await;
-                    drawer_busy.set(None);
-                    match res {
-                        Ok(val) => {
-                            curate_preview.set(Some(val));
-                            app.toast("ok", "Curate applied");
-                            app.trigger_refresh();
-                        }
-                        Err(e) => app.toast("danger", e.to_string()),
+                },
+                || false,
+                move || format!("Recent Additions ({})", recent.with(Vec::len)),
+                move || tab.set("recent".to_string()),
+            );
+            let conflicts_tab_btn = btn_dyn(
+                move || {
+                    if tab.get() == "conflicts" {
+                        "subnav-tab active"
+                    } else {
+                        "subnav-tab"
                     }
-                });
-            },
-        );
+                },
+                || false,
+                move || format!("Conflicts ({})", conflicts.with(Vec::len)),
+                move || tab.set("conflicts".to_string()),
+            );
 
-        let close_btn = btn("btn sm", "Close", move || open.set(false));
-
-        let recent_tab_btn = btn_dyn(
-            move || {
-                if tab.get() != "conflicts" {
-                    "subnav-tab active"
-                } else {
-                    "subnav-tab"
-                }
-            },
-            || false,
-            move || format!("Recent Additions ({})", recent.with(Vec::len)),
-            move || tab.set("recent".to_string()),
-        );
-        let conflicts_tab_btn = btn_dyn(
-            move || {
+            let body_content = k::dyn_v(Box::new(move || {
+                let preview_banner = render_curate_preview_banner(curate_preview);
                 if tab.get() == "conflicts" {
-                    "subnav-tab active"
-                } else {
-                    "subnav-tab"
-                }
-            },
-            || false,
-            move || format!("Conflicts ({})", conflicts.with(Vec::len)),
-            move || tab.set("conflicts".to_string()),
-        );
-
-        let body_content = move || {
-            let preview_banner = render_curate_preview_banner(curate_preview);
-            if tab.get() == "conflicts" {
-                let list = conflicts.get();
-                if list.is_empty() {
-                    return view! {
-                        <div class="stack">
-                            {preview_banner}
-                            {empty_state("No open conflicts", "Horizon reconciliation has no pending conflicts.")}
-                        </div>
+                    let list = conflicts.get();
+                    if list.is_empty() {
+                        return el(
+                            "stack",
+                            vec![
+                                preview_banner,
+                                empty_state(
+                                    "No open conflicts",
+                                    "Horizon reconciliation has no pending conflicts.",
+                                ),
+                            ],
+                        );
                     }
-                    .into_any();
-                }
-                let cards: Vec<AnyView> = list
-                    .into_iter()
-                    .map(|it| {
+                    let mut stack = vec![preview_banner];
+                    for it in list {
                         let cid = s_field(&it, &["id"]).to_string();
                         let summary = s_field(&it, &["summary", "title", "reason"]).to_string();
                         let kind = s_field(&it, &["conflict_kind", "kind"]).to_string();
@@ -1352,12 +1527,13 @@ pub fn render_radar_drawer(
                         let busy_cmp = busy_key.clone();
                         let cid_act = cid.clone();
 
-                        let dismiss_btn = (!cid.is_empty()).then(|| {
-                            btn_dyn(
-                                || "btn sm",
-                                move || drawer_busy.get().as_deref() == Some(&busy_cmp),
-                                || "Dismiss".to_string(),
-                                move || {
+                        let dismiss_btn = if !cid.is_empty() {
+                            k::btn_dis(
+                                "btn sm",
+                                "Dismiss",
+                                Box::new(move || drawer_busy.get().as_deref() == Some(&busy_cmp)),
+                                "",
+                                Box::new(move || {
                                     let id_remove = cid_act.clone();
                                     let ep = format!(
                                         "/api/v1/horizon/conflicts/{}/resolve",
@@ -1371,7 +1547,9 @@ pub fn render_radar_drawer(
                                         match res {
                                             Ok(_) => {
                                                 conflicts.update(|rows| {
-                                                    rows.retain(|r| s_field(r, &["id"]) != id_remove)
+                                                    rows.retain(|r| {
+                                                        s_field(r, &["id"]) != id_remove
+                                                    })
                                                 });
                                                 app.toast("ok", "Conflict dismissed");
                                                 app.trigger_refresh();
@@ -1379,120 +1557,106 @@ pub fn render_radar_drawer(
                                             Err(e) => app.toast("danger", e.to_string()),
                                         }
                                     });
-                                },
+                                }),
                             )
-                        });
-
-                        view! {
-                            <div class="card">
-                                <div class="row">
-                                    <strong class="sensitive-text">
-                                        {if summary.is_empty() { "Horizon Conflict".to_string() } else { summary }}
-                                    </strong>
-                                    <div class="flex wrap" style="gap:6px;">
-                                        {(!kind.is_empty()).then(|| status_badge("warn", kind))}
-                                        {(!status.is_empty()).then(|| status_badge("info", status))}
-                                    </div>
-                                </div>
-                                <div class="row">
-                                    <span class="field-hint">
-                                        {format!("{obs_count} observation(s) · {cand_count} candidate title(s)")}
-                                    </span>
-                                    {dismiss_btn}
-                                </div>
-                                <RawJsonDetails value=it />
-                            </div>
-                        }
-                        .into_any()
-                    })
-                    .collect();
-                view! {
-                    <div class="stack">
-                        {preview_banner}
-                        {cards}
-                    </div>
-                }
-                .into_any()
-            } else {
-                let rf = radar_filter.get();
-                let filter_bar = segmented_cb(
-                    vec![
-                        ("all", "All"),
-                        ("series_premiere", "Series Premieres"),
-                        ("season_premiere", "Season Premieres"),
-                        ("movie", "Movies"),
-                    ],
-                    radar_filter,
-                    move |v| radar_filter.set(v.to_string()),
-                );
-                let cards: Vec<AnyView> = recent
-                    .get()
-                    .into_iter()
-                    .filter_map(|it| {
-                        let ev = parse_calendar_event(&it, today, !b_field(&it, &["in_library"]));
-                        let keep = match rf.as_str() {
-                            "series_premiere" => ev.is_series_premiere(),
-                            "season_premiere" => ev.is_season_premiere(),
-                            "movie" => ev.kind.eq_ignore_ascii_case("movie"),
-                            _ => true,
+                        } else {
+                            empty()
                         };
-                        if !keep {
-                            return None;
-                        }
-                        let raw_date = schedule_date_str(&it);
-                        Some(render_radar_card(app, it, ev, raw_date, drawer_busy))
-                    })
-                    .collect();
-                let body = if cards.is_empty() {
-                    empty_state(
-                        "Nothing matching filter",
-                        "Try another filter or sync Horizon sources to discover upcoming titles.",
-                    )
-                } else {
-                    el("stack", cards)
-                };
-                view! {
-                    <div class="stack">
-                        {preview_banner}
-                        <div class="row">{filter_bar}</div>
-                        {body}
-                    </div>
-                }
-                .into_any()
-            }
-        };
 
-        view! {
-            <div class="drawer-backdrop" on:click=move |_| open.set(false)>
-                <aside
-                    class="drawer-panel wide"
-                    role="dialog"
-                    aria-modal="true"
-                    aria-label="Horizon Radar Ops"
-                    on:click=move |ev| ev.stop_propagation()
-                >
-                    <div class="drawer-head">
-                        <div>
-                            <h3>"Horizon Radar Ops"</h3>
-                            <div class="card-sub">"Recent discoveries, source conflicts & curation"</div>
-                        </div>
-                        <div class="flex wrap" style="gap:6px;">
-                            {curate_dry_btn}
-                            {curate_apply_btn}
-                            {close_btn}
-                        </div>
-                    </div>
-                    <div class="subnav-bar" style="padding:8px 20px;">
-                        <div class="subnav-tabs">
-                            {recent_tab_btn}
-                            {conflicts_tab_btn}
-                        </div>
-                    </div>
-                    <div class="drawer-body">{body_content}</div>
-                </aside>
-            </div>
-        }
-        .into_any()
-    })
-    .into_any()
+                        let mut badges = Vec::new();
+                        if !kind.is_empty() {
+                            badges.push(status_badge("warn", kind));
+                        }
+                        if !status.is_empty() {
+                            badges.push(status_badge("info", status));
+                        }
+
+                        stack.push(el(
+                            "card",
+                            vec![
+                                el(
+                                    "row",
+                                    vec![
+                                        sk::strong_cls(
+                                            "sensitive-text",
+                                            if summary.is_empty() {
+                                                "Horizon Conflict".to_string()
+                                            } else {
+                                                summary
+                                            },
+                                        ),
+                                        sk::el_s("flex wrap", "gap:6px;", badges),
+                                    ],
+                                ),
+                                el(
+                                    "row",
+                                    vec![
+                                        span_t(
+                                            "field-hint",
+                                            format!(
+                                                "{obs_count} observation(s) · {cand_count} candidate title(s)"
+                                            ),
+                                        ),
+                                        dismiss_btn,
+                                    ],
+                                ),
+                                hk::raw_json(it, "Inspect raw JSON"),
+                            ],
+                        ));
+                    }
+                    el("stack", stack)
+                } else {
+                    let rf = radar_filter.get();
+                    let filter_bar = segmented_cb(
+                        vec![
+                            ("all", "All"),
+                            ("series_premiere", "Series Premieres"),
+                            ("season_premiere", "Season Premieres"),
+                            ("movie", "Movies"),
+                        ],
+                        radar_filter,
+                        move |v| radar_filter.set(v.to_string()),
+                    );
+                    let cards: Vec<AnyView> = recent
+                        .get()
+                        .into_iter()
+                        .filter_map(|it| {
+                            let ev =
+                                parse_calendar_event(&it, today, !b_field(&it, &["in_library"]));
+                            let keep = match rf.as_str() {
+                                "series_premiere" => ev.is_series_premiere(),
+                                "season_premiere" => ev.is_season_premiere(),
+                                "movie" => ev.kind.eq_ignore_ascii_case("movie"),
+                                _ => true,
+                            };
+                            if !keep {
+                                return None;
+                            }
+                            let raw_date = schedule_date_str(&it);
+                            Some(render_radar_card(app, it, ev, raw_date, drawer_busy))
+                        })
+                        .collect();
+                    let body = if cards.is_empty() {
+                        empty_state(
+                            "Nothing matching filter",
+                            "Try another filter or sync Horizon sources to discover upcoming titles.",
+                        )
+                    } else {
+                        el("stack", cards)
+                    };
+                    el(
+                        "stack",
+                        vec![preview_banner, el("row", vec![filter_bar]), body],
+                    )
+                }
+            }));
+
+            sv::radar_drawer(
+                open,
+                vec![curate_dry_btn, curate_apply_btn, close_btn],
+                vec![recent_tab_btn, conflicts_tab_btn],
+                body_content,
+            )
+        }),
+    )
 }

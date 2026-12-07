@@ -1476,6 +1476,7 @@ pub(crate) struct ManagedIndexer {
     pub(crate) protocol: String,
     pub(crate) privacy: Option<String>,
     pub(crate) implementation: Option<String>,
+    pub(crate) preset_id: Option<String>,
     pub(crate) categories_count: usize,
     pub(crate) stats: Option<serde_json::Value>,
     pub(crate) searchable: bool,
@@ -1486,16 +1487,53 @@ struct IndexerMeta {
     protocol: String,
     privacy: Option<String>,
     implementation: Option<String>,
+    preset_id: Option<String>,
     categories_count: usize,
     stats: Option<serde_json::Value>,
     searchable: bool,
     supported_id_schemes: Vec<ExternalIdScheme>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfiguredCredentialsView {
+    pub api_key: bool,
+    pub api_user: bool,
+    pub passkey: bool,
+    pub cookie: bool,
+}
+
+pub fn is_sensitive_extra_param_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    k.contains("pass")
+        || k.contains("key")
+        || k.contains("token")
+        || k.contains("secret")
+        || k.contains("cookie")
+        || k.contains("pid")
+}
+
+fn redact_extra_params(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    raw.iter()
+        .map(|(k, v)| {
+            let val = if is_sensitive_extra_param_key(k) {
+                "***".to_string()
+            } else {
+                monarr_core::redact_embedded_urls(v)
+            };
+            (k.clone(), val)
+        })
+        .collect()
+}
+
+fn has_non_empty_secret(secret: Option<&SecretString>) -> bool {
+    secret.is_some_and(|s| !s.expose_secret().trim().is_empty())
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct IndexerStatusView {
     pub id: String,
     pub name: String,
+    pub preset_id: Option<String>,
     pub kind: String,
     pub enabled: bool,
     pub searchable: bool,
@@ -1509,6 +1547,11 @@ pub struct IndexerStatusView {
     pub privacy: Option<String>,
     pub implementation: Option<String>,
     pub categories_count: usize,
+    pub categories: Vec<u32>,
+    pub requests_per_minute: u32,
+    pub burst: u32,
+    pub max_queries_per_hour: Option<u32>,
+    pub interactive_reserve: Option<u32>,
     pub stats: Option<serde_json::Value>,
     pub domain: Option<String>,
     pub hunt_enabled: bool,
@@ -1517,6 +1560,9 @@ pub struct IndexerStatusView {
     pub seed_ratio: Option<f64>,
     pub seed_time_mins: Option<u64>,
     pub flaresolverr_enabled: bool,
+    pub flaresolverr_forbidden: bool,
+    pub extra_params: BTreeMap<String, String>,
+    pub configured_credentials: ConfiguredCredentialsView,
     pub torznab_path: Option<String>,
 }
 
@@ -1526,9 +1572,14 @@ pub struct RuntimeIndexerPatch {
     pub url: Option<String>,
     pub priority: Option<i32>,
     pub requests_per_minute: Option<u32>,
+    pub burst: Option<u32>,
     pub categories: Option<Vec<u32>>,
+    pub max_queries_per_hour: Option<u32>,
+    pub interactive_reserve: Option<u32>,
     pub enabled: Option<bool>,
     pub hunt_enabled: Option<bool>,
+    pub privacy: Option<String>,
+    pub preset_id: Option<String>,
     pub seed_ratio: Option<f64>,
     pub seed_time_mins: Option<u64>,
     pub flaresolverr_enabled: Option<bool>,
@@ -1571,6 +1622,16 @@ struct RuntimeIndexerEntry {
     source_app: String,
     privacy: Option<String>,
     implementation: Option<String>,
+    preset_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeIndexerSnapshot {
+    pub cfg: IndexerConfig,
+    pub source_app: String,
+    pub privacy: Option<String>,
+    pub implementation: Option<String>,
+    pub preset_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1898,6 +1959,7 @@ impl IndexerHub {
             protocol: meta.protocol,
             privacy: meta.privacy,
             implementation: meta.implementation,
+            preset_id: meta.preset_id,
             categories_count: meta.categories_count,
             stats: meta.stats,
             searchable: meta.searchable,
@@ -1927,6 +1989,7 @@ impl IndexerHub {
                         protocol,
                         privacy: None,
                         implementation: None,
+                        preset_id: None,
                         categories_count,
                         stats: None,
                         searchable: true,
@@ -1981,6 +2044,7 @@ impl IndexerHub {
                 protocol,
                 privacy: entry.privacy.or(default_privacy),
                 implementation: entry.implementation.or(default_impl),
+                preset_id: entry.preset_id,
                 categories_count,
                 stats: None,
                 searchable: true,
@@ -2449,6 +2513,7 @@ impl IndexerHub {
                     protocol,
                     privacy,
                     implementation,
+                    preset_id: None,
                     categories_count,
                     stats,
                     searchable: true,
@@ -2573,6 +2638,7 @@ impl IndexerHub {
                     protocol,
                     privacy,
                     implementation,
+                    preset_id: None,
                     categories_count,
                     stats: None,
                     searchable: false,
@@ -2755,14 +2821,23 @@ impl IndexerHub {
             .into_iter()
             .map(|r| (r.indexer_id.clone(), r))
             .collect();
-        let native_map = telemetry::list_native_indexer_telemetry(&self.db).await?;
+        let native_rows: HashMap<String, monarr_db::NativeIndexerRow> = self
+            .db
+            .list_native_indexers()
+            .await?
+            .into_iter()
+            .map(|r| (r.id.clone(), r))
+            .collect();
 
         let mut guard = self.indexers.write().await;
         for m in guard.iter_mut() {
             if let Some(h) = health_map.get(&m.cfg.id) {
                 telemetry::hydrate_circuit_breaker(&m.breaker, h);
             }
-            if let Some(nt) = native_map.get(&m.cfg.id) {
+            if let Some(nt) = native_rows.get(&m.cfg.id) {
+                if m.preset_id.is_none() {
+                    m.preset_id = nt.preset_id.clone();
+                }
                 if m.cfg.seed_ratio.is_none() {
                     m.cfg.seed_ratio = nt.seed_ratio;
                 }
@@ -2782,7 +2857,7 @@ impl IndexerHub {
 
     /// Dynamically register or replace an indexer managed at runtime (e.g. from encrypted vault secrets).
     pub async fn upsert_runtime_indexer(&self, cfg: IndexerConfig) -> String {
-        self.upsert_runtime_indexer_with_meta(cfg, "vault", None, None)
+        self.upsert_runtime_indexer_with_preset(cfg, "vault", None, None, None)
             .await
     }
 
@@ -2794,12 +2869,26 @@ impl IndexerHub {
         privacy: Option<String>,
         implementation: Option<String>,
     ) -> String {
+        self.upsert_runtime_indexer_with_preset(cfg, source_app, privacy, implementation, None)
+            .await
+    }
+
+    /// Dynamically register or replace a runtime indexer with explicit source/privacy/implementation/preset metadata.
+    pub async fn upsert_runtime_indexer_with_preset(
+        &self,
+        cfg: IndexerConfig,
+        source_app: &str,
+        privacy: Option<String>,
+        implementation: Option<String>,
+        preset_id: Option<String>,
+    ) -> String {
         let id = cfg.id.clone();
         let entry = RuntimeIndexerEntry {
             cfg,
             source_app: source_app.to_string(),
             privacy,
             implementation,
+            preset_id,
         };
         self.runtime_configs
             .write()
@@ -2829,6 +2918,29 @@ impl IndexerHub {
         Self::retain_active_indexers(&mut guard);
         self.refresh_btn_client_slot(&guard);
         id
+    }
+
+    pub async fn runtime_indexer_snapshot(&self, id: &str) -> Option<RuntimeIndexerSnapshot> {
+        if let Some(entry) = self.runtime_configs.read().await.get(id).cloned() {
+            return Some(RuntimeIndexerSnapshot {
+                cfg: entry.cfg,
+                source_app: entry.source_app,
+                privacy: entry.privacy,
+                implementation: entry.implementation,
+                preset_id: entry.preset_id,
+            });
+        }
+        let guard = self.indexers.read().await;
+        guard
+            .iter()
+            .find(|m| m.cfg.id == id)
+            .map(|m| RuntimeIndexerSnapshot {
+                cfg: m.cfg.clone(),
+                source_app: m.source_app.clone(),
+                privacy: m.privacy.clone(),
+                implementation: m.implementation.clone(),
+                preset_id: m.preset_id.clone(),
+            })
     }
 
     pub async fn remove_runtime_indexer(&self, id: &str) -> bool {
@@ -2861,12 +2973,16 @@ impl IndexerHub {
                     source_app: m.source_app.clone(),
                     privacy: m.privacy.clone(),
                     implementation: m.implementation.clone(),
+                    preset_id: m.preset_id.clone(),
                 }
             }
         };
 
         if let Some(name) = patch.name {
-            entry.cfg.name = name;
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                entry.cfg.name = trimmed.to_string();
+            }
         }
         if let Some(url) = patch.url {
             validate_indexer_url(&url, id)?;
@@ -2878,8 +2994,17 @@ impl IndexerHub {
         if let Some(rpm) = patch.requests_per_minute {
             entry.cfg.requests_per_minute = rpm.max(1);
         }
+        if let Some(burst) = patch.burst {
+            entry.cfg.burst = burst.max(1);
+        }
         if let Some(cats) = patch.categories {
             entry.cfg.categories = cats;
+        }
+        if let Some(max_qph) = patch.max_queries_per_hour {
+            entry.cfg.max_queries_per_hour = (max_qph > 0).then_some(max_qph);
+        }
+        if let Some(reserve) = patch.interactive_reserve {
+            entry.cfg.interactive_reserve = (reserve > 0).then_some(reserve);
         }
         if let Some(enabled) = patch.enabled {
             entry.cfg.enabled = enabled;
@@ -2887,11 +3012,22 @@ impl IndexerHub {
         if let Some(hunt) = patch.hunt_enabled {
             entry.cfg.hunt_enabled = hunt;
         }
+        if let Some(privacy) = patch.privacy {
+            let p = privacy.trim().to_ascii_lowercase();
+            if !p.is_empty() {
+                entry.cfg.ignore_env_proxy = Some(p == "private");
+                entry.privacy = Some(p);
+            }
+        }
+        if let Some(preset_id) = patch.preset_id {
+            let p = preset_id.trim();
+            entry.preset_id = (!p.is_empty()).then(|| p.to_string());
+        }
         if patch.seed_ratio.is_some() {
-            entry.cfg.seed_ratio = patch.seed_ratio;
+            entry.cfg.seed_ratio = patch.seed_ratio.filter(|r| r.is_finite() && *r > 0.0);
         }
         if patch.seed_time_mins.is_some() {
-            entry.cfg.seed_time_mins = patch.seed_time_mins;
+            entry.cfg.seed_time_mins = patch.seed_time_mins.filter(|&m| m > 0);
         }
         if let Some(fs) = patch.flaresolverr_enabled {
             if fs
@@ -2906,20 +3042,48 @@ impl IndexerHub {
                 )));
             }
             entry.cfg.flaresolverr_enabled = fs;
+        } else if entry.cfg.flaresolverr_enabled
+            && flaresolverr::is_flaresolverr_forbidden(
+                entry.cfg.kind,
+                &entry.cfg.url,
+                &entry.cfg.name,
+            )
+        {
+            entry.cfg.flaresolverr_enabled = false;
         }
         if let Some(extra) = patch.extra_params {
-            entry.cfg.extra_params = extra;
+            let mut merged = BTreeMap::new();
+            for (k, v) in extra {
+                let trimmed_key = k.trim();
+                if trimmed_key.is_empty() {
+                    continue;
+                }
+                if is_sensitive_extra_param_key(trimmed_key) && v.trim() == "***" {
+                    if let Some(prev) = entry.cfg.extra_params.get(trimmed_key) {
+                        merged.insert(trimmed_key.to_string(), prev.clone());
+                    }
+                    continue;
+                }
+                merged.insert(trimmed_key.to_string(), v);
+            }
+            entry.cfg.extra_params = merged;
         }
-        if let Some(k) = patch.api_key.filter(|s| !s.is_empty()) {
+        let clean_secret = |opt: Option<SecretString>| -> Option<SecretString> {
+            opt.filter(|s| {
+                let t = s.expose_secret().trim();
+                !t.is_empty() && t != "***"
+            })
+        };
+        if let Some(k) = clean_secret(patch.api_key) {
             entry.cfg.api_key = Some(k);
         }
-        if let Some(u) = patch.api_user.filter(|s| !s.is_empty()) {
+        if let Some(u) = clean_secret(patch.api_user) {
             entry.cfg.api_user = Some(u);
         }
-        if let Some(p) = patch.passkey.filter(|s| !s.is_empty()) {
+        if let Some(p) = clean_secret(patch.passkey) {
             entry.cfg.passkey = Some(p);
         }
-        if let Some(c) = patch.cookie.filter(|s| !s.is_empty()) {
+        if let Some(c) = clean_secret(patch.cookie) {
             entry.cfg.cookie = Some(c);
         }
 
@@ -2932,11 +3096,12 @@ impl IndexerHub {
         )
         .await;
 
-        self.upsert_runtime_indexer_with_meta(
+        self.upsert_runtime_indexer_with_preset(
             entry.cfg,
             &entry.source_app,
             entry.privacy,
             entry.implementation,
+            entry.preset_id,
         )
         .await;
 
@@ -2979,9 +3144,14 @@ impl IndexerHub {
                 .into_iter()
                 .map(|r| (r.indexer_id.clone(), r))
                 .collect();
-        let native_map = telemetry::list_native_indexer_telemetry(&self.db)
+        let native_rows: HashMap<String, monarr_db::NativeIndexerRow> = self
+            .db
+            .list_native_indexers()
             .await
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.id.clone(), r))
+            .collect();
         let torznab_enabled = self.enable_torznab_proxy.load(AtomicOrdering::Relaxed);
 
         let guard = self.indexers.read().await;
@@ -3025,17 +3195,23 @@ impl IndexerHub {
                         "lastError": health_row.and_then(|h| h.last_error.as_deref()).map(monarr_core::redact_embedded_urls),
                     }))
                 });
-                let nt = native_map.get(&m.cfg.id);
+                let nt = native_rows.get(&m.cfg.id);
                 let supported_id_schemes = m
                     .capabilities
                     .supported_id_schemes
                     .iter()
                     .map(|s| format!("{s:?}").to_ascii_lowercase())
                     .collect();
+                let flaresolverr_forbidden =
+                    flaresolverr::is_flaresolverr_forbidden(m.cfg.kind, &m.cfg.url, &m.cfg.name);
 
                 IndexerStatusView {
                     id: m.cfg.id.clone(),
                     name: m.cfg.name.clone(),
+                    preset_id: m
+                        .preset_id
+                        .clone()
+                        .or_else(|| nt.and_then(|n| n.preset_id.clone())),
                     kind: m.client.kind_label().to_string(),
                     enabled: m.cfg.enabled,
                     searchable: m.searchable,
@@ -3049,6 +3225,11 @@ impl IndexerHub {
                     privacy: m.privacy.clone(),
                     implementation: m.implementation.clone(),
                     categories_count: m.categories_count,
+                    categories: m.cfg.categories.clone(),
+                    requests_per_minute: m.cfg.requests_per_minute,
+                    burst: m.cfg.burst,
+                    max_queries_per_hour: m.cfg.max_queries_per_hour,
+                    interactive_reserve: m.cfg.interactive_reserve,
                     stats,
                     domain: download::extract_domain(&m.cfg.url),
                     hunt_enabled: m.capabilities.hunt_enabled,
@@ -3059,8 +3240,17 @@ impl IndexerHub {
                         .cfg
                         .seed_time_mins
                         .or_else(|| nt.and_then(|n| n.seed_time_mins)),
-                    flaresolverr_enabled: m.cfg.flaresolverr_enabled
-                        || nt.is_some_and(|n| n.flaresolverr_enabled),
+                    flaresolverr_enabled: !flaresolverr_forbidden
+                        && (m.cfg.flaresolverr_enabled
+                            || nt.is_some_and(|n| n.flaresolverr_enabled)),
+                    flaresolverr_forbidden,
+                    extra_params: redact_extra_params(&m.cfg.extra_params),
+                    configured_credentials: ConfiguredCredentialsView {
+                        api_key: has_non_empty_secret(m.cfg.api_key.as_ref()),
+                        api_user: has_non_empty_secret(m.cfg.api_user.as_ref()),
+                        passkey: has_non_empty_secret(m.cfg.passkey.as_ref()),
+                        cookie: has_non_empty_secret(m.cfg.cookie.as_ref()),
+                    },
                     torznab_path: torznab_enabled.then(|| format!("/torznab/{}/api", m.cfg.id)),
                 }
             })
@@ -5645,5 +5835,162 @@ mod tests {
         assert!(hub_restarted.list_status().await[0]
             .circuit_open_until
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn status_view_exposes_hydrated_fields_redacts_secrets_and_enforces_flaresolverr_policy()
+    {
+        let db = Database::open_in_memory().unwrap();
+        let hub = IndexerHub::from_configs(&[], db, EventBus::default()).unwrap();
+
+        let mut extra = BTreeMap::new();
+        extra.insert("pid".to_string(), "raw-avz-pid-secret".to_string());
+        extra.insert("api_token".to_string(), "raw-tok-secret".to_string());
+        extra.insert("my_passkey".to_string(), "raw-pass-secret".to_string());
+        extra.insert(
+            "session_cookie".to_string(),
+            "raw-cookie-secret".to_string(),
+        );
+        extra.insert("secret_note".to_string(), "raw-note-secret".to_string());
+        extra.insert("freeleech_only".to_string(), "true".to_string());
+
+        hub.upsert_runtime_indexer_with_preset(
+            IndexerConfig {
+                id: "avz-test".into(),
+                name: "AvistaZ".into(),
+                kind: IndexerKind::Avistaz,
+                url: "https://avistaz.to".into(),
+                api_user: Some(SecretString::new("alice")),
+                passkey: Some(SecretString::new("pw-secret")),
+                extra_params: extra,
+                categories: vec![2000, 5000],
+                requests_per_minute: 12,
+                burst: 4,
+                max_queries_per_hour: Some(200),
+                interactive_reserve: Some(25),
+                seed_ratio: Some(1.5),
+                seed_time_mins: Some(2880),
+                flaresolverr_enabled: true,
+                ..Default::default()
+            },
+            "native",
+            Some("private".into()),
+            Some("avistaz".into()),
+            Some("avistaz".into()),
+        )
+        .await;
+
+        hub.upsert_runtime_indexer_with_preset(
+            IndexerConfig {
+                id: "ptp-test".into(),
+                name: "PassThePopcorn".into(),
+                kind: IndexerKind::Ptp,
+                url: "https://passthepopcorn.me".into(),
+                api_user: Some(SecretString::new("ptp-u")),
+                api_key: Some(SecretString::new("ptp-k")),
+                flaresolverr_enabled: true,
+                ..Default::default()
+            },
+            "native",
+            Some("private".into()),
+            Some("ptp".into()),
+            Some("ptp".into()),
+        )
+        .await;
+
+        let statuses = hub.list_status().await;
+        let avz = statuses.iter().find(|s| s.id == "avz-test").unwrap();
+        assert_eq!(avz.preset_id.as_deref(), Some("avistaz"));
+        assert_eq!(avz.categories, vec![2000, 5000]);
+        assert_eq!(avz.requests_per_minute, 12);
+        assert_eq!(avz.burst, 4);
+        assert_eq!(avz.max_queries_per_hour, Some(200));
+        assert_eq!(avz.interactive_reserve, Some(25));
+        assert!(!avz.flaresolverr_forbidden);
+        assert!(avz.flaresolverr_enabled);
+        assert_eq!(
+            avz.configured_credentials,
+            ConfiguredCredentialsView {
+                api_key: false,
+                api_user: true,
+                passkey: true,
+                cookie: false,
+            }
+        );
+        assert_eq!(avz.extra_params.get("pid").map(String::as_str), Some("***"));
+        assert_eq!(
+            avz.extra_params.get("api_token").map(String::as_str),
+            Some("***")
+        );
+        assert_eq!(
+            avz.extra_params.get("my_passkey").map(String::as_str),
+            Some("***")
+        );
+        assert_eq!(
+            avz.extra_params.get("session_cookie").map(String::as_str),
+            Some("***")
+        );
+        assert_eq!(
+            avz.extra_params.get("secret_note").map(String::as_str),
+            Some("***")
+        );
+        assert_eq!(
+            avz.extra_params.get("freeleech_only").map(String::as_str),
+            Some("true")
+        );
+
+        let ptp = statuses.iter().find(|s| s.id == "ptp-test").unwrap();
+        assert!(ptp.flaresolverr_forbidden);
+        assert!(!ptp.flaresolverr_enabled);
+        assert!(ptp.configured_credentials.api_user);
+        assert!(ptp.configured_credentials.api_key);
+
+        let policy_err = hub
+            .patch_runtime_indexer(
+                "ptp-test",
+                RuntimeIndexerPatch {
+                    flaresolverr_enabled: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(policy_err, MonarrError::Policy(_)));
+
+        let mut patched_extra = BTreeMap::new();
+        patched_extra.insert("pid".to_string(), "***".to_string());
+        patched_extra.insert("freeleech_only".to_string(), "false".to_string());
+        let patched = hub
+            .patch_runtime_indexer(
+                "avz-test",
+                RuntimeIndexerPatch {
+                    burst: Some(7),
+                    max_queries_per_hour: Some(250),
+                    interactive_reserve: Some(40),
+                    privacy: Some("semi-private".into()),
+                    preset_id: Some("cinemaz".into()),
+                    extra_params: Some(patched_extra),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(patched.burst, 7);
+        assert_eq!(patched.max_queries_per_hour, Some(250));
+        assert_eq!(patched.interactive_reserve, Some(40));
+        assert_eq!(patched.privacy.as_deref(), Some("semi-private"));
+        assert_eq!(patched.preset_id.as_deref(), Some("cinemaz"));
+        assert_eq!(
+            patched
+                .extra_params
+                .get("freeleech_only")
+                .map(String::as_str),
+            Some("false")
+        );
+        let snap = hub.runtime_indexer_snapshot("avz-test").await.unwrap();
+        assert_eq!(
+            snap.cfg.extra_params.get("pid").map(String::as_str),
+            Some("raw-avz-pid-secret")
+        );
     }
 }

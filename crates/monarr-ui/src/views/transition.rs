@@ -3,7 +3,7 @@ use crate::api::{
     i_field, s_field, set_stored, short_iso_time, url_encode,
 };
 use crate::shell::hydrate_shell;
-use crate::state::AppState;
+use crate::state::{AppState, Route, SettingsTab};
 use crate::views::schedule::kit::*;
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -68,6 +68,20 @@ struct TxCtx {
     busy: RwSignal<bool>,
     selected_domains: RwSignal<BTreeSet<String>>,
     stored_session: RwSignal<String>,
+    action_err: RwSignal<Option<String>>,
+    probe_localhost: RwSignal<bool>,
+    use_default_paths: RwSignal<bool>,
+    custom_docker: RwSignal<bool>,
+    docker_target: RwSignal<String>,
+    search_roots: RwSignal<String>,
+    compose_files: RwSignal<String>,
+    remote_kind: RwSignal<String>,
+    remote_url: RwSignal<String>,
+    remote_apps: RwSignal<Vec<(String, String)>>,
+}
+
+fn short_id(raw: &str) -> String {
+    raw.chars().take(8).collect()
 }
 
 fn normalize_domain(raw: &str) -> String {
@@ -188,11 +202,145 @@ async fn refresh_tx_state(ctx: TxCtx, app: Option<AppState>) {
     }
 }
 
+fn count_discover_overrides(ctx: TxCtx) -> usize {
+    usize::from(!ctx.probe_localhost.get())
+        + usize::from(!ctx.use_default_paths.get())
+        + usize::from(ctx.custom_docker.get())
+        + parse_path_list(&ctx.search_roots.get()).len()
+        + parse_path_list(&ctx.compose_files.get()).len()
+        + ctx.remote_apps.get().len()
+}
+
+fn is_session_active(st: &Value) -> bool {
+    let phase = s_field(st, &["phase"]);
+    let has_phase = !phase.is_empty() && phase != "idle";
+    has_phase || st.get("discovery").is_some_and(Value::is_object)
+}
+
+fn details_el(
+    cls: &'static str,
+    summary_style: &'static str,
+    summary: AnyView,
+    body: AnyView,
+) -> AnyView {
+    view! {
+        <details class=cls>
+            <summary style=summary_style>{summary}</summary>
+            {body}
+        </details>
+    }
+    .into_any()
+}
+
+fn tablist_div(cls: &'static str, aria: &'static str, child: AnyView) -> AnyView {
+    view! { <div class=cls role="tablist" aria-label=aria>{child}</div> }.into_any()
+}
+
+fn div_title_s(cls: &'static str, style: &'static str, title: String, text: String) -> AnyView {
+    view! { <div class=cls style=style title=title>{text}</div> }.into_any()
+}
+
+fn guarantee_card(title: &'static str, detail: &'static str) -> AnyView {
+    el_s(
+        "subbox stack",
+        "gap:4px;",
+        vec![
+            div_ts("field-label", "color:var(--ink-1);", title.to_string()),
+            div_t("field-hint", detail.to_string()),
+        ],
+    )
+}
+
+fn orientation_body(app: AppState) -> AnyView {
+    el(
+        "explainer-banner",
+        vec![el_s(
+            "explainer-banner-body",
+            "gap:10px;",
+            vec![
+                el_s(
+                    "row",
+                    "gap:8px;",
+                    vec![
+                        strong_s(
+                            "font-size:var(--text-md);",
+                            "What is Transition Studio?".to_string(),
+                        ),
+                        span_t("badge info", "Optional Guided Wizard".to_string()),
+                    ],
+                ),
+                div_ts(
+                    "",
+                    "font-size:var(--text-sm);color:var(--ink-2);line-height:1.45;",
+                    "Transition Studio is a safe, guided migration wizard for moving from an existing *arr stack (Sonarr, Radarr, Prowlarr, Bazarr, autobrr, cross-seed, qBittorrent, Overseerr, Plex) into Monarr.".to_string(),
+                ),
+                el_s(
+                    "",
+                    "display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:8px;width:100%;",
+                    vec![
+                        guarantee_card(
+                            "1. Read-Only Discovery",
+                            "Scans running containers/configs without editing or stopping your legacy apps.",
+                        ),
+                        guarantee_card(
+                            "2. Parallel Shadow Sync",
+                            "Verifies zero-copy hardlink compatibility and mirrors catalogs safely before touching live traffic.",
+                        ),
+                        guarantee_card(
+                            "3. Reversible Cutover",
+                            "Checks parity scores first and gives a 1-click rollback plan if anything looks off.",
+                        ),
+                    ],
+                ),
+                el_s(
+                    "row",
+                    "gap:8px;padding-top:2px;",
+                    vec![
+                        span_kids(
+                            "field-hint",
+                            vec![
+                                strong_t("Already native? ".to_string()),
+                                text("Starting fresh or already managing everything directly in Monarr? You can skip Transition Studio — nothing here is required."),
+                            ],
+                        ),
+                        btn("btn xs", "Open Setup", move || {
+                            app.navigate(Route::Settings(SettingsTab::Setup));
+                        }),
+                    ],
+                ),
+            ],
+        )],
+    )
+}
+
+fn orientation_banner(ctx: TxCtx, app: AppState) -> AnyView {
+    dyn_v(move || {
+        let st = ctx.status_val.get();
+        if !is_session_active(&st) {
+            orientation_body(app)
+        } else {
+            details_el(
+                "subbox stack",
+                "cursor:pointer;font-weight:600;font-size:var(--text-sm);color:var(--ink-2);",
+                span_kids(
+                    "flex wrap",
+                    vec![
+                        text("About Transition Studio & Safety Guarantees"),
+                        span_t("badge info", "3 Safety Guarantees".to_string()),
+                    ],
+                ),
+                el_s("", "margin-top:4px;", vec![orientation_body(app)]),
+            )
+        }
+    })
+}
+
 fn step_tab_btn(
     ctx: TxCtx,
     idx: u8,
     num: &'static str,
     title: &'static str,
+    subtitle: &'static str,
     active: bool,
     done: bool,
 ) -> AnyView {
@@ -203,11 +351,21 @@ fn step_tab_btn(
     } else {
         "step-pill"
     };
-    let num_lbl = if done {
-        format!("{num} ✓")
+    let state_lbl = if done {
+        "Done ✓"
+    } else if active {
+        "Current"
     } else {
-        num.to_string()
+        "Pending"
     };
+    let state_style = if done {
+        "color:var(--ok-fg);"
+    } else if active {
+        "color:var(--accent-fg);"
+    } else {
+        ""
+    };
+    let heading = format!("{num} · {title}");
     view! {
         <button
             class=cls
@@ -220,8 +378,9 @@ fn step_tab_btn(
                 ctx.active_step.set(idx);
             }
         >
-            <span class="step-num">{num_lbl}</span>
-            <span style="font-weight:600;font-size:13px;">{title}</span>
+            <span class="step-num" style=state_style>{state_lbl}</span>
+            <span style="font-weight:600;font-size:13px;color:var(--ink-1);min-width:0;">{heading}</span>
+            <span class="field-hint" style="min-width:0;line-height:1.3;">{subtitle}</span>
         </button>
     }
     .into_any()
@@ -234,6 +393,170 @@ fn progress_bar(fill_cls: &'static str, pct: i64) -> AnyView {
         </div>
     }
     .into_any()
+}
+
+fn fallback_structured(value: Value, empty_hint: &'static str) -> AnyView {
+    details_el(
+        "debug-raw",
+        "",
+        text("Inspect structured payload & raw JSON"),
+        el_s(
+            "",
+            "margin-top:8px;",
+            vec![structured(value, empty_hint, true)],
+        ),
+    )
+}
+
+fn checklist_row(tone: &'static str, status_lbl: String, title: String, detail: String) -> AnyView {
+    el(
+        "subbox row",
+        vec![
+            el_s(
+                "stack",
+                "min-width:0;gap:3px;flex:1 1 220px;",
+                if detail.is_empty() {
+                    vec![div_ts(
+                        "sensitive-text",
+                        "font-size:12.5px;font-weight:600;",
+                        title,
+                    )]
+                } else {
+                    vec![
+                        div_ts("sensitive-text", "font-size:12.5px;font-weight:600;", title),
+                        div_t("field-hint sensitive-text", detail),
+                    ]
+                },
+            ),
+            status_badge(tone, status_lbl),
+        ],
+    )
+}
+
+fn bullet_banner(tone_cls: &'static str, heading: &'static str, items: Vec<String>) -> AnyView {
+    if items.is_empty() {
+        return empty();
+    }
+    let rows: Vec<AnyView> = items
+        .into_iter()
+        .map(|msg| div_t("sensitive-text", format!("• {msg}")))
+        .collect();
+    el(
+        tone_cls,
+        vec![el_s(
+            "stack",
+            "width:100%;gap:4px;",
+            vec![strong_t(heading.to_string()), el("stack", rows)],
+        )],
+    )
+}
+
+fn pill_strip(title: &'static str, items: Vec<String>, cls: &'static str) -> AnyView {
+    if items.is_empty() {
+        return empty();
+    }
+    let chips: Vec<AnyView> = items.into_iter().map(|it| span_t(cls, it)).collect();
+    el(
+        "subbox stack",
+        vec![
+            div_t("field-label", title.to_string()),
+            el("chip-bar", chips),
+        ],
+    )
+}
+
+fn cmd_runbook_checklist(
+    items: &[Value],
+    cmd_key: &'static str,
+    copy_all_label: &'static str,
+    toast_msg: &'static str,
+    empty_msg: &'static str,
+    app: AppState,
+) -> AnyView {
+    let entries: Vec<(String, String, String, String)> = items
+        .iter()
+        .filter_map(|it| {
+            let cmd = s_field(it, &[cmd_key]).trim().to_string();
+            if cmd.is_empty() {
+                return None;
+            }
+            let name = s_field(it, &["app_name", "name", "app_id"]).to_string();
+            let kind = s_field(it, &["kind"]).to_string();
+            let dom = s_field(it, &["domain"]).to_string();
+            Some((name, kind, dom, cmd))
+        })
+        .collect();
+
+    if entries.is_empty() {
+        return div_t("field-hint", empty_msg.to_string());
+    }
+
+    let joined = entries
+        .iter()
+        .map(|(_, _, _, cmd)| cmd.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let rows: Vec<AnyView> = entries
+        .into_iter()
+        .map(|(name, kind, dom, cmd)| {
+            let copy_val = cmd.clone();
+            let header_lbl = if kind.is_empty() {
+                name
+            } else {
+                format!("{name} ({kind})")
+            };
+            el(
+                "subbox stack",
+                vec![
+                    el_s(
+                        "row",
+                        "flex-wrap:nowrap;align-items:center;gap:8px;",
+                        vec![
+                            el(
+                                "flex wrap",
+                                vec![
+                                    strong_cls("trunc sensitive-text", header_lbl),
+                                    if dom.is_empty() {
+                                        empty()
+                                    } else {
+                                        span_t("badge mono", dom)
+                                    },
+                                ],
+                            ),
+                            btn_s("btn xs", "Copy".to_string(), move || {
+                                copy_to_clipboard(app, &copy_val, "Copied command");
+                            }),
+                        ],
+                    ),
+                    div_ts(
+                        "mono sensitive-text",
+                        "font-size:12px;word-break:break-all;color:var(--ink-2);",
+                        cmd,
+                    ),
+                ],
+            )
+        })
+        .collect();
+
+    el(
+        "stack",
+        vec![
+            el(
+                "row",
+                vec![
+                    span_t(
+                        "field-label",
+                        format!("Legacy Service Commands ({})", rows.len()),
+                    ),
+                    btn("btn sm", copy_all_label, move || {
+                        copy_to_clipboard(app, &joined, toast_msg);
+                    }),
+                ],
+            ),
+            el("stack", rows),
+        ],
+    )
 }
 
 fn secret_slot_row(
@@ -306,32 +629,6 @@ fn domain_checkbox(
     .into_any()
 }
 
-fn copy_cmd_panel(
-    res: Value,
-    arr_key: &'static str,
-    cmd_key: &'static str,
-    btn_label: &'static str,
-    toast_msg: &'static str,
-    empty_hint: &'static str,
-    app: AppState,
-) -> AnyView {
-    let joined = arr_field(&res, &[arr_key])
-        .iter()
-        .filter_map(|x| x.get(cmd_key).and_then(Value::as_str))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let btn_cls = if joined.is_empty() { "hidden" } else { "btn sm" };
-    el(
-        "stack",
-        vec![
-            btn(btn_cls, btn_label, move || {
-                copy_to_clipboard(app, &joined, toast_msg);
-            }),
-            structured(res, empty_hint, true),
-        ],
-    )
-}
-
 #[component]
 pub fn TransitionWorkspace() -> impl IntoView {
     let app = expect_context::<AppState>();
@@ -347,6 +644,16 @@ pub fn TransitionWorkspace() -> impl IntoView {
         busy: RwSignal::new(false),
         selected_domains: RwSignal::new(BTreeSet::<String>::new()),
         stored_session: RwSignal::new(get_stored(STORE_SESSION_KEY).unwrap_or_default()),
+        action_err: RwSignal::new(None),
+        probe_localhost: RwSignal::new(true),
+        use_default_paths: RwSignal::new(true),
+        custom_docker: RwSignal::new(false),
+        docker_target: RwSignal::new("/var/run/docker.sock".to_string()),
+        search_roots: RwSignal::new(String::new()),
+        compose_files: RwSignal::new(String::new()),
+        remote_kind: RwSignal::new("sonarr".to_string()),
+        remote_url: RwSignal::new(String::new()),
+        remote_apps: RwSignal::new(Vec::<(String, String)>::new()),
     };
 
     Effect::new(move |_| {
@@ -368,7 +675,7 @@ pub fn TransitionWorkspace() -> impl IntoView {
                             el(
                                 "flex wrap",
                                 vec![
-                                    div_t("card-title", "Zero-Config Transition Studio".to_string()),
+                                    div_t("card-title", "Transition Studio".to_string()),
                                     dyn_v(move || {
                                         let st = ctx.status_val.get();
                                         let (tone, lbl) = phase_meta(s_field(&st, &["phase"]));
@@ -382,14 +689,20 @@ pub fn TransitionWorkspace() -> impl IntoView {
                                         let meta = if shown.is_empty() {
                                             format!("{vc} Vault")
                                         } else {
-                                            format!(
-                                                "Session {} · {vc} Vault",
-                                                &shown[..shown.len().min(8)]
-                                            )
+                                            format!("Session {} · {vc} Vault", short_id(&shown))
                                         };
+                                        let updated = short_iso_time(s_field(&st, &["updated_at"]));
                                         vec![
                                             status_badge(tone, lbl.to_string()),
                                             span_t("badge mono sensitive-text", meta),
+                                            if updated.is_empty() {
+                                                empty()
+                                            } else {
+                                                span_t(
+                                                    "field-hint mono",
+                                                    format!("Updated {updated}"),
+                                                )
+                                            },
                                         ]
                                         .into_any()
                                     }),
@@ -397,11 +710,12 @@ pub fn TransitionWorkspace() -> impl IntoView {
                             ),
                             div_t(
                                 "card-sub",
-                                "Discover *arr/downloaders/Plex, verify hardlinks & Shadow Sync, seal Vault secrets & parity score, then cut over or roll back.".to_string(),
+                                "Guided, read-only-first migration from *arr, downloaders & Plex into Monarr with parity checks and 1-click rollback.".to_string(),
                             ),
                         ],
                     ),
                     btn_busy("btn sm", "Refresh", ctx.busy, move || {
+                        ctx.action_err.set(None);
                         spawn_local(async move {
                             refresh_tx_state(ctx, None).await;
                         });
@@ -428,30 +742,75 @@ pub fn TransitionWorkspace() -> impl IntoView {
                     "",
                     vec![
                         strong_t("Runtime Mutations Locked".to_string()),
-                        text(" — discovery and dry-run previews work; live apply requires unlocking mutations."),
+                        text(" — discovery and dry-run previews work; live shadow sync, secret sealing, cutover, and rollback require unlocking mutations in System settings."),
                     ],
                 )],
             ),
-            view! {
-                <div class="stepper-rail" role="tablist" aria-label="Transition Steps">
-                    {dyn_v(move || {
-                        let st = ctx.status_val.get();
-                        let phase = s_field(&st, &["phase"]);
-                        let cur = ctx.active_step.get();
-                        let tabs: Vec<AnyView> = [
-                            (1u8, "Step 1", "Discover Stack", st.get("discovery").is_some_and(Value::is_object)),
-                            (2u8, "Step 2", "Topology, Plan & Shadow", matches!(phase, "shadow_synced" | "parity_verified" | "cutover_ready" | "cut_over")),
-                            (3u8, "Step 3", "Secrets & Parity", matches!(phase, "cutover_ready" | "cut_over") || st.get("parity").is_some_and(|p| p.get("overall_score").is_some())),
-                            (4u8, "Step 4", "Cutover & Rollback", phase == "cut_over"),
-                        ]
-                        .into_iter()
-                        .map(|(idx, num, title, done)| step_tab_btn(ctx, idx, num, title, cur == idx, done))
-                        .collect();
-                        tabs.into_any()
-                    })}
-                </div>
-            }
-            .into_any(),
+            dyn_v(move || match ctx.action_err.get() {
+                Some(err) => el(
+                    "banner danger",
+                    vec![
+                        span_kids(
+                            "sensitive-text",
+                            vec![
+                                strong_t("Action Failed: ".to_string()),
+                                span_t("", err),
+                            ],
+                        ),
+                        btn("btn xs", "Dismiss", move || ctx.action_err.set(None)),
+                    ],
+                ),
+                None => empty(),
+            }),
+            tablist_div(
+                "stepper-rail",
+                "Transition Steps",
+                dyn_v(move || {
+                    let st = ctx.status_val.get();
+                    let phase = s_field(&st, &["phase"]);
+                    let cur = ctx.active_step.get();
+                    let tabs: Vec<AnyView> = [
+                        (
+                            1u8,
+                            "Step 1",
+                            "Discover Stack",
+                            "Scan running *arr apps (read-only)",
+                            st.get("discovery").is_some_and(Value::is_object),
+                        ),
+                        (
+                            2u8,
+                            "Step 2",
+                            "Shadow Sync",
+                            "Verify hardlinks & mirror data",
+                            matches!(
+                                phase,
+                                "shadow_synced" | "parity_verified" | "cutover_ready" | "cut_over"
+                            ),
+                        ),
+                        (
+                            3u8,
+                            "Step 3",
+                            "Secrets & Parity",
+                            "Seal Vault keys & check parity",
+                            matches!(phase, "cutover_ready" | "cut_over")
+                                || st.get("parity").is_some_and(|p| p.get("overall_score").is_some()),
+                        ),
+                        (
+                            4u8,
+                            "Step 4",
+                            "Cut Over",
+                            "Switch live or roll back safely",
+                            phase == "cut_over",
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(idx, num, title, subtitle, done)| {
+                        step_tab_btn(ctx, idx, num, title, subtitle, cur == idx, done)
+                    })
+                    .collect();
+                    tabs.into_any()
+                }),
+            ),
         ],
     );
 
@@ -462,34 +821,28 @@ pub fn TransitionWorkspace() -> impl IntoView {
         _ => step_cutover_rollback(ctx, app),
     });
 
-    el("page-wrap", vec![header_card, step_body])
+    el(
+        "page-wrap",
+        vec![header_card, orientation_banner(ctx, app), step_body],
+    )
 }
 
 fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
-    let probe_localhost = RwSignal::new(true);
-    let use_default_paths = RwSignal::new(true);
-    let custom_docker = RwSignal::new(false);
-    let docker_target = RwSignal::new("/var/run/docker.sock".to_string());
-    let search_roots = RwSignal::new(String::new());
-    let compose_files = RwSignal::new(String::new());
-    let remote_kind = RwSignal::new("sonarr".to_string());
-    let remote_url = RwSignal::new(String::new());
-    let remote_apps = RwSignal::new(Vec::<(String, String)>::new());
-
     let run_discover = move || {
         if ctx.busy.get_untracked() {
             return;
         }
+        ctx.action_err.set(None);
         ctx.busy.set(true);
         let mut req = json!({
-            "probe_localhost": probe_localhost.get_untracked(),
-            "use_default_paths": use_default_paths.get_untracked(),
-            "search_roots": parse_path_list(&search_roots.get_untracked()),
-            "compose_files": parse_path_list(&compose_files.get_untracked()),
-            "remote_apps": remote_apps.get_untracked().into_iter().map(|(k, u)| json!({ "kind": k, "url": u })).collect::<Vec<_>>(),
+            "probe_localhost": ctx.probe_localhost.get_untracked(),
+            "use_default_paths": ctx.use_default_paths.get_untracked(),
+            "search_roots": parse_path_list(&ctx.search_roots.get_untracked()),
+            "compose_files": parse_path_list(&ctx.compose_files.get_untracked()),
+            "remote_apps": ctx.remote_apps.get_untracked().into_iter().map(|(k, u)| json!({ "kind": k, "url": u })).collect::<Vec<_>>(),
         });
-        if custom_docker.get_untracked() {
-            let dt = docker_target.get_untracked();
+        if ctx.custom_docker.get_untracked() {
+            let dt = ctx.docker_target.get_untracked();
             let t = dt.trim();
             if !t.is_empty() {
                 let k = if t.starts_with("http://")
@@ -528,7 +881,13 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                         apply_status_snapshot(ctx, v);
                     }
                 }
-                Err(e) => app.toast("danger", format!("Discovery failed: {e}")),
+                Err(e) => {
+                    let msg = format!(
+                        "Discovery failed: {e}. Check Docker socket/host permissions or custom remote URLs and retry."
+                    );
+                    ctx.action_err.set(Some(msg));
+                    app.toast("danger", format!("Discovery failed: {e}"));
+                }
             }
         });
     };
@@ -541,108 +900,183 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
     let scan_card = el(
         "card",
         vec![
-            card_head(
-                "1. Discover Existing Media Stack",
-                "Read-only scan of Docker, Compose/Unraid templates, local appdata, and remote *arr URLs",
-                vec![btn_dyn(
-                    || "btn primary",
-                    move || ctx.busy.get(),
-                    move || {
-                        if ctx.busy.get() {
-                            "Scanning...".to_string()
-                        } else {
-                            "Discover Stack".to_string()
-                        }
-                    },
-                    run_discover,
-                )],
-            ),
-            el(
-                "flex wrap",
+            el_s(
+                "subbox",
+                "border-color:var(--accent-border);display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;",
                 vec![
-                    checkbox_row("check-row", "Probe localhost ports", probe_localhost),
-                    checkbox_row(
-                        "check-row",
-                        "Scan default appdata & Docker socket",
-                        use_default_paths,
-                    ),
-                    checkbox_row("check-row", "Custom Docker socket / host", custom_docker),
-                ],
-            ),
-            el(
-                "two-col",
-                vec![
-                    field_input(
-                        "Custom Scan Roots",
-                        "/mnt/user/appdata, /opt/arr",
-                        search_roots,
-                    ),
-                    field_input(
-                        "Compose Files (optional)",
-                        "/srv/media/docker-compose.yml",
-                        compose_files,
-                    ),
-                ],
-            ),
-            el_cls_dyn(
-                move || if custom_docker.get() { "field" } else { "hidden" },
-                vec![
-                    view! { <label class="field-label">"Docker Socket / Host URL"</label> }
-                        .into_any(),
-                    input_sig(
-                        "text",
-                        "",
-                        "",
-                        "/var/run/docker.sock or tcp://127.0.0.1:2375",
-                        docker_target,
-                    ),
-                ],
-            ),
-            el(
-                "subbox stack",
-                vec![
-                    el(
-                        "flex wrap",
+                    el_s(
+                        "stack",
+                        "flex:1 1 280px;min-width:0;gap:5px;",
                         vec![
-                            select_sig("", "", app_opts, remote_kind),
-                            input_sig(
-                                "url",
-                                "",
-                                "flex:1;min-width:190px;",
-                                "Remote app URL (http://192.168.1.50:8989)",
-                                remote_url,
+                            el_s(
+                                "flex wrap",
+                                "gap:8px;",
+                                vec![
+                                    div_t("card-title", "Auto-Discover My Stack (Read-Only)".to_string()),
+                                    status_badge("ok", "Read-Only · Zero Config".to_string()),
+                                ],
                             ),
-                            btn("btn sm", "+ Add Remote", move || {
-                                let u = remote_url.get_untracked().trim().to_string();
-                                if u.is_empty() {
-                                    return;
+                            div_ts(
+                                "",
+                                "font-size:var(--text-sm);color:var(--ink-2);line-height:1.45;",
+                                "Probes localhost *arr/downloader ports and scans default Docker & appdata paths without mutating anything".to_string(),
+                            ),
+                            dyn_v(move || {
+                                let overrides = count_discover_overrides(ctx);
+                                if overrides == 0 {
+                                    span_t(
+                                        "field-hint",
+                                        "Using zero-config defaults (localhost ports + standard Docker/appdata roots).".to_string(),
+                                    )
+                                } else {
+                                    span_t(
+                                        "field-hint",
+                                        format!("{overrides} custom override(s) active in Advanced Scan Targets below."),
+                                    )
                                 }
-                                remote_apps.update(|l| l.push((remote_kind.get_untracked(), u)));
-                                remote_url.set(String::new());
                             }),
                         ],
                     ),
-                    el(
-                        "chip-bar",
-                        vec![dyn_v(move || {
-                            let chips: Vec<AnyView> = remote_apps
-                                .get()
-                                .into_iter()
-                                .enumerate()
-                                .map(|(idx, (k, u))| {
-                                    btn_s("chip sensitive-text", format!("{k} · {u} ×"), move || {
-                                        remote_apps.update(|l| {
-                                            if idx < l.len() {
-                                                l.remove(idx);
-                                            }
-                                        });
-                                    })
-                                })
-                                .collect();
-                            chips.into_any()
-                        })],
+                    el_s(
+                        "flex wrap",
+                        "flex-shrink:0;",
+                        vec![btn_dyn(
+                            || "btn primary",
+                            move || ctx.busy.get(),
+                            move || {
+                                if ctx.busy.get() {
+                                    "Scanning...".to_string()
+                                } else {
+                                    "Discover Stack".to_string()
+                                }
+                            },
+                            run_discover,
+                        )],
                     ),
                 ],
+            ),
+            details_el(
+                "subbox stack",
+                "cursor:pointer;font-weight:600;font-size:var(--text-sm);color:var(--ink-2);",
+                span_kids(
+                    "flex wrap",
+                    vec![
+                        text("Advanced Scan Targets & Remote Hosts"),
+                        dyn_v(move || {
+                            let overrides = count_discover_overrides(ctx);
+                            if overrides == 0 {
+                                span_t("badge", "0 overrides".to_string())
+                            } else {
+                                span_t("badge accent", format!("{overrides} override(s)"))
+                            }
+                        }),
+                    ],
+                ),
+                el_s(
+                    "stack",
+                    "margin-top:8px;",
+                    vec![
+                        el(
+                            "flex wrap",
+                            vec![
+                                checkbox_row("check-row", "Probe localhost ports", ctx.probe_localhost),
+                                checkbox_row(
+                                    "check-row",
+                                    "Scan default appdata & Docker socket",
+                                    ctx.use_default_paths,
+                                ),
+                                checkbox_row("check-row", "Custom Docker socket / host", ctx.custom_docker),
+                            ],
+                        ),
+                        el(
+                            "two-col",
+                            vec![
+                                field_input(
+                                    "Custom Scan Roots",
+                                    "/mnt/user/appdata, /opt/arr",
+                                    ctx.search_roots,
+                                ),
+                                field_input(
+                                    "Compose Files (optional)",
+                                    "/srv/media/docker-compose.yml",
+                                    ctx.compose_files,
+                                ),
+                            ],
+                        ),
+                        el_cls_dyn(
+                            move || if ctx.custom_docker.get() { "" } else { "hidden" },
+                            vec![field_input(
+                                "Docker Socket / Host URL",
+                                "/var/run/docker.sock or tcp://127.0.0.1:2375",
+                                ctx.docker_target,
+                            )],
+                        ),
+                        el(
+                            "subbox stack",
+                            vec![
+                                div_t("field-label", "Remote *arr / Companion Hosts".to_string()),
+                                el(
+                                    "flex wrap",
+                                    vec![
+                                        select_sig("", "", app_opts, ctx.remote_kind),
+                                        input_sig(
+                                            "url",
+                                            "",
+                                            "flex:1;min-width:190px;",
+                                            "Remote app URL (http://192.168.1.50:8989)",
+                                            ctx.remote_url,
+                                        ),
+                                        btn("btn sm", "+ Add Remote", move || {
+                                            let u = ctx.remote_url.get_untracked().trim().to_string();
+                                            if u.is_empty() {
+                                                return;
+                                            }
+                                            ctx.remote_apps.update(|l| {
+                                                l.push((ctx.remote_kind.get_untracked(), u));
+                                            });
+                                            ctx.remote_url.set(String::new());
+                                        }),
+                                    ],
+                                ),
+                                dyn_v(move || {
+                                    if ctx.remote_url.get().trim().is_empty() {
+                                        empty()
+                                    } else {
+                                        span_t(
+                                            "field-hint",
+                                            "Click + Add Remote to include this URL in the scan.".to_string(),
+                                        )
+                                    }
+                                }),
+                                el(
+                                    "chip-bar",
+                                    vec![dyn_v(move || {
+                                        let chips: Vec<AnyView> = ctx
+                                            .remote_apps
+                                            .get()
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(idx, (k, u))| {
+                                                btn_s(
+                                                    "chip sensitive-text",
+                                                    format!("{k} · {u} ×"),
+                                                    move || {
+                                                        ctx.remote_apps.update(|l| {
+                                                            if idx < l.len() {
+                                                                l.remove(idx);
+                                                            }
+                                                        });
+                                                    },
+                                                )
+                                            })
+                                            .collect();
+                                        chips.into_any()
+                                    })],
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
             ),
         ],
     );
@@ -656,9 +1090,19 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
             );
         };
         let apps = arr_field(disc, &["apps"]).to_vec();
+        let total_apps = apps.len();
+        let reachable_apps = apps.iter().filter(|a| b_field(a, &["reachable"])).count();
         let eco = disc.get("ecosystem").cloned().unwrap_or(Value::Null);
+        let sealed_cnt = i_field(disc, &["secrets_sealed_count"]);
         let unres = arr_field(disc, &["unresolved_secrets"]).len();
-        let warns = str_list(disc, "warnings").join(" · ");
+        let docker_ok = b_field(disc, &["docker_available"]);
+        let docker_err = s_field(disc, &["docker_error"]).trim().to_string();
+        let mut warns = str_list(disc, "warnings");
+        if !docker_ok && !docker_err.is_empty() {
+            warns.push(format!("Docker detail: {docker_err}"));
+        }
+        let disc_time = short_iso_time(s_field(disc, &["discovered_at"]));
+
         let notifs = arr_field(&eco, &["notifications"])
             .iter()
             .map(|n| {
@@ -668,13 +1112,28 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                     s_field(n, &["implementation"])
                 )
             })
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect::<Vec<_>>();
+        let idx_names = arr_field(&eco, &["indexers"])
+            .iter()
+            .map(|ix| {
+                let nm = s_field(ix, &["name"]);
+                if b_field(ix, &["strict_whitelist"]) {
+                    format!("{nm} (Pinned qBit)")
+                } else {
+                    nm.to_string()
+                }
+            })
+            .collect::<Vec<_>>();
+        let client_names = arr_field(&eco, &["download_clients"])
+            .iter()
+            .map(|c| format!("{} ({})", s_field(c, &["name"]), s_field(c, &["kind"])))
+            .collect::<Vec<_>>();
+
         let stats = vec![
-            ("Apps", apps.len().to_string(), "kv-val mono"),
+            ("Apps", total_apps.to_string(), "kv-val mono"),
             (
                 "Docker",
-                if b_field(disc, &["docker_available"]) {
+                if docker_ok {
                     "Connected"
                 } else {
                     "Not Detected"
@@ -684,7 +1143,7 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
             ),
             (
                 "Sealed / Missing",
-                format!("{} / {unres}", i_field(disc, &["secrets_sealed_count"])),
+                format!("{sealed_cnt} / {unres}"),
                 "kv-val mono",
             ),
             (
@@ -726,25 +1185,59 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                 "kv-val mono",
             ),
         ];
-        let warns_cls = if warns.is_empty() {
-            "hidden"
-        } else {
-            "banner warn"
-        };
+
+        let summary_strip = el(
+            "flex wrap",
+            vec![
+                status_badge(
+                    if reachable_apps == total_apps && total_apps > 0 {
+                        "ok"
+                    } else if total_apps == 0 {
+                        "warn"
+                    } else {
+                        "info"
+                    },
+                    format!("{reachable_apps} / {total_apps} Apps Reachable"),
+                ),
+                status_badge(
+                    if unres == 0 { "ok" } else { "warn" },
+                    if unres == 0 {
+                        format!("{sealed_cnt} Secrets Sealed · 0 Missing")
+                    } else {
+                        format!("{sealed_cnt} Sealed · {unres} Need Secret")
+                    },
+                ),
+                status_badge(
+                    if docker_ok { "ok" } else { "info" },
+                    if docker_ok {
+                        "Docker Connected".to_string()
+                    } else {
+                        "Docker Socket Unavailable".to_string()
+                    },
+                ),
+                if disc_time.is_empty() {
+                    empty()
+                } else {
+                    span_t("field-hint mono", format!("Scanned {disc_time}"))
+                },
+            ],
+        );
+
         let app_cards: Vec<AnyView> = apps
             .into_iter()
             .map(|a| {
                 let reach = b_field(&a, &["reachable"]);
-                let albl = match a
-                    .get("auth_status")
-                    .map(|x| s_field(x, &["status"]))
-                    .unwrap_or("")
-                {
+                let auth_obj = a.get("auth_status");
+                let auth_status = auth_obj.map(|x| s_field(x, &["status"])).unwrap_or("");
+                let albl = match auth_status {
                     "harvested_from_config" | "harvested_from_db" => "Sealed",
                     "no_auth_required" => "No Auth",
                     "needs_manual_secret" => "Needs Secret",
                     _ => "Unknown",
                 };
+                let missing_fields = auth_obj
+                    .map(|x| str_list(x, "missing_fields"))
+                    .unwrap_or_default();
                 let sub = {
                     let u = s_field(&a, &["url"]);
                     let p = i_field(&a, &["port"]);
@@ -757,31 +1250,36 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                     }
                 };
                 let fam = s_field(&a, &["family"]).replace('_', " ");
-                let auth_cls = if albl == "Sealed" {
-                    "badge ok"
+                let auth_tone = if albl == "Sealed" {
+                    "ok"
                 } else if albl == "Needs Secret" {
-                    "badge warn"
+                    "warn"
                 } else {
-                    "badge info"
+                    "info"
                 };
+                let full_name = format!("{} ({})", s_field(&a, &["name"]), s_field(&a, &["kind"]));
+                let full_title = full_name.clone();
+                let roots_cnt = arr_field(&a, &["root_folders"]).len();
                 el(
                     "subbox stack",
                     vec![
-                        el(
+                        el_s(
                             "row",
+                            "flex-wrap:nowrap;align-items:flex-start;gap:8px;",
                             vec![
-                                div_ts(
+                                div_title_s(
                                     "trunc sensitive-text",
-                                    "font-weight:600;",
-                                    format!(
-                                        "{} ({})",
-                                        s_field(&a, &["name"]),
-                                        s_field(&a, &["kind"])
-                                    ),
+                                    "font-weight:600;flex:1;min-width:0;",
+                                    full_title,
+                                    full_name,
                                 ),
-                                span_t(
-                                    if reach { "badge ok" } else { "badge warn" },
-                                    if reach { "Reachable" } else { "Offline" }.to_string(),
+                                el_s(
+                                    "",
+                                    "flex-shrink:0;",
+                                    vec![status_badge(
+                                        if reach { "ok" } else { "warn" },
+                                        if reach { "Reachable" } else { "Offline" }.to_string(),
+                                    )],
                                 ),
                             ],
                         ),
@@ -792,48 +1290,280 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                         el(
                             "flex wrap",
                             vec![
-                                span_t(auth_cls, albl.to_string()),
+                                status_badge(auth_tone, albl.to_string()),
                                 span_t(
                                     "badge mono",
                                     format!("{} slot(s)", arr_field(&a, &["vault_slots"]).len()),
                                 ),
+                                if roots_cnt > 0 {
+                                    span_t("badge mono", format!("{roots_cnt} root(s)"))
+                                } else {
+                                    empty()
+                                },
                             ],
                         ),
+                        if missing_fields.is_empty() {
+                            empty()
+                        } else {
+                            div_t(
+                                "field-hint sensitive-text",
+                                format!("Needs entry in Step 3: {}", missing_fields.join(", ")),
+                            )
+                        },
                     ],
                 )
             })
             .collect();
+
         el(
             "card",
             vec![
                 card_head(
                     "Discovered Stack & Ecosystem",
-                    "",
-                    vec![btn(
-                        "btn sm primary",
-                        "Continue to Topology, Plan & Shadow →",
-                        move || {
-                            ctx.step_picked.set(true);
-                            ctx.active_step.set(2);
-                        },
-                    )],
+                    "Read-only inventory of running services, credentials, and harvested configuration",
+                    vec![btn("btn sm primary", "Continue to Shadow Sync →", move || {
+                        ctx.step_picked.set(true);
+                        ctx.active_step.set(2);
+                    })],
                 ),
-                el(warns_cls, vec![span_t("sensitive-text", warns)]),
+                summary_strip,
+                bullet_banner("banner warn", "Discovery Warnings", warns),
                 kv_grid(stats),
                 el("auto-grid", app_cards),
-                div_t(
-                    "field-hint sensitive-text",
-                    if notifs.is_empty() {
-                        String::new()
-                    } else {
-                        format!("Notifications: {notifs}")
-                    },
-                ),
+                pill_strip("Harvested Download Clients", client_names, "badge sensitive-text"),
+                pill_strip("Harvested Indexers", idx_names, "badge sensitive-text"),
+                pill_strip("Harvested Notifications", notifs, "badge sensitive-text"),
+                fallback_structured(disc.clone(), "No discovery details available."),
             ],
         )
     });
 
     el("stack", vec![scan_card, result_panel])
+}
+
+fn sync_status_row(label: &'static str, v: &Value) -> AnyView {
+    if v.is_null() {
+        return checklist_row(
+            "info",
+            "Skipped".to_string(),
+            label.to_string(),
+            "Not enabled or no targets discovered for this subsystem.".to_string(),
+        );
+    }
+    if v.get("available").and_then(Value::as_bool) == Some(false) {
+        return checklist_row(
+            "info",
+            "Not Compiled".to_string(),
+            label.to_string(),
+            "Module is not compiled in this build.".to_string(),
+        );
+    }
+    let err = s_field(v, &["error"]).trim();
+    if !err.is_empty() {
+        return checklist_row(
+            "warn",
+            "Attention".to_string(),
+            label.to_string(),
+            err.to_string(),
+        );
+    }
+    let sub_errs = v
+        .get("errors")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .map(|(k, e)| format!("{k}: {}", e.as_str().unwrap_or("failed")))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let detail = if v.get("total_indexers").is_some() {
+        format!(
+            "{} synced / {} total indexer(s)",
+            i_field(v, &["synced_count"]),
+            i_field(v, &["total_indexers"])
+        )
+    } else if v.get("total_catalog_items").is_some() {
+        format!(
+            "{} catalog item(s) · {} profile(s) · {} CF(s) · {} client(s)",
+            i_field(v, &["total_catalog_items"]),
+            i_field(v, &["ported_profiles"]),
+            i_field(v, &["ported_custom_formats"]),
+            i_field(v, &["ported_download_clients"])
+        )
+    } else if v.get("items_synced").is_some() {
+        format!(
+            "{} item(s) across {} section(s) ({} unmatched)",
+            i_field(v, &["items_synced"]),
+            i_field(v, &["sections_synced"]),
+            i_field(v, &["unmatched_in_plex"])
+        )
+    } else if let Some(msg) = v.get("message").and_then(Value::as_str) {
+        msg.to_string()
+    } else {
+        "Read-only shadow sync succeeded.".to_string()
+    };
+
+    if !sub_errs.is_empty() {
+        return checklist_row(
+            "warn",
+            "Partial".to_string(),
+            label.to_string(),
+            format!("{detail} · Warnings: {}", sub_errs.join("; ")),
+        );
+    }
+    checklist_row("ok", "Synced".to_string(), label.to_string(), detail)
+}
+
+fn render_shadow_summary(out: Value) -> AnyView {
+    if out.is_null() {
+        return empty();
+    }
+    let dry_run = b_field(&out, &["dry_run"]);
+    let snap_id = s_field(&out, &["snapshot_id"]);
+    let (banner_cls, banner_tone, banner_lbl, headline) = if dry_run {
+        (
+            "banner info",
+            "info",
+            "Dry-Run Preview",
+            "Shadow Sync Dry-Run Preview — no live config or database tables modified".to_string(),
+        )
+    } else {
+        (
+            "banner ok",
+            "ok",
+            "Shadow Synced",
+            "Shadow Sync Applied (Read-Only / Dry-Run Safety Locks Active)".to_string(),
+        )
+    };
+
+    let banner = el(
+        banner_cls,
+        vec![
+            el(
+                "flex wrap",
+                vec![
+                    status_badge(banner_tone, banner_lbl.to_string()),
+                    strong_t(headline),
+                ],
+            ),
+            if snap_id.is_empty() {
+                empty()
+            } else {
+                span_t(
+                    "badge mono sensitive-text",
+                    format!("Snapshot {}", short_id(snap_id)),
+                )
+            },
+        ],
+    );
+
+    if dry_run {
+        let rec_mods = str_list(&out, "recommended_modules");
+        let notes = str_list(&out, "summary_notes");
+        let patch_sections = out
+            .get("shadow_config_patch")
+            .and_then(Value::as_object)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let stats = vec![
+            ("Mode", "Dry-Run Preview".to_string(), "kv-val"),
+            (
+                "Recommended Modules",
+                rec_mods.len().to_string(),
+                "kv-val mono",
+            ),
+            (
+                "Native Indexers Planned",
+                i_field(&out, &["native_indexers_planned"]).to_string(),
+                "kv-val mono",
+            ),
+            (
+                "Config Sections Staged",
+                patch_sections.to_string(),
+                "kv-val mono",
+            ),
+        ];
+        let note_rows: Vec<AnyView> = notes
+            .into_iter()
+            .map(|n| checklist_row("info", "Planned".to_string(), n, String::new()))
+            .collect();
+        return el(
+            "stack",
+            vec![
+                banner,
+                kv_grid(stats),
+                pill_strip("Recommended Modules", rec_mods, "badge accent"),
+                if note_rows.is_empty() {
+                    empty()
+                } else {
+                    el("stack", note_rows)
+                },
+                fallback_structured(out, "Run Dry-Run Preview or Shadow Sync above."),
+            ],
+        );
+    }
+
+    let upserted = i_field(&out, &["native_indexers_upserted"]);
+    let loaded = i_field(&out, &["native_indexers_loaded"]);
+    let ret = i_field(&out, &["retention_rules_imported"]);
+    let parity_score = out
+        .get("parity")
+        .and_then(|p| p.get("overall_score"))
+        .and_then(Value::as_i64);
+    let stats = vec![
+        ("Phase", "Shadow Synced".to_string(), "kv-val"),
+        (
+            "Native Indexers",
+            format!("{upserted} upserted / {loaded} loaded"),
+            "kv-val mono",
+        ),
+        (
+            "Retention Rules",
+            format!("{ret} imported (dry-run)"),
+            "kv-val mono",
+        ),
+        (
+            "Parity Score",
+            parity_score
+                .map(|s| format!("{s}%"))
+                .unwrap_or_else(|| "Pending".to_string()),
+            "kv-val mono",
+        ),
+    ];
+
+    let wrote_file = s_field(&out, &["wrote_config_file"]).to_string();
+    let export_row = if wrote_file.is_empty() {
+        empty()
+    } else {
+        checklist_row(
+            "ok",
+            "Exported".to_string(),
+            "Generated secret-free monarr.toml".to_string(),
+            wrote_file,
+        )
+    };
+    let idx_sync = out.get("indexers_sync").cloned().unwrap_or(Value::Null);
+    let lib_sync = out.get("library_sync").cloned().unwrap_or(Value::Null);
+    let plx_sync = out.get("plex_sync").cloned().unwrap_or(Value::Null);
+
+    el(
+        "stack",
+        vec![
+            banner,
+            kv_grid(stats),
+            el(
+                "stack",
+                vec![
+                    sync_status_row("Indexers Sync", &idx_sync),
+                    sync_status_row("Library Metadata & Catalog Sync", &lib_sync),
+                    sync_status_row("Plex Library Sync", &plx_sync),
+                    export_row,
+                ],
+            ),
+            fallback_structured(out, "Run Dry-Run Preview or Shadow Sync above."),
+        ],
+    )
 }
 
 fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
@@ -843,6 +1573,7 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
         if ctx.busy.get_untracked() {
             return;
         }
+        ctx.action_err.set(None);
         ctx.busy.set(true);
         // Never send arbitrary write_config_path from browser UI.
         spawn_local(async move {
@@ -865,7 +1596,13 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                         refresh_tx_state(ctx, Some(app)).await;
                     }
                 }
-                Err(e) => app.toast("danger", format!("Shadow Sync failed: {e}")),
+                Err(e) => {
+                    let msg = format!(
+                        "Shadow Sync failed: {e}. Ensure Step 1 discovery completed and runtime mutations are unlocked."
+                    );
+                    ctx.action_err.set(Some(msg));
+                    app.toast("danger", format!("Shadow Sync failed: {e}"));
+                }
             }
         });
     };
@@ -884,38 +1621,72 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
             .cloned()
             .unwrap_or_default();
         let hardlinks = arr_field(topo, &["hardlink_checks"]).to_vec();
+        let path_issues = arr_field(topo, &["path_issues"]).to_vec();
+        let whitelists = arr_field(topo, &["whitelist_checks"]).to_vec();
         let vol_flags = str_list(topo, "docker_volume_flags").join("\n");
-        let issues = arr_field(topo, &["path_issues"])
-            .iter()
-            .map(|pi| {
-                format!(
-                    "{} — {}",
-                    s_field(pi, &["issue"]),
-                    s_field(pi, &["fix_hint"])
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" · ");
-        let whitelists = arr_field(topo, &["whitelist_checks"])
-            .iter()
-            .map(|w| s_field(w, &["reason"]))
-            .collect::<Vec<_>>()
-            .join(" · ");
         let vol_cls = if vol_flags.is_empty() {
             "hidden"
         } else {
             "btn sm"
         };
-        let iss_cls = if issues.is_empty() {
-            "hidden"
+
+        let hl_total = hardlinks.len();
+        let hl_ok = hardlinks
+            .iter()
+            .filter(|h| s_field(h, &["status"]) == "verified_same_fs")
+            .count();
+        let hl_bad = hardlinks
+            .iter()
+            .filter(|h| {
+                let s = s_field(h, &["status"]);
+                s != "verified_same_fs" && s != "cross_filesystem_copy"
+            })
+            .count();
+        let (hl_tone, hl_summary) = if hl_total == 0 {
+            ("info", "No Hardlink Pairs Checked".to_string())
+        } else if hl_bad > 0 {
+            (
+                "danger",
+                format!("{hl_ok} / {hl_total} Hardlinks Verified · {hl_bad} Unreachable"),
+            )
+        } else if hl_ok < hl_total {
+            (
+                "warn",
+                format!(
+                    "{hl_ok} / {hl_total} Same-FS Hardlinks ({} Cross-FS)",
+                    hl_total - hl_ok
+                ),
+            )
         } else {
-            "banner warn"
+            (
+                "ok",
+                format!("{hl_ok} / {hl_total} Same-FS Hardlinks Verified"),
+            )
         };
-        let wl_cls = if whitelists.is_empty() {
-            "hidden"
-        } else {
-            "banner info"
-        };
+
+        let summary_badges = el(
+            "flex wrap",
+            vec![
+                status_badge(hl_tone, hl_summary),
+                status_badge(
+                    if path_issues.is_empty() { "ok" } else { "warn" },
+                    format!("{} Path Issue(s)", path_issues.len()),
+                ),
+                span_t(
+                    "badge mono",
+                    format!("{} Remote Path Mapping(s)", rm_maps.len()),
+                ),
+                if whitelists.is_empty() {
+                    empty()
+                } else {
+                    status_badge(
+                        "info",
+                        format!("{} Strict Tracker Pin(s)", whitelists.len()),
+                    )
+                },
+            ],
+        );
+
         let roots: Vec<(&'static str, String, &'static str)> = [
             ("TV Roots", str_list(topo, "resolved_tv_roots").join(", ")),
             (
@@ -931,6 +1702,14 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                 str_list(topo, "resolved_book_roots").join(", "),
             ),
             (
+                "Comic Roots",
+                str_list(topo, "resolved_comic_roots").join(", "),
+            ),
+            (
+                "Adult Roots",
+                str_list(topo, "resolved_adult_roots").join(", "),
+            ),
+            (
                 "Download Roots",
                 str_list(topo, "resolved_download_roots").join(", "),
             ),
@@ -939,63 +1718,89 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
         .filter(|(_, v)| !v.is_empty())
         .map(|(k, v)| (k, v, "kv-val mono sensitive-text"))
         .collect();
+
         let rm_rows: Vec<AnyView> = rm_maps
             .into_iter()
             .map(|rm| {
-                el(
-                    "subbox row",
-                    vec![
-                        span_t(
-                            "mono sensitive-text",
-                            format!(
-                                "{} ({}) : {} -> {}",
-                                s_field(&rm, &["source_app_id"]),
-                                s_field(&rm, &["host"]),
-                                s_field(&rm, &["remote_path"]),
-                                s_field(&rm, &["local_path"])
-                            ),
-                        ),
-                        span_t("badge", "RemotePathMapping".to_string()),
-                    ],
+                checklist_row(
+                    "info",
+                    "Remote Mapping".to_string(),
+                    format!(
+                        "{} ({}) : {} → {}",
+                        s_field(&rm, &["source_app_id"]),
+                        s_field(&rm, &["host"]),
+                        s_field(&rm, &["remote_path"]),
+                        s_field(&rm, &["local_path"])
+                    ),
+                    String::new(),
                 )
             })
             .collect();
+
+        let issue_rows: Vec<AnyView> = path_issues
+            .into_iter()
+            .map(|pi| {
+                let exists = b_field(&pi, &["exists_on_host"]);
+                let app_id = s_field(&pi, &["app_id"]);
+                let issue = s_field(&pi, &["issue"]);
+                let fix = s_field(&pi, &["fix_hint"]);
+                checklist_row(
+                    "warn",
+                    if exists {
+                        "Path Warning".to_string()
+                    } else {
+                        "Missing on Host".to_string()
+                    },
+                    format!("[{app_id}] {issue}"),
+                    fix.to_string(),
+                )
+            })
+            .collect();
+
         let hl_rows: Vec<AnyView> = hardlinks
             .into_iter()
             .map(|hl| {
-                let (bcls, blbl) = match s_field(&hl, &["status"]) {
-                    "verified_same_fs" => ("badge ok", "Same-FS Hardlink"),
-                    "cross_filesystem_copy" => ("badge warn", "Cross-FS Copy"),
-                    _ => ("badge danger", "Unreachable"),
+                let (tone, blbl) = match s_field(&hl, &["status"]) {
+                    "verified_same_fs" => ("ok", "Same-FS Hardlink"),
+                    "cross_filesystem_copy" => ("warn", "Cross-FS Copy"),
+                    _ => ("danger", "Unreachable"),
                 };
-                el(
-                    "subbox row",
-                    vec![
-                        el_s(
-                            "",
-                            "min-width:0;",
-                            vec![
-                                div_ts(
-                                    "mono sensitive-text",
-                                    "font-size:12.5px;",
-                                    format!(
-                                        "[{}] {} -> {}",
-                                        s_field(&hl, &["domain"]),
-                                        s_field(&hl, &["download_path"]),
-                                        s_field(&hl, &["library_path"])
-                                    ),
-                                ),
-                                div_t(
-                                    "field-hint sensitive-text",
-                                    s_field(&hl, &["fix_hint"]).to_string(),
-                                ),
-                            ],
-                        ),
-                        span_t(bcls, blbl.to_string()),
-                    ],
+                checklist_row(
+                    tone,
+                    blbl.to_string(),
+                    format!(
+                        "[{}] {} → {}",
+                        s_field(&hl, &["domain"]),
+                        s_field(&hl, &["download_path"]),
+                        s_field(&hl, &["library_path"])
+                    ),
+                    s_field(&hl, &["fix_hint"]).to_string(),
                 )
             })
             .collect();
+
+        let wl_rows: Vec<AnyView> = whitelists
+            .into_iter()
+            .map(|w| {
+                checklist_row(
+                    "info",
+                    format!("Pinned: {}", s_field(&w, &["forced_backend"])),
+                    format!(
+                        "{} ({})",
+                        s_field(&w, &["indexer_name"]),
+                        s_field(&w, &["domain"])
+                    ),
+                    s_field(&w, &["reason"]).to_string(),
+                )
+            })
+            .collect();
+
+        let no_details = roots.is_empty()
+            && rm_rows.is_empty()
+            && issue_rows.is_empty()
+            && hl_rows.is_empty()
+            && wl_rows.is_empty();
+
         el(
             "card",
             vec![
@@ -1006,11 +1811,41 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                         copy_to_clipboard(app, &vol_flags, "Copied volume flags");
                     })],
                 ),
-                kv_grid(roots),
-                el("stack", rm_rows),
-                el(iss_cls, vec![span_t("sensitive-text", issues)]),
-                el("stack", hl_rows),
-                el(wl_cls, vec![span_t("sensitive-text", whitelists)]),
+                summary_badges,
+                if roots.is_empty() {
+                    empty()
+                } else {
+                    kv_grid(roots)
+                },
+                if rm_rows.is_empty() {
+                    empty()
+                } else {
+                    el("stack", rm_rows)
+                },
+                if issue_rows.is_empty() {
+                    empty()
+                } else {
+                    el("stack", issue_rows)
+                },
+                if hl_rows.is_empty() {
+                    empty()
+                } else {
+                    el("stack", hl_rows)
+                },
+                if wl_rows.is_empty() {
+                    empty()
+                } else {
+                    el("stack", wl_rows)
+                },
+                if no_details {
+                    div_t(
+                        "field-hint",
+                        "No local volume roots or hardlink pairs reported yet — remote-only stacks can proceed directly to Shadow Sync.".to_string(),
+                    )
+                } else {
+                    empty()
+                },
+                fallback_structured(topo.clone(), "No topology payload."),
             ],
         )
     });
@@ -1030,6 +1865,10 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                         move || run_shadow(false),
                     ),
                 ],
+            ),
+            div_t(
+                "field-hint",
+                "★ indicates modules recommended for your discovered stack. Click any module chip to toggle it.".to_string(),
             ),
             el(
                 "flex wrap",
@@ -1082,10 +1921,64 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                 })],
             ),
             dyn_v(move || {
-                structured(
-                    ctx.shadow_out.get(),
-                    "Run Dry-Run Preview or Shadow Sync above.",
-                    true,
+                let out = ctx.shadow_out.get();
+                if !out.is_null() {
+                    return render_shadow_summary(out);
+                }
+                let st = ctx.status_val.get();
+                let phase = s_field(&st, &["phase"]);
+                if let Some(plan) = st.get("plan").filter(|p| p.is_object()) {
+                    let rec = str_list(plan, "recommended_modules");
+                    let idx_cnt = arr_field(plan, &["native_indexers"]).len();
+                    let notes = str_list(plan, "summary_notes");
+                    let already_synced = matches!(
+                        phase,
+                        "shadow_synced" | "parity_verified" | "cutover_ready" | "cut_over"
+                    );
+                    let stats = vec![
+                        (
+                            "Shadow Status",
+                            if already_synced {
+                                "Completed (Persisted)".to_string()
+                            } else {
+                                "Planned (Not Run)".to_string()
+                            },
+                            "kv-val",
+                        ),
+                        ("Recommended Modules", rec.len().to_string(), "kv-val mono"),
+                        ("Native Indexers Planned", idx_cnt.to_string(), "kv-val mono"),
+                        ("Summary Notes", notes.len().to_string(), "kv-val mono"),
+                    ];
+                    let note_rows: Vec<AnyView> = notes
+                        .into_iter()
+                        .map(|n| checklist_row("info", "Plan".to_string(), n, String::new()))
+                        .collect();
+                    return el(
+                        "stack",
+                        vec![
+                            el(
+                                if already_synced { "banner ok" } else { "banner info" },
+                                vec![span_t(
+                                    "",
+                                    if already_synced {
+                                        "Shadow Sync has already run for this session. Run Dry-Run Preview or Run Shadow Sync again to view a fresh run report.".to_string()
+                                    } else {
+                                        "Transition plan generated from Step 1 discovery. Run Dry-Run Preview or Run Shadow Sync (Read-Only) above.".to_string()
+                                    },
+                                )],
+                            ),
+                            kv_grid(stats),
+                            if note_rows.is_empty() {
+                                empty()
+                            } else {
+                                el("stack", note_rows)
+                            },
+                        ],
+                    );
+                }
+                empty_state(
+                    "Shadow Sync not run yet",
+                    "Run Dry-Run Preview or Run Shadow Sync (Read-Only) above.",
                 )
             }),
         ],
@@ -1111,6 +2004,7 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                             {
                                 return;
                             }
+                            ctx.action_err.set(None);
                             ctx.busy.set(true);
                             spawn_local(async move {
                                 let res = api_get("/api/v1/transition/artifacts").await;
@@ -1120,15 +2014,23 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                                         ctx.artifacts_val.set(v);
                                         app.toast("ok", "Artifacts refreshed");
                                     }
-                                    Err(e) => app.toast("danger", e.to_string()),
+                                    Err(e) => {
+                                        ctx.action_err
+                                            .set(Some(format!("Failed refreshing artifacts: {e}")));
+                                        app.toast("danger", e.to_string());
+                                    }
                                 }
                             });
                         },
                     ),
-                    btn("btn sm primary", "Continue to Secrets & Parity →", move || {
-                        ctx.step_picked.set(true);
-                        ctx.active_step.set(3);
-                    }),
+                    btn(
+                        "btn sm primary",
+                        "Continue to Secrets & Parity →",
+                        move || {
+                            ctx.step_picked.set(true);
+                            ctx.active_step.set(3);
+                        },
+                    ),
                 ],
             ),
             segmented(
@@ -1148,27 +2050,29 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                 let art = if ctx.artifacts_val.get().is_object() {
                     ctx.artifacts_val.get()
                 } else {
-                    st.pointer("/plan/artifacts").cloned().unwrap_or(Value::Null)
+                    st.pointer("/plan/artifacts")
+                        .cloned()
+                        .unwrap_or(Value::Null)
                 };
                 if tab == "runbooks" {
                     let stops = arr_field(&art, &["stop_commands"]).to_vec();
-                    let joined = stops
-                        .iter()
-                        .filter_map(|x| x.get("stop_command").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let btn_cls = if joined.is_empty() { "hidden" } else { "btn sm" };
+                    let stops_val = art.get("stop_commands").cloned().unwrap_or(Value::Null);
                     return el(
                         "stack",
                         vec![
-                            btn(btn_cls, "Copy Stop Commands", move || {
-                                copy_to_clipboard(app, &joined, "Copied stop commands");
-                            }),
-                            structured(
-                                art.get("stop_commands").cloned().unwrap_or(Value::Null),
-                                "No runbooks yet.",
-                                true,
+                            cmd_runbook_checklist(
+                                &stops,
+                                "stop_command",
+                                "Copy Stop Commands",
+                                "Copied stop commands",
+                                "No stop commands generated yet.",
+                                app,
                             ),
+                            if stops_val.is_null() {
+                                empty()
+                            } else {
+                                fallback_structured(stops_val, "No runbooks yet.")
+                            },
                         ],
                     );
                 }
@@ -1226,6 +2130,7 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
         if ctx.busy.get_untracked() {
             return;
         }
+        ctx.action_err.set(None);
         let st = ctx.status_val.get_untracked();
         let prompts = st
             .get("parity")
@@ -1279,7 +2184,12 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                     let _ = api_post("/api/v1/transition/parity", json!({})).await;
                     refresh_tx_state(ctx, None).await;
                 }
-                Err(e) => app.toast("danger", format!("Secret intake failed: {e}")),
+                Err(e) => {
+                    ctx.action_err.set(Some(format!(
+                        "Secret intake failed: {e}. Verify allowed Vault key prefix and unlocked runtime mutations."
+                    )));
+                    app.toast("danger", format!("Secret intake failed: {e}"));
+                }
             }
             ctx.busy.set(false);
         });
@@ -1312,6 +2222,12 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
             ),
             dyn_v(move || {
                 let st = ctx.status_val.get();
+                let vc = i_field(&st, &["vault_secrets_count"]);
+                let persistent = st
+                    .get("vault_persistent")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let key_src = s_field(&st, &["vault_key_source"]);
                 let unres = st
                     .get("parity")
                     .map(|p| arr_field(p, &["unresolved_secrets"]).to_vec())
@@ -1321,74 +2237,112 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                             .map(|d| arr_field(d, &["unresolved_secrets"]).to_vec())
                     })
                     .unwrap_or_default();
-                if unres.is_empty() {
-                    return el(
+                let unres_cnt = unres.len();
+                let status_strip = el(
+                    "flex wrap",
+                    vec![
+                        status_badge("ok", format!("{vc} Secret(s) in Vault")),
+                        status_badge(
+                            if unres_cnt == 0 { "ok" } else { "warn" },
+                            if unres_cnt == 0 {
+                                "0 Missing Slots".to_string()
+                            } else {
+                                format!("{unres_cnt} Slot(s) Need Entry")
+                            },
+                        ),
+                        status_badge(
+                            if persistent { "info" } else { "warn" },
+                            if persistent {
+                                if key_src.is_empty() {
+                                    "Persistent Vault Key".to_string()
+                                } else {
+                                    format!("Persistent Key ({key_src})")
+                                }
+                            } else {
+                                "Ephemeral Vault Key (Set MONARR_VAULT_KEY_FILE)".to_string()
+                            },
+                        ),
+                    ],
+                );
+                let body = if unres.is_empty() {
+                    el(
                         "banner ok",
                         vec![span_t(
                             "",
                             "All required discovered credential slots are sealed in Vault."
                                 .to_string(),
                         )],
-                    );
-                }
-                let rows: Vec<AnyView> = unres
-                    .into_iter()
-                    .map(|slot| {
-                        let vk = s_field(&slot, &["vault_key"]).to_string();
-                        let field = s_field(&slot, &["field"]).to_string();
-                        let label = format!("{} ({field})", s_field(&slot, &["app_name"]));
-                        let reason = s_field(&slot, &["reason"]).to_string();
-                        secret_slot_row(label, vk, field, reason, secret_inputs, revealed_keys)
-                    })
-                    .collect();
-                el("stack", rows)
+                    )
+                } else {
+                    let rows: Vec<AnyView> = unres
+                        .into_iter()
+                        .map(|slot| {
+                            let vk = s_field(&slot, &["vault_key"]).to_string();
+                            let field = s_field(&slot, &["field"]).to_string();
+                            let label = format!("{} ({field})", s_field(&slot, &["app_name"]));
+                            let reason = s_field(&slot, &["reason"]).to_string();
+                            secret_slot_row(label, vk, field, reason, secret_inputs, revealed_keys)
+                        })
+                        .collect();
+                    el("stack", rows)
+                };
+                el("stack", vec![status_strip, body])
             }),
             el(
-                "subbox flex wrap",
+                "subbox stack",
                 vec![
-                    input_sig(
-                        "text",
-                        "mono",
-                        "flex:1;min-width:170px;",
-                        "Custom slot (e.g. clients.qbittorrent.password)",
-                        custom_key,
+                    div_t("field-label", "Optional Custom Secret Slot".to_string()),
+                    el(
+                        "flex wrap",
+                        vec![
+                            input_sig(
+                                "text",
+                                "mono",
+                                "flex:1;min-width:170px;",
+                                "Custom slot (e.g. clients.qbittorrent.password)",
+                                custom_key,
+                            ),
+                            custom_secret_input,
+                            btn("btn sm", "Reveal", move || {
+                                revealed_keys.update(|s| {
+                                    if !s.remove("__custom") {
+                                        s.insert("__custom".to_string());
+                                    }
+                                });
+                            }),
+                        ],
                     ),
-                    custom_secret_input,
-                    btn("btn sm", "Reveal", move || {
-                        revealed_keys.update(|s| {
-                            if !s.remove("__custom") {
-                                s.insert("__custom".to_string());
-                            }
-                        });
-                    }),
                 ],
             ),
-            el_cls_dyn(
-                move || {
-                    if seal_summary.get().is_null() {
-                        "hidden"
-                    } else {
-                        "banner ok"
-                    }
-                },
-                vec![dyn_v(move || {
-                    let s = seal_summary.get();
-                    span_t(
-                        "",
-                        format!(
-                            "Sealed {} secret(s): {}",
-                            i_field(&s, &["sealed_count"]),
-                            arr_field(&s, &["sealed"])
-                                .iter()
-                                .map(|it| {
-                                    format!("{}={}", s_field(it, &["key"]), s_field(it, &["hint"]))
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ),
-                    )
-                })],
-            ),
+            dyn_v(move || {
+                let s = seal_summary.get();
+                if s.is_null() {
+                    return empty();
+                }
+                let pills: Vec<AnyView> = arr_field(&s, &["sealed"])
+                    .iter()
+                    .map(|it| {
+                        status_badge(
+                            "ok",
+                            format!("{} = {}", s_field(it, &["key"]), s_field(it, &["hint"])),
+                        )
+                    })
+                    .collect();
+                el(
+                    "banner ok",
+                    vec![el_s(
+                        "stack",
+                        "width:100%;gap:6px;",
+                        vec![
+                            strong_t(format!(
+                                "Sealed {} secret(s) into Vault",
+                                i_field(&s, &["sealed_count"])
+                            )),
+                            el("chip-bar", pills),
+                        ],
+                    )],
+                )
+            }),
         ],
     );
 
@@ -1403,6 +2357,7 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                         if ctx.busy.get_untracked() {
                             return;
                         }
+                        ctx.action_err.set(None);
                         ctx.busy.set(true);
                         spawn_local(async move {
                             let res = api_post("/api/v1/transition/parity", json!({})).await;
@@ -1420,11 +2375,16 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                                     );
                                     refresh_tx_state(ctx, None).await;
                                 }
-                                Err(e) => app.toast("danger", format!("Parity failed: {e}")),
+                                Err(e) => {
+                                    ctx.action_err.set(Some(format!(
+                                        "Parity check failed: {e}. Run Step 1 discovery first."
+                                    )));
+                                    app.toast("danger", format!("Parity failed: {e}"));
+                                }
                             }
                         });
                     }),
-                    btn("btn sm primary", "Continue to Cutover & Rollback →", move || {
+                    btn("btn sm primary", "Continue to Cut Over →", move || {
                         ctx.step_picked.set(true);
                         ctx.active_step.set(4);
                     }),
@@ -1444,26 +2404,27 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                     "ready_with_warnings" => ("warn", "Ready with Warnings", "progress-fill warn"),
                     _ => ("danger", "Blocked", "progress-fill danger"),
                 };
-                let blockers = str_list(parity, "blockers").join(" · ");
-                let blk_cls = if blockers.is_empty() {
-                    "hidden"
-                } else {
-                    "banner danger"
-                };
-                let warnings = str_list(parity, "warnings").join(" · ");
-                let wrn_cls = if warnings.is_empty() {
-                    "hidden"
-                } else {
-                    "banner warn"
-                };
-                let dim_cards: Vec<AnyView> = arr_field(parity, &["dimensions"])
+                let blockers = str_list(parity, "blockers");
+                let warnings = str_list(parity, "warnings");
+                let dims = arr_field(parity, &["dimensions"]);
+                let pass_cnt = dims
+                    .iter()
+                    .filter(|d| s_field(d, &["badge"]) == "pass")
+                    .count();
+                let warn_cnt = dims
+                    .iter()
+                    .filter(|d| s_field(d, &["badge"]) == "warn")
+                    .count();
+                let fail_cnt = dims.len().saturating_sub(pass_cnt + warn_cnt);
+
+                let dim_cards: Vec<AnyView> = dims
                     .iter()
                     .map(|d| {
                         let ds = i_field(d, &["score"]).clamp(0, 100);
                         let (bcls, blbl, df) = match s_field(d, &["badge"]) {
-                            "pass" => ("badge ok", "Pass", "progress-fill ok"),
-                            "warn" => ("badge warn", "Warn", "progress-fill warn"),
-                            _ => ("badge danger", "Fail", "progress-fill danger"),
+                            "pass" => ("ok", "Pass", "progress-fill ok"),
+                            "warn" => ("warn", "Warn", "progress-fill warn"),
+                            _ => ("danger", "Fail", "progress-fill danger"),
                         };
                         el(
                             "subbox stack",
@@ -1475,7 +2436,7 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                                             "font-size:13px;",
                                             s_field(d, &["label"]).to_string(),
                                         ),
-                                        span_t(bcls, format!("{blbl} · {ds}%")),
+                                        status_badge(bcls, format!("{blbl} · {ds}%")),
                                     ],
                                 ),
                                 progress_bar(df, ds),
@@ -1492,6 +2453,7 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                         )
                     })
                     .collect();
+
                 el(
                     "stack",
                     vec![
@@ -1510,6 +2472,12 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                                                     format!("{score}%"),
                                                 ),
                                                 status_badge(rtone, rlbl.to_string()),
+                                                span_t(
+                                                    "badge mono",
+                                                    format!(
+                                                        "{pass_cnt} Pass · {warn_cnt} Warn · {fail_cnt} Fail"
+                                                    ),
+                                                ),
                                             ],
                                         ),
                                         span_t(
@@ -1521,9 +2489,10 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                                 progress_bar(fcls, score),
                             ],
                         ),
-                        el(blk_cls, vec![span_t("", blockers)]),
-                        el(wrn_cls, vec![span_t("", warnings)]),
+                        bullet_banner("banner danger", "Cutover Blockers", blockers),
+                        bullet_banner("banner warn", "Parity Warnings", warnings),
                         el("auto-grid", dim_cards),
+                        fallback_structured(parity.clone(), "No parity data."),
                     ],
                 )
             }),
@@ -1531,6 +2500,239 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
     );
 
     el("stack", vec![secrets_card, parity_card])
+}
+
+fn render_cutover_summary(res: Value, app: AppState) -> AnyView {
+    if res.is_null() {
+        return div_t(
+            "field-hint",
+            "Run Dry-Run Cutover or Apply Live Cutover above to inspect stop commands, proxy snippets, and enabled modules.".to_string(),
+        );
+    }
+    let dry_run = b_field(&res, &["dry_run"]);
+    let snap_id = s_field(&res, &["snapshot_id"]);
+    let domains = str_list(&res, "domains");
+    let modules = str_list(&res, "enabled_modules");
+    let stops = arr_field(&res, &["stop_commands"]).to_vec();
+    let warnings = str_list(&res, "warnings");
+    let transfer_mig = res.get("transfer_migration").filter(|v| !v.is_null());
+
+    let banner = el(
+        if dry_run { "banner info" } else { "banner ok" },
+        vec![
+            el(
+                "flex wrap",
+                vec![
+                    status_badge(
+                        if dry_run { "info" } else { "ok" },
+                        if dry_run {
+                            "Dry-Run Preview".to_string()
+                        } else {
+                            "Live Cutover Applied".to_string()
+                        },
+                    ),
+                    strong_t(if dry_run {
+                        "Dry-Run Cutover Plan Ready — no live settings changed".to_string()
+                    } else {
+                        "Cutover Active — stop legacy *arr apps below to avoid duplicate grabs"
+                            .to_string()
+                    }),
+                ],
+            ),
+            if snap_id.is_empty() {
+                empty()
+            } else {
+                span_t(
+                    "badge mono sensitive-text",
+                    format!("Snapshot {}", short_id(snap_id)),
+                )
+            },
+        ],
+    );
+
+    let stats = vec![
+        (
+            "Mode",
+            if dry_run { "Dry-Run Preview" } else { "Live" }.to_string(),
+            "kv-val",
+        ),
+        ("Domains", domains.len().to_string(), "kv-val mono"),
+        ("Modules Enabled", modules.len().to_string(), "kv-val mono"),
+        (
+            "Legacy Apps to Stop",
+            stops.len().to_string(),
+            "kv-val mono",
+        ),
+    ];
+
+    let mig_row = match transfer_mig {
+        Some(tm) => {
+            let err = s_field(tm, &["error"]);
+            let skipped = s_field(tm, &["skipped"]);
+            if !err.is_empty() {
+                checklist_row(
+                    "warn",
+                    "Transfer Migration".to_string(),
+                    "Non-whitelist transfer migration warning".to_string(),
+                    err.to_string(),
+                )
+            } else if !skipped.is_empty() {
+                checklist_row(
+                    "info",
+                    "Skipped".to_string(),
+                    "Transfer Migration".to_string(),
+                    skipped.to_string(),
+                )
+            } else {
+                let failed = i_field(tm, &["failed"]);
+                checklist_row(
+                    if failed > 0 { "warn" } else { "ok" },
+                    if failed > 0 {
+                        "Partial".to_string()
+                    } else {
+                        "Complete".to_string()
+                    },
+                    "Non-whitelist transfers evaluated".to_string(),
+                    format!(
+                        "Migrated: {} · Skipped: {} · Failed: {} (of {} candidates)",
+                        i_field(tm, &["migrated", "migrated_count"]),
+                        i_field(tm, &["skipped", "skipped_count"]),
+                        failed,
+                        i_field(tm, &["total_candidates"])
+                    ),
+                )
+            }
+        }
+        None => empty(),
+    };
+
+    el(
+        "stack",
+        vec![
+            banner,
+            kv_grid(stats),
+            pill_strip("Cutover Domains", domains, "badge accent"),
+            pill_strip("Enabled Modules", modules, "badge ok"),
+            bullet_banner("banner warn", "Cutover Notes & Warnings", warnings),
+            mig_row,
+            cmd_runbook_checklist(
+                &stops,
+                "stop_command",
+                "Copy Stop Commands",
+                "Copied stop commands",
+                "No legacy stop commands needed for selected domains.",
+                app,
+            ),
+            fallback_structured(res, "No cutover output yet."),
+        ],
+    )
+}
+
+fn render_rollback_summary(res: Value, app: AppState) -> AnyView {
+    if res.is_null() {
+        return div_t(
+            "field-hint",
+            "Rollback dry-run or execution summary will appear here.".to_string(),
+        );
+    }
+    let dry_run = b_field(&res, &["dry_run"]);
+    let snap_id = s_field(&res, &["snapshot_id"]);
+    let snap_lbl = s_field(&res, &["snapshot_label"]);
+    let restored = str_list(&res, "restored_modules");
+    let restarts = arr_field(&res, &["restart_commands"]).to_vec();
+    let note = s_field(&res, &["note"]).to_string();
+
+    let snap_display = if snap_lbl.is_empty() {
+        short_id(snap_id)
+    } else if snap_id.is_empty() {
+        snap_lbl.to_string()
+    } else {
+        format!("{snap_lbl} ({})", short_id(snap_id))
+    };
+
+    let banner = el(
+        if dry_run { "banner info" } else { "banner ok" },
+        vec![
+            el(
+                "flex wrap",
+                vec![
+                    status_badge(
+                        if dry_run { "info" } else { "ok" },
+                        if dry_run {
+                            "Dry-Run Preview".to_string()
+                        } else {
+                            "Rolled Back".to_string()
+                        },
+                    ),
+                    strong_t(if dry_run {
+                        "Dry-Run Rollback Ready — no live config or DB restored yet".to_string()
+                    } else {
+                        "Rolled Back to Safe Shadow Snapshot".to_string()
+                    }),
+                ],
+            ),
+            if snap_display.is_empty() {
+                empty()
+            } else {
+                span_t("badge mono sensitive-text", snap_display.clone())
+            },
+        ],
+    );
+
+    let stats = vec![
+        (
+            "Mode",
+            if dry_run {
+                "Dry-Run Preview"
+            } else {
+                "Restored"
+            }
+            .to_string(),
+            "kv-val",
+        ),
+        (
+            "Snapshot",
+            if snap_display.is_empty() {
+                "—".to_string()
+            } else {
+                snap_display
+            },
+            "kv-val mono sensitive-text",
+        ),
+        (
+            "Restored Modules",
+            restored.len().to_string(),
+            "kv-val mono",
+        ),
+        (
+            "Services to Restart",
+            restarts.len().to_string(),
+            "kv-val mono",
+        ),
+    ];
+
+    el(
+        "stack",
+        vec![
+            banner,
+            kv_grid(stats),
+            if note.is_empty() {
+                empty()
+            } else {
+                div_t("subbox field-hint", note)
+            },
+            pill_strip("Restored Modules", restored, "badge info"),
+            cmd_runbook_checklist(
+                &restarts,
+                "start_command",
+                "Copy Restart Commands",
+                "Copied restart commands",
+                "No legacy restart commands generated.",
+                app,
+            ),
+            fallback_structured(res, "No rollback output yet."),
+        ],
+    )
 }
 
 fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
@@ -1546,6 +2748,7 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
         if ctx.busy.get_untracked() {
             return;
         }
+        ctx.action_err.set(None);
         ctx.busy.set(true);
         let payload = json!({
             "domains": ctx.selected_domains.get_untracked().into_iter().collect::<Vec<_>>(),
@@ -1574,7 +2777,12 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                         refresh_tx_state(ctx, Some(app)).await;
                     }
                 }
-                Err(e) => app.toast("danger", format!("Cutover failed: {e}")),
+                Err(e) => {
+                    ctx.action_err.set(Some(format!(
+                        "Cutover failed: {e}. Ensure Step 2 Shadow Sync succeeded and Step 3 parity blockers are resolved."
+                    )));
+                    app.toast("danger", format!("Cutover failed: {e}"));
+                }
             }
         });
     };
@@ -1583,6 +2791,7 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
         if ctx.busy.get_untracked() {
             return;
         }
+        ctx.action_err.set(None);
         ctx.busy.set(true);
         let sid = selected_snapshot.get_untracked();
         let mut payload = json!({ "dry_run": dry_run });
@@ -1604,7 +2813,12 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                         refresh_tx_state(ctx, Some(app)).await;
                     }
                 }
-                Err(e) => app.toast("danger", format!("Rollback failed: {e}")),
+                Err(e) => {
+                    ctx.action_err.set(Some(format!(
+                        "Rollback failed: {e}. Verify a snapshot exists and runtime mutations are unlocked."
+                    )));
+                    app.toast("danger", format!("Rollback failed: {e}"));
+                }
             }
         });
     };
@@ -1635,6 +2849,31 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                     ),
                 ],
             ),
+            dyn_v(move || {
+                let st = ctx.status_val.get();
+                let readiness = st
+                    .get("parity")
+                    .map(|p| s_field(p, &["readiness"]))
+                    .unwrap_or("");
+                if readiness == "blocked" {
+                    el(
+                        "banner warn",
+                        vec![
+                            span_t(
+                                "",
+                                "Step 3 parity check currently has blockers — Dry-Run Cutover works, but live cutover will block until resolved."
+                                    .to_string(),
+                            ),
+                            btn("btn xs", "Review Step 3", move || {
+                                ctx.step_picked.set(true);
+                                ctx.active_step.set(3);
+                            }),
+                        ],
+                    )
+                } else {
+                    empty()
+                }
+            }),
             el_cls_dyn(
                 move || {
                     if ctx.live_cfg.get().get("web").is_some() {
@@ -1671,7 +2910,22 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
             el(
                 "row",
                 vec![
-                    span_t("field-label", "Cutover Domains".to_string()),
+                    el(
+                        "flex wrap",
+                        vec![
+                            span_t("field-label", "Cutover Domains".to_string()),
+                            dyn_v(move || {
+                                span_t(
+                                    "badge mono",
+                                    format!(
+                                        "{} / {} selected",
+                                        ctx.selected_domains.get().len(),
+                                        CUTOVER_DOMAINS.len()
+                                    ),
+                                )
+                            }),
+                        ],
+                    ),
                     el(
                         "flex wrap",
                         vec![
@@ -1732,17 +2986,7 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                     ],
                 )],
             ),
-            dyn_v(move || {
-                copy_cmd_panel(
-                    ctx.cutover_out.get(),
-                    "stop_commands",
-                    "stop_command",
-                    "Copy Stop Commands",
-                    "Copied stop commands",
-                    "Run Dry-Run Cutover or Apply Live Cutover above to inspect stop commands, proxy snippets, and imported counts.",
-                    app,
-                )
-            }),
+            dyn_v(move || render_cutover_summary(ctx.cutover_out.get(), app)),
         ],
     );
 
@@ -1769,7 +3013,7 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                         "{} · {} ({})",
                         s_field(&s, &["label"]),
                         short_iso_time(s_field(&s, &["created_at"])),
-                        &sid[..sid.len().min(8)]
+                        short_id(&sid)
                     );
                     opts.push((sid, lbl));
                 }
@@ -1825,17 +3069,7 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                     ],
                 )],
             ),
-            dyn_v(move || {
-                copy_cmd_panel(
-                    ctx.rollback_out.get(),
-                    "restart_commands",
-                    "start_command",
-                    "Copy Restart Commands",
-                    "Copied restart commands",
-                    "Rollback dry-run or execution summary will appear here.",
-                    app,
-                )
-            }),
+            dyn_v(move || render_rollback_summary(ctx.rollback_out.get(), app)),
         ],
     );
 
