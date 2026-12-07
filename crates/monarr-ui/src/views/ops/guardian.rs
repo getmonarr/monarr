@@ -722,7 +722,7 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                     "Policy",
                     "Explanation",
                 ],
-                "max-height:240px;",
+                "max-height:var(--scroll-sm);",
                 rows,
             )
         };
@@ -1046,7 +1046,7 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                     )
                 })
                 .collect();
-            table_with_ths("max-height:320px;", ths, rows)
+            table_with_ths("max-height:var(--scroll-md);", ths, rows)
         };
 
         let proposals_card = k::div(
@@ -1213,7 +1213,7 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                     ])
                 })
                 .collect();
-            table_with_ths("max-height:420px;", ths, rows)
+            table_with_ths("max-height:var(--scroll-lg);", ths, rows)
         };
 
         let ledger_card = k::div(
@@ -1280,7 +1280,7 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                         .collect();
                     hk::table_raw(
                         &["Time", "Action", "Release", "Reason"],
-                        "max-height:280px;",
+                        "max-height:var(--scroll-sm);",
                         trs,
                     )
                 })),
@@ -2643,7 +2643,7 @@ fn orphans_tab(
                     "First Seen",
                     "Action",
                 ],
-                "max-height:320px;",
+                "max-height:var(--scroll-md);",
                 rows,
             )
         };
@@ -2748,7 +2748,7 @@ fn orphans_tab(
                     "Purge After",
                     "Action",
                 ],
-                "max-height:320px;",
+                "max-height:var(--scroll-md);",
                 rows,
             )
         };
@@ -2832,7 +2832,7 @@ fn orphans_tab(
                                 .collect();
                             hk::table_raw(
                                 &["Original Path", "State", "Size", "Updated"],
-                                "max-height:220px;",
+                                "max-height:var(--scroll-sm);",
                                 rows,
                             )
                         }),
@@ -3430,7 +3430,7 @@ fn btn_sync_intel_tab(
                             "Disposition",
                             "Notes",
                         ],
-                        "max-height:340px;",
+                        "max-height:var(--scroll-md);",
                         rows,
                     )
                 };

@@ -1854,7 +1854,11 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                     )
                 })
                 .collect();
-            left.push(sk::el_s("ops-scroll-list", "max-height:180px;", line_views));
+            left.push(sk::el_s(
+                "ops-scroll-list",
+                "max-height:var(--scroll-xs);",
+                line_views,
+            ));
         }
         hk::div_role(
             callout_cls(callout.tone),
@@ -2033,7 +2037,7 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                     k::div_text("field-hint", count_hint),
                     hk::table_raw(
                         &["Title", "Type", "Disk Path", "Actions"],
-                        "max-height:480px;",
+                        "max-height:var(--scroll-lg);",
                         rows,
                     ),
                 ],
@@ -2146,7 +2150,7 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                 k::div_text("field-hint", count_hint),
                 hk::table_raw(
                     &["Title", "Type", "File Path", "Match / Reason", "Actions"],
-                    "max-height:480px;",
+                    "max-height:var(--scroll-lg);",
                     rows,
                 ),
             ],

@@ -2542,7 +2542,7 @@ fn render_maintenance_tab(m: MaintState) -> AnyView {
                         ),
                         hk::table_raw(
                             &["Source Path", "Codec", "Safety", "Status", "Action"],
-                            "max-height:340px;",
+                            "max-height:var(--scroll-md);",
                             rows,
                         ),
                     ],
@@ -2644,7 +2644,7 @@ fn render_maintenance_output(
                         .collect();
                     hk::table_raw(
                         &["Release", "Category", "Verdict", "Action", "Reason"],
-                        "max-height:320px;",
+                        "max-height:var(--scroll-md);",
                         rows,
                     )
                 };
@@ -2715,7 +2715,7 @@ fn render_maintenance_output(
                         .collect();
                     hk::table_raw(
                         &["File", "Episode", "Present", "Missing Languages"],
-                        "max-height:320px;",
+                        "max-height:var(--scroll-md);",
                         rows,
                     )
                 };
@@ -2818,7 +2818,7 @@ fn render_maintenance_output(
                         .collect();
                     kids.push(hk::table_raw(
                         &["Media File", "Status", "Detail"],
-                        "max-height:320px;",
+                        "max-height:var(--scroll-md);",
                         rows,
                     ));
                 }
@@ -3023,7 +3023,7 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
                 .collect();
             hk::table_raw(
                 &["Title", "Unwatched", "Safety", "Verdict", "Action"],
-                "max-height:300px;",
+                "max-height:var(--scroll-md);",
                 rows,
             )
         };
