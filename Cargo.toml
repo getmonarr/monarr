@@ -38,6 +38,10 @@ rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 authors = ["Monarr Contributors"]
 repository = "https://github.com/getmonarr/monarr"
+homepage = "https://github.com/getmonarr/monarr"
+documentation = "https://github.com/getmonarr/monarr#documentation-map"
+readme = "README.md"
+description = "Single-binary modular Rust *arr, BitTorrent, media server, and MCP control plane"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

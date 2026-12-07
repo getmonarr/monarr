@@ -1,0 +1,78 @@
+name: Workspace CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt-clippy-matrix:
+    name: Fmt, Clippy & Feature Profile Matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Rust toolchain (1.88)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.88"
+          components: rustfmt, clippy
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: fmt-clippy-matrix
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (workspace, all targets)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Check lean profile (no default features)
+        run: cargo check --locked -p monarr --no-default-features
+
+      - name: Check lean profile (nas-mediacenter)
+        run: cargo check --locked -p monarr --no-default-features --features nas-mediacenter
+
+      - name: Check lean profile (bt-native, mcp)
+        run: cargo check --locked -p monarr --no-default-features --features "bt-native,mcp"
+
+  workspace-tests:
+    name: Workspace & Tooling Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Rust toolchain (1.88)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.88"
+          components: rustfmt, clippy
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: workspace-tests
+
+      - name: Run workspace library tests
+        run: cargo test --locked --workspace --lib
+
+      - name: Run Python assistant and verifier unit tests
+        run: python3 -m unittest docker/assistant/test_assistant_server.py scripts/test_monarr_pr_verifier.py

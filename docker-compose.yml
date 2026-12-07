@@ -1,6 +1,6 @@
 services:
   monarr:
-    # Build locally out of the box, or set MONARR_IMAGE=ghcr.io/monarr/monarr:latest
+    # Build locally out of the box, or set MONARR_IMAGE=ghcr.io/getmonarr/monarr:latest
     image: ${MONARR_IMAGE:-monarr:local}
     build:
       context: .

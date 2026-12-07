@@ -1,19 +1,19 @@
 <?xml version="1.0"?>
 <Container version="2">
   <Name>monarr</Name>
-  <Repository>ghcr.io/monarr/monarr:latest</Repository>
-  <Registry>https://ghcr.io/monarr/monarr</Registry>
+  <Repository>ghcr.io/getmonarr/monarr:latest</Repository>
+  <Registry>https://ghcr.io/getmonarr/monarr</Registry>
   <Network>bridge</Network>
   <MyIP/>
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
-  <Support>https://github.com/monarr/monarr/issues</Support>
-  <Project>https://github.com/monarr/monarr</Project>
+  <Support>https://github.com/getmonarr/monarr/issues</Support>
+  <Project>https://github.com/getmonarr/monarr</Project>
   <Overview>Monarr is a single-binary, modular Rust control plane consolidating the *arr media stack, indexer aggregation, dual-mode BitTorrent (native Rust engine + external client adapters for strict-whitelist private trackers), Usenet/NZB, cross-seeding, HnR/hardlink guardianship, Horizon schedule radar, built-in media server, zero-Node.js embedded Web UI, MCP server, and Zero-Config Transition Studio.</Overview>
   <Category>MediaApp:Video MediaApp:Music MediaApp:Books Downloaders:</Category>
   <WebUI>http://[IP]:[PORT:8787]/</WebUI>
-  <TemplateURL>https://raw.githubusercontent.com/monarr/monarr/main/docker/unraid/my-monarr.xml</TemplateURL>
-  <Icon>https://raw.githubusercontent.com/monarr/monarr/main/docs/assets/monarr-icon.png</Icon>
+  <TemplateURL>https://raw.githubusercontent.com/getmonarr/monarr/main/docker/unraid/my-monarr.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/getmonarr/monarr/main/docs/assets/monarr-icon.svg</Icon>
   <ExtraParams>--stop-timeout=25 --add-host=host.docker.internal:host-gateway</ExtraParams>
   <PostArgs/>
   <CPUset/>
