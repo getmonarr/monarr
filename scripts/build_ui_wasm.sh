@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UI_CRATE="$ROOT_DIR/crates/monarr-ui"
 DIST_DIR="$ROOT_DIR/crates/monarr-web/src/ui/dist"
 GLOBE_JS="$ROOT_DIR/crates/monarr-web/src/ui/globe.js"
-WASM_TARGET_DIR="${CARGO_TARGET_DIR:-/path/to/monarr/target-wasm}"
+WASM_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT_DIR/target-wasm}"
 
 HAS_WASM_OPT=0
 if command -v wasm-opt >/dev/null 2>&1; then

@@ -18,7 +18,7 @@ Options:
   -h, --help        Show this help message.
 
 Environment:
-  CARGO_TARGET_DIR    Shared Cargo build cache (default: /path/to/monarr/target)
+  CARGO_TARGET_DIR    Shared Cargo build cache (default: <repo>/target)
   CHAOS_SEED          Deterministic seed (default: 0xC4A0_YYYYMMDD)
   MONARR_NIGHTLY_LOG  JSONL log path (default: $HOME/.local/state/monarr/nightly-chaos.jsonl)
 EOF
@@ -61,7 +61,7 @@ done
 export PATH
 
 # Share build cache across worktrees (never cold-build per worktree).
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/path/to/monarr/target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_DIR/target}"
 
 # Strip all host proxy env vars so loopback tracker/peer chaos tests never route through a proxy.
 unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy
