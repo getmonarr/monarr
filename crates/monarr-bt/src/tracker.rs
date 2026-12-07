@@ -1,6 +1,6 @@
 use crate::bencode::{decode, BencodeValue};
 use chrono::{DateTime, Utc};
-use monarr_core::config::EncryptionMode;
+use monarr_core::config::{BtNativeConfig, EncryptionMode};
 use monarr_core::{redact_url_secrets, MonarrError, Result};
 use percent_encoding::{percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use rand::seq::SliceRandom;
@@ -898,6 +898,35 @@ pub async fn announce_outcome_with_guard(
 }
 
 pub const MAX_TRACKER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_SCRAPE_RESPONSE_BYTES: usize = 256 * 1024;
+pub const SCRAPE_TIMEOUT_MAX: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScrapeStats {
+    pub tracker_host: String,
+    pub complete: u32,
+    pub downloaded: u32,
+    pub incomplete: u32,
+    pub scraped_at: DateTime<Utc>,
+}
+
+/// Derive a BEP-48 HTTP/HTTPS scrape URL from an announce URL by replacing the
+/// `announce*` prefix of the final path segment with `scrape*`, preserving query parameters.
+/// Returns `None` for non-HTTP(S) schemes or non-conforming paths.
+pub fn derive_http_scrape_url(announce_url: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(announce_url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    parsed.host_str()?;
+    let path = parsed.path().to_string();
+    let slash_idx = path.rfind('/')?;
+    let (prefix, last_seg) = path.split_at(slash_idx + 1);
+    let rest = last_seg.strip_prefix("announce")?;
+    parsed.set_path(&format!("{prefix}scrape{rest}"));
+    parsed.set_fragment(None);
+    Some(parsed.to_string())
+}
 
 /// BEP-15 UDP connection_id cache TTL (60s per spec).
 const UDP_CONN_ID_TTL: Duration = Duration::from_secs(60);
@@ -1480,24 +1509,26 @@ async fn fetch_udp_conn_id(sock: &UdpSocket, target: SocketAddr, timeout: Durati
     Ok(cid)
 }
 
-/// BEP-15 UDP tracker announce (connect -> announce) with bounded retransmit retries.
-async fn announce_udp(
-    params: &AnnounceParams,
-    timeout: Duration,
+async fn connect_udp_tracker_socket(
+    announce_url: &str,
     ssrf_mitigation: bool,
     bind_interface: Option<&str>,
     proxy_url: Option<&str>,
-) -> Result<AnnounceResponse> {
+    op_name: &str,
+) -> Result<(UdpSocket, SocketAddr, String)> {
     if crate::net_guard::non_empty_opt(proxy_url).is_some() {
-        return Err(MonarrError::Policy(
-            "UDP tracker announce blocked while proxy_url kill-switch is active".into(),
-        ));
+        return Err(MonarrError::Policy(format!(
+            "UDP tracker {op_name} blocked while proxy_url kill-switch is active"
+        )));
     }
-    let parsed = crate::net_guard::validate_tracker_url(&params.announce_url, ssrf_mitigation)?;
-    let _host = parsed.host_str().ok_or_else(|| MonarrError::Transfer {
-        backend: "native_bt".into(),
-        message: "udp tracker missing host".into(),
-    })?;
+    let parsed = crate::net_guard::validate_tracker_url(announce_url, ssrf_mitigation)?;
+    let host = parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .ok_or_else(|| MonarrError::Transfer {
+            backend: "native_bt".into(),
+            message: "udp tracker missing host".into(),
+        })?;
     let port = parsed.port().unwrap_or(80);
     let targets: Vec<SocketAddr> = match parsed.host() {
         Some(url::Host::Ipv4(ip)) => vec![SocketAddr::new(IpAddr::V4(ip), port)],
@@ -1543,24 +1574,55 @@ async fn announce_udp(
                 .into());
         }
     };
+    Ok((sock, target_addr, host))
+}
 
-    let build_ann_req = |conn_id: u64, tx_id2: u32, key: u32| -> [u8; 98] {
-        let mut ann_req = [0u8; 98];
-        ann_req[0..8].copy_from_slice(&conn_id.to_be_bytes());
-        ann_req[8..12].copy_from_slice(&1u32.to_be_bytes()); // action = announce
-        ann_req[12..16].copy_from_slice(&tx_id2.to_be_bytes());
-        ann_req[16..36].copy_from_slice(&params.info_hash);
-        ann_req[36..56].copy_from_slice(&params.peer_id);
-        ann_req[56..64].copy_from_slice(&params.downloaded.to_be_bytes());
-        ann_req[64..72].copy_from_slice(&params.left.to_be_bytes());
-        ann_req[72..80].copy_from_slice(&params.uploaded.to_be_bytes());
-        ann_req[80..84].copy_from_slice(&params.event.udp_code().to_be_bytes());
-        ann_req[84..88].copy_from_slice(&0u32.to_be_bytes()); // IP = default
-        ann_req[88..92].copy_from_slice(&key.to_be_bytes());
-        ann_req[92..96].copy_from_slice(&(params.numwant as i32).to_be_bytes());
-        ann_req[96..98].copy_from_slice(&params.port.to_be_bytes());
-        ann_req
+async fn udp_execute_with_conn_cache(
+    sock: &UdpSocket,
+    target_addr: SocketAddr,
+    timeout: Duration,
+    phase: &str,
+    build_req: impl Fn(u64, u32) -> Vec<u8>,
+) -> Result<(u32, Vec<u8>)> {
+    let cached_cid = lookup_cached_udp_conn_id(target_addr, Instant::now());
+    let (conn_id, used_cache) = match cached_cid {
+        Some(cid) => (cid, true),
+        None => (fetch_udp_conn_id(sock, target_addr, timeout).await?, false),
     };
+
+    let mut tx_id: u32 = rand::thread_rng().gen();
+    let req = build_req(conn_id, tx_id);
+    let resp = match udp_send_recv_with_retry(sock, &req, tx_id, timeout, phase).await {
+        Ok(resp) => resp,
+        Err(_) if used_cache => {
+            // Cached connection_id may have been evicted on tracker restart; reconnect once.
+            evict_cached_udp_conn_id(target_addr);
+            let fresh_cid = fetch_udp_conn_id(sock, target_addr, timeout).await?;
+            tx_id = rand::thread_rng().gen();
+            let retry_req = build_req(fresh_cid, tx_id);
+            udp_send_recv_with_retry(sock, &retry_req, tx_id, timeout, phase).await?
+        }
+        Err(e) => return Err(e),
+    };
+    Ok((tx_id, resp))
+}
+
+/// BEP-15 UDP tracker announce (connect -> announce) with bounded retransmit retries.
+async fn announce_udp(
+    params: &AnnounceParams,
+    timeout: Duration,
+    ssrf_mitigation: bool,
+    bind_interface: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Result<AnnounceResponse> {
+    let (sock, target_addr, _) = connect_udp_tracker_socket(
+        &params.announce_url,
+        ssrf_mitigation,
+        bind_interface,
+        proxy_url,
+        "announce",
+    )
+    .await?;
 
     let key: u32 = params
         .key
@@ -1568,27 +1630,30 @@ async fn announce_udp(
         .and_then(|s| u32::from_str_radix(s, 16).ok())
         .unwrap_or_else(|| rand::thread_rng().gen());
 
-    let cached_cid = lookup_cached_udp_conn_id(target_addr, Instant::now());
-    let (conn_id, used_cache) = match cached_cid {
-        Some(cid) => (cid, true),
-        None => (fetch_udp_conn_id(&sock, target_addr, timeout).await?, false),
-    };
-
-    let mut tx_id2: u32 = rand::thread_rng().gen();
-    let ann_req = build_ann_req(conn_id, tx_id2, key);
-    let ann_resp =
-        match udp_send_recv_with_retry(&sock, &ann_req, tx_id2, timeout, "announce").await {
-            Ok(resp) => resp,
-            Err(_) if used_cache => {
-                // Cached connection_id may have been evicted on tracker restart; reconnect once.
-                evict_cached_udp_conn_id(target_addr);
-                let fresh_cid = fetch_udp_conn_id(&sock, target_addr, timeout).await?;
-                tx_id2 = rand::thread_rng().gen();
-                let retry_req = build_ann_req(fresh_cid, tx_id2, key);
-                udp_send_recv_with_retry(&sock, &retry_req, tx_id2, timeout, "announce").await?
-            }
-            Err(e) => return Err(e),
-        };
+    let (tx_id2, ann_resp) = udp_execute_with_conn_cache(
+        &sock,
+        target_addr,
+        timeout,
+        "announce",
+        |conn_id, tx_id2| {
+            let mut ann_req = vec![0u8; 98];
+            ann_req[0..8].copy_from_slice(&conn_id.to_be_bytes());
+            ann_req[8..12].copy_from_slice(&1u32.to_be_bytes()); // action = announce
+            ann_req[12..16].copy_from_slice(&tx_id2.to_be_bytes());
+            ann_req[16..36].copy_from_slice(&params.info_hash);
+            ann_req[36..56].copy_from_slice(&params.peer_id);
+            ann_req[56..64].copy_from_slice(&params.downloaded.to_be_bytes());
+            ann_req[64..72].copy_from_slice(&params.left.to_be_bytes());
+            ann_req[72..80].copy_from_slice(&params.uploaded.to_be_bytes());
+            ann_req[80..84].copy_from_slice(&params.event.udp_code().to_be_bytes());
+            ann_req[84..88].copy_from_slice(&0u32.to_be_bytes()); // IP = default
+            ann_req[88..92].copy_from_slice(&key.to_be_bytes());
+            ann_req[92..96].copy_from_slice(&(params.numwant as i32).to_be_bytes());
+            ann_req[96..98].copy_from_slice(&params.port.to_be_bytes());
+            ann_req
+        },
+    )
+    .await?;
     if ann_resp.len() < 20 {
         return Err(MonarrError::Transfer {
             backend: "native_bt".into(),
@@ -1623,6 +1688,365 @@ async fn announce_udp(
         warning_message: None,
         tracker_id: None,
     })
+}
+
+fn check_scrape_quarantine(url: &str, is_private: bool) -> Result<()> {
+    if crate::PUBLIC_DISCOVERY_COMPILED
+        && (is_private || crate::policy::looks_like_private_tracker_url(url))
+    {
+        return Err(MonarrError::Policy(
+            "private torrent/tracker hard-blocked: binary compiled with bt-public-discovery (benchmark-only)"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn extract_bencoded_failure_reason(raw: &[u8]) -> Option<String> {
+    let val = decode(raw).ok()?;
+    val.dict_get("failure reason")
+        .and_then(BencodeValue::as_str)
+        .map(ToOwned::to_owned)
+}
+
+pub fn parse_http_scrape_response(
+    raw: &[u8],
+    info_hash: &[u8; 20],
+    tracker_host: &str,
+    scrape_url: &str,
+) -> Result<ScrapeStats> {
+    let val = decode(raw)?;
+    if !matches!(val, BencodeValue::Dict(_)) {
+        return Err(MonarrError::Parse(
+            "tracker scrape response is not a bencode dict".into(),
+        ));
+    }
+    if let Some(failure) = val
+        .dict_get("failure reason")
+        .and_then(BencodeValue::as_str)
+    {
+        return Err(MonarrError::Transfer {
+            backend: "native_bt".into(),
+            message: format!(
+                "tracker scrape failure ({}): {}",
+                redact_url_secrets(scrape_url),
+                redact_error_urls(failure)
+            ),
+        });
+    }
+    let files = val
+        .dict_get("files")
+        .and_then(BencodeValue::as_dict)
+        .ok_or_else(|| {
+            MonarrError::Parse("tracker scrape response missing 'files' dictionary".into())
+        })?;
+    let entry = files
+        .get(info_hash.as_slice())
+        .and_then(BencodeValue::as_dict)
+        .ok_or_else(|| MonarrError::Transfer {
+            backend: "native_bt".into(),
+            message: format!(
+                "tracker scrape response missing info_hash entry ({})",
+                redact_url_secrets(scrape_url)
+            ),
+        })?;
+    let read_count = |key: &[u8]| -> u32 {
+        entry
+            .get(key)
+            .and_then(BencodeValue::as_int)
+            .map(|v| v.clamp(0, u32::MAX as i64) as u32)
+            .unwrap_or(0)
+    };
+    Ok(ScrapeStats {
+        tracker_host: tracker_host.to_string(),
+        complete: read_count(b"complete"),
+        downloaded: read_count(b"downloaded"),
+        incomplete: read_count(b"incomplete"),
+        scraped_at: Utc::now(),
+    })
+}
+
+/// BEP-48 HTTP/HTTPS tracker scrape reusing `net_guard` SSRF, proxy/SOCKS5h, and tracker policy checks.
+pub async fn scrape_http(
+    http: &Client,
+    scrape_url: &str,
+    info_hash: [u8; 20],
+    is_private: bool,
+    cfg: &BtNativeConfig,
+    timeout: Duration,
+) -> Result<ScrapeStats> {
+    crate::policy::check_tracker_url_policy(scrape_url, cfg)?;
+    check_scrape_quarantine(scrape_url, is_private)?;
+    let parsed = crate::net_guard::validate_tracker_url(scrape_url, cfg.ssrf_mitigation)?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(MonarrError::Transfer {
+            backend: "native_bt".into(),
+            message: format!(
+                "unsupported HTTP scrape scheme ({})",
+                redact_url_secrets(scrape_url)
+            ),
+        });
+    }
+    let tracker_host = parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let encoded_hash = percent_encode(&info_hash, RFC3986_UNRESERVED).to_string();
+    let sep = if scrape_url.ends_with('?') || scrape_url.ends_with('&') {
+        ""
+    } else if scrape_url.contains('?') {
+        "&"
+    } else {
+        "?"
+    };
+    let full_url = format!("{scrape_url}{sep}info_hash={encoded_hash}");
+    let effective_timeout = timeout
+        .min(SCRAPE_TIMEOUT_MAX)
+        .max(Duration::from_millis(50));
+
+    if let Some(proxy) = crate::net_guard::non_empty_opt(cfg.proxy_url.as_deref()) {
+        if crate::net_guard::is_socks5_proxy(proxy) {
+            let (status, raw) = crate::net_guard::http_get_via_socks5_with_cfg(
+                proxy,
+                &full_url,
+                &cfg.user_agent,
+                effective_timeout,
+                cfg.bind_interface.as_deref(),
+                cfg,
+                MAX_SCRAPE_RESPONSE_BYTES,
+            )
+            .await
+            .map_err(|e| match e {
+                MonarrError::Policy(_) => e,
+                other => MonarrError::Transfer {
+                    backend: "native_bt".into(),
+                    message: format!(
+                        "tracker scrape failed ({}): {}",
+                        redact_url_secrets(scrape_url),
+                        redact_error_urls(&other.to_string())
+                    ),
+                },
+            })?;
+            if !(200..300).contains(&status) {
+                if let Some(failure) = extract_bencoded_failure_reason(&raw) {
+                    return Err(MonarrError::Transfer {
+                        backend: "native_bt".into(),
+                        message: format!(
+                            "tracker scrape failure ({}): {}",
+                            redact_url_secrets(scrape_url),
+                            redact_error_urls(&failure)
+                        ),
+                    });
+                }
+                return Err(MonarrError::Transfer {
+                    backend: "native_bt".into(),
+                    message: format!(
+                        "tracker scrape HTTP {status} ({})",
+                        redact_url_secrets(scrape_url)
+                    ),
+                });
+            }
+            return parse_http_scrape_response(&raw, &info_hash, &tracker_host, scrape_url);
+        }
+    }
+
+    let resp = http
+        .get(&full_url)
+        .timeout(effective_timeout)
+        .send()
+        .await
+        .map_err(|e| MonarrError::Transfer {
+            backend: "native_bt".into(),
+            message: format!(
+                "tracker scrape failed ({}): {}",
+                redact_url_secrets(scrape_url),
+                redact_error_urls(&e.without_url().to_string()),
+            ),
+        })?;
+
+    let final_url = resp.url().as_str().to_string();
+    crate::policy::check_tracker_url_policy(&final_url, cfg)?;
+    check_scrape_quarantine(&final_url, is_private)?;
+    let final_parsed = crate::net_guard::validate_tracker_url(&final_url, cfg.ssrf_mitigation)?;
+    let final_host = final_parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .unwrap_or(tracker_host);
+
+    let status = resp.status();
+    if !status.is_success() {
+        let raw = read_http_body_capped(resp, MAX_SCRAPE_RESPONSE_BYTES)
+            .await
+            .unwrap_or_default();
+        if let Some(failure) = extract_bencoded_failure_reason(&raw) {
+            return Err(MonarrError::Transfer {
+                backend: "native_bt".into(),
+                message: format!(
+                    "tracker scrape failure ({}): {}",
+                    redact_url_secrets(&final_url),
+                    redact_error_urls(&failure)
+                ),
+            });
+        }
+        return Err(MonarrError::Transfer {
+            backend: "native_bt".into(),
+            message: format!(
+                "tracker scrape HTTP {status} ({})",
+                redact_url_secrets(&final_url)
+            ),
+        });
+    }
+
+    let raw = read_http_body_capped(resp, MAX_SCRAPE_RESPONSE_BYTES).await?;
+    parse_http_scrape_response(&raw, &info_hash, &final_host, &final_url)
+}
+
+/// BEP-15 UDP tracker scrape (connect action=0 -> scrape action=2).
+/// Fail-closed blocked when `cfg.proxy_url` is set; enforces SSRF and `bind_interface`.
+pub async fn scrape_udp(
+    announce_url: &str,
+    info_hash: [u8; 20],
+    is_private: bool,
+    cfg: &BtNativeConfig,
+    timeout: Duration,
+) -> Result<ScrapeStats> {
+    crate::policy::check_tracker_url_policy(announce_url, cfg)?;
+    check_scrape_quarantine(announce_url, is_private)?;
+    let effective_timeout = timeout
+        .min(SCRAPE_TIMEOUT_MAX)
+        .max(Duration::from_millis(50));
+    let (sock, target_addr, tracker_host) = connect_udp_tracker_socket(
+        announce_url,
+        cfg.ssrf_mitigation,
+        cfg.bind_interface.as_deref(),
+        cfg.proxy_url.as_deref(),
+        "scrape",
+    )
+    .await?;
+
+    let (tx_id2, scrape_resp) = udp_execute_with_conn_cache(
+        &sock,
+        target_addr,
+        effective_timeout,
+        "scrape",
+        |conn_id, tx_id2| {
+            let mut req = vec![0u8; 36];
+            req[0..8].copy_from_slice(&conn_id.to_be_bytes());
+            req[8..12].copy_from_slice(&2u32.to_be_bytes()); // action = scrape
+            req[12..16].copy_from_slice(&tx_id2.to_be_bytes());
+            req[16..36].copy_from_slice(&info_hash);
+            req
+        },
+    )
+    .await
+    .map_err(|e| match e {
+        MonarrError::Transfer { backend, message } => MonarrError::Transfer {
+            backend,
+            message: redact_error_urls(&message),
+        },
+        other => other,
+    })?;
+
+    if scrape_resp.len() < 20 {
+        return Err(MonarrError::Transfer {
+            backend: "native_bt".into(),
+            message: "udp scrape response too short".into(),
+        });
+    }
+    let action = u32::from_be_bytes(scrape_resp[0..4].try_into().unwrap_or([0; 4]));
+    let resp_tx = u32::from_be_bytes(scrape_resp[4..8].try_into().unwrap_or([0; 4]));
+    if action != 2 || resp_tx != tx_id2 {
+        return Err(MonarrError::Transfer {
+            backend: "native_bt".into(),
+            message: "udp scrape action/tx mismatch".into(),
+        });
+    }
+    let complete = u32::from_be_bytes(scrape_resp[8..12].try_into().unwrap_or([0; 4]));
+    let downloaded = u32::from_be_bytes(scrape_resp[12..16].try_into().unwrap_or([0; 4]));
+    let incomplete = u32::from_be_bytes(scrape_resp[16..20].try_into().unwrap_or([0; 4]));
+
+    Ok(ScrapeStats {
+        tracker_host,
+        complete,
+        downloaded,
+        incomplete,
+        scraped_at: Utc::now(),
+    })
+}
+
+/// Scrape tracker seeder/completed/leecher counts across a torrent's announce URLs with full
+/// policy, SSRF, proxy kill-switch, and secret-redaction guards.
+pub async fn scrape_torrent_with_guard(
+    http: &Client,
+    announce_urls: &[String],
+    info_hash: [u8; 20],
+    is_private: bool,
+    cfg: &BtNativeConfig,
+    timeout: Duration,
+) -> Result<ScrapeStats> {
+    if announce_urls.is_empty() {
+        return Err(MonarrError::Transfer {
+            backend: "native_bt".into(),
+            message: "torrent has no tracker announce URLs to scrape".into(),
+        });
+    }
+    for raw_url in announce_urls {
+        crate::policy::check_tracker_url_policy(raw_url, cfg)?;
+        check_scrape_quarantine(raw_url, is_private)?;
+    }
+    let effective_timeout = timeout
+        .min(SCRAPE_TIMEOUT_MAX)
+        .max(Duration::from_millis(50));
+    let mut last_err: Option<MonarrError> = None;
+
+    for raw_url in announce_urls {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let res = if trimmed.starts_with("udp://") {
+            scrape_udp(trimmed, info_hash, is_private, cfg, effective_timeout).await
+        } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            match derive_http_scrape_url(trimmed) {
+                Some(scrape_url) => {
+                    scrape_http(
+                        http,
+                        &scrape_url,
+                        info_hash,
+                        is_private,
+                        cfg,
+                        effective_timeout,
+                    )
+                    .await
+                }
+                None => Err(MonarrError::Transfer {
+                    backend: "native_bt".into(),
+                    message: format!(
+                        "tracker URL does not conform to BEP-48 scrape convention ({})",
+                        redact_url_secrets(trimmed)
+                    ),
+                }),
+            }
+        } else {
+            Err(MonarrError::Transfer {
+                backend: "native_bt".into(),
+                message: format!(
+                    "unsupported tracker scheme: {}",
+                    redact_url_secrets(trimmed)
+                ),
+            })
+        };
+        match res {
+            Ok(stats) => return Ok(stats),
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| MonarrError::Transfer {
+        backend: "native_bt".into(),
+        message: "no scrapeable tracker URL succeeded".into(),
+    }))
 }
 
 /// Redact secrets inside any embedded `http://`, `https://`, or `udp://` URLs
@@ -2859,5 +3283,417 @@ mod tests {
             }
         }
         srv.abort();
+    }
+
+    #[test]
+    fn derive_http_scrape_url_follows_bep48_and_rejects_nonconforming() {
+        assert_eq!(
+            derive_http_scrape_url("https://tracker.example/announce").as_deref(),
+            Some("https://tracker.example/scrape")
+        );
+        assert_eq!(
+            derive_http_scrape_url("https://tracker.example/announce.php?passkey=secret123")
+                .as_deref(),
+            Some("https://tracker.example/scrape.php?passkey=secret123")
+        );
+        assert_eq!(
+            derive_http_scrape_url(
+                "https://tracker.example/0123456789abcdef0123456789abcdef/announce"
+            )
+            .as_deref(),
+            Some("https://tracker.example/0123456789abcdef0123456789abcdef/scrape")
+        );
+        assert_eq!(
+            derive_http_scrape_url(
+                "http://tracker.example:8080/0123456789abcdef0123456789abcdef/announce.php?k=1#frag"
+            )
+            .as_deref(),
+            Some("http://tracker.example:8080/0123456789abcdef0123456789abcdef/scrape.php?k=1")
+        );
+
+        for non_conforming in [
+            "https://tracker.example/tracker.php",
+            "https://tracker.example/announce/",
+            "https://tracker.example/announce/extra",
+            "https://tracker.example/my-announce",
+            "https://tracker.example",
+            "udp://tracker.example:1337/announce",
+            "not a url",
+        ] {
+            assert_eq!(
+                derive_http_scrape_url(non_conforming),
+                None,
+                "expected None for {non_conforming}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_scrape_bep48_success_body_cap_policy_and_passkey_non_leakage() {
+        use axum::{extract::RawQuery, http::StatusCode, routing::get, Router};
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let target_hash: [u8; 20] =
+            *b"\x12\x34\x56\x78\x9a\xbc\xde\xf0\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc";
+        let captured_query: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let cq = Arc::clone(&captured_query);
+
+        let app = Router::new()
+            .route(
+                "/scrape",
+                get(move |RawQuery(q): RawQuery| {
+                    let cq = Arc::clone(&cq);
+                    async move {
+                        *cq.lock().unwrap() = q;
+                        let mut counts = BTreeMap::new();
+                        counts.insert(b"complete".to_vec(), BencodeValue::Int(42));
+                        counts.insert(b"downloaded".to_vec(), BencodeValue::Int(1337));
+                        counts.insert(b"incomplete".to_vec(), BencodeValue::Int(7));
+                        let mut files = BTreeMap::new();
+                        files.insert(target_hash.to_vec(), BencodeValue::Dict(counts));
+                        let mut root = BTreeMap::new();
+                        root.insert(b"files".to_vec(), BencodeValue::Dict(files));
+                        BencodeValue::Dict(root).encode()
+                    }
+                }),
+            )
+            .route(
+                "/0123456789abcdef0123456789abcdef/scrape",
+                get({
+                    let cq = Arc::clone(&captured_query);
+                    move |RawQuery(q): RawQuery| {
+                        let cq = Arc::clone(&cq);
+                        async move {
+                            *cq.lock().unwrap() = q;
+                            let mut counts = BTreeMap::new();
+                            counts.insert(b"complete".to_vec(), BencodeValue::Int(42));
+                            counts.insert(b"downloaded".to_vec(), BencodeValue::Int(1337));
+                            counts.insert(b"incomplete".to_vec(), BencodeValue::Int(7));
+                            let mut files = BTreeMap::new();
+                            files.insert(target_hash.to_vec(), BencodeValue::Dict(counts));
+                            let mut root = BTreeMap::new();
+                            root.insert(b"files".to_vec(), BencodeValue::Dict(files));
+                            BencodeValue::Dict(root).encode()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/big/scrape",
+                get(|| async { vec![b'x'; MAX_SCRAPE_RESPONSE_BYTES + 1024] }),
+            )
+            .route(
+                "/fail/scrape",
+                get(|| async {
+                    let mut root = BTreeMap::new();
+                    root.insert(
+                        b"failure reason".to_vec(),
+                        BencodeValue::Bytes(b"scrape disabled".to_vec()),
+                    );
+                    (StatusCode::OK, BencodeValue::Dict(root).encode())
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = BtNativeConfig {
+            ssrf_mitigation: false,
+            ..Default::default()
+        };
+        let http = Client::builder().no_proxy().build().unwrap();
+
+        // Public BEP-48 scrape works under both default and bt-public-discovery builds.
+        let pub_stats = scrape_torrent_with_guard(
+            &http,
+            &[format!("http://{addr}/announce")],
+            target_hash,
+            false,
+            &cfg,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pub_stats.tracker_host, "127.0.0.1");
+        assert_eq!(pub_stats.complete, 42);
+        assert_eq!(pub_stats.downloaded, 1337);
+        assert_eq!(pub_stats.incomplete, 7);
+        let pub_q = captured_query.lock().unwrap().clone().unwrap_or_default();
+        assert!(pub_q.contains("info_hash="));
+
+        // Passkey-bearing private scrape succeeds normally and is quarantined under bt-public-discovery.
+        let ann_url = format!(
+            "http://{addr}/0123456789abcdef0123456789abcdef/announce?passkey=SUPERSECRET999"
+        );
+        let passkey_res = scrape_torrent_with_guard(
+            &http,
+            &[ann_url],
+            target_hash,
+            false,
+            &cfg,
+            Duration::from_secs(5),
+        )
+        .await;
+        if crate::PUBLIC_DISCOVERY_COMPILED {
+            let err = passkey_res.unwrap_err();
+            assert!(matches!(err, MonarrError::Policy(_)));
+            assert!(!err.to_string().contains("SUPERSECRET999"));
+            assert!(!err.to_string().contains("0123456789abcdef"));
+        } else {
+            let stats = passkey_res.unwrap();
+            assert_eq!(stats.tracker_host, "127.0.0.1");
+            assert_eq!(stats.complete, 42);
+            assert_eq!(stats.downloaded, 1337);
+            assert_eq!(stats.incomplete, 7);
+            let q = captured_query.lock().unwrap().clone().unwrap_or_default();
+            assert!(q.contains("passkey=SUPERSECRET999"));
+            assert!(q.contains("info_hash="));
+        }
+
+        // 256 KiB cap rejects oversized scrape payload.
+        let big_err = scrape_torrent_with_guard(
+            &http,
+            &[format!("http://{addr}/big/announce")],
+            target_hash,
+            false,
+            &cfg,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            big_err.to_string().contains("262144 bytes"),
+            "unexpected big error: {big_err}"
+        );
+
+        // Tracker bencoded failure reason surfaced cleanly without passkey leakage.
+        let fail_err = scrape_torrent_with_guard(
+            &http,
+            &[format!("http://{addr}/fail/announce")],
+            target_hash,
+            false,
+            &cfg,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(fail_err.to_string().contains("scrape disabled"));
+
+        let fail_passkey_err = scrape_torrent_with_guard(
+            &http,
+            &[format!(
+                "http://{addr}/fail/announce?passkey=SECRET_SHOULD_NOT_LEAK"
+            )],
+            target_hash,
+            false,
+            &cfg,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        let fail_msg = fail_passkey_err.to_string();
+        if !crate::PUBLIC_DISCOVERY_COMPILED {
+            assert!(fail_msg.contains("scrape disabled"));
+        }
+        assert!(!fail_msg.contains("SECRET_SHOULD_NOT_LEAK"));
+
+        // Closed port error must never leak query or path passkey.
+        let closed_port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let conn_err = scrape_torrent_with_guard(
+            &http,
+            &[format!(
+                "http://127.0.0.1:{closed_port}/0123456789abcdef0123456789abcdef/announce?passkey=TOPSECRET888"
+            )],
+            target_hash,
+            false,
+            &cfg,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        let conn_msg = conn_err.to_string();
+        assert!(
+            !conn_msg.contains("TOPSECRET888") && !conn_msg.contains("0123456789abcdef"),
+            "scrape transport error leaked passkey: {conn_msg}"
+        );
+
+        // Policy & SSRF guards enforced fail-closed.
+        let ssrf_cfg = BtNativeConfig {
+            ssrf_mitigation: true,
+            ..Default::default()
+        };
+        let ssrf_err = scrape_torrent_with_guard(
+            &http,
+            &[format!("http://{addr}/announce")],
+            target_hash,
+            false,
+            &ssrf_cfg,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(ssrf_err, MonarrError::Policy(_)));
+
+        let blocked_cfg = BtNativeConfig {
+            ssrf_mitigation: false,
+            blocked_trackers: vec!["evil.example".into()],
+            ..Default::default()
+        };
+        let blocked_err = scrape_torrent_with_guard(
+            &http,
+            &["https://sub.evil.example./announce?passkey=PK123".into()],
+            target_hash,
+            false,
+            &blocked_cfg,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(blocked_err, MonarrError::Policy(_)));
+        assert!(!blocked_err.to_string().contains("PK123"));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn udp_scrape_bep15_roundtrip_error_and_proxy_kill_switch() {
+        let target_hash = [0xAB; 20];
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let conn_id: u64 = 0xCAFE_BABE_1234_5678;
+            for _ in 0..4 {
+                let Ok(Ok((n, peer))) =
+                    tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut buf)).await
+                else {
+                    break;
+                };
+                if n < 16 {
+                    continue;
+                }
+                let action = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+                let tx_id = &buf[12..16];
+                if action == 0 {
+                    let mut resp = [0u8; 16];
+                    resp[0..4].copy_from_slice(&0u32.to_be_bytes());
+                    resp[4..8].copy_from_slice(tx_id);
+                    resp[8..16].copy_from_slice(&conn_id.to_be_bytes());
+                    let _ = sock.send_to(&resp, peer).await;
+                } else if action == 2 && n == 36 {
+                    let req_cid = u64::from_be_bytes(buf[0..8].try_into().unwrap());
+                    assert_eq!(req_cid, conn_id);
+                    assert_eq!(&buf[16..36], &target_hash);
+                    let mut resp = [0u8; 20];
+                    resp[0..4].copy_from_slice(&2u32.to_be_bytes());
+                    resp[4..8].copy_from_slice(tx_id);
+                    resp[8..12].copy_from_slice(&19u32.to_be_bytes()); // complete / seeders
+                    resp[12..16].copy_from_slice(&500u32.to_be_bytes()); // downloaded
+                    resp[16..20].copy_from_slice(&4u32.to_be_bytes()); // incomplete / leechers
+                    let _ = sock.send_to(&resp, peer).await;
+                }
+            }
+        });
+
+        let http = Client::builder().no_proxy().build().unwrap();
+        let cfg = BtNativeConfig {
+            ssrf_mitigation: false,
+            ..Default::default()
+        };
+        let stats = scrape_torrent_with_guard(
+            &http,
+            &[format!("udp://{addr}/announce")],
+            target_hash,
+            false,
+            &cfg,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats.tracker_host, "127.0.0.1");
+        assert_eq!(stats.complete, 19);
+        assert_eq!(stats.downloaded, 500);
+        assert_eq!(stats.incomplete, 4);
+
+        // Proxy kill-switch must fail closed on UDP scrape.
+        let proxy_cfg = BtNativeConfig {
+            ssrf_mitigation: false,
+            proxy_url: Some("socks5h://127.0.0.1:1080".into()),
+            ..Default::default()
+        };
+        let proxy_err = scrape_torrent_with_guard(
+            &http,
+            &[format!("udp://{addr}/announce")],
+            target_hash,
+            false,
+            &proxy_cfg,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(proxy_err, MonarrError::Policy(_)));
+        assert!(proxy_err.to_string().contains("proxy_url"));
+
+        srv.abort();
+
+        // BEP-15 action=3 error packet must surface cleanly without leaking secrets.
+        let err_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let err_addr = err_sock.local_addr().unwrap();
+        let err_srv = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            for _ in 0..2 {
+                let Ok(Ok((n, peer))) =
+                    tokio::time::timeout(Duration::from_secs(3), err_sock.recv_from(&mut buf))
+                        .await
+                else {
+                    break;
+                };
+                if n < 16 {
+                    continue;
+                }
+                let action = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+                let tx_id = &buf[12..16];
+                if action == 0 {
+                    let mut resp = [0u8; 16];
+                    resp[0..4].copy_from_slice(&0u32.to_be_bytes());
+                    resp[4..8].copy_from_slice(tx_id);
+                    resp[8..16].copy_from_slice(&0x1234u64.to_be_bytes());
+                    let _ = err_sock.send_to(&resp, peer).await;
+                } else if action == 2 {
+                    let msg = b"scrape unsupported for info_hash";
+                    let mut pkt = Vec::with_capacity(8 + msg.len());
+                    pkt.extend_from_slice(&3u32.to_be_bytes());
+                    pkt.extend_from_slice(tx_id);
+                    pkt.extend_from_slice(msg);
+                    let _ = err_sock.send_to(&pkt, peer).await;
+                }
+            }
+        });
+        let err_res = scrape_torrent_with_guard(
+            &http,
+            &[format!("udp://{err_addr}/announce")],
+            target_hash,
+            false,
+            &cfg,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_res
+                .to_string()
+                .contains("scrape unsupported for info_hash"),
+            "unexpected udp scrape error: {err_res}"
+        );
+        err_srv.abort();
     }
 }

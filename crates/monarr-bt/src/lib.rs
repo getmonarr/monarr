@@ -51,8 +51,8 @@ use monarr_storage::StorageEngine;
 use partfile::verify_partfile_permissions_0600;
 use piece_picker::compute_piece_priorities;
 use policy::{
-    check_public_discovery_quarantine, check_strict_whitelist_interlock, generate_honest_peer_id,
-    validate_honest_user_agent, SwarmPolicy,
+    check_private_only_admission, check_public_discovery_quarantine, check_tracker_policy,
+    check_tracker_url_policy, generate_honest_peer_id, validate_honest_user_agent, SwarmPolicy,
 };
 use queue::{
     plan_queue_rebalance, BtCategoryRecord, BtOpsStore, BtQueueConfig, BtTagRecord,
@@ -392,16 +392,14 @@ impl NativeBtEngine {
         }
         if let Ok(mut guard) = self.entries.try_write() {
             for (mut meta, st) in loaded {
-                if let Err(e) =
-                    check_strict_whitelist_interlock(&meta, &self.cfg.approved_private_trackers)
-                {
+                if let Err(e) = check_tracker_policy(&meta, &self.cfg) {
                     self.telemetry
                         .strict_whitelist_blocks
                         .fetch_add(1, Ordering::Relaxed);
                     warn!(
                         info_hash = %meta.info_hash_v1_hex,
                         error = %e,
-                        "skipping persisted torrent blocked by strict-whitelist interlock"
+                        "skipping persisted torrent blocked by tracker policy"
                     );
                     continue;
                 }
@@ -876,8 +874,7 @@ impl NativeBtEngine {
             connected_peers_total = connected_peers_total.saturating_add(connected_peers);
             let candidate_peers = entry.peer_candidates.lock().map(|g| g.len()).unwrap_or(0);
 
-            if check_strict_whitelist_interlock(&meta, &self.cfg.approved_private_trackers).is_err()
-            {
+            if check_tracker_policy(&meta, &self.cfg).is_err() {
                 strict_whitelist_interlock_active = false;
                 violations.push(format!(
                     "torrent {} violates strict-whitelist interlock",
@@ -1796,6 +1793,23 @@ impl NativeBtEngine {
         req: AddTransferRequest,
         seed_stats: Option<MigratedSeedStats>,
     ) -> Result<TransferInfo> {
+        if self.cfg.require_private_torrents && matches!(req.source, TransferSource::Magnet(_)) {
+            let err = MonarrError::Policy(
+                "magnet URIs are rejected when require_private_torrents = true; provide a BEP-27 private=1 .torrent file or set bt_native.require_private_torrents = false"
+                    .to_string(),
+            );
+            self.telemetry
+                .strict_whitelist_blocks
+                .fetch_add(1, Ordering::Relaxed);
+            self.telemetry.record_security_event(
+                "private_only_admission_blocked",
+                "warn",
+                None,
+                None,
+                err.to_string(),
+            );
+            return Err(err);
+        }
         let mut raw_torrent: Option<Vec<u8>> = None;
         let mut xpe_peers: Vec<SocketAddr> = Vec::new();
         let meta = match req.source {
@@ -1824,8 +1838,20 @@ impl NativeBtEngine {
             ));
         }
 
-        if let Err(e) = check_strict_whitelist_interlock(&meta, &self.cfg.approved_private_trackers)
-        {
+        if let Err(e) = check_private_only_admission(&meta, &self.cfg) {
+            self.telemetry
+                .strict_whitelist_blocks
+                .fetch_add(1, Ordering::Relaxed);
+            self.telemetry.record_security_event(
+                "private_only_admission_blocked",
+                "warn",
+                None,
+                Some(&meta.info_hash_v1_hex),
+                e.to_string(),
+            );
+            return Err(e);
+        }
+        if let Err(e) = check_tracker_policy(&meta, &self.cfg) {
             self.telemetry
                 .strict_whitelist_blocks
                 .fetch_add(1, Ordering::Relaxed);
@@ -1850,6 +1876,23 @@ impl NativeBtEngine {
                 e.to_string(),
             );
             return Err(e);
+        }
+        if meta.pieces_v1.is_empty()
+            && !is_magnet_pending
+            && meta.files.iter().any(|f| {
+                !f.is_padding
+                    && f.length > meta.piece_length
+                    && !f.pieces_root.is_some_and(|root| {
+                        meta.piece_layers
+                            .get(&root)
+                            .is_some_and(|layer| !layer.is_empty())
+                    })
+            })
+        {
+            return Err(MonarrError::Policy(
+                "pure BEP-52 v2 torrent is missing embedded piece_layers; v2 wire hash exchange (HashRequest) is not enabled — use a v1 or hybrid torrent"
+                    .into(),
+            ));
         }
         let hash = meta.info_hash_v1_hex.clone();
         if self.entries.read().await.contains_key(&hash) {
@@ -2911,6 +2954,12 @@ impl TransferBackend for NativeBtEngine {
             ));
         }
 
+        for url in add {
+            check_tracker_url_policy(url, &self.cfg)?;
+        }
+        if let Some((_, new_url)) = replace {
+            check_tracker_url_policy(new_url, &self.cfg)?;
+        }
         let mut meta = (*entry.metainfo_arc()).clone();
         let mut list = meta.announce_list.clone();
         if list.is_empty() {
@@ -2941,7 +2990,7 @@ impl TransferBackend for NativeBtEngine {
         }
         meta.announce = list.first().and_then(|t| t.first()).cloned();
         meta.announce_list = list;
-        check_strict_whitelist_interlock(&meta, &self.cfg.approved_private_trackers)?;
+        check_tracker_policy(&meta, &self.cfg)?;
         check_public_discovery_quarantine(&meta)?;
         let new_policy = SwarmPolicy::derive_with_strict(
             &meta,
@@ -4241,6 +4290,48 @@ impl NativeBtEngine {
             .lock()
             .map_err(|_| MonarrError::Internal("picker lock poisoned".into()))?;
         Ok(pk.piece_states())
+    }
+
+    /// Scrape live tracker seeder/completed/leecher counts (BEP-48 HTTP/HTTPS or BEP-15 UDP)
+    /// for a registered transfer, enforcing tracker policy, SSRF, and proxy guards.
+    pub async fn scrape_transfer(&self, info_hash: &str) -> Result<tracker::ScrapeStats> {
+        let key = info_hash.trim().to_ascii_lowercase();
+        let entry = {
+            let guard = self.entries.read().await;
+            guard
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| MonarrError::NotFound(format!("torrent '{info_hash}' not found")))?
+        };
+        let meta = entry.metainfo_arc();
+        let policy = entry.policy();
+        let active_url = entry
+            .tracker
+            .lock()
+            .ok()
+            .and_then(|tr| tr.active_tracker_url.clone());
+        let mut urls: Vec<String> = Vec::new();
+        if let Some(active) = active_url {
+            urls.push(active);
+        }
+        for tier in meta.announce_tiers() {
+            for url in tier {
+                if !urls.contains(&url) {
+                    urls.push(url);
+                }
+            }
+        }
+        let timeout = Duration::from_secs(self.cfg.announce_timeout_secs.max(3))
+            .min(tracker::SCRAPE_TIMEOUT_MAX);
+        tracker::scrape_torrent_with_guard(
+            &self.coordinator.http,
+            &urls,
+            meta.info_hash_v1,
+            policy.is_private,
+            &self.cfg,
+            timeout,
+        )
+        .await
     }
 
     pub async fn verify_seeding_fastresume_files(&self) {
@@ -7737,5 +7828,327 @@ mod tests {
         assert_eq!(summary.queued_torrents, 1);
         assert_eq!(summary.error_torrents, 1);
         assert_eq!(summary.downloading_torrents, 7);
+    }
+
+    #[tokio::test]
+    async fn admission_enforces_require_private_torrents_blocked_trackers_and_pure_v2_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let cfg = BtNativeConfig {
+            resume_dir: dir.path().join("resume"),
+            download_dir: dir.path().join("downloads"),
+            listen_addr: "127.0.0.1:0".into(),
+            enable_utp: false,
+            enable_port_mapping: false,
+            ssrf_mitigation: false,
+            require_private_torrents: true,
+            blocked_trackers: vec!["blocked.example.".into()],
+            ..Default::default()
+        };
+        std::fs::create_dir_all(&cfg.resume_dir).unwrap();
+        std::fs::create_dir_all(&cfg.download_dir).unwrap();
+        let engine = NativeBtEngine::new(cfg, db, storage, EventBus::default()).unwrap();
+
+        let add_req = |src: TransferSource| AddTransferRequest {
+            source: src,
+            save_path: None,
+            category: None,
+            tags: vec![],
+            paused: true,
+            skip_hash_check: false,
+            preferred_backend: None,
+            tracker_hint: None,
+            auto_tmm: None,
+            content_layout: None,
+            preferred_backend_name: None,
+            initial_file_priorities: None,
+            ratio_limit: None,
+            seeding_time_limit_mins: None,
+        };
+
+        // 1. Magnet URI rejected immediately when require_private_torrents = true.
+        let magnet_err = engine
+            .add_transfer(add_req(TransferSource::Magnet(
+                "magnet:?xt=urn:btih:0101010101010101010101010101010101010101&dn=Pub".into(),
+            )))
+            .await
+            .unwrap_err();
+        assert!(matches!(magnet_err, MonarrError::Policy(_)));
+        assert!(magnet_err
+            .to_string()
+            .contains("require_private_torrents = false"));
+
+        // 2. private=0 torrent rejected when require_private_torrents = true.
+        let pub_raw =
+            build_test_torrent("http://127.0.0.1:9999/announce", "pub.bin", b"abc", false);
+        let pub_err = engine
+            .add_transfer(add_req(TransferSource::TorrentBytes(pub_raw)))
+            .await
+            .unwrap_err();
+        assert!(matches!(pub_err, MonarrError::Policy(_)));
+        assert!(pub_err.to_string().contains("private=1"));
+
+        // 3. private=1 torrent with subdomain of blocked_trackers rejected & telemetry incremented.
+        let blocked_raw = build_test_torrent(
+            "https://sub.blocked.example.:8443/announce?passkey=SECRET_KEY_123",
+            "blocked.bin",
+            b"abc",
+            true,
+        );
+        let blocked_err = engine
+            .add_transfer(add_req(TransferSource::TorrentBytes(blocked_raw)))
+            .await
+            .unwrap_err();
+        assert!(matches!(blocked_err, MonarrError::Policy(_)));
+        assert!(blocked_err.to_string().contains("blocked_trackers"));
+        assert!(!blocked_err.to_string().contains("SECRET_KEY_123"));
+        assert!(
+            engine
+                .telemetry
+                .strict_whitelist_blocks
+                .load(Ordering::Relaxed)
+                >= 3
+        );
+
+        // 4 & 5. Pure BEP-52 v2 missing vs valid `piece layers` tested with private=0
+        // so both default and `bt-public-discovery` builds exercise the exact v2 guard.
+        let v2_db = Database::open_in_memory().unwrap();
+        let v2_storage = StorageEngine::new(v2_db.clone());
+        let v2_cfg = BtNativeConfig {
+            resume_dir: dir.path().join("v2-resume"),
+            download_dir: dir.path().join("v2-downloads"),
+            listen_addr: "127.0.0.1:0".into(),
+            enable_utp: false,
+            enable_port_mapping: false,
+            ssrf_mitigation: false,
+            require_private_torrents: false,
+            ..Default::default()
+        };
+        std::fs::create_dir_all(&v2_cfg.resume_dir).unwrap();
+        std::fs::create_dir_all(&v2_cfg.download_dir).unwrap();
+        let v2_engine =
+            NativeBtEngine::new(v2_cfg, v2_db, v2_storage, EventBus::default()).unwrap();
+
+        let v2_no_layers = {
+            let mut leaf_meta = BTreeMap::new();
+            leaf_meta.insert(b"length".to_vec(), BencodeValue::Int(32_768));
+            leaf_meta.insert(b"pieces root".to_vec(), BencodeValue::Bytes(vec![0xAA; 32]));
+            let mut file_entry = BTreeMap::new();
+            file_entry.insert(b"".to_vec(), BencodeValue::Dict(leaf_meta));
+            let mut file_tree = BTreeMap::new();
+            file_tree.insert(b"multi.bin".to_vec(), BencodeValue::Dict(file_entry));
+
+            let mut info = BTreeMap::new();
+            info.insert(b"meta version".to_vec(), BencodeValue::Int(2));
+            info.insert(b"name".to_vec(), BencodeValue::Bytes(b"multi.bin".to_vec()));
+            info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+            info.insert(b"private".to_vec(), BencodeValue::Int(0));
+            info.insert(b"file tree".to_vec(), BencodeValue::Dict(file_tree));
+
+            let mut root = BTreeMap::new();
+            root.insert(
+                b"announce".to_vec(),
+                BencodeValue::Bytes(b"http://127.0.0.1:9999/announce".to_vec()),
+            );
+            root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+            BencodeValue::Dict(root).encode()
+        };
+        let v2_err = v2_engine
+            .add_transfer(add_req(TransferSource::TorrentBytes(v2_no_layers)))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            v2_err.to_string(),
+            MonarrError::Policy(
+                "pure BEP-52 v2 torrent is missing embedded piece_layers; v2 wire hash exchange (HashRequest) is not enabled — use a v1 or hybrid torrent"
+                    .into()
+            )
+            .to_string()
+        );
+
+        let v2_with_layers = {
+            let piece_len = 16_384usize;
+            let payload = vec![0x42u8; piece_len * 2];
+            let p0 = merkle::compute_piece_merkle_root(&payload[..piece_len], piece_len);
+            let p1 = merkle::compute_piece_merkle_root(&payload[piece_len..], piece_len);
+            let layer_hashes = vec![p0, p1];
+            let file_root = merkle::compute_file_merkle_root(&layer_hashes, piece_len);
+
+            let mut leaf_meta = BTreeMap::new();
+            leaf_meta.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+            leaf_meta.insert(
+                b"pieces root".to_vec(),
+                BencodeValue::Bytes(file_root.to_vec()),
+            );
+            let mut file_entry = BTreeMap::new();
+            file_entry.insert(b"".to_vec(), BencodeValue::Dict(leaf_meta));
+            let mut file_tree = BTreeMap::new();
+            file_tree.insert(b"valid-v2.bin".to_vec(), BencodeValue::Dict(file_entry));
+
+            let mut info = BTreeMap::new();
+            info.insert(b"meta version".to_vec(), BencodeValue::Int(2));
+            info.insert(
+                b"name".to_vec(),
+                BencodeValue::Bytes(b"valid-v2.bin".to_vec()),
+            );
+            info.insert(
+                b"piece length".to_vec(),
+                BencodeValue::Int(piece_len as i64),
+            );
+            info.insert(b"private".to_vec(), BencodeValue::Int(0));
+            info.insert(b"file tree".to_vec(), BencodeValue::Dict(file_tree));
+
+            let mut layer_bytes = Vec::with_capacity(64);
+            layer_bytes.extend_from_slice(&p0);
+            layer_bytes.extend_from_slice(&p1);
+            let mut layers = BTreeMap::new();
+            layers.insert(file_root.to_vec(), BencodeValue::Bytes(layer_bytes));
+
+            let mut root = BTreeMap::new();
+            root.insert(
+                b"announce".to_vec(),
+                BencodeValue::Bytes(b"http://127.0.0.1:9999/announce".to_vec()),
+            );
+            root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+            root.insert(b"piece layers".to_vec(), BencodeValue::Dict(layers));
+            BencodeValue::Dict(root).encode()
+        };
+        let added_v2 = v2_engine
+            .add_transfer(add_req(TransferSource::TorrentBytes(v2_with_layers)))
+            .await
+            .expect("pure v2 multi-piece torrent with embedded piece_layers must succeed");
+        assert_eq!(added_v2.state, TransferState::Paused);
+
+        // 6. private=1 torrent with allowed tracker passes `require_private_torrents = true`
+        // (and is quarantined under `bt-public-discovery`).
+        let priv_ok_raw = build_test_torrent(
+            "http://127.0.0.1:9999/announce",
+            "priv-ok.bin",
+            b"abc",
+            true,
+        );
+        let priv_ok_res = engine
+            .add_transfer(add_req(TransferSource::TorrentBytes(priv_ok_raw)))
+            .await;
+        if crate::PUBLIC_DISCOVERY_COMPILED {
+            assert!(matches!(priv_ok_res, Err(MonarrError::Policy(_))));
+        } else {
+            assert_eq!(priv_ok_res.unwrap().state, TransferState::Paused);
+        }
+    }
+
+    #[tokio::test]
+    async fn engine_scrape_transfer_supports_http_bep48_and_edit_trackers_checks_blocked_trackers()
+    {
+        use axum::{routing::get, Router};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let cfg = BtNativeConfig {
+            resume_dir: dir.path().join("resume"),
+            download_dir: dir.path().join("downloads"),
+            listen_addr: "127.0.0.1:0".into(),
+            enable_utp: false,
+            enable_port_mapping: false,
+            ssrf_mitigation: false,
+            use_default_strict_whitelist: false,
+            blocked_trackers: vec!["blocked.example".into()],
+            ..Default::default()
+        };
+        std::fs::create_dir_all(&cfg.resume_dir).unwrap();
+        std::fs::create_dir_all(&cfg.download_dir).unwrap();
+        let engine = NativeBtEngine::new(cfg, db, storage, EventBus::default()).unwrap();
+
+        let raw = build_test_torrent(
+            "http://127.0.0.1:9999/announce",
+            "scrape.bin",
+            b"xyz",
+            false,
+        );
+        let parsed = TorrentMetainfo::from_bytes(&raw).unwrap();
+        let target_hash = parsed.info_hash_v1;
+
+        let app = Router::new().route(
+            "/scrape",
+            get(move || async move {
+                let mut counts = BTreeMap::new();
+                counts.insert(b"complete".to_vec(), BencodeValue::Int(11));
+                counts.insert(b"downloaded".to_vec(), BencodeValue::Int(220));
+                counts.insert(b"incomplete".to_vec(), BencodeValue::Int(3));
+                let mut files = BTreeMap::new();
+                files.insert(target_hash.to_vec(), BencodeValue::Dict(counts));
+                let mut root = BTreeMap::new();
+                root.insert(b"files".to_vec(), BencodeValue::Dict(files));
+                BencodeValue::Dict(root).encode()
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let raw_live = build_test_torrent(
+            &format!("http://{addr}/announce"),
+            "scrape.bin",
+            b"xyz",
+            false,
+        );
+        let added = engine
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::TorrentBytes(raw_live),
+                save_path: None,
+                category: None,
+                tags: vec![],
+                paused: true,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+            })
+            .await
+            .unwrap();
+
+        let stats = engine.scrape_transfer(&added.info_hash).await.unwrap();
+        assert_eq!(stats.tracker_host, "127.0.0.1");
+        assert_eq!(stats.complete, 11);
+        assert_eq!(stats.downloaded, 220);
+        assert_eq!(stats.incomplete, 3);
+
+        // edit_trackers must enforce blocked_trackers (including subdomains & trailing dot),
+        // while allowing landof.tv since use_default_strict_whitelist = false.
+        let edit_blocked = engine
+            .edit_trackers(
+                &added.info_hash,
+                &["https://t.blocked.example./announce".into()],
+                &[],
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(edit_blocked, MonarrError::Policy(_)));
+        assert!(edit_blocked.to_string().contains("blocked_trackers"));
+
+        if !crate::PUBLIC_DISCOVERY_COMPILED {
+            engine
+                .edit_trackers(
+                    &added.info_hash,
+                    &["https://landof.tv/announce".into()],
+                    &[],
+                    None,
+                )
+                .await
+                .expect("use_default_strict_whitelist=false permits landof.tv when not blocked");
+        }
+
+        srv.abort();
     }
 }

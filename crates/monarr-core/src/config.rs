@@ -920,6 +920,15 @@ pub struct BtNativeConfig {
     /// Optional explicit global IPv6 override for BEP-7 dual-stack tracker hints.
     #[serde(default)]
     pub announce_ipv6: Option<std::net::Ipv6Addr>,
+    /// Reject non-private torrents (`private=0`) and `magnet:` links at admission.
+    #[serde(default)]
+    pub require_private_torrents: bool,
+    /// Enforce the built-in strict-whitelist domain blocklist (`STRICT_WHITELIST_TRACKER_DOMAINS`) unless explicitly approved.
+    #[serde(default = "default_true")]
+    pub use_default_strict_whitelist: bool,
+    /// Explicit tracker domains blocked from being contacted by `native_bt` (unless listed in `approved_private_trackers`).
+    #[serde(default)]
+    pub blocked_trackers: Vec<String>,
 }
 
 fn default_bt_telemetry_interval_secs() -> u64 {
@@ -975,6 +984,9 @@ impl Default for BtNativeConfig {
             announce_dual_stack_ip: true,
             announce_ipv4: None,
             announce_ipv6: None,
+            require_private_torrents: false,
+            use_default_strict_whitelist: true,
+            blocked_trackers: Vec::new(),
         }
     }
 }
@@ -3530,7 +3542,7 @@ prefer_cbz = true
         let bt_section = &bt_tail[..bt_end];
 
         // Dynamically enumerate all serialized fields of BtNativeConfig so every non-deprecated
-        // field (all 33 of them) is guaranteed to be documented in [bt_native].
+        // field (all 36 of them) is guaranteed to be documented in [bt_native].
         let bt_json =
             serde_json::to_value(BtNativeConfig::default()).expect("BtNativeConfig serializes");
         let bt_obj = bt_json
@@ -3543,8 +3555,8 @@ prefer_cbz = true
             .collect();
         assert_eq!(
             non_deprecated_keys.len(),
-            33,
-            "expected 33 non-deprecated BtNativeConfig fields"
+            36,
+            "expected 36 non-deprecated BtNativeConfig fields"
         );
 
         let mut missing = Vec::new();
@@ -3682,6 +3694,32 @@ download_dir = "/mnt/fast/bt"
         assert_eq!(
             loaded.arr.feeds.root_path,
             PathBuf::from("/srv/monarr-data/media/feeds")
+        );
+    }
+
+    #[test]
+    fn bt_native_policy_fields_preserve_backwards_compatible_defaults_and_deserialize() {
+        let omitted: MonarrConfig =
+            toml::from_str("[bt_native]\nlisten_addr = \"127.0.0.1:6881\"\n")
+                .expect("omitted policy fields must deserialize with defaults");
+        assert!(!omitted.bt_native.require_private_torrents);
+        assert!(omitted.bt_native.use_default_strict_whitelist);
+        assert!(omitted.bt_native.blocked_trackers.is_empty());
+
+        let explicit: MonarrConfig = toml::from_str(
+            r#"
+[bt_native]
+require_private_torrents = true
+use_default_strict_whitelist = false
+blocked_trackers = ["bad.tracker", "other.example."]
+"#,
+        )
+        .expect("explicit policy fields must deserialize");
+        assert!(explicit.bt_native.require_private_torrents);
+        assert!(!explicit.bt_native.use_default_strict_whitelist);
+        assert_eq!(
+            explicit.bt_native.blocked_trackers,
+            vec!["bad.tracker".to_string(), "other.example.".to_string()]
         );
     }
 }

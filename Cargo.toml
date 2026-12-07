@@ -26,6 +26,7 @@ members = [
     "crates/monarr-web",
     "crates/monarr-mcp",
     "bin/monarr",
+    "bin/monarr-bt",
 ]
 exclude = ["crates/monarr-ui"]
 

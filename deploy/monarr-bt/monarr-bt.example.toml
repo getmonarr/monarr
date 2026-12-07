@@ -1,0 +1,67 @@
+# monarr-bt Standalone Reference Configuration
+# Generate a live 0600 config with a fresh random MCP bearer token via:
+#   monarr-bt init --dir ./monarr-bt-data
+
+[daemon]
+data_dir = "./monarr-bt-data"
+download_roots = ["./monarr-bt-data/downloads"]
+# Non-loopback bindings fail closed unless [mcp].auth_token is >= 16 characters.
+http_bind = "127.0.0.1:8790"
+# "pretty" | "json"
+log_format = "pretty"
+# Fail-closed admission: reject magnet links and .torrent files without info.private=1.
+require_private_torrents = true
+# Additional blocked tracker hostnames (case-insensitive, subdomain-safe).
+blocked_trackers = []
+
+[bt]
+listen_addr = "0.0.0.0:6881"
+download_dir = "./monarr-bt-data/downloads"
+resume_dir = "./monarr-bt-data/bt-resume"
+peer_id_prefix = "-MN0100-"
+user_agent = "Monarr/0.1.0"
+
+# BEP-27 strict private isolation (public discovery compiled out by default).
+private_tracker_mode = "always_strict"
+require_private_torrents = true
+use_default_strict_whitelist = false
+blocked_trackers = []
+approved_private_trackers = []
+enable_dht_public = false
+enable_pex_public = false
+enable_lsd_public = false
+enable_webseeds_public = false
+announce_timeout_secs = 15
+shutdown_announce_timeout_secs = 5
+
+# Network guard, VPN kill-switch & transport
+ssrf_mitigation = true
+# bind_interface = "wg0"
+# proxy_url = "socks5h://127.0.0.1:1080"
+enable_port_mapping = false
+enable_utp = true
+max_utp_peers = 150
+encryption_mode = "prefer"
+announce_dual_stack_ip = true
+
+# Disk & performance bounds
+fsync_on_complete = true
+min_free_disk_gib = 1.0
+max_peers_per_torrent = 50
+connection_speed_per_sec = 0
+max_half_open_connections = 0
+peer_turnover_interval_secs = 5
+telemetry_interval_secs = 60
+default_share_limits_enabled = false
+
+[mcp]
+enable_stdio = true
+enable_http = true
+http_path = "/mcp"
+# Generated automatically by `monarr-bt init` (recommended >= 32 hex chars):
+# auth_token = "replace-with-64-hex-char-token-from-monarr-bt-init"
+read_only = false
+require_explicit_confirm_for_destructive = true
+fence_untrusted_data = true
+# Standalone least-privilege toolsets (excludes media/plex/livetv/*arr tools):
+toolsets = ["core", "bt", "transfers"]

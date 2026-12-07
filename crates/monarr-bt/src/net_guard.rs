@@ -563,7 +563,7 @@ pub fn is_socks5_proxy(proxy_url: &str) -> bool {
 /// and optional interface binding or HTTP(S) proxy.
 pub fn build_tracker_http_client(cfg: &BtNativeConfig) -> Result<Client> {
     let ssrf = cfg.ssrf_mitigation;
-    let approved = cfg.approved_private_trackers.clone();
+    let policy_cfg = cfg.clone();
     let redirect_policy = RedirectPolicy::custom(move |attempt| {
         if attempt.previous().len() >= 5 {
             return attempt.error("too many tracker redirects");
@@ -572,7 +572,7 @@ pub fn build_tracker_http_client(cfg: &BtNativeConfig) -> Result<Client> {
             return attempt.error(err.to_string());
         }
         if let Err(err) =
-            crate::policy::check_strict_whitelist_url(attempt.url().as_str(), &approved)
+            crate::policy::check_tracker_url_policy(attempt.url().as_str(), &policy_cfg)
         {
             return attempt.error(err.to_string());
         }
@@ -998,12 +998,42 @@ pub async fn http_get_via_socks5_with_policy(
     approved_private_trackers: &[String],
     max_bytes: usize,
 ) -> Result<(u16, Vec<u8>)> {
+    let cfg = BtNativeConfig {
+        ssrf_mitigation,
+        approved_private_trackers: approved_private_trackers.to_vec(),
+        ..Default::default()
+    };
+    http_get_via_socks5_with_cfg(
+        proxy_url,
+        raw_url,
+        user_agent,
+        timeout,
+        bind_interface,
+        &cfg,
+        max_bytes,
+    )
+    .await
+}
+
+/// Tunnel a simple HTTP(S) GET request (for HTTP trackers) directly through SOCKS5h
+/// honoring full `BtNativeConfig` tracker policy (`use_default_strict_whitelist`,
+/// `blocked_trackers`, `approved_private_trackers`) and `ssrf_mitigation` across redirects.
+pub async fn http_get_via_socks5_with_cfg(
+    proxy_url: &str,
+    raw_url: &str,
+    user_agent: &str,
+    timeout: Duration,
+    bind_interface: Option<&str>,
+    cfg: &BtNativeConfig,
+    max_bytes: usize,
+) -> Result<(u16, Vec<u8>)> {
+    let ssrf_mitigation = cfg.ssrf_mitigation;
     let deadline = TokioInstant::now() + timeout;
     let mut current_url = raw_url.to_string();
 
     for redirect_count in 0..=MAX_SOCKS5_HTTP_REDIRECTS {
         let parsed = validate_tracker_url(&current_url, ssrf_mitigation)?;
-        crate::policy::check_strict_whitelist_url(parsed.as_str(), approved_private_trackers)?;
+        crate::policy::check_tracker_url_policy(parsed.as_str(), cfg)?;
         let is_https = parsed.scheme() == "https";
         let host = parsed
             .host_str()
@@ -1133,10 +1163,7 @@ pub async fn http_get_via_socks5_with_policy(
                     MonarrError::Parse(format!("invalid redirect Location '{loc}': {e}"))
                 })?;
                 validate_tracker_url(next.as_str(), ssrf_mitigation)?;
-                crate::policy::check_strict_whitelist_url(
-                    next.as_str(),
-                    approved_private_trackers,
-                )?;
+                crate::policy::check_tracker_url_policy(next.as_str(), cfg)?;
                 current_url = next.to_string();
                 continue;
             }
@@ -1577,5 +1604,119 @@ mod tests {
             msg.contains("strict-whitelist") || err.is_redirect(),
             "expected strict-whitelist redirect block, got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn socks5_http_get_honors_blocked_trackers_and_default_strict_whitelist_toggle() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_mock_socks5(
+            handler: Arc<dyn Fn(&str) -> String + Send + Sync>,
+        ) -> SocketAddr {
+            let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_addr = proxy_listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut client, _)) = proxy_listener.accept().await else {
+                        break;
+                    };
+                    let handler = Arc::clone(&handler);
+                    tokio::spawn(async move {
+                        let mut g = [0u8; 3];
+                        if client.read_exact(&mut g).await.is_err() {
+                            return;
+                        }
+                        let _ = client.write_all(&[0x05, 0x00]).await;
+                        let mut hdr = [0u8; 4];
+                        if client.read_exact(&mut hdr).await.is_err() {
+                            return;
+                        }
+                        match hdr[3] {
+                            0x01 => {
+                                let mut b = [0u8; 6];
+                                let _ = client.read_exact(&mut b).await;
+                            }
+                            0x03 => {
+                                let mut l = [0u8; 1];
+                                let _ = client.read_exact(&mut l).await;
+                                let mut b = vec![0u8; l[0] as usize + 2];
+                                let _ = client.read_exact(&mut b).await;
+                            }
+                            0x04 => {
+                                let mut b = [0u8; 18];
+                                let _ = client.read_exact(&mut b).await;
+                            }
+                            _ => return,
+                        }
+                        let _ = client
+                            .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                            .await;
+                        let mut req_buf = [0u8; 1024];
+                        let n = client.read(&mut req_buf).await.unwrap_or(0);
+                        let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                        let resp = handler(&req_str);
+                        let _ = client.write_all(resp.as_bytes()).await;
+                        let _ = client.shutdown().await;
+                    });
+                }
+            });
+            proxy_addr
+        }
+
+        // 1. Redirect to subdomain in blocked_trackers must fail closed.
+        let proxy_addr = spawn_mock_socks5(Arc::new(|_| {
+            "HTTP/1.1 302 Found\r\nLocation: http://sub.blocked.example./announce\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+        }))
+        .await;
+        let proxy_url = format!("socks5h://{proxy_addr}");
+        let cfg = BtNativeConfig {
+            ssrf_mitigation: false,
+            use_default_strict_whitelist: false,
+            blocked_trackers: vec!["blocked.example".into()],
+            ..Default::default()
+        };
+        let err = http_get_via_socks5_with_cfg(
+            &proxy_url,
+            "http://public.tracker.example/announce",
+            "Monarr/0.1.0",
+            Duration::from_secs(3),
+            None,
+            &cfg,
+            64 * 1024,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)), "got: {err:?}");
+        assert!(err.to_string().contains("blocked_trackers"), "got: {err}");
+
+        // 2. When use_default_strict_whitelist = false and not in blocked_trackers,
+        // redirect to strict-whitelist domain is permitted.
+        let proxy_addr_allow = spawn_mock_socks5(Arc::new(|req| {
+            if req.starts_with("GET /start ") {
+                "HTTP/1.1 302 Found\r\nLocation: http://landof.tv/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nd2:ok1:1e".to_string()
+            }
+        }))
+        .await;
+        let allow_cfg = BtNativeConfig {
+            ssrf_mitigation: false,
+            use_default_strict_whitelist: false,
+            blocked_trackers: Vec::new(),
+            ..Default::default()
+        };
+        let (code, body) = http_get_via_socks5_with_cfg(
+            &format!("socks5h://{proxy_addr_allow}"),
+            "http://public.tracker.example/start",
+            "Monarr/0.1.0",
+            Duration::from_secs(3),
+            None,
+            &allow_cfg,
+            64 * 1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(body, b"d2:ok1:1e");
     }
 }

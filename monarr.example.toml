@@ -94,6 +94,12 @@ private_tracker_mode = "auto"
 # Explicit private tracker domains approved by staff for native_bt (empty = strict-whitelist trackers blocked fail-closed).
 # WARNING: Do NOT add BTN (`broadcasthe.net`) or PTP unless explicitly whitelisted by tracker staff — route them via `[clients.tracker_routes]` to qBittorrent.
 approved_private_trackers = []
+# Reject non-private torrents (`private=0`) and `magnet:` links at admission:
+require_private_torrents = false
+# Enforce the built-in strict-whitelist domain blocklist (BTN/PTP) unless listed in `approved_private_trackers`:
+use_default_strict_whitelist = true
+# Additional tracker domains blocked from being contacted by `native_bt` (unless listed in `approved_private_trackers`):
+blocked_trackers = []
 # Public-only peer discovery toggles (ignored on private=1 torrents and under `private_tracker_mode = "always_strict"`):
 enable_dht_public = true
 enable_pex_public = true

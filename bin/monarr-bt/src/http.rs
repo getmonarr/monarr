@@ -1,0 +1,586 @@
+use crate::control::StandaloneBtControlPlane;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use monarr_core::config::PrivateTrackerMode;
+use monarr_core::{ModuleId, MonarrError};
+use monarr_kernel::ControlPlane;
+use monarr_mcp::{McpServer, MAX_MCP_MESSAGE_BYTES};
+use monarr_storage::StorageEngine;
+use serde_json::{json, Value};
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct HttpState {
+    pub control: Arc<StandaloneBtControlPlane>,
+    pub mcp: Arc<McpServer>,
+    pub config_path: Option<PathBuf>,
+    pub total_requests: Arc<AtomicU64>,
+    pub mcp_requests: Arc<AtomicU64>,
+}
+
+impl HttpState {
+    pub fn new(
+        control: Arc<StandaloneBtControlPlane>,
+        mcp: Arc<McpServer>,
+        config_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            control,
+            mcp,
+            config_path,
+            total_requests: Arc::new(AtomicU64::new(0)),
+            mcp_requests: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+pub fn build_router(state: HttpState, mcp_http_path: &str) -> Router {
+    let normalized_mcp_path = {
+        let p = mcp_http_path.trim();
+        if p.is_empty() || !p.starts_with('/') {
+            "/mcp".to_string()
+        } else {
+            p.to_string()
+        }
+    };
+
+    let mut router = Router::new()
+        .route("/healthz", get(healthz_handler))
+        .route("/metrics", get(metrics_handler))
+        .route("/mcp", post(mcp_handler))
+        .route("/api/v1/status", get(api_status_handler))
+        .route("/api/v1/doctor", get(api_doctor_handler));
+
+    if normalized_mcp_path != "/mcp" {
+        router = router.route(&normalized_mcp_path, post(mcp_handler));
+    }
+
+    router
+        .layer(DefaultBodyLimit::max(MAX_MCP_MESSAGE_BYTES))
+        .layer(middleware::from_fn(security_headers_middleware))
+        .with_state(state)
+}
+
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
+
+/// Constant-time byte comparison that avoids length-leak early returns across equal-sized hashes
+/// and folds length differences into the accumulator.
+pub fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff: u8 = u8::from(a.len() != b.len());
+    for idx in 0..max_len {
+        let x = a.get(idx).copied().unwrap_or(0);
+        let y = b.get(idx).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = raw.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        let tok = token.trim();
+        if !tok.is_empty() {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+async fn check_bearer_auth(st: &HttpState, headers: &HeaderMap) -> bool {
+    let cfg_token = {
+        let cfg = st.control.config.read().await;
+        cfg.mcp
+            .auth_token
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.expose_secret().to_string())
+    };
+    let Some(expected) = cfg_token else {
+        return true;
+    };
+    let Some(presented) = extract_bearer_token(headers) else {
+        return false;
+    };
+    constant_time_eq_bytes(presented.as_bytes(), expected.as_bytes())
+}
+
+fn json_error(status: StatusCode, msg: &str) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": msg,
+            "status": status.as_u16(),
+        })),
+    )
+        .into_response()
+}
+
+async fn healthz_handler(State(st): State<HttpState>) -> Response {
+    st.total_requests.fetch_add(1, Ordering::Relaxed);
+    let db_ok = st.control.db.journal_mode().await.is_ok();
+    let bt_enabled = st.control.registry.is_enabled_sync(ModuleId::BtNative);
+    let summary = st.control.bt.engine_summary_metrics().await;
+    let engine_ok = bt_enabled && !monarr_bt::PUBLIC_DISCOVERY_COMPILED;
+    let healthy = db_ok && engine_ok;
+
+    let status_code = if healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status_code,
+        Json(json!({
+            "status": if healthy { "ok" } else { "unhealthy" },
+            "service": "monarr-bt",
+            "uptime_secs": summary.uptime_secs,
+            "active_torrents": summary.active_torrents,
+            "public_discovery_compiled": monarr_bt::PUBLIC_DISCOVERY_COMPILED,
+            "db_ok": db_ok,
+            "engine_ok": engine_ok,
+            "sampled_at": summary.captured_at,
+        })),
+    )
+        .into_response()
+}
+
+async fn metrics_handler(State(st): State<HttpState>, headers: HeaderMap) -> Response {
+    st.total_requests.fetch_add(1, Ordering::Relaxed);
+    if !check_bearer_auth(&st, &headers).await {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+
+    let summary = st.control.bt.engine_summary_metrics().await;
+    let snap = st.control.bt.telemetry_snapshot().await;
+
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "# HELP monarr_bt_up Daemon health status (1=up).");
+    let _ = writeln!(out, "# TYPE monarr_bt_up gauge");
+    let _ = writeln!(out, "monarr_bt_up 1");
+
+    let _ = writeln!(
+        out,
+        "# HELP monarr_bt_public_discovery_compiled Whether public BT discovery was compiled in (0=no, 1=yes)."
+    );
+    let _ = writeln!(out, "# TYPE monarr_bt_public_discovery_compiled gauge");
+    let _ = writeln!(
+        out,
+        "monarr_bt_public_discovery_compiled {}",
+        u8::from(monarr_bt::PUBLIC_DISCOVERY_COMPILED)
+    );
+
+    let gauges: [(&str, &str, u64); 19] = [
+        (
+            "monarr_bt_uptime_seconds",
+            "Native BitTorrent engine uptime in seconds.",
+            summary.uptime_secs,
+        ),
+        (
+            "monarr_bt_listener_running",
+            "Whether the BitTorrent TCP/uTP listener is active (1=yes, 0=no).",
+            u64::from(snap.listener_running),
+        ),
+        (
+            "monarr_bt_strict_private_mode_active",
+            "Whether strict private-tracker mode is active (1=yes, 0=no).",
+            u64::from(snap.strict_private_mode_active),
+        ),
+        (
+            "monarr_bt_dht_socket_running",
+            "Whether DHT UDP socket is running (0=disabled).",
+            u64::from(snap.dht_socket_running),
+        ),
+        (
+            "monarr_bt_active_torrents",
+            "Total tracked torrents.",
+            summary.active_torrents as u64,
+        ),
+        (
+            "monarr_bt_downloading_torrents",
+            "Downloading torrents count.",
+            summary.downloading_torrents as u64,
+        ),
+        (
+            "monarr_bt_seeding_torrents",
+            "Seeding torrents count.",
+            summary.seeding_torrents as u64,
+        ),
+        (
+            "monarr_bt_paused_torrents",
+            "Paused torrents count.",
+            summary.paused_torrents as u64,
+        ),
+        (
+            "monarr_bt_queued_torrents",
+            "Queued torrents count.",
+            summary.queued_torrents as u64,
+        ),
+        (
+            "monarr_bt_error_torrents",
+            "Errored torrents count.",
+            summary.error_torrents as u64,
+        ),
+        (
+            "monarr_bt_connected_peers",
+            "Total connected BitTorrent peers.",
+            summary.connected_peers_total as u64,
+        ),
+        (
+            "monarr_bt_download_rate_bytes_per_sec",
+            "Aggregate download rate in bytes/sec.",
+            summary.total_download_rate_bps,
+        ),
+        (
+            "monarr_bt_upload_rate_bytes_per_sec",
+            "Aggregate upload rate in bytes/sec.",
+            summary.total_upload_rate_bps,
+        ),
+        (
+            "monarr_bt_banned_ips",
+            "Currently banned peer IP count.",
+            snap.banned_ips_count as u64,
+        ),
+        (
+            "monarr_bt_announces_total",
+            "Total tracker announces attempted.",
+            snap.counters.announces_total,
+        ),
+        (
+            "monarr_bt_announces_failed",
+            "Total failed tracker announces.",
+            snap.counters.announces_failed,
+        ),
+        (
+            "monarr_bt_ssrf_blocks",
+            "Total SSRF guard blocks.",
+            snap.counters.ssrf_blocks,
+        ),
+        (
+            "monarr_bt_strict_whitelist_blocks",
+            "Total strict-whitelist or policy blocks.",
+            snap.counters.strict_whitelist_blocks,
+        ),
+        (
+            "monarr_bt_http_requests_total",
+            "Total HTTP requests handled by monarr-bt.",
+            st.total_requests.load(Ordering::Relaxed),
+        ),
+    ];
+
+    for (name, help, val) in gauges {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} gauge");
+        let _ = writeln!(out, "{name} {val}");
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP monarr_bt_mcp_requests_total Total MCP JSON-RPC requests handled over HTTP."
+    );
+    let _ = writeln!(out, "# TYPE monarr_bt_mcp_requests_total counter");
+    let _ = writeln!(
+        out,
+        "monarr_bt_mcp_requests_total {}",
+        st.mcp_requests.load(Ordering::Relaxed)
+    );
+
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        out,
+    )
+        .into_response()
+}
+
+async fn mcp_handler(State(st): State<HttpState>, headers: HeaderMap, body: Bytes) -> Response {
+    st.total_requests.fetch_add(1, Ordering::Relaxed);
+    st.mcp_requests.fetch_add(1, Ordering::Relaxed);
+
+    if !check_bearer_auth(&st, &headers).await {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+
+    let http_enabled = {
+        let cfg = st.control.config.read().await;
+        cfg.mcp.enable_http
+    };
+    if !http_enabled {
+        return json_error(StatusCode::NOT_FOUND, "MCP over HTTP is disabled");
+    }
+
+    if let Err(err) = st.control.require_module_enabled(ModuleId::Mcp).await {
+        let (code, state_label) = match err {
+            MonarrError::ModuleDisabled(_) => (-32010, "disabled"),
+            _ => (-32011, "not_compiled"),
+        };
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": code,
+                    "message": err.to_string(),
+                    "data": { "module": "mcp", "state": state_label }
+                }
+            })),
+        )
+            .into_response();
+    }
+
+    let is_json_ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .map(str::trim)
+        .is_some_and(|ct| ct.eq_ignore_ascii_case("application/json"));
+    if !is_json_ct {
+        return json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json",
+        );
+    }
+
+    if body.len() > MAX_MCP_MESSAGE_BYTES {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!("MCP JSON-RPC payload exceeds {MAX_MCP_MESSAGE_BYTES} byte limit"),
+        );
+    }
+
+    match st.mcp.handle_jsonrpc_bytes(&body).await {
+        Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+async fn api_status_handler(State(st): State<HttpState>, headers: HeaderMap) -> Response {
+    st.total_requests.fetch_add(1, Ordering::Relaxed);
+    if !check_bearer_auth(&st, &headers).await {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+
+    match st.control.status_json().await {
+        Ok(mut val) => {
+            let cfg = st.control.config.read().await;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("mcp_toolsets".to_string(), json!(cfg.mcp.toolsets));
+                obj.insert("mcp_read_only".to_string(), json!(cfg.mcp.read_only));
+                obj.insert("http_bind".to_string(), json!(cfg.daemon.http_bind));
+                obj.insert(
+                    "auth_configured".to_string(),
+                    json!(cfg.mcp.auth_token.as_ref().is_some_and(|s| !s.is_empty())),
+                );
+            }
+            (StatusCode::OK, Json(val)).into_response()
+        }
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+async fn api_doctor_handler(State(st): State<HttpState>, headers: HeaderMap) -> Response {
+    st.total_requests.fetch_add(1, Ordering::Relaxed);
+    if !check_bearer_auth(&st, &headers).await {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+
+    let cfg = st.control.config.read().await.clone();
+    let snap = st.control.bt.telemetry_snapshot().await;
+    let diag = st.control.bt.diagnose().await;
+    let journal = st.control.db.journal_mode().await;
+    let quick = st.control.db.quick_check().await;
+    let disk = StorageEngine::disk_space(&cfg.bt.download_dir);
+
+    let mut checks: Vec<Value> = Vec::new();
+    let mut has_error = false;
+    let mut has_warn = false;
+
+    // 1. Compile-time public discovery removal
+    let pub_ok = !monarr_bt::PUBLIC_DISCOVERY_COMPILED;
+    if !pub_ok {
+        has_error = true;
+    }
+    checks.push(json!({
+        "name": "compile_time_zero_discovery",
+        "status": if pub_ok { "ok" } else { "error" },
+        "detail": format!("public_discovery_compiled={}", monarr_bt::PUBLIC_DISCOVERY_COMPILED),
+    }));
+
+    // 2. Strict private-tracker enforcement
+    let private_ok = cfg.daemon.require_private_torrents
+        && cfg.bt.private_tracker_mode == PrivateTrackerMode::AlwaysStrict
+        && snap.strict_private_mode_active
+        && !snap.dht_socket_running;
+    if !private_ok {
+        has_warn = true;
+    }
+    checks.push(json!({
+        "name": "private_only_policy",
+        "status": if private_ok { "ok" } else { "warn" },
+        "detail": format!(
+            "require_private_torrents={}, mode={:?}, strict_active={}, dht_running={}",
+            cfg.daemon.require_private_torrents,
+            cfg.bt.private_tracker_mode,
+            snap.strict_private_mode_active,
+            snap.dht_socket_running
+        ),
+    }));
+
+    // 3. HTTP auth boundary
+    let http_addr = cfg.parse_http_bind();
+    let has_strong_tok = cfg
+        .mcp
+        .auth_token
+        .as_ref()
+        .is_some_and(|s| s.expose_secret().trim().len() >= 16);
+    let auth_ok = match http_addr {
+        Ok(addr) => addr.ip().is_loopback() || has_strong_tok,
+        Err(_) => false,
+    };
+    if !auth_ok {
+        has_error = true;
+    }
+    checks.push(json!({
+        "name": "http_auth_boundary",
+        "status": if auth_ok { "ok" } else { "error" },
+        "detail": format!("http_bind={}, strong_token={}", cfg.daemon.http_bind, has_strong_tok),
+    }));
+
+    // 4. SQLite WAL exclusive health
+    let db_ok = journal
+        .as_ref()
+        .is_ok_and(|j| j.eq_ignore_ascii_case("wal"))
+        && quick
+            .as_ref()
+            .is_ok_and(|rows| rows.iter().any(|r| r.eq_ignore_ascii_case("ok")));
+    if !db_ok {
+        has_error = true;
+    }
+    checks.push(json!({
+        "name": "sqlite_wal",
+        "status": if db_ok { "ok" } else { "error" },
+        "detail": format!(
+            "journal={}, quick_check={:?}",
+            journal.unwrap_or_else(|e| format!("err:{e}")),
+            quick.unwrap_or_else(|e| vec![format!("err:{e}")])
+        ),
+    }));
+
+    // 5. BT listener status
+    let listener_status = if snap.listener_running { "ok" } else { "warn" };
+    if !snap.listener_running {
+        has_warn = true;
+    }
+    checks.push(json!({
+        "name": "bt_listener",
+        "status": listener_status,
+        "detail": format!("running={}, port={}", snap.listener_running, snap.listen_port),
+    }));
+
+    // 6. Free disk space check
+    let avail_gib = disk.free_space_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    let disk_ok = !disk.accessible
+        || cfg.bt.min_free_disk_gib <= 0.0
+        || avail_gib >= cfg.bt.min_free_disk_gib;
+    if !disk_ok {
+        has_warn = true;
+    }
+    checks.push(json!({
+        "name": "disk_space",
+        "status": if disk_ok { "ok" } else { "warn" },
+        "detail": format!(
+            "path={}, accessible={}, free_gib={:.2}, min_reserve_gib={:.2}",
+            cfg.bt.download_dir.display(),
+            disk.accessible,
+            avail_gib,
+            cfg.bt.min_free_disk_gib
+        ),
+    }));
+
+    // 7. Engine compliance & bottleneck diagnosis
+    let compliance_ok = diag
+        .get("compliance_ok")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if !compliance_ok {
+        has_error = true;
+    }
+    checks.push(json!({
+        "name": "bt_compliance_diagnosis",
+        "status": if compliance_ok { "ok" } else { "error" },
+        "detail": diag,
+    }));
+
+    // 8. Config file permissions check (Unix)
+    #[cfg(unix)]
+    if let Some(ref cfg_path) = st.config_path {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(cfg_path) {
+            let mode = meta.permissions().mode() & 0o777;
+            let perms_ok = (mode & 0o077) == 0;
+            if !perms_ok {
+                has_warn = true;
+            }
+            checks.push(json!({
+                "name": "config_file_permissions",
+                "status": if perms_ok { "ok" } else { "warn" },
+                "detail": format!("path={}, mode={:04o}", cfg_path.display(), mode),
+            }));
+        }
+    }
+
+    let overall_status = if has_error {
+        "error"
+    } else if has_warn {
+        "warn"
+    } else {
+        "ok"
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": !has_error,
+            "status": overall_status,
+            "service": "monarr-bt",
+            "checked_at": Utc::now(),
+            "checks": checks,
+        })),
+    )
+        .into_response()
+}

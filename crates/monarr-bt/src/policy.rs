@@ -111,7 +111,8 @@ pub fn has_strict_whitelist_domain(meta: &TorrentMetainfo) -> bool {
     false
 }
 
-fn host_matches_domain(host: &str, domain: &str) -> bool {
+/// Returns `true` when `host` equals `domain` or is a subdomain of `domain` (case-insensitive, trailing-dot safe).
+pub fn host_matches_domain(host: &str, domain: &str) -> bool {
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
     let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
     !d.is_empty() && (h == d || h.ends_with(&format!(".{d}")))
@@ -206,6 +207,60 @@ pub fn check_strict_whitelist_interlock(
 ) -> Result<()> {
     for raw_url in meta.all_announce_urls() {
         check_strict_whitelist_url(&raw_url, approved_private_trackers)?;
+    }
+    Ok(())
+}
+
+/// Enforce configured tracker URL policy:
+/// - When `cfg.use_default_strict_whitelist` is enabled, enforces `STRICT_WHITELIST_TRACKER_DOMAINS`
+///   unless explicitly listed in `cfg.approved_private_trackers`.
+/// - Always enforces `cfg.blocked_trackers` (trailing-dot trimmed, case-insensitive, subdomain-safe)
+///   unless explicitly listed in `cfg.approved_private_trackers`.
+pub fn check_tracker_url_policy(raw_url: &str, cfg: &BtNativeConfig) -> Result<()> {
+    if cfg.use_default_strict_whitelist {
+        check_strict_whitelist_url(raw_url, &cfg.approved_private_trackers)?;
+    }
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return Ok(());
+    };
+    let Some(host) = parsed.host_str() else {
+        return Ok(());
+    };
+    let normalized_host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized_host.is_empty() {
+        return Ok(());
+    }
+    for blocked in &cfg.blocked_trackers {
+        if host_matches_domain(&normalized_host, blocked) {
+            let approved = cfg
+                .approved_private_trackers
+                .iter()
+                .any(|a| host_matches_domain(&normalized_host, a));
+            if !approved {
+                return Err(MonarrError::Policy(format!(
+                    "tracker domain '{normalized_host}' is blocked by bt_native.blocked_trackers; remove it from blocked_trackers or explicitly approve it in approved_private_trackers"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Enforce `check_tracker_url_policy` across every announce URL in `meta`.
+pub fn check_tracker_policy(meta: &TorrentMetainfo, cfg: &BtNativeConfig) -> Result<()> {
+    for raw_url in meta.all_announce_urls() {
+        check_tracker_url_policy(&raw_url, cfg)?;
+    }
+    Ok(())
+}
+
+/// Reject non-private (`private=0`) torrents when `cfg.require_private_torrents` is enabled.
+pub fn check_private_only_admission(meta: &TorrentMetainfo, cfg: &BtNativeConfig) -> Result<()> {
+    if cfg.require_private_torrents && !meta.is_private {
+        return Err(MonarrError::Policy(format!(
+            "refusing non-private torrent '{}' ({}) because require_private_torrents = true; provide a BEP-27 private=1 .torrent or set bt_native.require_private_torrents = false",
+            meta.name, meta.info_hash_v1_hex
+        )));
     }
     Ok(())
 }
@@ -479,5 +534,85 @@ mod tests {
             &["sub.landof.tv".into()]
         )
         .is_ok());
+    }
+
+    #[test]
+    fn tracker_policy_enforces_blocked_trackers_trailing_dot_subdomains_and_whitelist_toggle() {
+        let mut cfg = BtNativeConfig {
+            blocked_trackers: vec!["Evil.Example.".into(), "sub.partial.org".into()],
+            ..Default::default()
+        };
+
+        // Default strict whitelist is enabled by default.
+        assert!(check_tracker_url_policy("https://landof.tv/announce", &cfg).is_err());
+
+        // Blocked tracker enforced case-insensitively with trailing-dot and subdomain matching,
+        // without leaking query passkeys in error output.
+        for bad_url in [
+            "https://evil.example/announce?passkey=TOPSECRET_PASSKEY",
+            "https://EVIL.EXAMPLE./announce",
+            "https://tracker.evil.example.:8443/0123456789abcdef0123456789abcdef/announce",
+            "udp://sub.evil.example.:1337/announce",
+            "https://deep.sub.partial.org/announce",
+        ] {
+            let err = check_tracker_url_policy(bad_url, &cfg).unwrap_err();
+            let msg = err.to_string();
+            assert!(matches!(err, MonarrError::Policy(_)));
+            assert!(msg.contains("blocked_trackers"), "missing key in: {msg}");
+            assert!(!msg.contains("TOPSECRET_PASSKEY"), "leaked passkey: {msg}");
+            assert!(
+                !msg.contains("0123456789abcdef"),
+                "leaked path token: {msg}"
+            );
+        }
+
+        // Unrelated domains and parent domain when only a subdomain is blocked must remain allowed.
+        assert!(check_tracker_url_policy("https://notevil.example/announce", &cfg).is_ok());
+        assert!(check_tracker_url_policy("https://partial.org/announce", &cfg).is_ok());
+
+        // Approved private tracker exempts matching host/subdomain, not its unapproved parent.
+        cfg.approved_private_trackers = vec!["tracker.evil.example".into()];
+        assert!(check_tracker_url_policy("https://tracker.evil.example/announce", &cfg).is_ok());
+        assert!(check_tracker_url_policy("https://evil.example/announce", &cfg).is_err());
+
+        // Disabling default strict whitelist allows BTN/PTP domains unless in blocked_trackers.
+        cfg.use_default_strict_whitelist = false;
+        assert!(check_tracker_url_policy("https://landof.tv/announce", &cfg).is_ok());
+        cfg.blocked_trackers.push("landof.tv".into());
+        assert!(check_tracker_url_policy("https://tracker.landof.tv./announce", &cfg).is_err());
+
+        // check_tracker_policy walks announce + announce_list tiers.
+        let mut meta = sample_torrent(1);
+        meta.announce = Some("https://good.example/announce".into());
+        meta.announce_list = vec![
+            vec!["https://good.example/announce".into()],
+            vec!["https://cdn.evil.example./announce".into()],
+        ];
+        assert!(check_tracker_policy(&meta, &cfg).is_err());
+    }
+
+    #[test]
+    fn private_only_admission_rejects_public_torrents_with_actionable_error() {
+        let pub_meta = sample_torrent(0);
+        let priv_meta = sample_torrent(1);
+
+        let permissive = BtNativeConfig::default();
+        assert!(!permissive.require_private_torrents);
+        assert!(check_private_only_admission(&pub_meta, &permissive).is_ok());
+        assert!(check_private_only_admission(&priv_meta, &permissive).is_ok());
+
+        let strict = BtNativeConfig {
+            require_private_torrents: true,
+            ..Default::default()
+        };
+        let err = check_private_only_admission(&pub_meta, &strict).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, MonarrError::Policy(_)));
+        assert!(msg.contains("private=1"), "expected actionable hint: {msg}");
+        assert!(
+            msg.contains("require_private_torrents = false"),
+            "expected config hint: {msg}"
+        );
+        assert!(check_private_only_admission(&priv_meta, &strict).is_ok());
     }
 }

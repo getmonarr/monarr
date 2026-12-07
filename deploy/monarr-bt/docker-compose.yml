@@ -1,0 +1,38 @@
+services:
+  monarr-bt:
+    image: ${MONARR_BT_IMAGE:-monarr-bt:local}
+    build:
+      context: ../..
+      dockerfile: deploy/monarr-bt/Dockerfile
+    container_name: monarr-bt
+    restart: unless-stopped
+    user: "1000:1000"
+    mem_limit: 256m
+    memswap_limit: 256m
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 20s
+    ports:
+      - "127.0.0.1:8790:8790"
+      - "6881:6881/tcp"
+      - "6881:6881/udp"
+    environment:
+      TZ: ${TZ:-UTC}
+      MIMALLOC_PURGE_DELAY: "0"
+      MIMALLOC_PURGE_DECOMMITS: "1"
+      MIMALLOC_ARENA_EAGER_COMMIT: "0"
+    volumes:
+      - ${MONARR_BT_CONFIG_DIR:-./config}:/config
+      - ${MONARR_BT_DOWNLOADS_DIR:-./downloads}:/downloads
+    command: ["serve", "--config", "/config/monarr-bt.toml"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8790/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

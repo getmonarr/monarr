@@ -1405,6 +1405,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "monarr-bt-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "hex",
+ "mimalloc",
+ "monarr-bt",
+ "monarr-core",
+ "monarr-db",
+ "monarr-kernel",
+ "monarr-mcp",
+ "monarr-metainfo",
+ "monarr-storage",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
 name = "monarr-clients"
 version = "0.1.0"
 dependencies = [
