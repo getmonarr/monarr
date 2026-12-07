@@ -9893,8 +9893,20 @@ impl ControlPlane for MonarrRuntime {
         checks.push(json!({
             "id": "guardian",
             "label": "HnR Guardian Dry-Run Guard",
-            "status": if guardian_locked { "ok" } else { "warn" },
-            "detail": format!("dry_run={}, lock_dry_run={}", cfg.guardian.dry_run, cfg.guardian.lock_dry_run)
+            "status": if guardian_locked || mode == "live" { "ok" } else { "warn" },
+            "detail": if guardian_locked {
+                format!(
+                    "dry_run={}, lock_dry_run={}",
+                    cfg.guardian.dry_run, cfg.guardian.lock_dry_run
+                )
+            } else if mode == "live" {
+                "live enforcement active (dry_run=false, lock_dry_run=false)".to_string()
+            } else {
+                format!(
+                    "dry_run={}, lock_dry_run={} (unlocked in {mode} mode)",
+                    cfg.guardian.dry_run, cfg.guardian.lock_dry_run
+                )
+            }
         }));
         checks.push(json!({
             "id": "bt_whitelist",
@@ -21969,5 +21981,89 @@ mod tests {
             classify_torrent_stall(&t, Some(&ok_detail), None)["cause"],
             "healthy"
         );
+    }
+
+    #[tokio::test]
+    async fn cutover_readiness_guardian_check_respects_live_vs_shadow_mode() {
+        let tmp = TempDirGuard::new("monarr-readiness-guardian");
+        let rt = build_test_runtime(&tmp.0).await;
+
+        let guardian_check = |readiness: &Value| -> Value {
+            readiness["checks"]
+                .as_array()
+                .expect("checks array")
+                .iter()
+                .find(|c| c["id"] == "guardian")
+                .cloned()
+                .expect("guardian check present")
+        };
+
+        // 1. shadow_locked + unlocked guardian -> warn (fail-closed invariant)
+        {
+            let mut cfg = rt.config.write().await;
+            cfg.general.lock_runtime_mutations = true;
+            cfg.general.allow_tv_mutations_in_shadow = false;
+            cfg.general.allow_movie_mutations_in_shadow = false;
+            cfg.guardian.dry_run = false;
+            cfg.guardian.lock_dry_run = false;
+        }
+        let shadow_unlocked = rt.cutover_readiness().await.expect("shadow unlocked");
+        assert_eq!(shadow_unlocked["mode"], "shadow_locked");
+        let check = guardian_check(&shadow_unlocked);
+        assert_eq!(check["status"], "warn");
+        assert_eq!(
+            check["detail"],
+            "dry_run=false, lock_dry_run=false (unlocked in shadow_locked mode)"
+        );
+
+        // 2. canary_shadow + unlocked guardian -> warn
+        {
+            let mut cfg = rt.config.write().await;
+            cfg.general.allow_tv_mutations_in_shadow = true;
+        }
+        let canary_unlocked = rt.cutover_readiness().await.expect("canary unlocked");
+        assert_eq!(canary_unlocked["mode"], "canary_shadow");
+        let check = guardian_check(&canary_unlocked);
+        assert_eq!(check["status"], "warn");
+        assert_eq!(
+            check["detail"],
+            "dry_run=false, lock_dry_run=false (unlocked in canary_shadow mode)"
+        );
+
+        // 3. live mode + unlocked guardian -> ok with live enforcement detail
+        {
+            let mut cfg = rt.config.write().await;
+            cfg.general.lock_runtime_mutations = false;
+            cfg.general.allow_tv_mutations_in_shadow = false;
+            cfg.guardian.dry_run = false;
+            cfg.guardian.lock_dry_run = false;
+        }
+        let live = rt.cutover_readiness().await.expect("live");
+        assert_eq!(live["mode"], "live");
+        let check = guardian_check(&live);
+        assert_eq!(check["status"], "ok");
+        assert!(
+            check["detail"]
+                .as_str()
+                .unwrap_or("")
+                .contains("live enforcement active"),
+            "unexpected guardian detail in live mode: {:?}",
+            check["detail"]
+        );
+
+        // 4. shadow_locked + dry_run=true -> ok
+        {
+            let mut cfg = rt.config.write().await;
+            cfg.general.lock_runtime_mutations = true;
+            cfg.guardian.dry_run = true;
+            cfg.guardian.lock_dry_run = false;
+        }
+        let shadow_locked = rt.cutover_readiness().await.expect("shadow locked");
+        assert_eq!(shadow_locked["mode"], "shadow_locked");
+        let check = guardian_check(&shadow_locked);
+        assert_eq!(check["status"], "ok");
+        assert_eq!(check["detail"], "dry_run=true, lock_dry_run=false");
+
+        let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
     }
 }
