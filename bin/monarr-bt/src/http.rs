@@ -100,7 +100,153 @@ pub fn build_router(mut state: HttpState, cfg: &StandaloneBtConfig) -> Router {
         }
     }
 
-    app.layer(middleware::from_fn(security_headers_middleware))
+    let is_loopback_bind = cfg
+        .parse_http_bind()
+        .is_ok_and(|addr| addr.ip().is_loopback());
+    let guard_cfg = HostAndOriginGuardConfig {
+        is_loopback_bind,
+        mcp_http_path: normalized_mcp_path,
+    };
+
+    app.layer(middleware::from_fn_with_state(
+        guard_cfg,
+        host_and_origin_guard_middleware,
+    ))
+    .layer(middleware::from_fn(security_headers_middleware))
+}
+
+#[derive(Clone)]
+struct HostAndOriginGuardConfig {
+    is_loopback_bind: bool,
+    mcp_http_path: String,
+}
+
+fn parse_host_header(raw: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.contains('@')
+        || trimmed.contains('/')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return None;
+    }
+    if trimmed.starts_with('[') {
+        let end = trimmed.find(']')?;
+        let host_lit = &trimmed[..=end];
+        let inner = &host_lit[1..end];
+        inner.parse::<std::net::Ipv6Addr>().ok()?;
+        let rest = &trimmed[end + 1..];
+        let port = if rest.is_empty() {
+            None
+        } else {
+            let p_str = rest.strip_prefix(':')?;
+            let p: u16 = p_str.parse().ok()?;
+            if p == 0 {
+                return None;
+            }
+            Some(p)
+        };
+        return Some((host_lit.to_ascii_lowercase(), port));
+    }
+    if trimmed.contains('[') || trimmed.contains(']') {
+        return None;
+    }
+    if let Some((host, port_str)) = trimmed.split_once(':') {
+        if host.is_empty() || port_str.contains(':') {
+            return None;
+        }
+        let p: u16 = port_str.parse().ok()?;
+        if p == 0 {
+            return None;
+        }
+        Some((host.to_ascii_lowercase(), Some(p)))
+    } else {
+        Some((trimmed.to_ascii_lowercase(), None))
+    }
+}
+
+fn origin_matches_host(origin_raw: &str, host_name: &str, host_port: Option<u16>) -> bool {
+    let Ok(parsed) = url::Url::parse(origin_raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !matches!(parsed.path(), "" | "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(orig_host) = parsed.host_str() else {
+        return false;
+    };
+    if !orig_host.eq_ignore_ascii_case(host_name) {
+        return false;
+    }
+    match host_port {
+        Some(hp) => parsed.port_or_known_default() == Some(hp),
+        None => parsed.port().is_none(),
+    }
+}
+
+async fn host_and_origin_guard_middleware(
+    State(guard): State<HostAndOriginGuardConfig>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    let is_guarded_origin_path = path == "/mcp"
+        || path == guard.mcp_http_path
+        || path == "/metrics"
+        || path == "/api/v1"
+        || path.starts_with("/api/v1/");
+
+    let host_headers: Vec<_> = req.headers().get_all(header::HOST).iter().collect();
+    if host_headers.len() > 1 {
+        return json_error(StatusCode::FORBIDDEN, "ambiguous Host header");
+    }
+    let origin_headers: Vec<_> = req.headers().get_all(header::ORIGIN).iter().collect();
+    if is_guarded_origin_path && origin_headers.len() > 1 {
+        return json_error(StatusCode::FORBIDDEN, "ambiguous Origin header");
+    }
+
+    if let Some(host_val) = host_headers.first() {
+        let Some((host_name, host_port)) = host_val.to_str().ok().and_then(parse_host_header)
+        else {
+            return json_error(StatusCode::FORBIDDEN, "invalid Host header");
+        };
+        if guard.is_loopback_bind
+            && !matches!(host_name.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+        {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "non-loopback Host header rejected on loopback bind",
+            );
+        }
+        if is_guarded_origin_path {
+            if let Some(origin_val) = origin_headers.first() {
+                let ok = origin_val
+                    .to_str()
+                    .ok()
+                    .is_some_and(|o| origin_matches_host(o, &host_name, host_port));
+                if !ok {
+                    return json_error(StatusCode::FORBIDDEN, "cross-origin request blocked");
+                }
+            }
+        }
+    } else if !origin_headers.is_empty() {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "Origin header without Host header is forbidden",
+        );
+    }
+
+    next.run(req).await
 }
 
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
@@ -590,15 +736,20 @@ async fn api_doctor_handler(State(st): State<HttpState>, headers: HeaderMap) -> 
 
     // 6. Free disk space check
     let avail_gib = disk.free_space_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-    let disk_ok = !disk.accessible
-        || cfg.bt.min_free_disk_gib <= 0.0
-        || avail_gib >= cfg.bt.min_free_disk_gib;
-    if !disk_ok {
+    let disk_ok = disk.accessible
+        && (cfg.bt.min_free_disk_gib <= 0.0 || avail_gib >= cfg.bt.min_free_disk_gib);
+    let disk_status = if !disk.accessible {
+        has_error = true;
+        "error"
+    } else if !disk_ok {
         has_warn = true;
-    }
+        "warn"
+    } else {
+        "ok"
+    };
     checks.push(json!({
         "name": "disk_space",
-        "status": if disk_ok { "ok" } else { "warn" },
+        "status": disk_status,
         "detail": format!(
             "path={}, accessible={}, free_gib={:.2}, min_reserve_gib={:.2}",
             cfg.bt.download_dir.display(),
@@ -698,6 +849,70 @@ async fn api_doctor_handler(State(st): State<HttpState>, headers: HeaderMap) -> 
         "name": "wire_identity",
         "status": if id_ok { "ok" } else { "error" },
         "detail": id_detail,
+    }));
+
+    // 11. Network kill-switch / proxy_url validation
+    let (ks_status, ks_detail) = match cfg
+        .bt
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_proxy) => match monarr_bt::net_guard::validate_proxy_url(raw_proxy) {
+            Ok(parsed) if matches!(parsed.scheme(), "socks5" | "socks5h") => {
+                if snap.listener_running {
+                    has_error = true;
+                    (
+                        "error",
+                        format!(
+                            "proxy_url={} active but inbound BT listener is still running on port {}",
+                            monarr_core::secret::redact_url_secrets(raw_proxy),
+                            snap.listen_port
+                        ),
+                    )
+                } else {
+                    (
+                        "ok",
+                        format!(
+                            "proxy_url={} (scheme={}, inbound_listener_blocked=true, bind_interface={:?})",
+                            monarr_core::secret::redact_url_secrets(raw_proxy),
+                            parsed.scheme(),
+                            cfg.bt.bind_interface
+                        ),
+                    )
+                }
+            }
+            Ok(parsed) => {
+                has_error = true;
+                (
+                    "error",
+                    format!(
+                        "unsupported proxy_url scheme '{}' (expected socks5:// or socks5h://)",
+                        parsed.scheme()
+                    ),
+                )
+            }
+            Err(e) => {
+                has_error = true;
+                (
+                    "error",
+                    monarr_core::secret::redact_audit_detail(&e.to_string()),
+                )
+            }
+        },
+        None => (
+            "ok",
+            format!(
+                "proxy_url=none, bind_interface={:?}, ssrf_mitigation={}",
+                cfg.bt.bind_interface, cfg.bt.ssrf_mitigation
+            ),
+        ),
+    };
+    checks.push(json!({
+        "name": "network_kill_switch",
+        "status": ks_status,
+        "detail": ks_detail,
     }));
 
     let overall_status = if has_error {

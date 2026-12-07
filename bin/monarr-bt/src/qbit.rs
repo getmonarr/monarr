@@ -1,7 +1,10 @@
 use crate::control::{check_tracker_and_daemon_url_policy, StandaloneBtControlPlane};
 use async_trait::async_trait;
-use axum::http::{header, HeaderMap};
-use monarr_core::{AddTransferRequest, DeletePolicy, Result, TransferAction, TransferInfo};
+use axum::http::{header, HeaderMap, StatusCode};
+use monarr_core::{
+    AddTransferRequest, DeletePolicy, MonarrError, Result, SecretString, TransferAction,
+    TransferInfo,
+};
 use monarr_kernel::ControlPlane;
 use monarr_qbit_compat::{
     constant_time_secret_eq, QbitBtPrefsPatch, QbitCategoryDto, QbitCompatBackend,
@@ -101,8 +104,54 @@ pub fn build_qbit_compat_config(cfg: &crate::config::StandaloneBtConfig) -> Qbit
     }
 }
 
+fn map_remote_fetch_err(e: MonarrError) -> (StatusCode, String) {
+    let msg = monarr_core::secret::redact_embedded_urls(&e.to_string());
+    let status = match e {
+        MonarrError::Policy(_) => StatusCode::FORBIDDEN,
+        MonarrError::Parse(_) | MonarrError::Config(_) => StatusCode::BAD_REQUEST,
+        MonarrError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+        MonarrError::Transfer { ref message, .. }
+            if message.contains("exceeds") && message.contains("bytes") =>
+        {
+            StatusCode::PAYLOAD_TOO_LARGE
+        }
+        MonarrError::Network(_) | MonarrError::Transfer { .. } => StatusCode::BAD_GATEWAY,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, msg)
+}
+
 #[async_trait]
 impl QbitCompatBackend for StandaloneQbitBackend {
+    async fn effective_password(&self) -> Option<SecretString> {
+        self.control
+            .config
+            .read()
+            .await
+            .effective_qbit_password()
+            .cloned()
+    }
+
+    async fn fetch_remote_torrent_url(
+        &self,
+        url: &str,
+        max_bytes: usize,
+    ) -> Option<std::result::Result<Vec<u8>, (StatusCode, String)>> {
+        let cfg = self.control.config.read().await.clone();
+        if let Err(e) = check_tracker_and_daemon_url_policy(url, &cfg) {
+            return Some(Err(map_remote_fetch_err(e)));
+        }
+        let res = monarr_bt::net_guard::fetch_url_bytes_guarded(
+            url,
+            &cfg.bt,
+            &cfg.daemon.blocked_trackers,
+            max_bytes,
+            Duration::from_secs(30),
+        )
+        .await;
+        Some(res.map_err(map_remote_fetch_err))
+    }
+
     async fn check_preauthenticated_request(&self, headers: &HeaderMap) -> bool {
         let Some(presented) = extract_bearer_token(headers) else {
             return false;

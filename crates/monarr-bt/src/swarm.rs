@@ -21,9 +21,7 @@ use crate::pex::{
 #[cfg(feature = "bt-public-discovery")]
 use crate::piece_picker::compute_piece_priorities;
 use crate::piece_picker::{BlockOutcome, PiecePicker};
-use crate::policy::{
-    check_public_discovery_quarantine, check_strict_whitelist_interlock, SwarmPolicy,
-};
+use crate::policy::{check_public_discovery_quarantine, SwarmPolicy};
 pub use crate::rate::{BandwidthLimiter, DialRateLimiter, RateMeter};
 #[cfg(feature = "bt-public-discovery")]
 use crate::resume::save_torrent_bytes;
@@ -35,7 +33,7 @@ use crate::storage_io::{
 };
 use crate::telemetry::BtTelemetryCounters;
 use crate::tracker::{
-    announce_outcome_with_guard, redact_error_urls, shuffle_bep12_tiers, tracker_identity,
+    announce_outcome_with_policy, redact_error_urls, shuffle_bep12_tiers, tracker_identity,
     AnnounceEvent, AnnounceOutcome, AnnounceParams, ParkedStop, PreparedAnnounce,
     TrackerHostHealth, TrackerRetryDirective, TrackerSession, PARKED_STOP_MAX_ATTEMPTS,
     SWITCH_MIN_FAILED_ROUNDS,
@@ -2134,14 +2132,6 @@ impl SwarmCoordinator {
 
         let meta = entry.metainfo_arc();
         let policy_cfg = self.policy_cfg();
-        if let Err(e) =
-            check_strict_whitelist_interlock(&meta, &policy_cfg.approved_private_trackers)
-        {
-            self.telemetry
-                .strict_whitelist_blocks
-                .fetch_add(1, Ordering::Relaxed);
-            return Some(format!("error: {e}"));
-        }
         if let Err(e) = crate::policy::check_tracker_policy(&meta, &policy_cfg) {
             self.telemetry
                 .strict_whitelist_blocks
@@ -2414,14 +2404,13 @@ impl SwarmCoordinator {
             } else {
                 None
             };
-            // PHASE-2 HOOK (merger-daemon): switch `announce_outcome_with_guard` to
-            // `crate::tracker::announce_outcome_with_policy(&self.http, &params, &policy_cfg, ...)`.
             let ann_res = if let Some(tok) = cancel_tok {
                 tokio::select! {
                     _ = tok.cancelled() => return None,
-                    r = announce_outcome_with_guard(
+                    r = announce_outcome_with_policy(
                         &self.http,
                         &params,
+                        &policy_cfg,
                         timeout,
                         self.cfg.ssrf_mitigation,
                         self.cfg.bind_interface.as_deref(),
@@ -2430,9 +2419,10 @@ impl SwarmCoordinator {
                     ) => r,
                 }
             } else {
-                announce_outcome_with_guard(
+                announce_outcome_with_policy(
                     &self.http,
                     &params,
+                    &policy_cfg,
                     timeout,
                     self.cfg.ssrf_mitigation,
                     self.cfg.bind_interface.as_deref(),
@@ -2664,6 +2654,7 @@ impl SwarmCoordinator {
         timeout: Duration,
     ) -> crate::tracker::ParkedStopOutcome {
         owed.attempts = owed.attempts.saturating_add(1);
+        let policy_cfg = self.policy_cfg();
         let params = AnnounceParams {
             announce_url: owed.announce_url.clone(),
             info_hash: meta.info_hash_v1,
@@ -2683,9 +2674,8 @@ impl SwarmCoordinator {
             listen_addr: self.cfg.listen_addr.clone(),
             announce_ipv4: self.cfg.announce_ipv4,
             announce_ipv6: self.cfg.announce_ipv6,
-            approved_private_trackers: self.cfg.approved_private_trackers.clone(),
+            approved_private_trackers: policy_cfg.approved_private_trackers.clone(),
         };
-        let policy_cfg = self.policy_cfg();
         if let Err(e) = crate::policy::check_tracker_url_policy(&owed.announce_url, &policy_cfg) {
             warn!(url = %crate::tracker::redact_error_urls(&owed.announce_url), error = %e, "abandoning parked stop blocked by tracker policy");
             self.telemetry
@@ -2693,11 +2683,10 @@ impl SwarmCoordinator {
                 .fetch_add(1, Ordering::Relaxed);
             return crate::tracker::ParkedStopOutcome::PermanentReject;
         }
-        // PHASE-2 HOOK (merger-daemon): switch `announce_outcome_with_guard` to
-        // `crate::tracker::announce_outcome_with_policy(&self.http, &params, &policy_cfg, ...)`.
-        match announce_outcome_with_guard(
+        match announce_outcome_with_policy(
             &self.http,
             &params,
+            &policy_cfg,
             timeout,
             self.cfg.ssrf_mitigation,
             self.cfg.bind_interface.as_deref(),
@@ -6089,8 +6078,8 @@ impl SwarmCoordinator {
         };
 
         let strict_now = self.strict_private_mode.load(Ordering::Relaxed);
-        let whitelist_err =
-            check_strict_whitelist_interlock(&new_meta, &self.cfg.approved_private_trackers).err();
+        let policy_cfg = self.policy_cfg();
+        let whitelist_err = crate::policy::check_tracker_policy(&new_meta, &policy_cfg).err();
         let quarantine_err = check_public_discovery_quarantine(&new_meta).err();
         if whitelist_err.is_some() || quarantine_err.is_some() || new_meta.is_private {
             if let Ok(mut mf_g) = entry.metadata_fetch.lock() {
@@ -10697,6 +10686,197 @@ mod tests {
         );
         coord1.drain_detached_stops(Duration::from_secs(2)).await;
         coord2.drain_detached_stops(Duration::from_secs(2)).await;
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn swarm_announce_respects_dynamic_blocked_trackers_and_strict_whitelist_toggle() {
+        use monarr_metainfo::bencode::BencodeValue;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socks_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = socks_ln.local_addr().unwrap();
+        let seen_hosts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_hosts_c = Arc::clone(&seen_hosts);
+
+        // Minimal SOCKS5h mock that answers HTTP 200 empty-peers bencode for allowed hosts
+        // and HTTP 302 redirect to blocked.dynamic.example when path asks for redirect.
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = socks_ln.accept().await else {
+                    break;
+                };
+                let seen_c = Arc::clone(&seen_hosts_c);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4];
+                    if s.read_exact(&mut buf[..2]).await.is_err() {
+                        return;
+                    }
+                    let nm = buf[1] as usize;
+                    let mut methods = vec![0u8; nm];
+                    let _ = s.read_exact(&mut methods).await;
+                    let _ = s.write_all(&[0x05, 0x00]).await;
+
+                    let mut hdr = [0u8; 4];
+                    if s.read_exact(&mut hdr).await.is_err() {
+                        return;
+                    }
+                    let target_host = match hdr[3] {
+                        0x03 => {
+                            let mut l = [0u8; 1];
+                            let _ = s.read_exact(&mut l).await;
+                            let mut dom = vec![0u8; l[0] as usize];
+                            let _ = s.read_exact(&mut dom).await;
+                            String::from_utf8_lossy(&dom).into_owned()
+                        }
+                        0x01 => {
+                            let mut ip = [0u8; 4];
+                            let _ = s.read_exact(&mut ip).await;
+                            std::net::Ipv4Addr::from(ip).to_string()
+                        }
+                        _ => return,
+                    };
+                    let mut pbuf = [0u8; 2];
+                    let _ = s.read_exact(&mut pbuf).await;
+                    seen_c.lock().unwrap().push(target_host.clone());
+                    let _ = s
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 10, 0, 0, 2, 0x00, 0x50])
+                        .await;
+
+                    let mut req_buf = vec![0u8; 4096];
+                    let n = s.read(&mut req_buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    if req_str.contains("GET /redirect ") {
+                        let resp = "HTTP/1.1 302 Found\r\nLocation: http://blocked.dynamic.example:8080/announce\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = b"d8:intervali1800e5:peers0:e";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        let cfg = BtNativeConfig {
+            resume_dir: dir.path().join("res"),
+            download_dir: dir.path().join("dl"),
+            private_tracker_mode: PrivateTrackerMode::AlwaysStrict,
+            use_default_strict_whitelist: false,
+            ssrf_mitigation: true,
+            proxy_url: Some(format!("socks5h://{socks_addr}")),
+            ..Default::default()
+        };
+        let coord = SwarmCoordinator::new(
+            cfg.clone(),
+            *b"-MN0100-123456789033",
+            Client::builder().no_proxy().build().unwrap(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let build_entry = |url: &str, name: &str| {
+            let mut info = BTreeMap::new();
+            info.insert(
+                b"name".to_vec(),
+                BencodeValue::Bytes(name.as_bytes().to_vec()),
+            );
+            info.insert(b"length".to_vec(), BencodeValue::Int(16_384));
+            info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+            info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0xAA; 20]));
+            info.insert(b"private".to_vec(), BencodeValue::Int(1));
+            let mut root = BTreeMap::new();
+            root.insert(
+                b"announce".to_vec(),
+                BencodeValue::Bytes(url.as_bytes().to_vec()),
+            );
+            root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+            let meta = TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+            let policy = SwarmPolicy::derive(&meta, &cfg);
+            Arc::new(TorrentRuntimeEntry::new(
+                meta,
+                policy,
+                dir.path().join("dl"),
+                None,
+                vec![],
+                TransferState::Downloading,
+                Bitfield::new(1),
+                0,
+                0,
+                0,
+                None,
+                Utc::now(),
+                None,
+                0,
+                0,
+                false,
+            ))
+        };
+
+        // 1. With use_default_strict_whitelist=false, landof.tv announces succeed via SOCKS5h!
+        let e_btn = build_entry("http://landof.tv:8080/announce", "policy_btn");
+        let res_ok = coord
+            .announce_event(&e_btn, AnnounceEvent::Started, true)
+            .await;
+        assert!(res_ok.is_none(), "unexpected announce error: {res_ok:?}");
+        assert!(seen_hosts.lock().unwrap().iter().any(|h| h == "landof.tv"));
+
+        // 2. Updating runtime_blocked_trackers dynamically blocks future announces AND parked stops AND SOCKS5 redirects!
+        coord.update_runtime_blocked_trackers(vec!["blocked.dynamic.example".to_string()]);
+        let e_redir = build_entry("http://good.public.example:8080/redirect", "policy_redir");
+        let res_redir = coord
+            .announce_event(&e_redir, AnnounceEvent::Started, true)
+            .await;
+        assert!(
+            res_redir
+                .as_deref()
+                .is_some_and(|m| m.contains("blocked_trackers")),
+            "expected SOCKS5 redirect to blocked.dynamic.example to fail, got {res_redir:?}"
+        );
+
+        let e_blk = build_entry(
+            "http://sub.blocked.dynamic.example:8080/announce",
+            "policy_blk",
+        );
+        let res_blk = coord
+            .announce_event(&e_blk, AnnounceEvent::Started, true)
+            .await;
+        assert!(res_blk
+            .as_deref()
+            .is_some_and(|m| m.contains("blocked_trackers")));
+
+        let mut owed = ParkedStop {
+            announce_url: "http://landof.tv:8080/announce".to_string(),
+            key: "k1".to_string(),
+            tracker_id: None,
+            uploaded: 0,
+            downloaded: 0,
+            left: 0,
+            corrupt: 0,
+            attempts: 0,
+        };
+        let stop_out = coord
+            .send_parked_stop(
+                &e_btn.metainfo_arc(),
+                6881,
+                &mut owed,
+                Duration::from_secs(2),
+            )
+            .await;
+        assert_eq!(stop_out, crate::tracker::ParkedStopOutcome::Delivered);
+
         srv.abort();
     }
 }

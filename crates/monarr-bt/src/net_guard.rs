@@ -604,7 +604,7 @@ pub fn validate_proxy_url(raw: &str) -> Result<Url> {
     if parsed.host().is_none() || parsed.host_str().is_none_or(str::is_empty) {
         return Err(MonarrError::Policy("proxy_url missing host".into()));
     }
-    if !parsed.port().is_none_or(|p| p > 0) {
+    if parsed.port() == Some(0) {
         return Err(MonarrError::Policy("rejected port 0 in proxy_url".into()));
     }
     if !matches!(parsed.path(), "" | "/") {

@@ -520,16 +520,61 @@ async fn cmd_serve(config_path: &Path, qbit_override: Option<bool>) -> Result<()
         "monarr-bt standalone daemon started"
     );
 
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .context("HTTP server failed")?;
+    let serve_res =
+        serve_http_with_bounded_drain(listener, router, shutdown_signal(), Duration::from_secs(5))
+            .await;
 
     info!("shutdown signal received; draining BT engine and WAL");
     shutdown_standalone_bundle(&bundle).await;
+    serve_res
+}
+
+async fn serve_http_with_bounded_drain<F>(
+    listener: TcpListener,
+    router: axum::Router,
+    shutdown_fut: F,
+    drain_timeout: Duration,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let server_shutdown = CancellationToken::new();
+    let server_shutdown_child = server_shutdown.clone();
+    let mut serve_task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            server_shutdown_child.cancelled().await;
+        })
+        .await
+    });
+
+    tokio::select! {
+        res = &mut serve_task => {
+            return res
+                .context("HTTP server task panicked")?
+                .context("HTTP server failed");
+        }
+        () = shutdown_fut => {
+            server_shutdown.cancel();
+        }
+    }
+
+    match tokio::time::timeout(drain_timeout, &mut serve_task).await {
+        Ok(joined) => joined
+            .context("HTTP server task panicked")?
+            .context("HTTP server failed")?,
+        Err(_) => {
+            warn!(
+                drain_timeout_secs = drain_timeout.as_secs(),
+                "HTTP server graceful drain timed out; aborting remaining connections"
+            );
+            serve_task.abort();
+            let _ = serve_task.await;
+        }
+    }
     Ok(())
 }
 
@@ -760,6 +805,19 @@ where
     Ok(())
 }
 
+async fn run_mcp_stdio_until_shutdown<F>(mcp: Arc<McpServer>, shutdown_fut: F) -> Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    tokio::select! {
+        res = mcp.serve_stdio() => res.map_err(Into::into),
+        () = shutdown_fut => {
+            info!("shutdown signal received; stopping embedded MCP stdio server");
+            Ok(())
+        }
+    }
+}
+
 async fn cmd_mcp(config_path: &Path, connect: Option<&str>) -> Result<()> {
     if let Some(raw_url) = connect {
         init_tracing("pretty");
@@ -778,9 +836,27 @@ async fn cmd_mcp(config_path: &Path, connect: Option<&str>) -> Result<()> {
     }
 
     let bundle = boot_standalone_bundle(config_path, None).await?;
-    let res = bundle.mcp.serve_stdio().await;
+    let res = run_mcp_stdio_until_shutdown(Arc::clone(&bundle.mcp), shutdown_signal()).await;
     shutdown_standalone_bundle(&bundle).await;
-    res.map_err(Into::into)
+    res
+}
+
+async fn parse_http_json_response(url: &str, resp: reqwest::Response) -> Result<Value> {
+    let status = resp.status();
+    let raw = resp
+        .bytes()
+        .await
+        .with_context(|| format!("failed to read HTTP {status} response from {url}"))?;
+    if !status.is_success() {
+        let snippet_raw = String::from_utf8_lossy(&raw[..raw.len().min(512)]);
+        let safe_snippet = monarr_core::secret::redact_audit_detail(snippet_raw.trim());
+        if safe_snippet.is_empty() {
+            bail!("HTTP {status} from {url}");
+        }
+        bail!("HTTP {status} from {url}: {safe_snippet}");
+    }
+    serde_json::from_slice(&raw)
+        .with_context(|| format!("invalid JSON response from {url} (HTTP {status})"))
 }
 
 async fn get_authed_json(url: &str, token: Option<&str>) -> Result<Value> {
@@ -793,15 +869,51 @@ async fn get_authed_json(url: &str, token: Option<&str>) -> Result<Value> {
         .send()
         .await
         .with_context(|| format!("failed to reach monarr-bt daemon at {url}"))?;
-    let status = resp.status();
-    let body: Value = resp
-        .json()
-        .await
-        .with_context(|| format!("invalid JSON response from {url} (HTTP {status})"))?;
-    if !status.is_success() {
-        bail!("HTTP {status} from {url}: {body}");
+    parse_http_json_response(url, resp).await
+}
+
+async fn post_mcp_tool(
+    mcp_url: &str,
+    token: Option<&str>,
+    tool_name: &str,
+    arguments: Value,
+) -> Result<Value> {
+    let rpc = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": tool_name,
+            "arguments": arguments,
+        }
+    });
+
+    let client = build_http_client(mcp_url)?;
+    let mut req = client
+        .post(mcp_url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .json(&rpc);
+    if let Some(tok) = token {
+        req = req.bearer_auth(tok);
     }
-    Ok(body)
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("failed to reach monarr-bt MCP endpoint at {mcp_url}"))?;
+    let payload = parse_http_json_response(mcp_url, resp).await?;
+    if let Some(err) = payload.get("error") {
+        bail!("MCP error: {err}");
+    }
+    let result = payload.get("result").cloned().unwrap_or(Value::Null);
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        let msg = result
+            .pointer("/structuredContent/message")
+            .and_then(Value::as_str)
+            .or_else(|| result.pointer("/content/0/text").and_then(Value::as_str))
+            .unwrap_or("transfer add failed");
+        bail!("{msg}");
+    }
+    Ok(result.get("structuredContent").cloned().unwrap_or(result))
 }
 
 async fn cmd_status(config_path: &Path, url_override: Option<&str>) -> Result<()> {
@@ -867,50 +979,8 @@ async fn cmd_add(
         }
     }
 
-    let rpc = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": "monarr_transfer_add",
-            "arguments": arguments,
-        }
-    });
-
-    let client = build_http_client(&mcp_url)?;
-    let mut req = client
-        .post(&mcp_url)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .json(&rpc);
-    if let Some(tok) = token {
-        req = req.bearer_auth(tok);
-    }
-    let resp = req
-        .send()
-        .await
-        .with_context(|| format!("failed to reach monarr-bt MCP endpoint at {mcp_url}"))?;
-    let status = resp.status();
-    let payload: Value = resp
-        .json()
-        .await
-        .with_context(|| format!("invalid JSON response from {mcp_url} (HTTP {status})"))?;
-    if !status.is_success() {
-        bail!("HTTP {status} from {mcp_url}: {payload}");
-    }
-    if let Some(err) = payload.get("error") {
-        bail!("MCP error: {err}");
-    }
-    let result = payload.get("result").cloned().unwrap_or(Value::Null);
-    if result.get("isError").and_then(Value::as_bool) == Some(true) {
-        let msg = result
-            .pointer("/structuredContent/message")
-            .and_then(Value::as_str)
-            .or_else(|| result.pointer("/content/0/text").and_then(Value::as_str))
-            .unwrap_or("transfer add failed");
-        bail!("{msg}");
-    }
-    let out = result.get("structuredContent").unwrap_or(&result);
-    println!("{}", serde_json::to_string_pretty(out)?);
+    let out = post_mcp_tool(&mcp_url, token.as_deref(), "monarr_transfer_add", arguments).await?;
+    println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
 }
 
@@ -1991,7 +2061,7 @@ mod tests {
             );
         }
 
-        // 4. Accepts >2 MiB private=1 .torrent while /mcp remains capped at 2 MiB (413).
+        // 4. Accepts >2 MiB private=1 .torrent while /mcp rejects payloads exceeding MAX_MCP_MESSAGE_BYTES (413).
         let large_bytes = sample_large_torrent_bytes(
             "Large.Private.Release",
             "https://good.tracker/ann",
@@ -2125,5 +2195,642 @@ resume_dir = "{}"
             assert_eq!(res_mode, 0o700);
         }
         shutdown_standalone_bundle(&bundle).await;
+    }
+
+    #[tokio::test]
+    async fn control_plane_hardens_runtime_patch_live_mcp_peer_bans_and_auto_tmm_categories() {
+        let tmp = TempDirGuard::new("ctrl-hardening");
+        let (control, mcp, _router) =
+            build_test_harness(&tmp, Some("secret-mcp-token-0123456789")).await;
+        {
+            let mut g = control.config.write().await;
+            g.bt.proxy_url = Some("socks5h://alice:s3cr3t@127.0.0.1:1080".to_string());
+            g.bt.bind_interface = Some("wg0".to_string());
+        }
+
+        // 1. #2: Runtime patches modifying/clearing/probing locked security/boundary keys fail closed.
+        let outside_dir = tmp.path.join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        for bad_patch in [
+            json!({ "mcp": { "auth_token": "guess-probe-token" } }),
+            json!({ "mcp": { "auth_token": "secret-mcp-token-0123456789" } }),
+            json!({ "mcp": { "auth_token": null } }),
+            json!({ "mcp": { "fence_untrusted_data": false } }),
+            json!({ "mcp": { "http_path": "/other-mcp" } }),
+            json!({ "daemon": { "download_roots": [outside_dir] } }),
+            json!({ "daemon": { "http_bind": "0.0.0.0:8790" } }),
+            json!({ "daemon": { "data_dir": outside_dir } }),
+            json!({ "bt": { "resume_dir": outside_dir } }),
+            json!({ "bt": { "listen_addr": "0.0.0.0:6999" } }),
+            json!({ "bt": { "proxy_url": null } }),
+            json!({ "bt": { "proxy_url": "socks5h://127.0.0.1:9050" } }),
+            json!({ "bt": { "proxy_url": "socks5h://alice:s3cr3t@127.0.0.1:1080" } }),
+            json!({ "bt": { "bind_interface": null } }),
+            json!({ "bt": { "bind_interface": "eth0" } }),
+            json!({ "bt": { "ssrf_mitigation": false } }),
+            json!({ "bt": { "download_dir": outside_dir } }),
+        ] {
+            let err = control
+                .patch_config(bad_patch.clone())
+                .await
+                .expect_err(&format!("patch must be rejected: {bad_patch}"));
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected Policy error for {bad_patch}, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("monarr-bt.toml"),
+                "expected restart guidance in {err}"
+            );
+        }
+
+        // Redacted auth_token round-trip works when patching an allowed setting, and bt.download_dir
+        // inside download_roots succeeds + syncs to NativeBtEngine (New #17).
+        let sub_dl = tmp.path.join("downloads").join("sub");
+        std::fs::create_dir_all(&sub_dl).unwrap();
+        control
+            .patch_config(json!({
+                "mcp": { "auth_token": "[REDACTED]", "read_only": true },
+                "bt": { "download_dir": sub_dl, "max_peers_per_torrent": 77 },
+                "daemon": { "blocked_trackers": ["dyn.blocked.example"] }
+            }))
+            .await
+            .expect("allowed runtime patch succeeds");
+
+        // 2. #16: live_mcp_config() reflects patched read_only=true immediately in McpServer!
+        assert!(control.live_mcp_config().await.is_some_and(|c| c.read_only));
+        let ro_res = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_transfer_limits",
+                    "arguments": { "download_limit_bps": 1024 }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(ro_res["result"]["isError"], true);
+        assert!(ro_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("read_only"));
+
+        // 3. #17: ban_transfer_peers returns exact valid unique IP count, ignoring invalid strings.
+        let ban_res = control
+            .ban_transfer_peers(vec![
+                "not-an-ip".to_string(),
+                "2001:db8::1:6881".to_string(),
+                "[2001:db8::1]:6881".to_string(),
+                "198.51.100.2:51413".to_string(),
+                "198.51.100.2:12345".to_string(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(ban_res["banned_count"], 2);
+
+        // 4. New #17: dynamic blocked_trackers synced to bt engine rejects new torrent using dyn.blocked.example.
+        let dyn_blk_torrent =
+            sample_torrent_bytes("dyn-blk", "https://sub.dyn.blocked.example/announce", true);
+        let blk_err = control
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::TorrentBytes(dyn_blk_torrent),
+                save_path: None,
+                category: None,
+                tags: vec![],
+                paused: true,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(blk_err, MonarrError::Policy(_)));
+
+        // 5. New #17: category.save_path outside download_roots is rejected when auto_tmm=true
+        //    even if req.save_path is valid, AND during tune_transfer!
+        monarr_bt::queue::BtOpsStore::upsert_category(
+            &control.db,
+            "evil_cat",
+            &outside_dir.to_string_lossy(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let priv_torrent = sample_torrent_bytes("tmm-test", "https://good.tracker/announce", true);
+        let tmm_add_err = control
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::TorrentBytes(priv_torrent.clone()),
+                save_path: Some(sub_dl.clone()),
+                category: Some("evil_cat".to_string()),
+                tags: vec![],
+                paused: true,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+                auto_tmm: Some(true),
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(tmm_add_err, MonarrError::Policy(_)));
+
+        let ok_added = control
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::TorrentBytes(priv_torrent),
+                save_path: None,
+                category: None,
+                tags: vec![],
+                paused: true,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+                auto_tmm: Some(true),
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+            })
+            .await
+            .unwrap();
+        assert!(ok_added.save_path.starts_with(&sub_dl));
+
+        let tune_err = control
+            .tune_transfer(&ok_added.info_hash, json!({ "category": "evil_cat" }))
+            .await
+            .unwrap_err();
+        assert!(matches!(tune_err, MonarrError::Policy(_)));
+    }
+
+    #[tokio::test]
+    async fn qbit_live_password_rotation_and_guarded_remote_url_fetch_work_end_to_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tmp = TempDirGuard::new("qbit-extra-a-new3");
+        let pw1 = "initial-qbit-pass-0123456789";
+        let pw2 = "rotated-qbit-pass-9876543210";
+
+        // Start a SOCKS5h mock serving a valid private=1 .torrent on allowed.example
+        // and a 302 redirect to dynamic.blocked.example on redirect.example.
+        let socks_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = socks_ln.local_addr().unwrap();
+        let torrent_payload =
+            sample_torrent_bytes("socks-remote-rel", "https://good.tracker/announce", true);
+        let torrent_payload_c = torrent_payload.clone();
+        let socks_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = socks_ln.accept().await else {
+                    break;
+                };
+                let body = torrent_payload_c.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2];
+                    if s.read_exact(&mut buf).await.is_err() {
+                        return;
+                    }
+                    let mut methods = vec![0u8; buf[1] as usize];
+                    let _ = s.read_exact(&mut methods).await;
+                    let _ = s.write_all(&[0x05, 0x00]).await;
+
+                    let mut hdr = [0u8; 4];
+                    if s.read_exact(&mut hdr).await.is_err() {
+                        return;
+                    }
+                    match hdr[3] {
+                        0x03 => {
+                            let mut l = [0u8; 1];
+                            let _ = s.read_exact(&mut l).await;
+                            let mut dom = vec![0u8; l[0] as usize];
+                            let _ = s.read_exact(&mut dom).await;
+                        }
+                        0x01 => {
+                            let mut ip = [0u8; 4];
+                            let _ = s.read_exact(&mut ip).await;
+                        }
+                        _ => return,
+                    }
+                    let mut p = [0u8; 2];
+                    let _ = s.read_exact(&mut p).await;
+                    let _ = s
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 10, 0, 0, 2, 0x00, 0x50])
+                        .await;
+
+                    let mut req_buf = vec![0u8; 4096];
+                    let n = s.read(&mut req_buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    if req.contains("GET /redirect.torrent ") {
+                        let resp = "HTTP/1.1 302 Found\r\nLocation: http://dynamic.blocked.example/evil.torrent\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let hdr_str = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/x-bittorrent\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = s.write_all(hdr_str.as_bytes()).await;
+                        let _ = s.write_all(&body).await;
+                    }
+                });
+            }
+        });
+
+        let (control, _mcp, router) =
+            build_test_harness_with_qbit(&tmp, Some("mcp-tok-0123456789"), true, Some(pw1), "")
+                .await;
+        {
+            let mut g = control.config.write().await;
+            g.bt.proxy_url = Some(format!("socks5h://{socks_addr}"));
+            g.daemon
+                .blocked_trackers
+                .push("dynamic.blocked.example".to_string());
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .cookie_store(true)
+            .build()
+            .unwrap();
+
+        // 1. Extra A: login with pw1 -> SID works; rotate config.qbit.password to pw2 -> old SID rejected!
+        let login1 = client
+            .post(format!("{base_url}/api/v2/auth/login"))
+            .form(&[("username", "admin"), ("password", pw1)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login1.text().await.unwrap(), "Ok.");
+
+        let ver1 = client
+            .get(format!("{base_url}/api/v2/app/version"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ver1.status(), reqwest::StatusCode::OK);
+
+        {
+            let mut g = control.config.write().await;
+            g.qbit.password = Some(SecretString::new(pw2));
+        }
+
+        let stale_ver = client
+            .get(format!("{base_url}/api/v2/app/version"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale_ver.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let login2 = client
+            .post(format!("{base_url}/api/v2/auth/login"))
+            .form(&[("username", "admin"), ("password", pw2)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login2.text().await.unwrap(), "Ok.");
+
+        // 2. New #3: remote .torrent URL fetched via proxy_url succeeds; redirect to blocked_trackers fails 403!
+        let add_ok = client
+            .post(format!("{base_url}/api/v2/torrents/add"))
+            .form(&[
+                ("urls", "http://allowed.public.example/ok.torrent"),
+                ("paused", "true"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(add_ok.status(), reqwest::StatusCode::OK);
+        assert_eq!(control.list_transfers().await.unwrap().len(), 1);
+
+        let add_redir_blocked = client
+            .post(format!("{base_url}/api/v2/torrents/add"))
+            .form(&[(
+                "urls",
+                "http://allowed.public.example/redirect.torrent?passkey=sekret99",
+            )])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(add_redir_blocked.status(), reqwest::StatusCode::FORBIDDEN);
+        let redir_txt = add_redir_blocked.text().await.unwrap();
+        assert!(!redir_txt.contains("sekret99"));
+
+        server_task.abort();
+        socks_task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_host_origin_guard_and_doctor_disk_and_kill_switch_checks() {
+        let tmp = TempDirGuard::new("http-host-doc");
+        let token = "host-origin-doctor-token-0123456789";
+        let (control, _mcp, router) = build_test_harness(&tmp, Some(token)).await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. New #7: non-loopback Host header on loopback bind rejected with 403.
+        for bad_host in [
+            "evil.example:8790",
+            "127.0.0.1.evil.com:8790",
+            "192.168.1.5",
+        ] {
+            let resp = client
+                .get(format!("{base_url}/healthz"))
+                .header(reqwest::header::HOST, bad_host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "non-loopback Host '{bad_host}' must be rejected"
+            );
+        }
+
+        // Mismatched Origin on /mcp, /api/v1/*, and /metrics returns 403 Forbidden.
+        for (method, path) in [
+            ("POST", "/mcp"),
+            ("GET", "/api/v1/status"),
+            ("GET", "/api/v1/doctor"),
+            ("GET", "/metrics"),
+        ] {
+            for bad_origin in [
+                "http://evil.example",
+                "http://localhost:9999",
+                "http://127.0.0.1:1",
+                "null",
+            ] {
+                let req = if method == "POST" {
+                    client
+                        .post(format!("{base_url}{path}"))
+                        .bearer_auth(token)
+                        .header(reqwest::header::CONTENT_TYPE, "application/json")
+                        .header(reqwest::header::ORIGIN, bad_origin)
+                        .body(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)
+                } else {
+                    client
+                        .get(format!("{base_url}{path}"))
+                        .bearer_auth(token)
+                        .header(reqwest::header::ORIGIN, bad_origin)
+                };
+                let resp = req.send().await.unwrap();
+                assert_eq!(
+                    resp.status(),
+                    reqwest::StatusCode::FORBIDDEN,
+                    "{method} {path} with Origin={bad_origin} must be 403"
+                );
+            }
+        }
+
+        // Matching loopback Host + matching Origin succeeds!
+        let matching_origin = format!("http://{addr}");
+        let ok_status = client
+            .get(format!("{base_url}/api/v1/status"))
+            .bearer_auth(token)
+            .header(reqwest::header::ORIGIN, &matching_origin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_status.status(), reqwest::StatusCode::OK);
+
+        // 2. #5 & #18: doctor checks network_kill_switch and fails on missing download_dir.
+        {
+            let mut g = control.config.write().await;
+            g.bt.proxy_url = Some("socks5h://alice:s3cr3t@127.0.0.1:1080".to_string());
+        }
+        let doc_ok = get_authed_json(&format!("{base_url}/api/v1/doctor"), Some(token))
+            .await
+            .unwrap();
+        let ks_check = doc_ok["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "network_kill_switch")
+            .unwrap();
+        assert_eq!(ks_check["status"], "ok");
+        assert!(!ks_check.to_string().contains("s3cr3t"));
+
+        // Missing/inaccessible download_dir makes disk_space = "error" and ok = false (#18)!
+        std::fs::remove_dir_all(tmp.path.join("downloads")).unwrap();
+        let doc_bad = get_authed_json(&format!("{base_url}/api/v1/doctor"), Some(token))
+            .await
+            .unwrap();
+        assert_eq!(doc_bad["ok"], false);
+        let disk_check = doc_bad["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "disk_space")
+            .unwrap();
+        assert_eq!(disk_check["status"], "error");
+
+        // Invalid proxy_url makes network_kill_switch = "error" without leaking credentials (#5).
+        {
+            let mut g = control.config.write().await;
+            g.bt.proxy_url = Some("socks5h:alice:pw99@127.0.0.1:1080".to_string());
+        }
+        let doc_bad_proxy = get_authed_json(&format!("{base_url}/api/v1/doctor"), Some(token))
+            .await
+            .unwrap();
+        let ks_err = doc_bad_proxy["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "network_kill_switch")
+            .unwrap();
+        assert_eq!(ks_err["status"], "error");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn bounded_drain_aborts_open_sockets_and_mcp_shutdown_drains_bundle() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpStream;
+
+        let tmp = TempDirGuard::new("drain-shutdown");
+        let token = "drain-test-token-0123456789abcdef";
+        let (_control, _mcp, router) = build_test_harness(&tmp, Some(token)).await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Hold an open keep-alive HTTP socket that never closes on its own.
+        let mut lingering = TcpStream::connect(addr).await.unwrap();
+        lingering
+            .write_all(
+                b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let notify_wait = Arc::clone(&notify);
+        let drain_task = tokio::spawn(async move {
+            serve_http_with_bounded_drain(
+                listener,
+                router,
+                async move {
+                    notify_wait.notified().await;
+                },
+                Duration::from_millis(120),
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        notify.notify_one();
+
+        // #6: Bounded drain must finish well under 1s even with open keep-alive connection.
+        let joined = tokio::time::timeout(Duration::from_secs(2), drain_task)
+            .await
+            .expect("bounded drain must not hang on open sockets")
+            .unwrap();
+        assert!(joined.is_ok());
+
+        // #7: run_mcp_stdio_until_shutdown + shutdown_standalone_bundle cleanly stops & checkpoints WAL.
+        let cfg_path = tmp.path.join("bundle.toml");
+        let data_dir = tmp.path.join("mcp_data");
+        let dl_dir = tmp.path.join("mcp_dl");
+        let resume_dir = tmp.path.join("mcp_res");
+        let toml_raw = format!(
+            "[daemon]\ndata_dir = \"{}\"\ndownload_roots = [\"{}\"]\n\n[bt]\nlisten_addr = \"127.0.0.1:0\"\ndownload_dir = \"{}\"\nresume_dir = \"{}\"\n",
+            data_dir.display(),
+            dl_dir.display(),
+            dl_dir.display(),
+            resume_dir.display(),
+        );
+        std::fs::write(&cfg_path, toml_raw).unwrap();
+        let bundle = boot_standalone_bundle(&cfg_path, None).await.unwrap();
+        let mcp_res = run_mcp_stdio_until_shutdown(Arc::clone(&bundle.mcp), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        })
+        .await;
+        assert!(mcp_res.is_ok());
+        shutdown_standalone_bundle(&bundle).await;
+    }
+
+    #[tokio::test]
+    async fn cli_http_helpers_report_non_json_errors_and_add_large_torrent_over_1_5_mib() {
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+
+        let tmp = TempDirGuard::new("cli-helpers");
+        let token = "cli-helper-token-0123456789abcdef";
+
+        // 1. New #20: get_authed_json & post_mcp_tool report clean HTTP status + body snippet on non-JSON 4xx/5xx.
+        let mock_app = axum::Router::new()
+            .route(
+                "/plain-502",
+                get(|| async {
+                    (
+                        axum::http::StatusCode::BAD_GATEWAY,
+                        "upstream gateway timeout https://u:pass123@tracker.test",
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/plain-403",
+                post(|| async {
+                    (
+                        axum::http::StatusCode::FORBIDDEN,
+                        "403 Forbidden from reverse proxy",
+                    )
+                        .into_response()
+                }),
+            );
+        let mock_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_ln.local_addr().unwrap();
+        let mock_task = tokio::spawn(async move {
+            let _ = axum::serve(mock_ln, mock_app).await;
+        });
+
+        let err_get = get_authed_json(&format!("http://{mock_addr}/plain-502"), Some(token))
+            .await
+            .unwrap_err();
+        let msg_get = err_get.to_string();
+        assert!(msg_get.contains("HTTP 502"), "got: {msg_get}");
+        assert!(msg_get.contains("upstream gateway timeout"));
+        assert!(!msg_get.contains("pass123"), "secret leaked: {msg_get}");
+
+        let err_post = post_mcp_tool(
+            &format!("http://{mock_addr}/plain-403"),
+            Some(token),
+            "monarr_status",
+            json!({}),
+        )
+        .await
+        .unwrap_err();
+        let msg_post = err_post.to_string();
+        assert!(msg_post.contains("HTTP 403"), "got: {msg_post}");
+        assert!(msg_post.contains("403 Forbidden from reverse proxy"));
+        mock_task.abort();
+
+        // 2. New #20: >1.5 MiB .torrent file succeeds via cmd_add over live HTTP /mcp (24 MiB limit).
+        let (control, _mcp, router) = build_test_harness(&tmp, Some(token)).await;
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = ln.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(ln, router).await;
+        });
+
+        let big_torrent = sample_large_torrent_bytes(
+            "Over.1.5MiB.Release",
+            "https://good.tracker/announce",
+            90_000, // 90,000 * 20 bytes = 1.8 MB pieces (~2.4 MB base64 > old 2 MiB limit)
+        );
+        assert!(big_torrent.len() > 1_500_000);
+        let torrent_path = tmp.path.join("big.torrent");
+        std::fs::write(&torrent_path, &big_torrent).unwrap();
+
+        let cfg_path = tmp.path.join("client.toml");
+        let tok_cfg = format!(
+            "[daemon]\ndata_dir = \"{}\"\ndownload_roots = [\"{}\"]\n\n[bt]\nlisten_addr = \"127.0.0.1:0\"\ndownload_dir = \"{}\"\nresume_dir = \"{}\"\n\n[mcp]\nauth_token = \"{token}\"\n",
+            tmp.path.join("data").display(),
+            tmp.path.join("downloads").display(),
+            tmp.path.join("downloads").display(),
+            tmp.path.join("resume").display(),
+        );
+        std::fs::write(&cfg_path, tok_cfg).unwrap();
+
+        cmd_add(
+            &torrent_path,
+            &cfg_path,
+            Some(&format!("http://{addr}/mcp")),
+            None,
+            true,
+        )
+        .await
+        .expect("adding >1.5 MiB .torrent over HTTP MCP must succeed with 24 MiB limit");
+        assert_eq!(control.list_transfers().await.unwrap().len(), 1);
+        srv.abort();
     }
 }

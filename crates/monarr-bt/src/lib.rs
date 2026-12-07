@@ -3121,28 +3121,34 @@ impl TransferBackend for NativeBtEngine {
         } else {
             entry.piece_map_arc()
         };
-        if let Ok(mut fp_g) = entry.file_priorities.lock() {
-            *fp_g = updated.clone();
-        }
         let flp = entry.first_last_piece_prio.load(Ordering::Relaxed);
         let piece_prios = compute_piece_priorities(&map, &updated, flp);
         let mut pieces_to_invalidate: Vec<u32> = Vec::new();
         if !reenabled_fids.is_empty() {
-            // PHASE-2 HOOK (merger-daemon): replace/precede this invalidation fallback with
-            // `self.disk.materialize_reenabled_files(...)` once `bt-storage` lands so cached
-            // partfile boundary slices are materialized into re-enabled files without re-downloading.
             let have_snap = entry.picker.lock().ok().map(|pk| pk.have().clone());
             if let Some(have) = have_snap {
-                for &fid in &reenabled_fids {
-                    if let Some((first_p, last_p)) = map.piece_range_for_file(fid) {
-                        for p in first_p..=last_p {
-                            if have.has(p) && !pieces_to_invalidate.contains(&p) {
-                                pieces_to_invalidate.push(p);
-                            }
-                        }
-                    }
+                let has_overlapping_have = reenabled_fids.iter().any(|&fid| {
+                    map.piece_range_for_file(fid)
+                        .is_some_and(|(first_p, last_p)| (first_p..=last_p).any(|p| have.has(p)))
+                });
+                if has_overlapping_have {
+                    pieces_to_invalidate = self
+                        .disk
+                        .materialize_reenabled_files(
+                            meta.info_hash_v1,
+                            key.clone(),
+                            Arc::clone(&map),
+                            have,
+                            reenabled_fids.clone(),
+                            updated.clone(),
+                            Arc::clone(&self.coordinator.partfile),
+                        )
+                        .await?;
                 }
             }
+        }
+        if let Ok(mut fp_g) = entry.file_priorities.lock() {
+            *fp_g = updated.clone();
         }
         let wanted_complete = {
             let Ok(mut pk) = entry.picker.lock() else {
@@ -3817,10 +3823,14 @@ impl TransferBackend for NativeBtEngine {
                                 );
                                 continue;
                             }
-                            // PHASE-2 HOOK (merger-daemon): switch `storage.delete_with_policy` to
-                            // `storage.delete_with_policy_under_root(&save_path, path, delete_policy, false)`
-                            // once `bt-storage` lands.
-                            let _ = storage.delete_with_policy(path, delete_policy, false).await;
+                            let _ = storage
+                                .delete_with_policy_under_root(
+                                    &save_path,
+                                    path,
+                                    delete_policy,
+                                    false,
+                                )
+                                .await;
                         }
                         if meta.files.len() > 1 {
                             let root_dir = save_path.join(&meta.name);
@@ -10060,5 +10070,118 @@ mod tests {
             "boundary piece overlapping re-enabled file must be invalidated in Phase-1 fallback"
         );
         assert!(!pk.is_wanted_complete());
+    }
+
+    #[tokio::test]
+    async fn set_file_priority_reenable_materializes_partfile_boundary_and_stays_seeding() {
+        let dir = tempdir().unwrap();
+        let dl_dir = dir.path().join("dl");
+        let resume_dir = dir.path().join("resume");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let f1 = vec![0x31u8; 24_576];
+        let f2 = vec![0x7Au8; 8_192];
+        let raw = build_multi_file_test_torrent(
+            "http://127.0.0.1:9999/announce",
+            "materialize_pack",
+            &[("ep01.mkv", f1.clone()), ("ep02.mkv", f2.clone())],
+            16_384,
+            false,
+        );
+        let db = Database::open_in_memory().unwrap();
+        let engine = NativeBtEngine::new(
+            BtNativeConfig {
+                download_dir: dl_dir.clone(),
+                resume_dir: resume_dir.clone(),
+                ..Default::default()
+            },
+            db.clone(),
+            StorageEngine::new(db),
+            EventBus::default(),
+        )
+        .unwrap();
+        let mut req = make_req(TransferSource::TorrentBytes(raw), None, false);
+        let mut init = BTreeMap::new();
+        init.insert(1usize, TransferFilePriority::DoNotDownload);
+        req.initial_file_priorities = Some(init);
+        let added = engine.add_transfer(req).await.unwrap();
+        let entry = engine
+            .entries
+            .read()
+            .await
+            .get(&added.info_hash)
+            .cloned()
+            .unwrap();
+
+        // Write verified piece 0 (ep01 only) and verified boundary piece 1 (ep01 + skipped ep02 -> PartfileStore).
+        let map = entry.piece_map_arc();
+        let prios = entry.file_priorities_vec();
+        let pf = (
+            Arc::clone(&engine.coordinator.partfile),
+            added.info_hash.clone(),
+        );
+        let p0 = f1[..16_384].to_vec();
+        let mut p1 = f1[16_384..].to_vec();
+        p1.extend_from_slice(&f2);
+        engine
+            .disk
+            .write_verified_piece_with_partfile(
+                entry.metainfo_arc().info_hash_v1,
+                Arc::clone(&map),
+                0,
+                p0,
+                None,
+                None,
+                Some(prios.clone()),
+                Some(pf.clone()),
+            )
+            .await
+            .unwrap();
+        engine
+            .disk
+            .write_verified_piece_with_partfile(
+                entry.metainfo_arc().info_hash_v1,
+                Arc::clone(&map),
+                1,
+                p1,
+                None,
+                None,
+                Some(prios),
+                Some(pf),
+            )
+            .await
+            .unwrap();
+
+        {
+            let mut pk = entry.picker.lock().unwrap();
+            assert!(pk.commit_verified_piece(0));
+            assert!(pk.commit_verified_piece(1));
+            entry
+                .downloaded_bytes
+                .store(pk.verified_bytes(), Ordering::Release);
+            assert!(pk.is_wanted_complete());
+        }
+        {
+            let mut st = entry.state.lock().unwrap();
+            *st = TransferState::Seeding;
+            entry.sync_state_atomic(TransferState::Seeding);
+        }
+        assert!(entry.compact_for_cold_seeding(&resume_dir));
+        assert!(entry.pieces_v1_arc().is_none());
+
+        // Re-enable ep02 -> materializes boundary bytes from PartfileStore to disk and stays 100% Seeding.
+        engine
+            .set_file_priority(&added.info_hash, &[1], TransferFilePriority::Normal)
+            .await
+            .unwrap();
+        assert_eq!(entry.current_state(), TransferState::Seeding);
+        assert!(entry.pieces_v1_arc().is_some());
+        {
+            let pk = entry.picker.lock().unwrap();
+            assert!(pk.have().has(0));
+            assert!(pk.have().has(1));
+            assert!(pk.is_wanted_complete());
+        }
+        let disk_f2 = std::fs::read(dl_dir.join("materialize_pack").join("ep02.mkv")).unwrap();
+        assert_eq!(disk_f2, f2);
     }
 }

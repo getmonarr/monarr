@@ -291,8 +291,28 @@ impl StandaloneBtConfig {
         }
         self.qbit.username = qbit_user;
 
-        let mcp_norm = self.mcp.http_path.trim().trim_end_matches('/').to_string();
+        let mcp_norm = validate_static_route_prefix(
+            &self.mcp.http_path,
+            "[mcp].http_path",
+            false,
+            &[
+                "/healthz",
+                "/metrics",
+                "/api/v1",
+                "/api/v1/status",
+                "/api/v1/doctor",
+            ],
+        )?;
+        self.mcp.http_path = mcp_norm.clone();
         self.qbit.url_base = normalize_and_validate_qbit_url_base(&self.qbit.url_base, &mcp_norm)?;
+        if self.qbit.enabled
+            && self.qbit.url_base.is_empty()
+            && (mcp_norm == "/api/v2" || mcp_norm.starts_with("/api/v2/"))
+        {
+            return Err(MonarrError::Config(format!(
+                "invalid [mcp].http_path '{mcp_norm}'; collides with root qBittorrent /api/v2 routes"
+            )));
+        }
 
         if self.qbit.enabled {
             let Some(qbit_pw) = self.effective_qbit_password() else {
@@ -329,17 +349,6 @@ impl StandaloneBtConfig {
         }
         self.daemon.log_format = fmt_lower;
 
-        let http_path = self.mcp.http_path.trim();
-        if http_path.is_empty()
-            || !http_path.starts_with('/')
-            || http_path.chars().any(char::is_whitespace)
-        {
-            return Err(MonarrError::Config(format!(
-                "invalid [mcp].http_path '{}'; must start with '/' and contain no whitespace",
-                self.mcp.http_path
-            )));
-        }
-
         validate_honest_user_agent(&self.bt.user_agent)?;
         generate_honest_peer_id(&self.bt.peer_id_prefix)?;
         let (compiled_ua, compiled_prefix) = compiled_wire_identity()?;
@@ -363,9 +372,7 @@ impl StandaloneBtConfig {
         if let Some(ref proxy) = self.bt.proxy_url {
             let trimmed = proxy.trim();
             if !trimmed.is_empty() {
-                let parsed = url::Url::parse(trimmed).map_err(|e| {
-                    MonarrError::Config(format!("invalid [bt].proxy_url '{trimmed}': {e}"))
-                })?;
+                let parsed = monarr_bt::net_guard::validate_proxy_url(trimmed)?;
                 if !matches!(parsed.scheme(), "socks5" | "socks5h") {
                     return Err(MonarrError::Config(format!(
                         "invalid [bt].proxy_url scheme '{}'; expected socks5:// or socks5h://",
@@ -528,43 +535,87 @@ fn preserve_redacted_secret(
     }
 }
 
-fn normalize_and_validate_qbit_url_base(raw: &str, mcp_http_path: &str) -> Result<String> {
-    if raw.chars().any(char::is_whitespace) || raw.contains('?') || raw.contains('#') {
+fn validate_static_route_prefix(
+    raw: &str,
+    field_name: &str,
+    allow_empty_or_root: bool,
+    reserved: &[&str],
+) -> Result<String> {
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control())
+        || raw.contains(':')
+        || raw.contains('{')
+        || raw.contains('}')
+        || raw.contains('*')
+        || raw.contains('?')
+        || raw.contains('#')
+    {
         return Err(MonarrError::Config(format!(
-            "invalid [qbit].url_base '{raw}'; must not contain whitespace, '?', or '#'"
+            "invalid {field_name} '{raw}'; must be a static route without whitespace, control chars, ':', '{{', '}}', '*', '?', or '#'"
         )));
     }
     if raw.is_empty() {
-        return Ok(String::new());
+        if allow_empty_or_root {
+            return Ok(String::new());
+        }
+        return Err(MonarrError::Config(format!(
+            "invalid {field_name} '{raw}'; must not be empty"
+        )));
     }
     if !raw.starts_with('/') {
         return Err(MonarrError::Config(format!(
-            "invalid [qbit].url_base '{raw}'; must be empty or start with '/'"
+            "invalid {field_name} '{raw}'; must {}start with '/'",
+            if allow_empty_or_root {
+                "be empty or "
+            } else {
+                ""
+            }
         )));
     }
     if raw.contains("//") {
         return Err(MonarrError::Config(format!(
-            "invalid [qbit].url_base '{raw}'; must not contain '//'"
+            "invalid {field_name} '{raw}'; must not contain '//'"
         )));
     }
     let norm = raw.trim_end_matches('/');
     if norm.is_empty() {
-        return Ok(String::new());
+        if allow_empty_or_root {
+            return Ok(String::new());
+        }
+        return Err(MonarrError::Config(format!(
+            "invalid {field_name} '{raw}'; must not be root '/'"
+        )));
     }
-    for reserved in ["/api/v1", "/healthz", "/metrics", "/mcp", mcp_http_path] {
-        if reserved.is_empty() {
+    for res in reserved {
+        if res.is_empty() {
             continue;
         }
-        if norm == reserved
-            || norm.starts_with(&format!("{reserved}/"))
-            || reserved.starts_with(&format!("{norm}/api/v2"))
+        if norm == *res
+            || norm.starts_with(&format!("{res}/"))
+            || (allow_empty_or_root && res.starts_with(&format!("{norm}/api/v2")))
         {
             return Err(MonarrError::Config(format!(
-                "invalid [qbit].url_base '{norm}'; collides with reserved daemon route '{reserved}'"
+                "invalid {field_name} '{norm}'; collides with reserved daemon route '{res}'"
             )));
         }
     }
     Ok(norm.to_string())
+}
+
+fn normalize_and_validate_qbit_url_base(raw: &str, mcp_http_path: &str) -> Result<String> {
+    validate_static_route_prefix(
+        raw,
+        "[qbit].url_base",
+        true,
+        &[
+            "/api/v1",
+            "/api/v1/status",
+            "/api/v1/doctor",
+            "/healthz",
+            "/metrics",
+            "/mcp",
+            mcp_http_path,
+        ],
+    )
 }
 
 /// Render a well-commented standalone `monarr-bt.toml` configuration with optional `[qbit]` settings.
@@ -937,5 +988,95 @@ user_agent = "qBittorrent/5.0.4"
 peer_id_prefix = "-qB5040-"
 "#;
         assert!(StandaloneBtConfig::from_toml_str(spoof_prefix).is_err());
+    }
+
+    #[test]
+    fn validates_proxy_url_and_shared_static_route_prefixes() {
+        // #5: slashless, non-socks5, port=0, path/query/fragment proxy URLs fail closed.
+        for bad_proxy in [
+            "socks5h:127.0.0.1:1080",
+            "http://127.0.0.1:8080",
+            "https://127.0.0.1:8443",
+            "socks5h://127.0.0.1:1080/extra",
+            "socks5h://127.0.0.1:1080?x=1",
+            "socks5h://127.0.0.1:1080#frag",
+            "socks5h://127.0.0.1:0",
+            "socks5h://",
+        ] {
+            let mut cfg = StandaloneBtConfig::default();
+            cfg.bt.proxy_url = Some(bad_proxy.to_string());
+            assert!(
+                cfg.validate().is_err(),
+                "proxy_url '{bad_proxy}' must be rejected"
+            );
+        }
+        for ok_proxy in [
+            "socks5://127.0.0.1:1080",
+            "socks5h://alice:s3cr3t@127.0.0.1:1080",
+        ] {
+            let mut cfg = StandaloneBtConfig::default();
+            cfg.bt.proxy_url = Some(ok_proxy.to_string());
+            cfg.validate()
+                .unwrap_or_else(|e| panic!("proxy_url '{ok_proxy}' should pass: {e}"));
+        }
+
+        // #14: shared static-route validator rejects Axum params/wildcards/control chars/collisions
+        // on BOTH [mcp].http_path and [qbit].url_base.
+        for bad_route in [
+            "mcp",
+            "",
+            "/",
+            "/mcp/:id",
+            "/mcp/{id}",
+            "/mcp/*rest",
+            "/mcp//sub",
+            "/mcp?x=1",
+            "/mcp#frag",
+            "/mcp bad",
+            "/mcp\x07",
+            "/healthz",
+            "/healthz/sub",
+            "/metrics",
+            "/api/v1",
+            "/api/v1/status",
+            "/api/v1/doctor",
+            "/api/v1/status/extra",
+        ] {
+            let mut cfg = StandaloneBtConfig::default();
+            cfg.mcp.http_path = bad_route.to_string();
+            assert!(
+                cfg.validate().is_err(),
+                "[mcp].http_path '{bad_route}' must be rejected"
+            );
+        }
+
+        for bad_qbit in [
+            "/qbit/:id",
+            "/qbit/{id}",
+            "/qbit/*",
+            "/qbit//sub",
+            "/qbit\x07",
+            "/api/v1",
+            "/api/v1/status",
+            "/api/v1/doctor",
+            "/healthz",
+            "/metrics",
+        ] {
+            let mut cfg = StandaloneBtConfig::default();
+            cfg.qbit.url_base = bad_qbit.to_string();
+            assert!(
+                cfg.validate().is_err(),
+                "[qbit].url_base '{bad_qbit}' must be rejected"
+            );
+        }
+
+        let mut custom = StandaloneBtConfig::default();
+        custom.mcp.http_path = "/custom-mcp/".to_string();
+        custom.qbit.url_base = "/qbit".to_string();
+        custom.validate().expect("distinct static routes validate");
+        assert_eq!(custom.mcp.http_path, "/custom-mcp");
+
+        custom.qbit.url_base = "/custom-mcp".to_string();
+        assert!(custom.validate().is_err(), "colliding mcp/qbit paths fail");
     }
 }
