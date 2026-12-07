@@ -499,7 +499,11 @@ impl TrackerSession {
                     return None;
                 }
             }
-            AnnounceEvent::Started => {}
+            AnnounceEvent::Started => {
+                if self.session_started {
+                    return None;
+                }
+            }
         }
 
         let numwant = match event {
@@ -552,10 +556,11 @@ impl TrackerSession {
         latency_ms: u64,
         now: Instant,
     ) {
-        let interval = resp.interval.clamp(60, 7200);
+        let min_opt = resp.min_interval.map(|m| m.max(1));
+        let interval = resp.interval.clamp(60, 7200).max(min_opt.unwrap_or(0));
         self.interval_secs = interval;
-        if let Some(min_i) = resp.min_interval {
-            self.min_interval_secs = min_i.clamp(1, interval);
+        if let Some(min_i) = min_opt {
+            self.min_interval_secs = min_i;
         }
         self.consecutive_failures = 0;
         self.last_announce_at = Some(now);
@@ -843,10 +848,49 @@ pub async fn announce_outcome_with_guard(
     proxy_url: Option<&str>,
     user_agent: &str,
 ) -> Result<AnnounceOutcome> {
-    crate::policy::check_strict_whitelist_url(
-        &params.announce_url,
-        &params.approved_private_trackers,
-    )?;
+    let policy_cfg = BtNativeConfig {
+        ssrf_mitigation,
+        approved_private_trackers: params.approved_private_trackers.clone(),
+        ..Default::default()
+    };
+    announce_outcome_with_policy(
+        http,
+        params,
+        &policy_cfg,
+        timeout,
+        ssrf_mitigation,
+        bind_interface,
+        proxy_url,
+        user_agent,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn announce_outcome_with_policy(
+    http: &Client,
+    params: &AnnounceParams,
+    policy_cfg: &BtNativeConfig,
+    timeout: Duration,
+    ssrf_mitigation: bool,
+    bind_interface: Option<&str>,
+    proxy_url: Option<&str>,
+    user_agent: &str,
+) -> Result<AnnounceOutcome> {
+    let mut effective_cfg = policy_cfg.clone();
+    effective_cfg.ssrf_mitigation = ssrf_mitigation;
+    for tracker in &params.approved_private_trackers {
+        if !effective_cfg
+            .approved_private_trackers
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(tracker))
+        {
+            effective_cfg
+                .approved_private_trackers
+                .push(tracker.clone());
+        }
+    }
+    crate::policy::check_tracker_url_policy(&params.announce_url, &effective_cfg)?;
     if crate::PUBLIC_DISCOVERY_COMPILED
         && (params.is_private
             || crate::policy::looks_like_private_tracker_url(&params.announce_url))
@@ -856,44 +900,46 @@ pub async fn announce_outcome_with_guard(
                 .to_string(),
         ));
     }
-    crate::net_guard::validate_tracker_url(&params.announce_url, ssrf_mitigation)?;
-    if params.announce_url.starts_with("udp://") {
-        match announce_udp(params, timeout, ssrf_mitigation, bind_interface, proxy_url).await {
-            Ok(resp) => Ok(AnnounceOutcome::Ok(resp)),
-            Err(MonarrError::Transfer { message, .. })
-                if message.starts_with("udp tracker ") && message.contains(" error: ") =>
-            {
-                let retry = classify_fatal_failure_reason(&message, None);
-                Ok(AnnounceOutcome::Failure(TrackerFailure {
-                    reason: message,
-                    retry,
-                    http_status: None,
-                    tracker_directed: false,
-                }))
+    let parsed =
+        crate::net_guard::validate_tracker_url(params.announce_url.trim(), ssrf_mitigation)?;
+    match parsed.scheme() {
+        "udp" => {
+            match announce_udp(params, timeout, ssrf_mitigation, bind_interface, proxy_url).await {
+                Ok(resp) => Ok(AnnounceOutcome::Ok(resp)),
+                Err(MonarrError::Transfer { message, .. })
+                    if message.starts_with("udp tracker ") && message.contains(" error: ") =>
+                {
+                    let retry = classify_fatal_failure_reason(&message, None);
+                    Ok(AnnounceOutcome::Failure(TrackerFailure {
+                        reason: message,
+                        retry,
+                        http_status: None,
+                        tracker_directed: false,
+                    }))
+                }
+                Err(e) => Err(e),
             }
-            Err(e) => Err(e),
         }
-    } else if params.announce_url.starts_with("http://")
-        || params.announce_url.starts_with("https://")
-    {
-        announce_http(
-            http,
-            params,
-            timeout,
-            ssrf_mitigation,
-            bind_interface,
-            proxy_url,
-            user_agent,
-        )
-        .await
-    } else {
-        Err(MonarrError::Transfer {
+        "http" | "https" => {
+            announce_http(
+                http,
+                params,
+                &effective_cfg,
+                timeout,
+                ssrf_mitigation,
+                bind_interface,
+                proxy_url,
+                user_agent,
+            )
+            .await
+        }
+        _ => Err(MonarrError::Transfer {
             backend: "native_bt".into(),
             message: format!(
                 "unsupported tracker scheme: {}",
                 redact_url_secrets(&params.announce_url)
             ),
-        })
+        }),
     }
 }
 
@@ -1069,11 +1115,45 @@ async fn resolve_connected_is_v6(announce_url: &str) -> Option<bool> {
     }
 }
 
+fn classify_http_error_outcome(
+    announce_url: &str,
+    status_code: u16,
+    raw_body: &[u8],
+    retry_after_secs: Option<u64>,
+) -> AnnounceOutcome {
+    if let Ok(AnnounceOutcome::Failure(mut fail)) =
+        parse_http_announce_outcome(raw_body, Some(status_code))
+    {
+        if !fail.tracker_directed {
+            if let Some(secs) = retry_after_secs {
+                fail.retry = TrackerRetryDirective::AfterSecs(secs);
+                fail.tracker_directed = true;
+            }
+        }
+        return AnnounceOutcome::Failure(fail);
+    }
+    let (retry, tracker_directed) = match retry_after_secs {
+        Some(secs) => (TrackerRetryDirective::AfterSecs(secs), true),
+        None => (classify_fatal_failure_reason("", Some(status_code)), false),
+    };
+    AnnounceOutcome::Failure(TrackerFailure {
+        reason: format!(
+            "tracker HTTP {status_code} ({})",
+            redact_url_secrets(announce_url)
+        ),
+        retry,
+        http_status: Some(status_code),
+        tracker_directed,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn announce_http(
     http: &Client,
     params: &AnnounceParams,
+    policy_cfg: &BtNativeConfig,
     timeout: Duration,
-    ssrf_mitigation: bool,
+    _ssrf_mitigation: bool,
     bind_interface: Option<&str>,
     proxy_url: Option<&str>,
     user_agent: &str,
@@ -1081,14 +1161,11 @@ async fn announce_http(
     let encoded_hash = percent_encode(&params.info_hash, RFC3986_UNRESERVED).to_string();
     let encoded_peer = percent_encode(&params.peer_id, RFC3986_UNRESERVED).to_string();
 
-    let sep = if params.announce_url.contains('?') {
-        "&"
-    } else {
-        "?"
-    };
+    let base_url = params.announce_url.trim();
+    let sep = if base_url.contains('?') { "&" } else { "?" };
     let mut url = format!(
-        "{}{sep}info_hash={encoded_hash}&peer_id={encoded_peer}&port={}&uploaded={}&downloaded={}&left={}&corrupt={}&compact=1&no_peer_id=1&numwant={}",
-        params.announce_url, params.port, params.uploaded, params.downloaded, params.left, params.corrupt, params.numwant
+        "{base_url}{sep}info_hash={encoded_hash}&peer_id={encoded_peer}&port={}&uploaded={}&downloaded={}&left={}&corrupt={}&compact=1&no_peer_id=1&numwant={}",
+        params.port, params.uploaded, params.downloaded, params.left, params.corrupt, params.numwant
     );
     if let Some(ref key) = params.key {
         url.push_str("&key=");
@@ -1114,7 +1191,7 @@ async fn announce_http(
         }
     }
     if params.announce_dual_stack_ip && crate::net_guard::non_empty_opt(proxy_url).is_none() {
-        if let Some(connected_is_v6) = resolve_connected_is_v6(&params.announce_url).await {
+        if let Some(connected_is_v6) = resolve_connected_is_v6(base_url).await {
             if let Some(hint_ip) = crate::net_guard::probe_complementary_global_ip(
                 connected_is_v6,
                 &params.listen_addr,
@@ -1140,32 +1217,30 @@ async fn announce_http(
 
     if let Some(proxy) = crate::net_guard::non_empty_opt(proxy_url) {
         if crate::net_guard::is_socks5_proxy(proxy) {
-            let (status, raw) = crate::net_guard::http_get_via_socks5_with_policy(
+            let resp = crate::net_guard::http_get_via_socks5_with_headers_and_cfg(
                 proxy,
                 &url,
                 user_agent,
                 timeout,
                 bind_interface,
-                ssrf_mitigation,
-                &params.approved_private_trackers,
+                policy_cfg,
                 MAX_TRACKER_RESPONSE_BYTES,
             )
             .await?;
+            let status = resp.status;
+            let raw = resp.body;
             if !(200..300).contains(&status) {
-                if let Ok(AnnounceOutcome::Failure(fail)) =
-                    parse_http_announce_outcome(&raw, Some(status))
-                {
-                    return Ok(AnnounceOutcome::Failure(fail));
-                }
-                return Ok(AnnounceOutcome::Failure(TrackerFailure {
-                    reason: format!(
-                        "tracker HTTP {status} ({})",
-                        redact_url_secrets(&params.announce_url)
-                    ),
-                    retry: classify_fatal_failure_reason("", Some(status)),
-                    http_status: Some(status),
-                    tracker_directed: false,
-                }));
+                let retry_after_secs = if matches!(status, 429 | 503) {
+                    resp.retry_after_secs.map(|s| s.clamp(60, 86_400))
+                } else {
+                    None
+                };
+                return Ok(classify_http_error_outcome(
+                    &params.announce_url,
+                    status,
+                    &raw,
+                    retry_after_secs,
+                ));
             }
             return parse_http_announce_outcome(&raw, Some(status));
         }
@@ -1185,6 +1260,8 @@ async fn announce_http(
             ),
         })?;
 
+    crate::policy::check_tracker_url_policy(resp.url().as_str(), policy_cfg)?;
+
     let status = resp.status();
     if !status.is_success() {
         let status_code = status.as_u16();
@@ -1199,30 +1276,12 @@ async fn announce_http(
         let raw = read_http_body_capped(resp, MAX_TRACKER_RESPONSE_BYTES)
             .await
             .unwrap_or_default();
-        if let Ok(AnnounceOutcome::Failure(mut fail)) =
-            parse_http_announce_outcome(&raw, Some(status_code))
-        {
-            if !fail.tracker_directed {
-                if let Some(secs) = retry_after_secs {
-                    fail.retry = TrackerRetryDirective::AfterSecs(secs);
-                    fail.tracker_directed = true;
-                }
-            }
-            return Ok(AnnounceOutcome::Failure(fail));
-        }
-        let (retry, tracker_directed) = match retry_after_secs {
-            Some(secs) => (TrackerRetryDirective::AfterSecs(secs), true),
-            None => (classify_fatal_failure_reason("", Some(status_code)), false),
-        };
-        return Ok(AnnounceOutcome::Failure(TrackerFailure {
-            reason: format!(
-                "tracker HTTP {status} ({})",
-                redact_url_secrets(&params.announce_url)
-            ),
-            retry,
-            http_status: Some(status_code),
-            tracker_directed,
-        }));
+        return Ok(classify_http_error_outcome(
+            &params.announce_url,
+            status_code,
+            &raw,
+            retry_after_secs,
+        ));
     }
 
     let raw = read_http_body_capped(resp, MAX_TRACKER_RESPONSE_BYTES).await?;
@@ -2005,9 +2064,10 @@ pub async fn scrape_torrent_with_guard(
         if trimmed.is_empty() {
             continue;
         }
-        let res = if trimmed.starts_with("udp://") {
+        let lower = trimmed.to_ascii_lowercase();
+        let res = if lower.starts_with("udp://") {
             scrape_udp(trimmed, info_hash, is_private, cfg, effective_timeout).await
-        } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        } else if lower.starts_with("http://") || lower.starts_with("https://") {
             match derive_http_scrape_url(trimmed) {
                 Some(scrape_url) => {
                     scrape_http(
@@ -2709,12 +2769,15 @@ mod tests {
 
         // Leeched on A and on B, then completion is owed while returning to A.
         let mut s = TrackerSession::new(false);
-        for url in [a, b] {
-            let p = s
-                .plan_announce(AnnounceEvent::Started, 1000, false, now, true)
-                .unwrap();
-            s.commit_announce_success(url, &p, &ok, 1, now);
-        }
+        let p_a = s
+            .plan_announce(AnnounceEvent::Started, 1000, false, now, true)
+            .unwrap();
+        s.commit_announce_success(a, &p_a, &ok, 1, now);
+        s.reset_for_tracker_switch(b, false);
+        let p_b = s
+            .plan_announce(AnnounceEvent::Started, 1000, false, now, true)
+            .unwrap();
+        s.commit_announce_success(b, &p_b, &ok, 1, now);
         s.reset_for_tracker_switch(a, true);
         assert!(s.pending_completed);
         // `started` first, then `completed` after the tracker's minimum interval, once.
@@ -3695,5 +3758,400 @@ mod tests {
             "unexpected udp scrape error: {err_res}"
         );
         err_srv.abort();
+    }
+
+    #[test]
+    fn plan_announce_suppresses_duplicate_started_for_active_session() {
+        let mut session = TrackerSession::new(false);
+        let now = Instant::now();
+        let first = session
+            .plan_announce(AnnounceEvent::Started, 4096, false, now, true)
+            .expect("initial started must be planned");
+        assert_eq!(first.uploaded, 0);
+        assert_eq!(first.downloaded, 0);
+
+        let ok = AnnounceResponse {
+            interval: 1800,
+            min_interval: Some(60),
+            complete: Some(1),
+            incomplete: Some(1),
+            peers: Vec::new(),
+            warning_message: None,
+            tracker_id: None,
+        };
+        session.commit_announce_success("https://tracker.example/announce", &first, &ok, 10, now);
+        session.record_uploaded(2048);
+        session.record_downloaded(4096);
+
+        assert!(session.session_started);
+        assert!(session
+            .plan_announce(AnnounceEvent::Started, 0, true, now, true)
+            .is_none());
+        assert_eq!(
+            session.next_due_event(now + Duration::from_secs(1800)),
+            Some(AnnounceEvent::None)
+        );
+    }
+
+    #[test]
+    fn commit_announce_success_does_not_clamp_large_min_interval_to_7200() {
+        let mut session = TrackerSession::new(false);
+        let now = Instant::now();
+        let p = session
+            .plan_announce(AnnounceEvent::Started, 1024, false, now, true)
+            .unwrap();
+        let resp = AnnounceResponse {
+            interval: 1800,
+            min_interval: Some(10_800),
+            complete: Some(3),
+            incomplete: Some(1),
+            peers: Vec::new(),
+            warning_message: None,
+            tracker_id: None,
+        };
+        session.commit_announce_success("https://tracker.example/announce", &p, &resp, 5, now);
+
+        assert_eq!(session.min_interval_secs, 10_800);
+        assert_eq!(session.interval_secs, 10_800);
+        assert!(session
+            .plan_announce(
+                AnnounceEvent::None,
+                1024,
+                false,
+                now + Duration::from_secs(9_000),
+                false,
+            )
+            .is_none());
+        assert!(session
+            .plan_announce(
+                AnnounceEvent::None,
+                1024,
+                false,
+                now + Duration::from_secs(10_800),
+                false,
+            )
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn announce_outcome_with_policy_enforces_blocked_trackers_whitelist_socks5_retry_after_and_uppercase_schemes(
+    ) {
+        use axum::{routing::get, Router};
+        use std::collections::BTreeMap;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let ok_bencode = {
+            let mut d = BTreeMap::new();
+            d.insert(b"interval".to_vec(), BencodeValue::Int(900));
+            d.insert(b"peers".to_vec(), BencodeValue::Bytes(vec![]));
+            BencodeValue::Dict(d).encode()
+        };
+        let ok_bencode_http = ok_bencode.clone();
+        let ok_bencode_scrape = {
+            let hash = [0x55u8; 20];
+            let mut counts = BTreeMap::new();
+            counts.insert(b"complete".to_vec(), BencodeValue::Int(7));
+            counts.insert(b"downloaded".to_vec(), BencodeValue::Int(11));
+            counts.insert(b"incomplete".to_vec(), BencodeValue::Int(2));
+            let mut files = BTreeMap::new();
+            files.insert(hash.to_vec(), BencodeValue::Dict(counts));
+            let mut root = BTreeMap::new();
+            root.insert(b"files".to_vec(), BencodeValue::Dict(files));
+            BencodeValue::Dict(root).encode()
+        };
+
+        let app = Router::new()
+            .route(
+                "/announce",
+                get(move || {
+                    let body = ok_bencode_http.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                "/scrape",
+                get(move || {
+                    let body = ok_bencode_scrape.clone();
+                    async move { body }
+                }),
+            );
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(http_listener, app).await;
+        });
+
+        // Uppercase HTTP:// announce and scrape must succeed.
+        let http = Client::builder().no_proxy().build().unwrap();
+        let open_cfg = BtNativeConfig {
+            ssrf_mitigation: false,
+            ..Default::default()
+        };
+        let upper_http_res = announce_outcome_with_policy(
+            &http,
+            &AnnounceParams {
+                announce_url: format!("HTTP://{http_addr}/announce"),
+                ..Default::default()
+            },
+            &open_cfg,
+            Duration::from_secs(3),
+            false,
+            None,
+            None,
+            "Monarr/0.1.0",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(upper_http_res, AnnounceOutcome::Ok(_)));
+
+        let upper_scrape = scrape_torrent_with_guard(
+            &http,
+            &[format!("HTTP://{http_addr}/announce")],
+            [0x55u8; 20],
+            false,
+            &open_cfg,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(upper_scrape.complete, 7);
+
+        // Uppercase UDP:// announce and scrape must succeed.
+        let udp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_addr = udp_sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            for _ in 0..4 {
+                let Ok(Ok((n, peer))) =
+                    tokio::time::timeout(Duration::from_secs(3), udp_sock.recv_from(&mut buf))
+                        .await
+                else {
+                    break;
+                };
+                if n < 16 {
+                    continue;
+                }
+                let action = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+                let tx = &buf[12..16];
+                if action == 0 {
+                    let mut conn = [0u8; 16];
+                    conn[0..4].copy_from_slice(&0u32.to_be_bytes());
+                    conn[4..8].copy_from_slice(tx);
+                    conn[8..16].copy_from_slice(&0x5566u64.to_be_bytes());
+                    let _ = udp_sock.send_to(&conn, peer).await;
+                } else if action == 1 {
+                    let mut ann = vec![0u8; 20];
+                    ann[0..4].copy_from_slice(&1u32.to_be_bytes());
+                    ann[4..8].copy_from_slice(tx);
+                    ann[8..12].copy_from_slice(&900u32.to_be_bytes());
+                    ann[12..16].copy_from_slice(&1u32.to_be_bytes());
+                    ann[16..20].copy_from_slice(&4u32.to_be_bytes());
+                    let _ = udp_sock.send_to(&ann, peer).await;
+                } else if action == 2 {
+                    let mut scr = vec![0u8; 20];
+                    scr[0..4].copy_from_slice(&2u32.to_be_bytes());
+                    scr[4..8].copy_from_slice(tx);
+                    scr[8..12].copy_from_slice(&9u32.to_be_bytes());
+                    scr[12..16].copy_from_slice(&20u32.to_be_bytes());
+                    scr[16..20].copy_from_slice(&1u32.to_be_bytes());
+                    let _ = udp_sock.send_to(&scr, peer).await;
+                }
+            }
+        });
+        let upper_udp_res = announce_outcome_with_policy(
+            &http,
+            &AnnounceParams {
+                announce_url: format!("UDP://{udp_addr}/announce"),
+                ..Default::default()
+            },
+            &open_cfg,
+            Duration::from_secs(3),
+            false,
+            None,
+            None,
+            "Monarr/0.1.0",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(upper_udp_res, AnnounceOutcome::Ok(_)));
+
+        let upper_udp_scrape = scrape_torrent_with_guard(
+            &http,
+            &[format!("UDP://{udp_addr}/announce")],
+            [0x55u8; 20],
+            false,
+            &open_cfg,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(upper_udp_scrape.complete, 9);
+
+        // Uppercase HTTPS://landof.tv. is still blocked when strict whitelist is enabled.
+        let strict_btn = announce_outcome_with_policy(
+            &http,
+            &AnnounceParams {
+                announce_url: "HTTPS://landof.tv./announce".into(),
+                ..Default::default()
+            },
+            &open_cfg,
+            Duration::from_secs(3),
+            false,
+            None,
+            None,
+            "Monarr/0.1.0",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(strict_btn, MonarrError::Policy(_)));
+
+        // blocked_trackers enforced directly.
+        let blocked_cfg = BtNativeConfig {
+            ssrf_mitigation: false,
+            blocked_trackers: vec!["blocked.example".into()],
+            ..Default::default()
+        };
+        let blocked_err = announce_outcome_with_policy(
+            &http,
+            &AnnounceParams {
+                announce_url: "https://sub.blocked.example/announce".into(),
+                ..Default::default()
+            },
+            &blocked_cfg,
+            Duration::from_secs(3),
+            false,
+            None,
+            None,
+            "Monarr/0.1.0",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(blocked_err, MonarrError::Policy(_)));
+
+        // SOCKS5h mock for redirect policy, use_default_strict_whitelist=false, and 429/503 Retry-After.
+        let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = socks_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = socks_listener.accept().await else {
+                    break;
+                };
+                let ok_bencode = ok_bencode.clone();
+                tokio::spawn(async move {
+                    let mut g = [0u8; 3];
+                    if client.read_exact(&mut g).await.is_err() {
+                        return;
+                    }
+                    let _ = client.write_all(&[0x05, 0x00]).await;
+                    let mut hdr = [0u8; 4];
+                    if client.read_exact(&mut hdr).await.is_err() {
+                        return;
+                    }
+                    if hdr[3] == 0x03 {
+                        let mut l = [0u8; 1];
+                        let _ = client.read_exact(&mut l).await;
+                        let mut b = vec![0u8; l[0] as usize + 2];
+                        let _ = client.read_exact(&mut b).await;
+                    }
+                    let _ = client
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    let mut req_buf = [0u8; 1024];
+                    let n = client.read(&mut req_buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    if req.starts_with("GET /redir-blocked") {
+                        let _ = client
+                            .write_all(b"HTTP/1.1 302 Found\r\nLocation: http://sub.blocked.example/announce\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if req.starts_with("GET /429") {
+                        let _ = client
+                            .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 240\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow")
+                            .await;
+                    } else if req.starts_with("GET /503") {
+                        let _ = client
+                            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy")
+                            .await;
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            ok_bencode.len()
+                        );
+                        let _ = client.write_all(hdr.as_bytes()).await;
+                        let _ = client.write_all(&ok_bencode).await;
+                    }
+                    let _ = client.shutdown().await;
+                });
+            }
+        });
+        let proxy_url = format!("socks5h://{socks_addr}");
+
+        // Redirect to blocked_trackers over SOCKS5 fails closed.
+        let redir_err = announce_outcome_with_policy(
+            &http,
+            &AnnounceParams {
+                announce_url: "http://good.example/redir-blocked".into(),
+                ..Default::default()
+            },
+            &blocked_cfg,
+            Duration::from_secs(3),
+            false,
+            None,
+            Some(&proxy_url),
+            "Monarr/0.1.0",
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(redir_err, MonarrError::Policy(_)));
+
+        // use_default_strict_whitelist=false permits non-blocked strict-whitelist domain over SOCKS5.
+        let allow_whitelist_off_cfg = BtNativeConfig {
+            ssrf_mitigation: false,
+            use_default_strict_whitelist: false,
+            ..Default::default()
+        };
+        let allowed_res = announce_outcome_with_policy(
+            &http,
+            &AnnounceParams {
+                announce_url: "http://landof.tv/announce".into(),
+                ..Default::default()
+            },
+            &allow_whitelist_off_cfg,
+            Duration::from_secs(3),
+            false,
+            None,
+            Some(&proxy_url),
+            "Monarr/0.1.0",
+        )
+        .await
+        .unwrap();
+        assert!(matches!(allowed_res, AnnounceOutcome::Ok(_)));
+
+        // SOCKS5 429 and 503 honor Retry-After (clamped to >=60).
+        for (path, expected_code, expected_secs) in [("/429", 429, 240), ("/503", 503, 60)] {
+            let outcome = announce_outcome_with_policy(
+                &http,
+                &AnnounceParams {
+                    announce_url: format!("http://tracker.example{path}"),
+                    ..Default::default()
+                },
+                &open_cfg,
+                Duration::from_secs(3),
+                false,
+                None,
+                Some(&proxy_url),
+                "Monarr/0.1.0",
+            )
+            .await
+            .unwrap();
+            match outcome {
+                AnnounceOutcome::Failure(f) => {
+                    assert_eq!(f.http_status, Some(expected_code));
+                    assert_eq!(f.retry, TrackerRetryDirective::AfterSecs(expected_secs));
+                    assert!(f.tracker_directed);
+                }
+                other => panic!("expected Failure with Retry-After, got {other:?}"),
+            }
+        }
     }
 }

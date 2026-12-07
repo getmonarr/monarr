@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::Instant as TokioInstant;
 use url::{Host, Url};
@@ -550,6 +550,81 @@ fn bind_socket_to_interface(sock: &Socket, domain: Domain, iface: &str) -> Resul
     }
 }
 
+/// Returns `true` when `ip` (after canonicalizing IPv4-mapped IPv6) is a link-local
+/// or cloud-metadata address (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `100.100.100.200`).
+pub fn is_link_local_or_metadata_ip(ip: IpAddr) -> bool {
+    match canonical_ip(ip) {
+        IpAddr::V4(v4) => v4.is_link_local() || v4 == Ipv4Addr::new(100, 100, 100, 200),
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+            // AWS EC2 IPv6 IMDSv2 endpoint (fd00:ec2::254)
+            let is_aws_imds_v6 = v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+            is_link_local || is_aws_imds_v6
+        }
+    }
+}
+
+/// Validate a configured proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`).
+/// Rejects slashless forms (e.g. `socks5h:127.0.0.1:1080`), port `0`, paths, queries, and fragments.
+pub fn validate_proxy_url(raw: &str) -> Result<Url> {
+    let trimmed = raw.trim();
+    let Some((scheme_part, rest)) = trimmed.split_once("://") else {
+        return Err(MonarrError::Policy(format!(
+            "invalid proxy_url '{}': expected scheme://host[:port]",
+            monarr_core::redact_url_secrets(trimmed)
+        )));
+    };
+    if scheme_part.is_empty() || rest.is_empty() {
+        return Err(MonarrError::Policy(format!(
+            "invalid proxy_url '{}': expected scheme://host[:port]",
+            monarr_core::redact_url_secrets(trimmed)
+        )));
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| {
+        MonarrError::Parse(format!(
+            "invalid proxy_url '{}': {e}",
+            monarr_core::redact_url_secrets(trimmed)
+        ))
+    })?;
+    if parsed.cannot_be_a_base() {
+        return Err(MonarrError::Policy(format!(
+            "invalid proxy_url '{}': URL cannot be a base",
+            monarr_core::redact_url_secrets(trimmed)
+        )));
+    }
+    match parsed.scheme() {
+        "http" | "https" | "socks5" | "socks5h" => {}
+        other => {
+            return Err(MonarrError::Policy(format!(
+                "unsupported proxy scheme '{other}' (expected socks5://, socks5h://, http://, or https://)"
+            )));
+        }
+    }
+    if parsed.host().is_none() || parsed.host_str().is_none_or(str::is_empty) {
+        return Err(MonarrError::Policy("proxy_url missing host".into()));
+    }
+    if !parsed.port().is_none_or(|p| p > 0) {
+        return Err(MonarrError::Policy("rejected port 0 in proxy_url".into()));
+    }
+    if !matches!(parsed.path(), "" | "/") {
+        return Err(MonarrError::Policy(
+            "proxy_url must not include a path".into(),
+        ));
+    }
+    if parsed.query().is_some() {
+        return Err(MonarrError::Policy(
+            "proxy_url must not include a query string".into(),
+        ));
+    }
+    if parsed.fragment().is_some() {
+        return Err(MonarrError::Policy(
+            "proxy_url must not include a fragment".into(),
+        ));
+    }
+    Ok(parsed)
+}
+
 pub fn non_empty_opt(val: Option<&str>) -> Option<&str> {
     val.map(str::trim).filter(|s| !s.is_empty())
 }
@@ -583,8 +658,7 @@ pub fn build_tracker_http_client(cfg: &BtNativeConfig) -> Result<Client> {
     let mut http_proxy: Option<Proxy> = None;
 
     if let Some(proxy_raw) = non_empty_opt(cfg.proxy_url.as_deref()) {
-        let parsed = Url::parse(proxy_raw)
-            .map_err(|e| MonarrError::Parse(format!("invalid proxy_url '{proxy_raw}': {e}")))?;
+        let parsed = validate_proxy_url(proxy_raw)?;
         match parsed.scheme() {
             "http" | "https" => {
                 proxy_host_bypass = parsed
@@ -691,7 +765,14 @@ pub async fn connect_tcp_stream(
                 "peer connections require a socks5:// or socks5h:// proxy_url".into(),
             ));
         }
-        return connect_socks5_tcp(proxy, addr, cfg.bind_interface.as_deref(), timeout).await;
+        return connect_socks5_target_checked(
+            proxy,
+            SocksTarget::Socket(addr),
+            cfg.bind_interface.as_deref(),
+            timeout,
+            cfg.ssrf_mitigation,
+        )
+        .await;
     }
     connect_direct_tcp(addr, cfg.bind_interface.as_deref(), timeout).await
 }
@@ -736,7 +817,7 @@ async fn connect_direct_tcp(
 }
 
 #[derive(Debug, Clone)]
-enum SocksTarget<'a> {
+pub(crate) enum SocksTarget<'a> {
     Socket(SocketAddr),
     Domain(&'a str, u16),
 }
@@ -762,8 +843,17 @@ async fn connect_socks5_target(
     bind_interface: Option<&str>,
     timeout: Duration,
 ) -> Result<TcpStream> {
-    let parsed = Url::parse(proxy_url)
-        .map_err(|e| MonarrError::Parse(format!("invalid SOCKS5 URL: {e}")))?;
+    connect_socks5_target_checked(proxy_url, target, bind_interface, timeout, false).await
+}
+
+pub(crate) async fn connect_socks5_target_checked(
+    proxy_url: &str,
+    target: SocksTarget<'_>,
+    bind_interface: Option<&str>,
+    timeout: Duration,
+    ssrf_mitigation: bool,
+) -> Result<TcpStream> {
+    let parsed = validate_proxy_url(proxy_url)?;
     if !matches!(parsed.scheme(), "socks5" | "socks5h") {
         return Err(MonarrError::Policy(format!(
             "expected socks5:// or socks5h:// proxy scheme, got '{}'",
@@ -774,6 +864,25 @@ async fn connect_socks5_target(
         .host_str()
         .ok_or_else(|| MonarrError::Parse("SOCKS5 proxy URL missing host".into()))?;
     let proxy_port = parsed.port().unwrap_or(1080);
+
+    let deadline = TokioInstant::now() + timeout;
+    let resolved_target = match target {
+        SocksTarget::Socket(sa) => SocksTarget::Socket(sa),
+        SocksTarget::Domain(dom, port) if parsed.scheme() == "socks5" => {
+            let rem = deadline.saturating_duration_since(TokioInstant::now());
+            if rem.is_zero() {
+                return Err(MonarrError::Network("SOCKS5 DNS lookup timed out".into()));
+            }
+            let resolved = tokio::time::timeout(rem, tokio::net::lookup_host((dom, port)))
+                .await
+                .map_err(|_| MonarrError::Network("SOCKS5 DNS lookup timed out".into()))??;
+            let addrs: Vec<SocketAddr> = resolved.collect();
+            let mut safe = validate_resolved_tracker_addrs(&addrs, ssrf_mitigation)?;
+            safe.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+            SocksTarget::Socket(safe[0])
+        }
+        SocksTarget::Domain(dom, port) => SocksTarget::Domain(dom, port),
+    };
 
     let proxy_addrs: Vec<SocketAddr> = match parsed.host() {
         Some(Host::Ipv4(ip)) => vec![SocketAddr::new(IpAddr::V4(ip), proxy_port)],
@@ -805,7 +914,6 @@ async fn connect_socks5_target(
         })
         .unwrap_or_default();
 
-    let deadline = TokioInstant::now() + timeout;
     tokio::time::timeout_at(deadline, async move {
         let mut connected_stream: Option<TcpStream> = None;
         let mut last_err: Option<MonarrError> = None;
@@ -883,7 +991,7 @@ async fn connect_socks5_target(
 
         let mut req = Vec::with_capacity(64);
         req.extend_from_slice(&[0x05, 0x01, 0x00]); // VER=5, CMD=CONNECT, RSV=0
-        match target {
+        match resolved_target {
             SocksTarget::Socket(SocketAddr::V4(v4)) => {
                 req.push(0x01);
                 req.extend_from_slice(&v4.ip().octets());
@@ -916,25 +1024,62 @@ async fn connect_socks5_target(
                 hdr[0], hdr[1]
             )));
         }
+        let mut bnd_ip: Option<IpAddr> = None;
         match hdr[3] {
             0x01 => {
-                let mut skip = [0u8; 6];
-                stream.read_exact(&mut skip).await?;
+                let mut buf = [0u8; 6];
+                stream.read_exact(&mut buf).await?;
+                bnd_ip = Some(IpAddr::V4(Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3])));
             }
             0x04 => {
-                let mut skip = [0u8; 18];
-                stream.read_exact(&mut skip).await?;
+                let mut buf = [0u8; 18];
+                stream.read_exact(&mut buf).await?;
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&buf[..16]);
+                bnd_ip = Some(IpAddr::V6(Ipv6Addr::from(octets)));
             }
             0x03 => {
                 let mut len_buf = [0u8; 1];
                 stream.read_exact(&mut len_buf).await?;
-                let mut skip = vec![0u8; len_buf[0] as usize + 2];
-                stream.read_exact(&mut skip).await?;
+                let mut body = vec![0u8; len_buf[0] as usize + 2];
+                stream.read_exact(&mut body).await?;
+                if ssrf_mitigation {
+                    if let Ok(dom) = std::str::from_utf8(&body[..len_buf[0] as usize]) {
+                        let lower = dom.trim_end_matches('.').to_ascii_lowercase();
+                        if let Ok(ip) = lower.parse::<IpAddr>() {
+                            bnd_ip = Some(ip);
+                        } else if lower == "localhost"
+                            || lower.ends_with(".localhost")
+                            || lower.ends_with(".local")
+                            || lower == "ip6-localhost"
+                        {
+                            drop(stream);
+                            return Err(MonarrError::Policy(
+                                "SSRF guard: SOCKS5 proxy connected to blocked loopback/link-local target"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
             }
             atyp => {
                 return Err(MonarrError::Network(format!(
                     "SOCKS5 invalid BND.ATYP {atyp:#x}"
                 )));
+            }
+        }
+        if ssrf_mitigation {
+            if let Some(raw_ip) = bnd_ip {
+                let canon = canonical_ip(raw_ip);
+                if !canon.is_unspecified()
+                    && (canon.is_loopback() || is_link_local_or_metadata_ip(canon))
+                {
+                    drop(stream);
+                    return Err(MonarrError::Policy(
+                        "SSRF guard: SOCKS5 proxy connected to blocked loopback/link-local target"
+                            .into(),
+                    ));
+                }
             }
         }
         Ok(stream)
@@ -1015,6 +1160,24 @@ pub async fn http_get_via_socks5_with_policy(
     .await
 }
 
+/// Parsed HTTP response returned by `http_get_via_socks5_with_headers_and_cfg`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Socks5HttpResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub retry_after_secs: Option<u64>,
+}
+
+fn tls_server_name(host: &str) -> Result<rustls::pki_types::ServerName<'static>> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+        .to_string();
+    rustls::pki_types::ServerName::try_from(bare)
+        .map_err(|e| MonarrError::Parse(format!("invalid TLS SNI '{host}': {e}")))
+}
+
 /// Tunnel a simple HTTP(S) GET request (for HTTP trackers) directly through SOCKS5h
 /// honoring full `BtNativeConfig` tracker policy (`use_default_strict_whitelist`,
 /// `blocked_trackers`, `approved_private_trackers`) and `ssrf_mitigation` across redirects.
@@ -1027,12 +1190,76 @@ pub async fn http_get_via_socks5_with_cfg(
     cfg: &BtNativeConfig,
     max_bytes: usize,
 ) -> Result<(u16, Vec<u8>)> {
+    let resp = http_get_via_socks5_with_headers_and_cfg(
+        proxy_url,
+        raw_url,
+        user_agent,
+        timeout,
+        bind_interface,
+        cfg,
+        max_bytes,
+    )
+    .await?;
+    Ok((resp.status, resp.body))
+}
+
+async fn send_and_read_socks5_http<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    req_bytes: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    stream.write_all(req_bytes).await?;
+    stream.flush().await?;
+    let mut raw_resp = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        if raw_resp.len().saturating_add(n) > max_bytes.saturating_add(32 * 1024) {
+            return Err(MonarrError::Transfer {
+                backend: "native_bt".into(),
+                message: format!("tracker response exceeded {max_bytes} bytes limit"),
+            });
+        }
+        raw_resp.extend_from_slice(&buf[..n]);
+    }
+    Ok(raw_resp)
+}
+
+/// Tunnel an HTTP(S) GET request directly through `socks5://` or `socks5h://`, returning status,
+/// body, and optional numeric `Retry-After` seconds while enforcing SSRF, `BND.ADDR`, and
+/// `BtNativeConfig` tracker policy on every redirect hop.
+pub async fn http_get_via_socks5_with_headers_and_cfg(
+    proxy_url: &str,
+    raw_url: &str,
+    user_agent: &str,
+    timeout: Duration,
+    bind_interface: Option<&str>,
+    cfg: &BtNativeConfig,
+    max_bytes: usize,
+) -> Result<Socks5HttpResponse> {
+    let parsed_proxy = validate_proxy_url(proxy_url)?;
+    if !matches!(parsed_proxy.scheme(), "socks5" | "socks5h") {
+        return Err(MonarrError::Policy(format!(
+            "expected socks5:// or socks5h:// proxy scheme, got '{}'",
+            parsed_proxy.scheme()
+        )));
+    }
+    let resolve_locally = parsed_proxy.scheme() == "socks5";
     let ssrf_mitigation = cfg.ssrf_mitigation;
     let deadline = TokioInstant::now() + timeout;
     let mut current_url = raw_url.to_string();
 
     for redirect_count in 0..=MAX_SOCKS5_HTTP_REDIRECTS {
         let parsed = validate_tracker_url(&current_url, ssrf_mitigation)?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(MonarrError::Policy(format!(
+                "rejected non-HTTP(S) scheme '{}' over SOCKS5",
+                parsed.scheme()
+            )));
+        }
         crate::policy::check_tracker_url_policy(parsed.as_str(), cfg)?;
         let is_https = parsed.scheme() == "https";
         let host = parsed
@@ -1043,10 +1270,31 @@ pub async fn http_get_via_socks5_with_cfg(
             .port_or_known_default()
             .ok_or_else(|| MonarrError::Parse("HTTP URL missing port".into()))?;
 
+        let rem = deadline.saturating_duration_since(TokioInstant::now());
+        if rem.is_zero() {
+            return Err(MonarrError::Network(
+                "SOCKS5 HTTP announce timed out".into(),
+            ));
+        }
+
         let target = match parsed.host() {
             Some(Host::Ipv4(ip)) => SocksTarget::Socket(SocketAddr::new(IpAddr::V4(ip), port)),
             Some(Host::Ipv6(ip)) => SocksTarget::Socket(SocketAddr::new(IpAddr::V6(ip), port)),
-            Some(Host::Domain(dom)) => SocksTarget::Domain(dom, port),
+            Some(Host::Domain(dom)) => {
+                if resolve_locally {
+                    let resolved = tokio::time::timeout(rem, tokio::net::lookup_host((dom, port)))
+                        .await
+                        .map_err(|_| {
+                            MonarrError::Network("SOCKS5 DNS lookup timed out".into())
+                        })??;
+                    let addrs: Vec<SocketAddr> = resolved.collect();
+                    let mut safe = validate_resolved_tracker_addrs(&addrs, ssrf_mitigation)?;
+                    safe.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+                    SocksTarget::Socket(safe[0])
+                } else {
+                    SocksTarget::Domain(dom, port)
+                }
+            }
             None => return Err(MonarrError::Parse("HTTP URL missing host".into())),
         };
 
@@ -1057,7 +1305,9 @@ pub async fn http_get_via_socks5_with_cfg(
             ));
         }
 
-        let tcp = connect_socks5_target(proxy_url, target, bind_interface, rem).await?;
+        let tcp =
+            connect_socks5_target_checked(proxy_url, target, bind_interface, rem, ssrf_mitigation)
+                .await?;
         let path_and_query = match parsed.query() {
             Some(q) => format!("{}?{q}", parsed.path()),
             None => parsed.path().to_string(),
@@ -1070,53 +1320,20 @@ pub async fn http_get_via_socks5_with_cfg(
             "GET {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {user_agent}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
         );
 
-        let mut raw_resp = Vec::new();
-        tokio::time::timeout_at(deadline, async {
+        let raw_resp = tokio::time::timeout_at(deadline, async {
             if is_https {
                 let config = cached_tls_client_config()?;
                 let connector = tokio_rustls::TlsConnector::from(config);
-                let sni = rustls::pki_types::ServerName::try_from(host.clone())
-                    .map_err(|e| MonarrError::Parse(format!("invalid TLS SNI '{host}': {e}")))?;
+                let sni = tls_server_name(&host)?;
                 let mut tls = connector
                     .connect(sni, tcp)
                     .await
                     .map_err(|e| MonarrError::Network(format!("TLS over SOCKS5 failed: {e}")))?;
-                tls.write_all(req_bytes.as_bytes()).await?;
-                tls.flush().await?;
-                let mut buf = [0u8; 8192];
-                loop {
-                    let n = tls.read(&mut buf).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    if raw_resp.len().saturating_add(n) > max_bytes.saturating_add(32 * 1024) {
-                        return Err(MonarrError::Transfer {
-                            backend: "native_bt".into(),
-                            message: format!("tracker response exceeded {max_bytes} bytes limit"),
-                        });
-                    }
-                    raw_resp.extend_from_slice(&buf[..n]);
-                }
+                send_and_read_socks5_http(&mut tls, req_bytes.as_bytes(), max_bytes).await
             } else {
                 let mut tcp = tcp;
-                tcp.write_all(req_bytes.as_bytes()).await?;
-                tcp.flush().await?;
-                let mut buf = [0u8; 8192];
-                loop {
-                    let n = tcp.read(&mut buf).await?;
-                    if n == 0 {
-                        break;
-                    }
-                    if raw_resp.len().saturating_add(n) > max_bytes.saturating_add(32 * 1024) {
-                        return Err(MonarrError::Transfer {
-                            backend: "native_bt".into(),
-                            message: format!("tracker response exceeded {max_bytes} bytes limit"),
-                        });
-                    }
-                    raw_resp.extend_from_slice(&buf[..n]);
-                }
+                send_and_read_socks5_http(&mut tcp, req_bytes.as_bytes(), max_bytes).await
             }
-            Ok::<(), MonarrError>(())
         })
         .await
         .map_err(|_| MonarrError::Network("SOCKS5 HTTP announce timed out".into()))??;
@@ -1140,14 +1357,18 @@ pub async fn http_get_via_socks5_with_cfg(
 
         let mut is_chunked = false;
         let mut location_hdr: Option<&str> = None;
+        let mut retry_after_secs: Option<u64> = None;
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                let key = k.trim();
+                if key.eq_ignore_ascii_case("transfer-encoding")
                     && v.to_ascii_lowercase().contains("chunked")
                 {
                     is_chunked = true;
-                } else if k.trim().eq_ignore_ascii_case("location") && location_hdr.is_none() {
+                } else if key.eq_ignore_ascii_case("location") && location_hdr.is_none() {
                     location_hdr = Some(v.trim());
+                } else if key.eq_ignore_ascii_case("retry-after") && retry_after_secs.is_none() {
+                    retry_after_secs = v.trim().parse::<u64>().ok();
                 }
             }
         }
@@ -1163,6 +1384,12 @@ pub async fn http_get_via_socks5_with_cfg(
                     MonarrError::Parse(format!("invalid redirect Location '{loc}': {e}"))
                 })?;
                 validate_tracker_url(next.as_str(), ssrf_mitigation)?;
+                if !matches!(next.scheme(), "http" | "https") {
+                    return Err(MonarrError::Policy(format!(
+                        "rejected non-HTTP(S) redirect scheme '{}' over SOCKS5",
+                        next.scheme()
+                    )));
+                }
                 crate::policy::check_tracker_url_policy(next.as_str(), cfg)?;
                 current_url = next.to_string();
                 continue;
@@ -1180,12 +1407,160 @@ pub async fn http_get_via_socks5_with_cfg(
         } else {
             body_raw.to_vec()
         };
-        return Ok((status_code, body));
+        return Ok(Socks5HttpResponse {
+            status: status_code,
+            body,
+            retry_after_secs,
+        });
     }
 
     Err(MonarrError::Network(
         "too many SOCKS5 tracker redirects".into(),
     ))
+}
+
+async fn read_reqwest_body_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(MonarrError::Transfer {
+                backend: "native_bt".into(),
+                message: format!("remote URL response exceeds {max_bytes} bytes limit"),
+            });
+        }
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|l| usize::try_from(l).ok())
+        .map(|l| l.min(max_bytes))
+        .unwrap_or(0);
+    let mut raw = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        MonarrError::Network(monarr_core::redact_embedded_urls(
+            &e.without_url().to_string(),
+        ))
+    })? {
+        if raw.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(MonarrError::Transfer {
+                backend: "native_bt".into(),
+                message: format!("remote URL response exceeds {max_bytes} bytes limit"),
+            });
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    Ok(raw)
+}
+
+/// Fetch remote `.torrent` bytes honoring `cfg.proxy_url`, `cfg.bind_interface`,
+/// `cfg.ssrf_mitigation`, `cfg.use_default_strict_whitelist`, `cfg.blocked_trackers`,
+/// `extra_blocked_trackers`, `max_bytes`, and `timeout` across all redirect hops.
+pub async fn fetch_url_bytes_guarded(
+    raw_url: &str,
+    cfg: &BtNativeConfig,
+    extra_blocked_trackers: &[String],
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let mut effective_cfg = cfg.clone();
+    for extra in extra_blocked_trackers {
+        let trimmed = extra.trim();
+        if !trimmed.is_empty()
+            && !effective_cfg
+                .blocked_trackers
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            effective_cfg.blocked_trackers.push(trimmed.to_string());
+        }
+    }
+
+    let trimmed_url = raw_url.trim();
+    let parsed = validate_tracker_url(trimmed_url, effective_cfg.ssrf_mitigation)?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(MonarrError::Policy(format!(
+            "unsupported remote URL scheme '{}' (expected http:// or https://)",
+            parsed.scheme()
+        )));
+    }
+    crate::policy::check_tracker_url_policy(parsed.as_str(), &effective_cfg)?;
+
+    if let Some(proxy) = non_empty_opt(effective_cfg.proxy_url.as_deref()) {
+        let _ = validate_proxy_url(proxy)?;
+        if is_socks5_proxy(proxy) {
+            let resp = http_get_via_socks5_with_headers_and_cfg(
+                proxy,
+                parsed.as_str(),
+                &effective_cfg.user_agent,
+                timeout,
+                effective_cfg.bind_interface.as_deref(),
+                &effective_cfg,
+                max_bytes,
+            )
+            .await?;
+            if !(200..300).contains(&resp.status) {
+                return Err(MonarrError::Network(format!(
+                    "remote URL returned HTTP {} ({})",
+                    resp.status,
+                    monarr_core::redact_url_secrets(parsed.as_str())
+                )));
+            }
+            return Ok(resp.body);
+        }
+    }
+
+    let client = build_tracker_http_client(&effective_cfg)?;
+    let resp = client
+        .get(parsed.clone())
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|e| {
+            let mut chain = Vec::new();
+            let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&e);
+            while let Some(src) = cur {
+                chain.push(src.to_string());
+                cur = src.source();
+            }
+            let head = e.without_url().to_string();
+            let mut parts = Vec::with_capacity(1 + chain.len());
+            parts.push(head);
+            parts.extend(chain);
+            let full = monarr_core::redact_embedded_urls(&parts.join(": "));
+            if full.contains("SSRF guard")
+                || full.contains("strict-whitelist")
+                || full.contains("blocked_trackers")
+                || full.contains("rejected unsupported tracker/webseed scheme")
+            {
+                MonarrError::Policy(full)
+            } else {
+                MonarrError::Network(format!(
+                    "remote URL fetch failed ({}): {full}",
+                    monarr_core::redact_url_secrets(parsed.as_str())
+                ))
+            }
+        })?;
+
+    let final_url = resp.url().as_str().to_string();
+    let final_parsed = validate_tracker_url(&final_url, effective_cfg.ssrf_mitigation)?;
+    if !matches!(final_parsed.scheme(), "http" | "https") {
+        return Err(MonarrError::Policy(format!(
+            "unsupported remote redirect scheme '{}' (expected http:// or https://)",
+            final_parsed.scheme()
+        )));
+    }
+    crate::policy::check_tracker_url_policy(final_parsed.as_str(), &effective_cfg)?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(MonarrError::Network(format!(
+            "remote URL returned HTTP {} ({})",
+            status.as_u16(),
+            monarr_core::redact_url_secrets(&final_url)
+        )));
+    }
+    read_reqwest_body_capped(resp, max_bytes).await
 }
 
 fn decode_http_chunked(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
@@ -1203,7 +1578,7 @@ fn decode_http_chunked(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
         if chunk_len == 0 {
             break;
         }
-        if pos + chunk_len > raw.len() {
+        if chunk_len > raw.len().saturating_sub(pos) {
             return Err(MonarrError::Parse("truncated HTTP chunk body".into()));
         }
         if out.len().saturating_add(chunk_len) > max_bytes {
@@ -1718,5 +2093,539 @@ mod tests {
         .unwrap();
         assert_eq!(code, 200);
         assert_eq!(body, b"d2:ok1:1e");
+    }
+
+    #[tokio::test]
+    async fn validate_proxy_url_rejects_slashless_and_malformed_and_integrates_in_clients() {
+        for ok in [
+            "socks5h://127.0.0.1:1080",
+            "socks5://127.0.0.1:1080",
+            "http://proxy.internal:8080",
+            "https://user:pass@proxy.internal:8443/",
+            "SOCKS5H://[::1]:1080",
+        ] {
+            assert!(validate_proxy_url(ok).is_ok(), "expected ok for {ok}");
+        }
+
+        for bad in [
+            "socks5h:127.0.0.1:1080",
+            "socks5:127.0.0.1:1080",
+            "http://127.0.0.1:0",
+            "socks5h://127.0.0.1:1080/path",
+            "socks5h://127.0.0.1:1080?x=1",
+            "socks5h://127.0.0.1:1080#frag",
+            "ftp://127.0.0.1:21",
+            "socks5h://",
+            "",
+        ] {
+            assert!(validate_proxy_url(bad).is_err(), "expected err for {bad}");
+        }
+
+        let secret_err = validate_proxy_url("socks5h://user:SUPER_SECRET@127.0.0.1:1080/bad")
+            .unwrap_err()
+            .to_string();
+        assert!(!secret_err.contains("SUPER_SECRET"));
+
+        let cfg = BtNativeConfig {
+            proxy_url: Some("socks5h:127.0.0.1:1080".into()),
+            ..Default::default()
+        };
+        assert!(build_tracker_http_client(&cfg).is_err());
+
+        let target: SocketAddr = "1.1.1.1:80".parse().unwrap();
+        assert!(connect_socks5_tcp(
+            "socks5h:127.0.0.1:1080",
+            target,
+            None,
+            Duration::from_secs(1)
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn socks5_vs_socks5h_resolution_and_bnd_addr_ssrf_checks() {
+        async fn spawn_socks5_bnd_server(
+            bnd_reply: &'static [u8],
+            seen_atyp: Arc<std::sync::Mutex<Option<u8>>>,
+            http_body: &'static str,
+        ) -> SocketAddr {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut client, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let seen_atyp = Arc::clone(&seen_atyp);
+                    tokio::spawn(async move {
+                        let mut g = [0u8; 3];
+                        if client.read_exact(&mut g).await.is_err() {
+                            return;
+                        }
+                        let _ = client.write_all(&[0x05, 0x00]).await;
+                        let mut hdr = [0u8; 4];
+                        if client.read_exact(&mut hdr).await.is_err() {
+                            return;
+                        }
+                        *seen_atyp.lock().unwrap() = Some(hdr[3]);
+                        match hdr[3] {
+                            0x01 => {
+                                let mut b = [0u8; 6];
+                                let _ = client.read_exact(&mut b).await;
+                            }
+                            0x03 => {
+                                let mut l = [0u8; 1];
+                                let _ = client.read_exact(&mut l).await;
+                                let mut b = vec![0u8; l[0] as usize + 2];
+                                let _ = client.read_exact(&mut b).await;
+                            }
+                            0x04 => {
+                                let mut b = [0u8; 18];
+                                let _ = client.read_exact(&mut b).await;
+                            }
+                            _ => return,
+                        }
+                        let _ = client.write_all(bnd_reply).await;
+                        let mut req_buf = [0u8; 1024];
+                        let _ = client.read(&mut req_buf).await;
+                        let _ = client.write_all(http_body.as_bytes()).await;
+                        let _ = client.shutdown().await;
+                    });
+                }
+            });
+            addr
+        }
+
+        // 1. socks5:// resolves locally and sends ATYP=0x01/0x04, whereas socks5h:// sends ATYP=0x03.
+        let seen_5 = Arc::new(std::sync::Mutex::new(None));
+        let ok_http = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let s5_addr = spawn_socks5_bnd_server(
+            &[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0],
+            Arc::clone(&seen_5),
+            ok_http,
+        )
+        .await;
+        let mut cfg_no_ssrf = BtNativeConfig {
+            ssrf_mitigation: false,
+            ..Default::default()
+        };
+        let r5 = http_get_via_socks5_with_cfg(
+            &format!("socks5://{s5_addr}"),
+            "http://localhost:8080/announce",
+            "Monarr/0.1.0",
+            Duration::from_secs(3),
+            None,
+            &cfg_no_ssrf,
+            1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r5.0, 200);
+        assert!(matches!(*seen_5.lock().unwrap(), Some(0x01 | 0x04)));
+
+        *seen_5.lock().unwrap() = None;
+        let r5h = http_get_via_socks5_with_cfg(
+            &format!("socks5h://{s5_addr}"),
+            "http://localhost:8080/announce",
+            "Monarr/0.1.0",
+            Duration::from_secs(3),
+            None,
+            &cfg_no_ssrf,
+            1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r5h.0, 200);
+        assert_eq!(*seen_5.lock().unwrap(), Some(0x03));
+
+        // socks5:// with ssrf_mitigation=true rejects domain resolving to loopback in connect_socks5_target_checked.
+        let err_local = connect_socks5_target_checked(
+            &format!("socks5://{s5_addr}"),
+            SocksTarget::Domain("localhost", 80),
+            None,
+            Duration::from_secs(3),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_local, MonarrError::Policy(_)));
+
+        // 2. BND.ADDR SSRF check: blocks loopback, link-local, metadata, IPv4-mapped loopback; allows RFC1918 & unspecified.
+        let blocked_replies: &[&[u8]] = &[
+            &[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80],
+            &[0x05, 0x00, 0x00, 0x01, 169, 254, 169, 254, 0, 80],
+            &[
+                0x05, 0x00, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 80,
+            ],
+            &[
+                0x05, 0x00, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1, 0,
+                80,
+            ],
+            &[
+                0x05, 0x00, 0x00, 0x04, 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 80,
+            ],
+            &[
+                0x05, 0x00, 0x00, 0x04, 0xfd, 0x00, 0x0e, 0xc2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02,
+                0x54, 0, 80,
+            ],
+        ];
+        for reply in blocked_replies {
+            let srv =
+                spawn_socks5_bnd_server(reply, Arc::new(std::sync::Mutex::new(None)), ok_http)
+                    .await;
+            let err = connect_socks5_target_checked(
+                &format!("socks5h://{srv}"),
+                SocksTarget::Domain("tracker.example.org", 80),
+                None,
+                Duration::from_secs(3),
+                true,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Policy(_)) && err.to_string().contains("SSRF guard"),
+                "expected BND.ADDR SSRF block for {reply:?}, got: {err:?}"
+            );
+        }
+
+        // RFC1918 and unspecified BND.ADDR must be allowed under ssrf_mitigation=true.
+        let allowed_replies: &[&[u8]] = &[
+            &[0x05, 0x00, 0x00, 0x01, 192, 168, 1, 50, 0, 80],
+            &[0x05, 0x00, 0x00, 0x01, 10, 0, 0, 5, 0, 80],
+            &[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0],
+            &[
+                0x05, 0x00, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        ];
+        for reply in allowed_replies {
+            let srv =
+                spawn_socks5_bnd_server(reply, Arc::new(std::sync::Mutex::new(None)), ok_http)
+                    .await;
+            let cfg_ssrf = BtNativeConfig {
+                ssrf_mitigation: true,
+                ..Default::default()
+            };
+            let res = http_get_via_socks5_with_cfg(
+                &format!("socks5h://{srv}"),
+                "http://tracker.example.org/announce",
+                "Monarr/0.1.0",
+                Duration::from_secs(3),
+                None,
+                &cfg_ssrf,
+                1024,
+            )
+            .await
+            .unwrap();
+            assert_eq!(res, (200, b"ok".to_vec()));
+        }
+
+        // With ssrf_mitigation = false, 127.0.0.1 BND.ADDR is permitted.
+        let srv_loop = spawn_socks5_bnd_server(
+            &[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80],
+            Arc::new(std::sync::Mutex::new(None)),
+            ok_http,
+        )
+        .await;
+        cfg_no_ssrf.ssrf_mitigation = false;
+        let res = http_get_via_socks5_with_cfg(
+            &format!("socks5h://{srv_loop}"),
+            "http://tracker.example.org/announce",
+            "Monarr/0.1.0",
+            Duration::from_secs(3),
+            None,
+            &cfg_no_ssrf,
+            1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res, (200, b"ok".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn socks5_http_headers_ipv6_sni_and_chunked_overflow_guards() {
+        // 1. Numeric Retry-After header parsed into Socks5HttpResponse.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut client, _)) = listener.accept().await {
+                let mut g = [0u8; 3];
+                let _ = client.read_exact(&mut g).await;
+                let _ = client.write_all(&[0x05, 0x00]).await;
+                let mut hdr = [0u8; 4];
+                let _ = client.read_exact(&mut hdr).await;
+                if hdr[3] == 0x03 {
+                    let mut l = [0u8; 1];
+                    let _ = client.read_exact(&mut l).await;
+                    let mut b = vec![0u8; l[0] as usize + 2];
+                    let _ = client.read_exact(&mut b).await;
+                }
+                let _ = client
+                    .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await;
+                let mut req = [0u8; 512];
+                let _ = client.read(&mut req).await;
+                let _ = client
+                    .write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 240\r\nContent-Length: 4\r\nConnection: close\r\n\r\nwait",
+                    )
+                    .await;
+                let _ = client.shutdown().await;
+            }
+        });
+        let resp = http_get_via_socks5_with_headers_and_cfg(
+            &format!("socks5h://{socks_addr}"),
+            "http://tracker.example.org/announce",
+            "Monarr/0.1.0",
+            Duration::from_secs(3),
+            None,
+            &BtNativeConfig::default(),
+            4096,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status, 429);
+        assert_eq!(resp.body, b"wait");
+        assert_eq!(resp.retry_after_secs, Some(240));
+
+        // 2. IPv6 bracket stripping for TLS ServerName.
+        assert!(tls_server_name("[2606:4700:4700::1111]").is_ok());
+        assert!(tls_server_name("tracker.example.org").is_ok());
+
+        // 3. Overflow-safe decode_http_chunked.
+        assert_eq!(
+            decode_http_chunked(b"5\r\nhello\r\n0\r\n\r\n", 64).unwrap(),
+            b"hello"
+        );
+        for huge in [b"ffffffffffffffff\r\nabc".as_slice(), b"ffffffff\r\nabc"] {
+            let err = decode_http_chunked(huge, 1024).unwrap_err();
+            assert!(matches!(err, MonarrError::Parse(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_url_bytes_guarded_enforces_ssrf_policy_proxy_bind_and_cap() {
+        use axum::{http::StatusCode, routing::get, Router};
+
+        let app = Router::new()
+            .route("/good.torrent", get(|| async { b"d4:info1:xe".to_vec() }))
+            .route("/big.torrent", get(|| async { vec![b'a'; 256] }))
+            .route(
+                "/missing",
+                get(|| async { (StatusCode::NOT_FOUND, "nope") }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. SSRF blocks direct loopback when ssrf_mitigation=true.
+        let ssrf_err = fetch_url_bytes_guarded(
+            &format!("http://{addr}/good.torrent"),
+            &BtNativeConfig::default(),
+            &[],
+            1024,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(ssrf_err, MonarrError::Policy(_)));
+
+        // 2. Unsupported scheme blocked.
+        let udp_err = fetch_url_bytes_guarded(
+            "udp://tracker.example.org:6969/announce",
+            &BtNativeConfig::default(),
+            &[],
+            1024,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(udp_err, MonarrError::Policy(_)));
+
+        // 3. Direct fetch succeeds with ssrf_mitigation=false, enforces max_bytes & HTTP status.
+        let open_cfg = BtNativeConfig {
+            ssrf_mitigation: false,
+            ..Default::default()
+        };
+        let bytes = fetch_url_bytes_guarded(
+            &format!("http://{addr}/good.torrent"),
+            &open_cfg,
+            &[],
+            1024,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes, b"d4:info1:xe");
+
+        let big_err = fetch_url_bytes_guarded(
+            &format!("http://{addr}/big.torrent"),
+            &open_cfg,
+            &[],
+            64,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert!(big_err.to_string().contains("64 bytes limit"));
+
+        assert!(fetch_url_bytes_guarded(
+            &format!("http://{addr}/missing"),
+            &open_cfg,
+            &[],
+            1024,
+            Duration::from_secs(3),
+        )
+        .await
+        .is_err());
+
+        // 4. extra_blocked_trackers and strict-whitelist enforced.
+        let extra_err = fetch_url_bytes_guarded(
+            "https://sub.custom-blocked.example/file.torrent",
+            &open_cfg,
+            &["custom-blocked.example".into()],
+            1024,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(extra_err, MonarrError::Policy(_)));
+
+        let btn_err = fetch_url_bytes_guarded(
+            "https://landof.tv/torrents.php?action=download",
+            &open_cfg,
+            &[],
+            1024,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(btn_err, MonarrError::Policy(_)));
+
+        // 5. Missing bind_interface fails closed.
+        let bad_iface_cfg = BtNativeConfig {
+            ssrf_mitigation: false,
+            bind_interface: Some("nonexistent_wg99_test".into()),
+            ..Default::default()
+        };
+        assert!(fetch_url_bytes_guarded(
+            &format!("http://{addr}/good.torrent"),
+            &bad_iface_cfg,
+            &[],
+            1024,
+            Duration::from_secs(3),
+        )
+        .await
+        .is_err());
+
+        // 6. Slashless proxy_url rejected before network I/O.
+        let slashless_cfg = BtNativeConfig {
+            ssrf_mitigation: false,
+            proxy_url: Some("socks5h:127.0.0.1:1080".into()),
+            ..Default::default()
+        };
+        assert!(fetch_url_bytes_guarded(
+            "http://public.example.org/file.torrent",
+            &slashless_cfg,
+            &[],
+            1024,
+            Duration::from_secs(3),
+        )
+        .await
+        .is_err());
+
+        // 7. Redirect to loopback blocked when ssrf_mitigation=true via SOCKS5h proxy, and valid fetch works via SOCKS5h.
+        let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = socks_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = socks_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut g = [0u8; 3];
+                    if client.read_exact(&mut g).await.is_err() {
+                        return;
+                    }
+                    let _ = client.write_all(&[0x05, 0x00]).await;
+                    let mut hdr = [0u8; 4];
+                    if client.read_exact(&mut hdr).await.is_err() {
+                        return;
+                    }
+                    match hdr[3] {
+                        0x01 => {
+                            let mut b = [0u8; 6];
+                            let _ = client.read_exact(&mut b).await;
+                        }
+                        0x03 => {
+                            let mut l = [0u8; 1];
+                            let _ = client.read_exact(&mut l).await;
+                            let mut b = vec![0u8; l[0] as usize + 2];
+                            let _ = client.read_exact(&mut b).await;
+                        }
+                        0x04 => {
+                            let mut b = [0u8; 18];
+                            let _ = client.read_exact(&mut b).await;
+                        }
+                        _ => return,
+                    }
+                    let _ = client
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    let mut req_buf = [0u8; 1024];
+                    let n = client.read(&mut req_buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let resp = if req.starts_with("GET /redir-evil ") {
+                        "HTTP/1.1 302 Found\r\nLocation: http://sub.extra-block.example/a.torrent\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if req.starts_with("GET /redir-ssrf ") {
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9999/a.torrent\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nd3:ok1:1ee"
+                    };
+                    let _ = client.write_all(resp.as_bytes()).await;
+                    let _ = client.shutdown().await;
+                });
+            }
+        });
+
+        let socks_cfg = BtNativeConfig {
+            ssrf_mitigation: true,
+            proxy_url: Some(format!("socks5h://{socks_addr}")),
+            ..Default::default()
+        };
+        let proxied = fetch_url_bytes_guarded(
+            "http://public.example.org/file.torrent",
+            &socks_cfg,
+            &["extra-block.example".into()],
+            1024,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(proxied, b"d3:ok1:1ee");
+
+        let redir_extra_err = fetch_url_bytes_guarded(
+            "http://public.example.org/redir-evil",
+            &socks_cfg,
+            &["extra-block.example".into()],
+            1024,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(redir_extra_err, MonarrError::Policy(_)));
+
+        let redir_ssrf_err = fetch_url_bytes_guarded(
+            "http://public.example.org/redir-ssrf",
+            &socks_cfg,
+            &[],
+            1024,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(redir_ssrf_err, MonarrError::Policy(_)));
     }
 }
