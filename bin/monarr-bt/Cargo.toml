@@ -26,11 +26,13 @@ monarr-db.workspace = true
 monarr-kernel.workspace = true
 monarr-metainfo.workspace = true
 monarr-mcp.workspace = true
+monarr-qbit-compat.workspace = true
 monarr-storage.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 toml.workspace = true
@@ -40,3 +42,6 @@ url.workspace = true
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
+
+[dev-dependencies]
+tower.workspace = true

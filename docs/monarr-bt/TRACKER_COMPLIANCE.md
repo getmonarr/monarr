@@ -10,12 +10,13 @@
 
 | Attribute | Value / Format | Enforcement Location |
 |---|---|---|
-| **Peer-ID Prefix** | `-MN0100-` (Azureus-style: `-MN` + 4 ASCII digits + `-`) | `crates/monarr-bt/src/policy.rs` (`generate_honest_peer_id`) |
+| **Compile-Time Derivation** | Derived directly from `CARGO_PKG_VERSION` (`M.m.p` with `M <= 9`, `m <= 9`, `p <= 99`; prerelease/build suffixes rejected) | `crates/monarr-bt/src/policy.rs` (`ENGINE_WIRE_UA`, `compiled_wire_identity`, `derive_wire_identity_for_version`) |
+| **Peer-ID Prefix** | `-MN<M><m><pp>-` (e.g. `0.1.0` -> `-MN0100-`, `0.2.0` -> `-MN0200-`, `1.0.0` -> `-MN1000-`) | `crates/monarr-bt/src/policy.rs` (`compiled_peer_id_prefix`, `generate_honest_peer_id`) |
 | **Peer-ID Suffix** | 12 cryptographically random `[0-9A-Za-z]` bytes generated once per engine startup | `crates/monarr-bt/src/policy.rs` |
-| **HTTP `User-Agent`** | `Monarr/0.1.0` (strictly matches `^Monarr/\d+\.\d+\.\d+$`) | `crates/monarr-bt/src/policy.rs` (`validate_honest_user_agent`) |
+| **HTTP `User-Agent`** | `Monarr/<M>.<m>.<p>` (e.g. `Monarr/0.1.0`; strictly matches `^Monarr/\d+\.\d+\.\d+$`) | `crates/monarr-bt/src/policy.rs` (`compiled_wire_user_agent`, `validate_honest_user_agent`) |
 | **Query Encoding** | RFC-3986 unreserved (`A-Z a-z 0-9 - . _ ~`) preserved unencoded (`peer_id=-MN0100-...`) | `crates/monarr-bt/src/tracker.rs` (`RFC3986_UNRESERVED`) |
-| **Client Spoofing** | **Prohibited.** Third-party prefixes (`-qB...`, `-TR...`, `-UT...`) and non-`Monarr/` user agents fail closed at engine startup with `MonarrError::Policy`. | `crates/monarr-bt/src/lib.rs` (`NativeBtEngine::new_with_admission_and_budget`) |
-| **Versioning Policy** | Protocol/wire changes monotonically increment the 4-digit version field in `-MNxxxx-` and `Monarr/X.Y.Z`. | `docs/WHITELIST_AUDIT.md` |
+| **Immutability & Anti-Spoofing** | **Compile-time locked.** Third-party prefixes (`-qB...`, `-TR...`, `-UT...`) and non-`Monarr/` user agents fail closed at startup (`MonarrError::Policy`). Legacy Monarr identity keys left in an upgraded `monarr-bt.toml` are logged and overridden to the running binary's compiled identity (`NativeBtEngine::wire_user_agent()`, `wire_peer_id_prefix()`). | `crates/monarr-bt/src/lib.rs` (`NativeBtEngine::new_with_admission_and_budget`) |
+| **Versioning Policy** | Every release tag (`monarr-bt-vM.m.p`) permanently freezes a unique `(Monarr/M.m.p, -MN<M><m><pp>-)` pair; pre-releases and GA never share a wire ID. | `.github/workflows/monarr-bt-release.yml`, `docs/WHITELIST_AUDIT.md` |
 
 ---
 
@@ -79,7 +80,7 @@ Implemented in `crates/monarr-bt/src/tracker.rs` (`TrackerSession`) and `crates/
    - Never-acknowledged uploads retry `"unregistered torrent"` / `"torrent not found"` on a `5/10/20/40/60s` curve up to `REGISTRATION_GRACE_SECS` (`600s`).
    - Previously acknowledged sessions seeing `"unregistered"` enter `dormant` (preserving session `key` and unreported counters, retrying at `max(interval, 1800s, min_interval)` + jitter) and promote to permanent stop only after `>= 3` dormant failures over `>= 2h` while sibling torrents on the same tracker host remain healthy (`TrackerHostHealth`).
 6. **Bounded Graceful Shutdown (`flush_stopped_announces`):**
-   - `NativeBtEngine::flush_stopped_announces` (`crates/monarr-bt/src/lib.rs`) executes `event=stopped` with `numwant=0` across all active torrents (plus any `parked_stops`, including on paused torrents) in parallel (concurrency `64`) under an `8s` global shutdown budget (`4s` per-entry cap), followed by parallel dirty-only `0600` resume persistence.
+   - `NativeBtEngine::flush_stopped_announces` (`crates/monarr-bt/src/lib.rs`) executes `event=stopped` with `numwant=0` across all active torrents (plus any `parked_stops`, including on paused torrents) in parallel (concurrency `64`) under an `8s` global shutdown budget (`4s` per-entry cap), followed by parallel dirty-only `0600` resume persistence and an O(1)-lock-cost `BtEngineSummaryTelemetry` write via `append_summary_telemetry_jsonl()` (keeping graceful shutdown `< 5s` even at 5,000+ seeds).
 
 ---
 
@@ -96,8 +97,9 @@ Implemented in `crates/monarr-bt/src/tracker.rs` (`TrackerSession`) and `crates/
 
 | Threat / Risk | Mitigation |
 |---|---|
-| **Accidental connection to strict-whitelist trackers** (`broadcasthe.net`, `landof.tv`, `passthepopcorn.me`) | Blocked by `check_tracker_policy` / `check_strict_whitelist_interlock` unless explicitly listed in `approved_private_trackers` after staff whitelisting. Full-Monarr `BtNativeConfig` defaults `use_default_strict_whitelist = true`, while standalone `monarr-bt` defaults `[bt].use_default_strict_whitelist = false` (opt-in) paired with `require_private_torrents = true`. |
-| **Accidental public torrent admission** | Standalone `monarr-bt` defaults `[daemon].require_private_torrents = true` (`check_private_only_admission`), rejecting magnets and `private=0` `.torrent` payloads with `MonarrError::Policy`. |
+| **Accidental connection to strict-whitelist trackers** (`broadcasthe.net`, `landof.tv`, `passthepopcorn.me`) | Blocked fail-closed by `check_tracker_policy` / `check_strict_whitelist_interlock` (`use_default_strict_whitelist = true` by default in both full Monarr and standalone `monarr-bt`) unless explicitly listed in `approved_private_trackers` after staff whitelisting. |
+| **Accidental public torrent admission** | Standalone `monarr-bt` defaults `[daemon].require_private_torrents = true` (`check_private_only_admission`), rejecting magnets and `private=0` `.torrent` payloads with `MonarrError::Policy` across CLI, MCP, and optional `[qbit]` `/api/v2/torrents/add`. |
+| **Optional qBittorrent `/api/v2/*` API exposure** | Disabled by default (`[qbit].enabled = false`). When enabled for `*arr` / `cross-seed`, enforces fail-closed non-anonymous authentication, login throttling, `Origin`/`Referer` CSRF checks, SSRF + `check_tracker_url_policy` on URL adds (including 3xx redirects), `download_roots` containment, `setPreferences` refusal of `dht`/`pex`/`lsd = true`, and `DeletePolicy::SafeHardlink` on `deleteFiles=true`. |
 | **Passkey / secret leakage in logs, errors, telemetry, or MCP** | `redact_url_secrets()` (`crates/monarr-core/src/secret.rs`) and `redact_error_urls()` (`crates/monarr-bt/src/tracker.rs`) strip `?passkey=`, `?authkey=`, `?torrent_pass=`, `?pid=`, `?key=`, userinfo, and long hex/token path segments across HTTP/HTTPS/UDP/magnet URLs before logging, telemetry, or MCP responses. |
 | **SSRF / LAN port scanning via tracker or peer lists** | `net_guard` (`ssrf_mitigation = true`) blocks loopback, RFC1918, link-local, CGNAT, NAT64, 6to4, Teredo, unspecified, multicast, `.localhost`/`.local`, and ports `< 1024`. |
 | **VPN drop / IP leak** | `bind_interface` binds all TCP/UDP/tracker sockets (`SO_BINDTODEVICE`/`IP_BOUND_IF`) fail-closed and disables UPnP/NAT-PMP; `proxy_url` routes all TCP HTTP(S) announces and peer dials through SOCKS5/SOCKS5h while blocking UDP trackers, uTP, port mapping, and dual-stack hints. |
@@ -127,3 +129,40 @@ cargo clippy -p monarr-bt --all-targets -- -D warnings
 ./scripts/bt_interop_lab/run_interop.sh
 ```
 This spins up `tracker_oracle.py` (enforcing `private=1` and Gazelle/UNIT3D announce invariants), `monarr-bt`, `qbittorrent`, `transmission`, and a `tcpdump` sidecar on an isolated `internal: true` Docker bridge network, completes a multi-file private torrent round-trip, verifies byte-exact SHA-256 parity across all three clients, verifies clean `stopped` (`numwant=0`) on shutdown, and asserts `0` DHT/PEX/LSD/BEP-10 packets in the captured PCAP.
+
+---
+
+## 7. Tiered Release & Whitelisting Roadmap
+
+Every `monarr-bt-vM.m.p` release tag maps 1:1 to a frozen compile-time wire identity (`Monarr/M.m.p` / `-MN<M><m><pp>-`) so tracker staff can audit, whitelist, or isolate any specific release without version collisions.
+
+| Tier | Release Series | Wire Identity | Target Trackers & Gate Criteria |
+|---|---|---|---|
+| **Tier 1 (Pre-release)** | `0.1.x` (`monarr-bt-v0.1.0`, ...) | `Monarr/0.1.0` / `-MN0100-` (`0.1.1` -> `-MN0101-`, ...) | GitHub `--prerelease`. `use_default_strict_whitelist = true`, `require_private_torrents = true`. Self-hosted `tracker_oracle.py`, live Docker interop (`qBittorrent` + `Transmission` + PCAP audit), and 72h multi-seed soak (`0` leaks, `0` hardlink corruptions). |
+| **Tier 2 (UNIT3D & Permissive Gazelle)** | `0.2.0` (`monarr-bt-v0.2.0`) | `Monarr/0.2.0` / `-MN0200-` | First GA release. Submit staff whitelisting packet (`TRACKER_COMPLIANCE.md`, `SHA256SUMS.txt`, CycloneDX SBOM, `cargo-tree` lock record, interop PCAP + oracle `/verify` output, 72h soak verdict) to UNIT3D and permissive Gazelle trackers. |
+| **Tier 3 (Strict-Whitelist Gazelle/Ocelot)** | `1.0.0` (`monarr-bt-v1.0.0`) | `Monarr/1.0.0` / `-MN1000-` | GA release following sustained Tier 2 production track record. Formal staff review for `broadcasthe.net`, `landof.tv`, and `passthepopcorn.me`. Operators add approved domains to `[bt].approved_private_trackers` only after explicit staff whitelisting. |
+
+---
+
+## 8. Zero-Ghost-Peer Graceful Upgrade Runbook
+
+To prevent ghost peers or unacknowledged uploaded/downloaded deltas when upgrading `monarr-bt`:
+
+1. **Graceful Stop (flush `event=stopped`):**
+   - systemd: `sudo systemctl stop monarr-bt` (`TimeoutStopSec=15`)
+   - Docker Compose: `docker compose -f deploy/monarr-bt/docker-compose.yml stop -t 20 monarr-bt` (`stop_grace_period: 20s`)
+   - Wait until the process exits cleanly (`ExitCode == 0`), allowing `flush_stopped_announces()` to transmit `event=stopped&numwant=0` and persist `0600` resume state.
+2. **Verify Supply-Chain Artifacts:**
+   ```bash
+   sha256sum -c SHA256SUMS.txt
+   cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json \
+     --certificate-identity-regexp "^https://github.com/getmonarr/monarr/" \
+     --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+     SHA256SUMS.txt
+   gh attestation verify monarr-bt-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz --owner getmonarr
+   ```
+3. **Swap Binary / Image & Validate Config:**
+   - Replace `/usr/local/bin/monarr-bt` (or update the GHCR digest/tag) and run `monarr-bt verify-config --config /etc/monarr-bt/monarr-bt.toml`.
+   - Existing `monarr-bt.toml` files containing legacy `user_agent` / `peer_id_prefix` keys continue booting safely: `NativeBtEngine` warns and automatically uses the new binary's compile-time `Monarr/X.Y.Z` / `-MNxxxx-` identity.
+4. **Start & Confirm Compliance:**
+   - Start `monarr-bt serve` and run `monarr-bt doctor --config ...` (plus `monarr-bt status --config ...`) to verify `ok: true`, the expected compiled wire identity, and clean tracker re-registration (`event=started`).

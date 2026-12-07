@@ -86,10 +86,11 @@ monarr-bt mcp --config ./monarr-bt-data/monarr-bt.toml
 
 | Control | Standalone Default | Guarantee |
 |---|---|---|
+| **Compile-time immutable wire identity** | `Monarr/M.m.p` / `-MN<M><m><pp>-` | Locked to `CARGO_PKG_VERSION` at compile time (`policy.rs`). Third-party spoofing fails closed; legacy `user_agent`/`peer_id_prefix` config values from older releases are logged and overridden to the running binary's compiled identity. |
 | **Compile-time discovery removal** | `PUBLIC_DISCOVERY_COMPILED == false` | DHT, PEX, LSD, `ut_metadata` (magnets), and HTTP WebSeeds are compiled out (`default-features = false`). Startup refuses to run if compiled with `bt-public-discovery`. |
-| **Private-only torrent admission** | `[daemon].require_private_torrents = true` | Rejects `magnet:` links and any `.torrent` lacking `info.private == 1` (`MonarrError::Policy`). |
+| **Private-only torrent admission** | `[daemon].require_private_torrents = true` | Rejects `magnet:` links and any `.torrent` lacking `info.private == 1` (`MonarrError::Policy`) across CLI, MCP, and optional `[qbit]` endpoints. |
 | **Strict tracker mode** | `[bt].private_tracker_mode = "always_strict"` | Disables public discovery engine-wide and clears BEP-10 on all handshakes. |
-| **Strict-whitelist interlock** | `[bt].use_default_strict_whitelist = false` (opt-in; full Monarr `BtNativeConfig` defaults `true`) | Opt-in built-in blocklist for `broadcasthe.net`, `landof.tv`, and `passthepopcorn.me` (exempted via `[bt].approved_private_trackers`). Set `use_default_strict_whitelist = true` to enforce it in standalone mode. |
+| **Strict-whitelist interlock** | `[bt].use_default_strict_whitelist = true` | Built-in fail-closed blocklist for `broadcasthe.net`, `landof.tv`, and `passthepopcorn.me` (exempted only via `[bt].approved_private_trackers` after staff whitelisting). |
 | **Custom tracker blocklist** | `[daemon].blocked_trackers = []` | Case-insensitive, trailing-dot-normalized, subdomain-safe deny list. |
 | **Authenticated non-loopback HTTP** | `http_bind = "127.0.0.1:8790"` | `verify-config` and `serve` refuse any non-loopback `http_bind` unless `[mcp].auth_token` is `>= 16` characters. HTTP responses carry `Cache-Control: private, no-store`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Cross-Origin-Resource-Policy: same-origin`. |
 | **Canonical path confinement** | `[daemon].download_roots` | `add_transfer` and `set_transfer_location` enforce canonical prefix containment within `download_roots`; all disk I/O checks `ensure_no_symlink_escape()` + `O_NOFOLLOW`. |
@@ -121,25 +122,59 @@ Standalone `monarr-bt` enables **`core`**, **`bt`**, and **`transfers`** toolset
 
 ---
 
-## 4. HTTP Endpoints
+## 4. Optional qBittorrent `/api/v2/*` Compatibility (`[qbit]`)
+
+For drop-in integration with **Sonarr**, **Radarr**, **Prowlarr**, and **`cross-seed`**, `monarr-bt` can expose qBittorrent Web API v2 routes (`/api/v2/*`) on `[daemon].http_bind` alongside `/mcp` and `/api/v1/*`:
+
+```bash
+# Generate config with [qbit] enabled (optional --qbit-url-base /qbit)
+monarr-bt init --dir ./monarr-bt-data --qbit
+
+# Or toggle on an existing config at startup:
+monarr-bt serve --config ./monarr-bt-data/monarr-bt.toml --qbit
+```
+
+Configuration (`monarr-bt.toml`):
+```toml
+[qbit]
+enabled = false       # Opt-in; disabled by default (404 on /api/v2/*)
+username = "admin"
+# password = "..."    # Optional dedicated secret; falls back to [mcp].auth_token if omitted
+url_base = ""         # Optional prefix e.g. "/qbit" -> /qbit/api/v2/*
+cookie_secure = false # Set true behind HTTPS reverse proxy
+```
+
+**Security & Compliance Guarantees on `/api/v2/*`:**
+- **Fail-Closed Auth:** Never runs unauthenticated, even on `127.0.0.1` (`[qbit].password` or `[mcp].auth_token` required; non-loopback `http_bind` requires `>= 16` non-whitespace chars). Login checks use constant-time SHA-256 comparison with 5-attempt lockout (`429`) and `Origin`/`Referer` CSRF enforcement on browser mutations.
+- **Private-Only & Hardlink Preservation:** `/api/v2/torrents/add` enforces `require_private_torrents`, `check_tracker_url_policy` (`use_default_strict_whitelist` + `blocked_trackers`), `SsrfSafeTorrentResolver` across initial fetches and 3xx redirects, canonical `download_roots` containment, and `setPreferences` rejects `dht`/`pex`/`lsd = true` (`403`). `torrents/delete` with `deleteFiles=true` invokes `DeletePolicy::SafeHardlink` so cross-seeded sibling files stay intact.
+
+---
+
+## 5. HTTP Endpoints
 
 | Method & Path | Auth | Purpose |
 |---|---|---|
 | `GET /healthz` | Public | Liveness & safety check (`db`, engine alive, `public_discovery_compiled == false`). Returns `200` or `503`. |
 | `GET /metrics` | Bearer token (when configured) | Bounded OpenMetrics text exposition (zero secrets). |
 | `POST /mcp` | Bearer token (when configured) | Streamable JSON-RPC 2.0 MCP endpoint (`2 MiB` max payload). |
-| `GET /api/v1/status` | Bearer token (when configured) | Daemon status snapshot for `monarr-bt status`. |
-| `GET /api/v1/doctor` | Bearer token (when configured) | Compliance & health diagnostics for `monarr-bt doctor`. |
+| `GET /api/v1/status` | Bearer token (when configured) | Daemon status snapshot (`wire_user_agent`, `wire_peer_id_prefix`, `qbit_compat`, transfer counts) for `monarr-bt status`. |
+| `GET /api/v1/doctor` | Bearer token (when configured) | Compliance & health diagnostics (`qbit_compat_boundary`, strict whitelist, permissions) for `monarr-bt doctor`. |
+| `/api/v2/*` | `[qbit]` `SID` cookie or Bearer | Optional qBittorrent Web API v2 compatibility (`[qbit].enabled = true`) for Sonarr/Radarr/`cross-seed`. |
 
 ---
 
-## 5. Deployment (Docker & systemd)
+## 6. Deployment (Docker & systemd)
 
 Reference deployment manifests live under `deploy/monarr-bt/`:
-- `deploy/monarr-bt/Dockerfile` — Multi-stage static musl build (`rust:1.85-alpine` -> `alpine:3.21` non-root `USER 1000:1000`, `/healthz` healthcheck).
-- `deploy/monarr-bt/docker-compose.yml` — Hardened standalone stack (`mem_limit: 256m`, `read_only: true`, `cap_drop: [ALL]`, `127.0.0.1:8790:8790`).
+- `deploy/monarr-bt/Dockerfile` — Multi-stage static musl build (`rust:1.88-alpine` -> `alpine:3.21` non-root `USER 1000:1000`, `MONARR_BT_HTTP_PORT=8790` `/healthz` healthcheck, static linkage verified with `readelf -d`).
+- `deploy/monarr-bt/docker-compose.yml` — Hardened standalone stack (`mem_limit: 256m`, `read_only: true`, `cap_drop: [ALL]`, `stop_grace_period: 20s`, `127.0.0.1:${MONARR_BT_HTTP_PORT:-8790}:8790`).
 - `deploy/monarr-bt/monarr-bt.service` — Hardened `systemd` unit (`ProtectSystem=strict`, `NoNewPrivileges=yes`, `MemoryMax=256M`, `TimeoutStopSec=15`).
-- `deploy/monarr-bt/monarr-bt.example.toml` — Clean standalone TOML configuration reference matching `monarr-bt init`.
+- `deploy/monarr-bt/monarr-bt.example.toml` — Clean standalone TOML configuration reference matching `monarr-bt init` (`use_default_strict_whitelist = true`, compile-time wire identity comments, and commented `[qbit]` section).
+
+### Release Roadmap & Upgrading Without Ghost Peers
+
+- **Tiered Release Schedule:** `0.1.x` releases ship as GitHub Pre-releases (`Monarr/0.1.x` / `-MN010x-`) for soak & interop validation -> `0.2.0` (`Monarr/0.2.0` / `-MN0200-`) targets UNIT3D & permissive Gazelle whitelisting -> `1.0.0` (`Monarr/1.0.0` / `-MN1000-`) targets strict-whitelist Gazelle/Ocelot trackers. See [TRACKER_COMPLIANCE.md](TRACKER_COMPLIANCE.md#7-tiered-release--whitelisting-roadmap).
+- **Zero-Ghost-Peer Upgrade:** Always stop `monarr-bt` gracefully (`systemctl stop monarr-bt` or `docker compose stop -t 20 monarr-bt`) so `event=stopped` (`numwant=0`) flushes before replacing the binary/image, verify `SHA256SUMS.txt` / `cosign` / `gh attestation verify`, run `monarr-bt verify-config`, restart, and confirm `monarr-bt doctor` reports `ok: true`.
 
 ### Docker Compose Quickstart
 ```bash

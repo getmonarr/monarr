@@ -1,5 +1,13 @@
 #!/bin/sh
-args=""
+set -eu
+ZIG_BIN="${ZIG_BIN:-$(command -v zig || true)}"
+if [ -z "$ZIG_BIN" ] && [ -x /opt/homebrew/bin/zig ]; then
+  ZIG_BIN=/opt/homebrew/bin/zig
+fi
+if [ -z "$ZIG_BIN" ] || [ ! -x "$ZIG_BIN" ]; then
+  echo "error: 'zig' not found in PATH or /opt/homebrew/bin/zig; install zig (e.g. 'brew install zig' or https://ziglang.org/download/) or set ZIG_BIN=/path/to/zig" >&2
+  exit 1
+fi
 for a in "$@"; do
   case "$a" in
     --target=x86_64-unknown-linux-musl) ;;
@@ -9,4 +17,4 @@ for a in "$@"; do
   esac
   shift
 done
-exec /opt/homebrew/bin/zig cc -target x86_64-linux-musl "$@"
+exec "$ZIG_BIN" cc -target x86_64-linux-musl "$@"

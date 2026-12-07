@@ -1,0 +1,50 @@
+# cargo-deny policy for Monarr & monarr-bt
+
+[graph]
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+ignore = [
+    { id = "RUSTSEC-2026-0459", reason = "Temporary until MSRV >= 1.89 / rusqlite >= 0.41 (libsqlite3-sys >= 0.39.0); mitigated in Monarr because monarr.db resides in 0700 data_dir with PRAGMA locking_mode = EXCLUSIVE (no untrusted sibling -wal)." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained informational advisory; tracked workspace-wide migration to jiff/time." },
+]
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.8
+exceptions = []
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+deny = [
+    { name = "openssl-sys", reason = "Monarr uses pure-Rust rustls/ring; openssl-sys breaks static musl portability" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

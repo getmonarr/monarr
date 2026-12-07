@@ -265,6 +265,131 @@ pub fn check_private_only_admission(meta: &TorrentMetainfo, cfg: &BtNativeConfig
     Ok(())
 }
 
+/// Compile-time HTTP `User-Agent` derived directly from `CARGO_PKG_VERSION`.
+pub const ENGINE_WIRE_UA: &str = concat!("Monarr/", env!("CARGO_PKG_VERSION"));
+
+const fn parse_semver_part(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+) -> std::result::Result<u16, &'static str> {
+    if start >= end {
+        return Err("empty version component");
+    }
+    if end - start > 1 && bytes[start] == b'0' {
+        return Err("leading zero in version component");
+    }
+    let mut val: u16 = 0;
+    let mut i = start;
+    while i < end {
+        let b = bytes[i];
+        if !b.is_ascii_digit() {
+            return Err("non-digit character in version (prerelease/build suffixes are forbidden)");
+        }
+        val = val * 10 + (b - b'0') as u16;
+        if val > 999 {
+            return Err("version component exceeds bounds");
+        }
+        i += 1;
+    }
+    Ok(val)
+}
+
+/// Parse numeric `M.m.p` semver (`M <= 9`, `m <= 9`, `p <= 99`) into `-MN<M><m><pp>-` bytes.
+pub const fn parse_wire_peer_id_prefix_bytes(
+    version: &str,
+) -> std::result::Result<[u8; 8], &'static str> {
+    let bytes = version.as_bytes();
+    let mut dot1: Option<usize> = None;
+    let mut dot2: Option<usize> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'.' {
+            if dot1.is_none() {
+                dot1 = Some(i);
+            } else if dot2.is_none() {
+                dot2 = Some(i);
+            } else {
+                return Err("expected exactly three dot-separated components 'M.m.p'");
+            }
+        }
+        i += 1;
+    }
+    let (Some(d1), Some(d2)) = (dot1, dot2) else {
+        return Err("expected three dot-separated components 'M.m.p'");
+    };
+    let major = match parse_semver_part(bytes, 0, d1) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let minor = match parse_semver_part(bytes, d1 + 1, d2) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let patch = match parse_semver_part(bytes, d2 + 1, bytes.len()) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    if major > 9 {
+        return Err("major version must be <= 9 for 4-digit -MNxxxx- peer_id");
+    }
+    if minor > 9 {
+        return Err("minor version must be <= 9 for 4-digit -MNxxxx- peer_id");
+    }
+    if patch > 99 {
+        return Err("patch version must be <= 99 for 4-digit -MNxxxx- peer_id");
+    }
+    Ok([
+        b'-',
+        b'M',
+        b'N',
+        b'0' + major as u8,
+        b'0' + minor as u8,
+        b'0' + (patch / 10) as u8,
+        b'0' + (patch % 10) as u8,
+        b'-',
+    ])
+}
+
+/// Compile-time `-MNxxxx-` Peer-ID prefix bytes when `CARGO_PKG_VERSION` is a valid `M.m.p`.
+pub const ENGINE_WIRE_PEER_ID_PREFIX_BYTES: Option<[u8; 8]> =
+    match parse_wire_peer_id_prefix_bytes(env!("CARGO_PKG_VERSION")) {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    };
+
+/// Derive immutable `(Monarr/M.m.p, -MNxxxx-)` wire identity for an arbitrary semver string.
+pub fn derive_wire_identity_for_version(version: &str) -> Result<(String, String)> {
+    let prefix_bytes = parse_wire_peer_id_prefix_bytes(version).map_err(|reason| {
+        MonarrError::Policy(format!(
+            "invalid release version '{version}' for immutable Monarr wire identity: {reason}; expected numeric 'M.m.p' with M<=9, m<=9, p<=99"
+        ))
+    })?;
+    let ua = format!("Monarr/{version}");
+    validate_honest_user_agent(&ua)?;
+    let prefix = String::from_utf8(prefix_bytes.to_vec()).map_err(|e| {
+        MonarrError::Policy(format!(
+            "non-UTF8 peer_id prefix derived from '{version}': {e}"
+        ))
+    })?;
+    Ok((ua, prefix))
+}
+
+/// Return the compile-time HTTP `User-Agent` string derived from `CARGO_PKG_VERSION`.
+pub fn compiled_wire_user_agent() -> &'static str {
+    ENGINE_WIRE_UA
+}
+
+/// Return the compile-time `-MNxxxx-` Peer-ID prefix derived from `CARGO_PKG_VERSION`.
+pub fn compiled_peer_id_prefix() -> Result<String> {
+    derive_wire_identity_for_version(env!("CARGO_PKG_VERSION")).map(|(_, prefix)| prefix)
+}
+
+/// Return the compile-time `(User-Agent, Peer-ID prefix)` pair derived from `CARGO_PKG_VERSION`.
+pub fn compiled_wire_identity() -> Result<(String, String)> {
+    derive_wire_identity_for_version(env!("CARGO_PKG_VERSION"))
+}
+
 /// Validate strict immutable `Monarr/X.Y.Z` HTTP User-Agent format.
 pub fn validate_honest_user_agent(ua: &str) -> Result<()> {
     let rest = ua.strip_prefix("Monarr/").ok_or_else(|| {
@@ -614,5 +739,62 @@ mod tests {
             "expected config hint: {msg}"
         );
         assert!(check_private_only_admission(&priv_meta, &strict).is_ok());
+    }
+
+    #[test]
+    fn compiled_wire_identity_derives_immutable_ua_and_peer_id_prefix() {
+        let (ua, prefix) =
+            compiled_wire_identity().expect("crate version must derive valid wire identity");
+        assert_eq!(ua, compiled_wire_user_agent());
+        assert_eq!(prefix, compiled_peer_id_prefix().unwrap());
+        assert_eq!(ua, format!("Monarr/{}", env!("CARGO_PKG_VERSION")));
+        validate_honest_user_agent(&ua).unwrap();
+        let generated_id = generate_honest_peer_id(&prefix).unwrap();
+        assert!(generated_id.starts_with(prefix.as_bytes()));
+        assert_eq!(
+            ENGINE_WIRE_PEER_ID_PREFIX_BYTES
+                .as_ref()
+                .map(|b| b.as_slice()),
+            Some(prefix.as_bytes())
+        );
+
+        for (ver, expected_ua, expected_prefix) in [
+            ("0.1.0", "Monarr/0.1.0", "-MN0100-"),
+            ("0.1.1", "Monarr/0.1.1", "-MN0101-"),
+            ("0.2.0", "Monarr/0.2.0", "-MN0200-"),
+            ("1.0.0", "Monarr/1.0.0", "-MN1000-"),
+            ("9.9.99", "Monarr/9.9.99", "-MN9999-"),
+        ] {
+            let (derived_ua, derived_prefix) = derive_wire_identity_for_version(ver).unwrap();
+            assert_eq!(derived_ua, expected_ua);
+            assert_eq!(derived_prefix, expected_prefix);
+            validate_honest_user_agent(&derived_ua).unwrap();
+            assert!(generate_honest_peer_id(&derived_prefix)
+                .unwrap()
+                .starts_with(derived_prefix.as_bytes()));
+        }
+
+        for invalid in [
+            "0.1.0-beta.1",
+            "0.1.0-alpha",
+            "0.1.0+build.1",
+            "10.0.0",
+            "0.10.0",
+            "0.1.100",
+            "0.1",
+            "0.1.0.1",
+            "01.0.0",
+            "0.01.0",
+            "0.1.00",
+            "",
+            " 0.1.0",
+        ] {
+            let err = derive_wire_identity_for_version(invalid).unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected Policy error for '{invalid}', got {err:?}"
+            );
+            assert!(parse_wire_peer_id_prefix_bytes(invalid).is_err());
+        }
     }
 }

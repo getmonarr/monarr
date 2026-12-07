@@ -1,2 +1,11 @@
 #!/bin/sh
-exec /opt/homebrew/bin/zig ar "$@"
+set -eu
+ZIG_BIN="${ZIG_BIN:-$(command -v zig || true)}"
+if [ -z "$ZIG_BIN" ] && [ -x /opt/homebrew/bin/zig ]; then
+  ZIG_BIN=/opt/homebrew/bin/zig
+fi
+if [ -z "$ZIG_BIN" ] || [ ! -x "$ZIG_BIN" ]; then
+  echo "error: 'zig' not found in PATH or /opt/homebrew/bin/zig; install zig (e.g. 'brew install zig' or https://ziglang.org/download/) or set ZIG_BIN=/path/to/zig" >&2
+  exit 1
+fi
+exec "$ZIG_BIN" ar "$@"

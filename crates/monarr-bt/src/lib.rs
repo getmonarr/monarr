@@ -52,7 +52,8 @@ use partfile::verify_partfile_permissions_0600;
 use piece_picker::compute_piece_priorities;
 use policy::{
     check_private_only_admission, check_public_discovery_quarantine, check_tracker_policy,
-    check_tracker_url_policy, generate_honest_peer_id, validate_honest_user_agent, SwarmPolicy,
+    check_tracker_url_policy, compiled_wire_identity, generate_honest_peer_id,
+    validate_honest_user_agent, SwarmPolicy,
 };
 use queue::{
     plan_queue_rebalance, BtCategoryRecord, BtOpsStore, BtQueueConfig, BtTagRecord,
@@ -79,11 +80,11 @@ use storage_io::{
 use swarm::MetadataFetchState;
 use swarm::{BandwidthLimiter, SwarmCoordinator, TorrentRuntimeEntry};
 use telemetry::{
-    append_security_event_jsonl, append_summary_telemetry_jsonl, append_telemetry_jsonl,
-    read_host_memory_snapshot_async, BtComplianceAuditReport, BtDiskIoTelemetry,
-    BtEngineSummaryTelemetry, BtEngineTelemetry, BtEngineTelemetryExtras, BtGlobalCountersSnapshot,
-    BtNetGuardTelemetry, BtSecurityEvent, BtTelemetryCounters, BtTorrentTelemetry, BtUtpTelemetry,
-    HostMemorySnapshot, MemoryPressureLevel, ResumePermissionsCache,
+    append_security_event_jsonl, append_summary_telemetry_jsonl, read_host_memory_snapshot_async,
+    BtComplianceAuditReport, BtDiskIoTelemetry, BtEngineSummaryTelemetry, BtEngineTelemetry,
+    BtEngineTelemetryExtras, BtGlobalCountersSnapshot, BtNetGuardTelemetry, BtSecurityEvent,
+    BtTelemetryCounters, BtTorrentTelemetry, BtUtpTelemetry, HostMemorySnapshot,
+    MemoryPressureLevel, ResumePermissionsCache,
 };
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -166,6 +167,8 @@ pub struct TorrentDiagnosis {
 pub struct NativeBtEngine {
     cfg: BtNativeConfig,
     peer_id: [u8; 20],
+    wire_user_agent: String,
+    wire_peer_id_prefix: String,
     started_at: Instant,
     db: Database,
     storage: StorageEngine,
@@ -223,7 +226,21 @@ impl NativeBtEngine {
         memory_budget: ContainerMemoryBudget,
     ) -> Result<Self> {
         validate_honest_user_agent(&cfg.user_agent)?;
-        let peer_id = generate_honest_peer_id(&cfg.peer_id_prefix)?;
+        let _ = generate_honest_peer_id(&cfg.peer_id_prefix)?;
+        let (wire_user_agent, wire_peer_id_prefix) = compiled_wire_identity()?;
+        let mut cfg = cfg;
+        if cfg.user_agent != wire_user_agent || cfg.peer_id_prefix != wire_peer_id_prefix {
+            warn!(
+                configured_ua = %cfg.user_agent,
+                configured_prefix = %cfg.peer_id_prefix,
+                compiled_ua = %wire_user_agent,
+                compiled_prefix = %wire_peer_id_prefix,
+                "overriding legacy/mismatched configured wire identity with compile-time immutable binary identity"
+            );
+            cfg.user_agent = wire_user_agent.clone();
+            cfg.peer_id_prefix = wire_peer_id_prefix.clone();
+        }
+        let peer_id = generate_honest_peer_id(&wire_peer_id_prefix)?;
         let http = net_guard::build_tracker_http_client(&cfg)?;
 
         let entries = Arc::new(RwLock::new(HashMap::new()));
@@ -277,6 +294,8 @@ impl NativeBtEngine {
         let engine = Self {
             cfg,
             peer_id,
+            wire_user_agent,
+            wire_peer_id_prefix,
             started_at: Instant::now(),
             db,
             storage,
@@ -301,6 +320,16 @@ impl NativeBtEngine {
 
     pub fn peer_id(&self) -> [u8; 20] {
         self.peer_id
+    }
+
+    /// Return the compile-time immutable HTTP `User-Agent` enforced by this engine build.
+    pub fn wire_user_agent(&self) -> &str {
+        &self.wire_user_agent
+    }
+
+    /// Return the compile-time immutable BitTorrent Peer-ID prefix (`-MNxxxx-`) enforced by this engine build.
+    pub fn wire_peer_id_prefix(&self) -> &str {
+        &self.wire_peer_id_prefix
     }
 
     pub fn dials(&self) -> &Arc<dials::BtTuningDials> {
@@ -736,7 +765,12 @@ impl NativeBtEngine {
             self.entries.read().await.values().cloned().collect();
 
         let honest_immutable_identity = validate_honest_user_agent(&self.cfg.user_agent).is_ok()
+            && self.cfg.user_agent == self.wire_user_agent
+            && self.cfg.peer_id_prefix == self.wire_peer_id_prefix
             && self.peer_id.len() == 20
+            && self
+                .peer_id
+                .starts_with(self.wire_peer_id_prefix.as_bytes())
             && self.peer_id.starts_with(b"-MN")
             && self.peer_id[3..7].iter().all(u8::is_ascii_digit)
             && self.peer_id[7] == b'-';
@@ -1035,8 +1069,8 @@ impl NativeBtEngine {
             captured_at: Utc::now(),
             uptime_secs: self.started_at.elapsed().as_secs(),
             tuning_epoch: self.dials.epoch(),
-            peer_id_prefix: String::from_utf8_lossy(&self.peer_id[..8]).into_owned(),
-            user_agent: self.cfg.user_agent.clone(),
+            peer_id_prefix: self.wire_peer_id_prefix.clone(),
+            user_agent: self.wire_user_agent.clone(),
             listen_port: self.listen_port(),
             listener_running: self.coordinator.listener_running.load(Ordering::Relaxed),
             private_tracker_mode,
@@ -1326,8 +1360,8 @@ impl NativeBtEngine {
             captured_at: summary.captured_at,
             uptime_secs: summary.uptime_secs,
             tuning_epoch: summary.tuning_epoch,
-            peer_id_prefix: String::from_utf8_lossy(&self.peer_id[..8]).into_owned(),
-            user_agent: self.cfg.user_agent.clone(),
+            peer_id_prefix: self.wire_peer_id_prefix.clone(),
+            user_agent: self.wire_user_agent.clone(),
             listen_port: self.listen_port(),
             listener_running: self.coordinator.listener_running.load(Ordering::Relaxed),
             private_tracker_mode,
@@ -3136,9 +3170,9 @@ impl TransferBackend for NativeBtEngine {
         Some(ClientVersionInfo {
             backend: TransferBackendKind::NativeBt,
             client_name: "Monarr Native BT".to_string(),
-            app_version: self.cfg.user_agent.clone(),
+            app_version: self.wire_user_agent.clone(),
             api_version: None,
-            engine_version: Some(format!("peer_id {}", self.cfg.peer_id_prefix)),
+            engine_version: Some(format!("peer_id {}", self.wire_peer_id_prefix)),
             read_only: false,
             reachable: true,
             error: None,
@@ -3542,10 +3576,11 @@ impl Module for NativeBtEngine {
                     self.coordinator.shutdown_listener().await;
                     self.telemetry.clear_security_log_sender();
                     let _ = tokio::time::timeout(Duration::from_secs(2), sec_writer_handle).await;
-                    let final_snap = self.telemetry_snapshot().await;
+                    let final_snap =
+                        BtEngineSummaryTelemetry::from(&self.controller_telemetry_snapshot().await);
                     let resume_dir = self.cfg.resume_dir.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        append_telemetry_jsonl(&resume_dir, &final_snap)
+                        append_summary_telemetry_jsonl(&resume_dir, &final_snap)
                     })
                     .await;
                     break;
@@ -8150,5 +8185,89 @@ mod tests {
         }
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn engine_enforces_compile_time_wire_identity_and_summary_shutdown_telemetry() {
+        let dir = tempdir().unwrap();
+        let db_bad = Database::open_in_memory().unwrap();
+        let spoof_err = NativeBtEngine::new(
+            BtNativeConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                download_dir: dir.path().join("bad_dl"),
+                resume_dir: dir.path().join("bad_res"),
+                user_agent: "qBittorrent/4.6.5".into(),
+                ..Default::default()
+            },
+            db_bad.clone(),
+            StorageEngine::new(db_bad),
+            EventBus::default(),
+        );
+        assert!(matches!(spoof_err, Err(MonarrError::Policy(_))));
+
+        let db_bad_pid = Database::open_in_memory().unwrap();
+        let spoof_pid_err = NativeBtEngine::new(
+            BtNativeConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                download_dir: dir.path().join("bad_dl2"),
+                resume_dir: dir.path().join("bad_res2"),
+                peer_id_prefix: "-qB4650-".into(),
+                ..Default::default()
+            },
+            db_bad_pid.clone(),
+            StorageEngine::new(db_bad_pid),
+            EventBus::default(),
+        );
+        assert!(matches!(spoof_pid_err, Err(MonarrError::Policy(_))));
+
+        // Legacy Monarr config identity (e.g. from an earlier release) is overridden to
+        // the compile-time immutable identity matching CARGO_PKG_VERSION.
+        let dl_dir = dir.path().join("dl");
+        let resume_dir = dir.path().join("resume");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let engine = NativeBtEngine::new(
+            BtNativeConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                download_dir: dl_dir,
+                resume_dir: resume_dir.clone(),
+                user_agent: "Monarr/0.0.9".into(),
+                peer_id_prefix: "-MN0009-".into(),
+                ..Default::default()
+            },
+            db.clone(),
+            StorageEngine::new(db),
+            EventBus::default(),
+        )
+        .unwrap();
+
+        let (expected_ua, expected_prefix) = compiled_wire_identity().unwrap();
+        assert_eq!(engine.wire_user_agent(), expected_ua);
+        assert_eq!(engine.wire_peer_id_prefix(), expected_prefix);
+        assert!(engine.peer_id().starts_with(expected_prefix.as_bytes()));
+
+        let snap = engine.telemetry_snapshot().await;
+        assert_eq!(snap.user_agent, expected_ua);
+        assert_eq!(snap.peer_id_prefix, expected_prefix);
+        assert!(snap.compliance_audit.honest_immutable_identity);
+
+        // Cancel engine run loop and confirm shutdown writes a BtEngineSummaryTelemetry record.
+        let cancel = CancellationToken::new();
+        let engine_c = engine.clone();
+        let cancel_c = cancel.clone();
+        let handle = tokio::spawn(async move { Module::run(&engine_c, cancel_c).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+        handle.await.unwrap().unwrap();
+
+        let telem_raw = std::fs::read_to_string(resume_dir.join("telemetry.jsonl")).unwrap();
+        let last_line = telem_raw
+            .lines()
+            .last()
+            .expect("expected shutdown telemetry line");
+        let parsed: BtEngineSummaryTelemetry = serde_json::from_str(last_line).unwrap();
+        assert_eq!(parsed.active_torrents, 0);
+        let raw_val: serde_json::Value = serde_json::from_str(last_line).unwrap();
+        assert!(raw_val.get("torrents").is_none());
     }
 }

@@ -1,4 +1,6 @@
+use crate::config::{StandaloneBtConfig, MIN_NON_LOOPBACK_TOKEN_LEN};
 use crate::control::StandaloneBtControlPlane;
+use crate::qbit::{build_qbit_compat_config, StandaloneQbitBackend, StandaloneQbitBridge};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -11,6 +13,8 @@ use monarr_core::config::PrivateTrackerMode;
 use monarr_core::{ModuleId, MonarrError};
 use monarr_kernel::ControlPlane;
 use monarr_mcp::{McpServer, MAX_MCP_MESSAGE_BYTES};
+use monarr_metainfo::metainfo::MAX_TORRENT_BYTES;
+use monarr_qbit_compat::{QbitCompatBridge, QbitCompatStatsHandle};
 use monarr_storage::StorageEngine;
 use serde_json::{json, Value};
 use std::fmt::Write as _;
@@ -25,6 +29,7 @@ pub struct HttpState {
     pub config_path: Option<PathBuf>,
     pub total_requests: Arc<AtomicU64>,
     pub mcp_requests: Arc<AtomicU64>,
+    pub qbit_stats: Option<QbitCompatStatsHandle>,
 }
 
 impl HttpState {
@@ -39,13 +44,14 @@ impl HttpState {
             config_path,
             total_requests: Arc::new(AtomicU64::new(0)),
             mcp_requests: Arc::new(AtomicU64::new(0)),
+            qbit_stats: None,
         }
     }
 }
 
-pub fn build_router(state: HttpState, mcp_http_path: &str) -> Router {
+pub fn build_router(mut state: HttpState, cfg: &StandaloneBtConfig) -> Router {
     let normalized_mcp_path = {
-        let p = mcp_http_path.trim();
+        let p = cfg.mcp.http_path.trim();
         if p.is_empty() || !p.starts_with('/') {
             "/mcp".to_string()
         } else {
@@ -53,7 +59,25 @@ pub fn build_router(state: HttpState, mcp_http_path: &str) -> Router {
         }
     };
 
-    let mut router = Router::new()
+    let qbit_router = if cfg.qbit.enabled {
+        let qbit_backend = Arc::new(StandaloneQbitBackend::new(Arc::clone(&state.control)));
+        let qbit_bridge: Arc<dyn QbitCompatBridge> =
+            Arc::new(StandaloneQbitBridge::new(Arc::clone(&state.control)));
+        let qbit_cfg = build_qbit_compat_config(cfg);
+        let add_limit = MAX_TORRENT_BYTES + 256 * 1024;
+        let (r, stats) = monarr_qbit_compat::router_with_stats(
+            qbit_backend,
+            qbit_cfg,
+            Some(qbit_bridge),
+            add_limit,
+        );
+        state.qbit_stats = Some(stats);
+        Some(r)
+    } else {
+        None
+    };
+
+    let mut base_router = Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/metrics", get(metrics_handler))
         .route("/mcp", post(mcp_handler))
@@ -61,13 +85,22 @@ pub fn build_router(state: HttpState, mcp_http_path: &str) -> Router {
         .route("/api/v1/doctor", get(api_doctor_handler));
 
     if normalized_mcp_path != "/mcp" {
-        router = router.route(&normalized_mcp_path, post(mcp_handler));
+        base_router = base_router.route(&normalized_mcp_path, post(mcp_handler));
     }
 
-    router
+    let mut app = base_router
         .layer(DefaultBodyLimit::max(MAX_MCP_MESSAGE_BYTES))
-        .layer(middleware::from_fn(security_headers_middleware))
-        .with_state(state)
+        .with_state(state);
+
+    if let Some(qbit_r) = qbit_router {
+        if cfg.qbit.url_base.is_empty() {
+            app = app.merge(qbit_r);
+        } else {
+            app = app.nest(&cfg.qbit.url_base, qbit_r);
+        }
+    }
+
+    app.layer(middleware::from_fn(security_headers_middleware))
 }
 
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
@@ -399,12 +432,55 @@ async fn api_status_handler(State(st): State<HttpState>, headers: HeaderMap) -> 
         Ok(mut val) => {
             let cfg = st.control.config.read().await;
             if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "wire_user_agent".to_string(),
+                    json!(st.control.bt.wire_user_agent()),
+                );
+                obj.insert(
+                    "wire_peer_id_prefix".to_string(),
+                    json!(st.control.bt.wire_peer_id_prefix()),
+                );
+                obj.insert(
+                    "strict_whitelist_enabled".to_string(),
+                    json!(cfg.bt.use_default_strict_whitelist),
+                );
+                obj.insert(
+                    "approved_private_trackers".to_string(),
+                    json!(cfg.bt.approved_private_trackers),
+                );
                 obj.insert("mcp_toolsets".to_string(), json!(cfg.mcp.toolsets));
                 obj.insert("mcp_read_only".to_string(), json!(cfg.mcp.read_only));
                 obj.insert("http_bind".to_string(), json!(cfg.daemon.http_bind));
                 obj.insert(
                     "auth_configured".to_string(),
                     json!(cfg.mcp.auth_token.as_ref().is_some_and(|s| !s.is_empty())),
+                );
+                let password_source = if cfg
+                    .qbit
+                    .password
+                    .as_ref()
+                    .is_some_and(|s| !s.expose_secret().trim().is_empty())
+                {
+                    "qbit.password"
+                } else if cfg
+                    .mcp
+                    .auth_token
+                    .as_ref()
+                    .is_some_and(|s| !s.expose_secret().trim().is_empty())
+                {
+                    "mcp.auth_token"
+                } else {
+                    "none"
+                };
+                obj.insert(
+                    "qbit_compat".to_string(),
+                    json!({
+                        "enabled": cfg.qbit.enabled,
+                        "url_base": cfg.qbit.url_base,
+                        "username": cfg.qbit.username,
+                        "password_source": password_source,
+                        "active_sessions": st.qbit_stats.as_ref().map_or(0, QbitCompatStatsHandle::active_sessions),
+                    }),
                 );
             }
             (StatusCode::OK, Json(val)).into_response()
@@ -563,6 +639,66 @@ async fn api_doctor_handler(State(st): State<HttpState>, headers: HeaderMap) -> 
             }));
         }
     }
+
+    // 9. qBittorrent WebAPI v2 compatibility auth & exposure boundary
+    if !cfg.qbit.enabled {
+        checks.push(json!({
+            "name": "qbit_compat_boundary",
+            "status": "ok",
+            "detail": "enabled=false (qBittorrent WebAPI v2 disabled)",
+        }));
+    } else {
+        let eff_pw = cfg.effective_qbit_password();
+        let has_pw = eff_pw.is_some();
+        let is_loopback = http_addr.as_ref().is_ok_and(|a| a.ip().is_loopback());
+        let strong_pw = eff_pw.is_some_and(|s| {
+            let tok = s.expose_secret().trim();
+            tok.len() >= MIN_NON_LOOPBACK_TOKEN_LEN && !tok.chars().any(char::is_whitespace)
+        });
+        let qbit_ok = has_pw && (is_loopback || strong_pw) && !cfg.qbit.username.trim().is_empty();
+        if !qbit_ok {
+            has_error = true;
+        }
+        checks.push(json!({
+            "name": "qbit_compat_boundary",
+            "status": if qbit_ok { "ok" } else { "error" },
+            "detail": format!(
+                "enabled=true, url_base='{}', username='{}', has_password={}, strong_password={}, active_sessions={}",
+                cfg.qbit.url_base,
+                cfg.qbit.username,
+                has_pw,
+                strong_pw,
+                st.qbit_stats.as_ref().map_or(0, QbitCompatStatsHandle::active_sessions),
+            ),
+        }));
+    }
+
+    // 10. Compile-time immutable wire identity verification
+    let identity_check = monarr_bt::policy::compiled_wire_identity();
+    let (id_ok, id_detail) = match identity_check {
+        Ok((ref ua, ref prefix)) => {
+            let matches = st.control.bt.wire_user_agent() == ua
+                && st.control.bt.wire_peer_id_prefix() == prefix;
+            (
+                matches,
+                format!(
+                    "wire_user_agent={}, wire_peer_id_prefix={}, strict_whitelist_enabled={}",
+                    st.control.bt.wire_user_agent(),
+                    st.control.bt.wire_peer_id_prefix(),
+                    cfg.bt.use_default_strict_whitelist
+                ),
+            )
+        }
+        Err(ref e) => (false, format!("invalid compiled wire identity: {e}")),
+    };
+    if !id_ok {
+        has_error = true;
+    }
+    checks.push(json!({
+        "name": "wire_identity",
+        "status": if id_ok { "ok" } else { "error" },
+        "detail": id_detail,
+    }));
 
     let overall_status = if has_error {
         "error"

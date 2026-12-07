@@ -3,6 +3,7 @@
 mod config;
 mod control;
 mod http;
+mod qbit;
 
 #[cfg(target_env = "musl")]
 #[global_allocator]
@@ -11,7 +12,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
 use clap::{Parser, Subcommand};
-use config::{render_annotated_example_toml, StandaloneBtConfig};
+use config::{render_annotated_example_toml_with_options, StandaloneBtConfig};
 use control::StandaloneBtControlPlane;
 use http::{build_router, HttpState};
 use monarr_core::EventBus;
@@ -22,6 +23,7 @@ use monarr_storage::StorageEngine;
 use rand::RngCore;
 use serde_json::{json, Value};
 use std::io::Write as _;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,10 +33,28 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+fn cli_version_string() -> &'static str {
+    let (ua, prefix) = monarr_bt::policy::compiled_wire_identity().unwrap_or_else(|_| {
+        (
+            monarr_bt::policy::ENGINE_WIRE_UA.to_string(),
+            "-MN0100-".to_string(),
+        )
+    });
+    Box::leak(
+        format!(
+            "{} (wire: {}, peer_id: {})",
+            env!("CARGO_PKG_VERSION"),
+            ua,
+            prefix
+        )
+        .into_boxed_str(),
+    )
+}
+
 #[derive(Parser)]
 #[command(
     name = "monarr-bt",
-    version,
+    version = cli_version_string(),
     about = "Standalone private-tracker BitTorrent daemon and MCP control plane (zero DHT/PEX/LSD)"
 )]
 struct Cli {
@@ -52,6 +72,12 @@ enum Commands {
         /// Overwrite an existing monarr-bt.toml file
         #[arg(long)]
         force: bool,
+        /// Enable the optional qBittorrent WebAPI v2 compatibility server in generated config
+        #[arg(long)]
+        qbit: bool,
+        /// Optional URL base prefix for the qBittorrent WebAPI v2 server (e.g. "/qbit")
+        #[arg(long, default_value = "")]
+        qbit_url_base: String,
     },
     /// Validate monarr-bt.toml configuration and security boundaries
     VerifyConfig {
@@ -74,6 +100,12 @@ enum Commands {
             env = "MONARR_BT_CONFIG"
         )]
         config: PathBuf,
+        /// Enable the qBittorrent WebAPI v2 compatibility server at runtime
+        #[arg(long, conflicts_with = "no_qbit")]
+        qbit: bool,
+        /// Disable the qBittorrent WebAPI v2 compatibility server at runtime
+        #[arg(long, conflicts_with = "qbit")]
+        no_qbit: bool,
     },
     /// Run MCP JSON-RPC 2.0 over stdio (embedded engine or --connect bridge to a running daemon)
     Mcp {
@@ -146,9 +178,27 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Init { dir, force } => cmd_init(&dir, force),
+        Commands::Init {
+            dir,
+            force,
+            qbit,
+            qbit_url_base,
+        } => cmd_init(&dir, force, qbit, &qbit_url_base),
         Commands::VerifyConfig { config } => cmd_verify_config(&config),
-        Commands::Serve { config } => cmd_serve(&config).await,
+        Commands::Serve {
+            config,
+            qbit,
+            no_qbit,
+        } => {
+            let qbit_override = if qbit {
+                Some(true)
+            } else if no_qbit {
+                Some(false)
+            } else {
+                None
+            };
+            cmd_serve(&config, qbit_override).await
+        }
         Commands::Mcp { config, connect } => cmd_mcp(&config, connect.as_deref()).await,
         Commands::Status { config, url } => cmd_status(&config, url.as_deref()).await,
         Commands::Doctor { config, url } => cmd_doctor(&config, url.as_deref()).await,
@@ -242,7 +292,7 @@ fn generate_hex_token_32() -> String {
     hex::encode(raw)
 }
 
-fn cmd_init(dir: &Path, force: bool) -> Result<()> {
+fn cmd_init(dir: &Path, force: bool, qbit: bool, qbit_url_base: &str) -> Result<()> {
     if monarr_bt::PUBLIC_DISCOVERY_COMPILED {
         bail!("refusing init: binary was compiled with bt-public-discovery enabled");
     }
@@ -274,9 +324,11 @@ fn cmd_init(dir: &Path, force: bool) -> Result<()> {
     ensure_dir_0700(&abs_dir.join("bt-resume"))?;
 
     let token = generate_hex_token_32();
-    let rendered = render_annotated_example_toml(&token, &abs_dir);
+    let rendered =
+        render_annotated_example_toml_with_options(&token, &abs_dir, qbit, qbit_url_base);
     // Self-verify generated TOML before writing to disk.
-    StandaloneBtConfig::from_toml_str(&rendered).context("generated config failed validation")?;
+    let parsed_cfg = StandaloneBtConfig::from_toml_str(&rendered)
+        .context("generated config failed validation")?;
     write_file_0600_atomic(&config_path, &rendered)?;
 
     let cfg_str = config_path.display().to_string();
@@ -333,6 +385,30 @@ fn cmd_init(dir: &Path, force: bool) -> Result<()> {
     println!("4) Standalone embedded stdio mcp_config.json (when `serve` is NOT running):");
     println!("{stdio_embedded_snippet}");
 
+    if qbit {
+        let base_display = if parsed_cfg.qbit.url_base.is_empty() {
+            "(empty)"
+        } else {
+            parsed_cfg.qbit.url_base.as_str()
+        };
+        println!();
+        println!("5) Sonarr / Radarr Download Client (qBittorrent):");
+        println!("   Host     : 127.0.0.1");
+        println!("   Port     : 8790");
+        println!("   URL Base : {base_display}");
+        println!("   Username : {}", parsed_cfg.qbit.username);
+        println!("   Password : {token}");
+        println!();
+        println!("6) cross-seed config.js snippet:");
+        println!(
+            "   torrentClients: [\"qbittorrent:http://{}:{token}@127.0.0.1:8790{}\"],",
+            parsed_cfg.qbit.username, parsed_cfg.qbit.url_base
+        );
+    } else {
+        println!();
+        println!("Hint: Pass --qbit (or run `monarr-bt serve --qbit`) to enable the qBittorrent WebAPI v2 endpoint for Sonarr/Radarr and cross-seed.");
+    }
+
     Ok(())
 }
 
@@ -350,10 +426,22 @@ struct StandaloneEngineBundle {
     cfg: StandaloneBtConfig,
 }
 
-async fn boot_standalone_bundle(config_path: &Path) -> Result<StandaloneEngineBundle> {
-    let cfg = StandaloneBtConfig::load(config_path)?;
+async fn boot_standalone_bundle(
+    config_path: &Path,
+    qbit_override: Option<bool>,
+) -> Result<StandaloneEngineBundle> {
+    let mut cfg = StandaloneBtConfig::load(config_path)?;
+    if let Some(enabled) = qbit_override {
+        cfg.qbit.enabled = enabled;
+        cfg.validate()?;
+    }
     ensure_dir_0700(&cfg.daemon.data_dir)?;
-    ensure_dir_0700(&cfg.bt.download_dir)?;
+    std::fs::create_dir_all(&cfg.bt.download_dir).with_context(|| {
+        format!(
+            "failed to create download directory '{}'",
+            cfg.bt.download_dir.display()
+        )
+    })?;
     ensure_dir_0700(&cfg.bt.resume_dir)?;
 
     let db = Database::open(&cfg.db_path())?;
@@ -384,7 +472,7 @@ async fn shutdown_standalone_bundle(bundle: &StandaloneEngineBundle) {
     bundle
         .control
         .registry
-        .shutdown_all(Duration::from_secs(10))
+        .shutdown_all(Duration::from_secs(15))
         .await;
     match tokio::time::timeout(Duration::from_secs(3), bundle.db.checkpoint_truncate()).await {
         Ok(Ok((busy, log, checkpointed))) => {
@@ -402,18 +490,22 @@ async fn shutdown_standalone_bundle(bundle: &StandaloneEngineBundle) {
     }
 }
 
-async fn cmd_serve(config_path: &Path) -> Result<()> {
-    let cfg_peek = StandaloneBtConfig::load(config_path)?;
+async fn cmd_serve(config_path: &Path, qbit_override: Option<bool>) -> Result<()> {
+    let mut cfg_peek = StandaloneBtConfig::load(config_path)?;
+    if let Some(enabled) = qbit_override {
+        cfg_peek.qbit.enabled = enabled;
+        cfg_peek.validate()?;
+    }
     init_tracing(&cfg_peek.daemon.log_format);
 
-    let bundle = boot_standalone_bundle(config_path).await?;
+    let bundle = boot_standalone_bundle(config_path, qbit_override).await?;
     let http_addr = bundle.cfg.parse_http_bind()?;
     let state = HttpState::new(
         Arc::clone(&bundle.control),
         Arc::clone(&bundle.mcp),
         Some(config_path.to_path_buf()),
     );
-    let router = build_router(state, &bundle.cfg.mcp.http_path);
+    let router = build_router(state, &bundle.cfg);
     let listener = TcpListener::bind(http_addr)
         .await
         .with_context(|| format!("failed to bind HTTP listener on {http_addr}"))?;
@@ -423,13 +515,18 @@ async fn cmd_serve(config_path: &Path) -> Result<()> {
         bt_listen = %bundle.cfg.bt.listen_addr,
         require_private_torrents = bundle.cfg.daemon.require_private_torrents,
         public_discovery_compiled = monarr_bt::PUBLIC_DISCOVERY_COMPILED,
+        qbit_enabled = bundle.cfg.qbit.enabled,
+        qbit_url_base = %bundle.cfg.qbit.url_base,
         "monarr-bt standalone daemon started"
     );
 
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("HTTP server failed")?;
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("HTTP server failed")?;
 
     info!("shutdown signal received; draining BT engine and WAL");
     shutdown_standalone_bundle(&bundle).await;
@@ -680,7 +777,7 @@ async fn cmd_mcp(config_path: &Path, connect: Option<&str>) -> Result<()> {
         bail!("MCP over stdio is disabled by [mcp].enable_stdio = false");
     }
 
-    let bundle = boot_standalone_bundle(config_path).await?;
+    let bundle = boot_standalone_bundle(config_path, None).await?;
     let res = bundle.mcp.serve_stdio().await;
     shutdown_standalone_bundle(&bundle).await;
     res.map_err(Into::into)
@@ -898,9 +995,12 @@ mod tests {
         BencodeValue::Dict(root).encode()
     }
 
-    async fn build_test_harness(
+    async fn build_test_harness_with_qbit(
         tmp: &TempDirGuard,
-        token: Option<&str>,
+        mcp_token: Option<&str>,
+        qbit_enabled: bool,
+        qbit_password: Option<&str>,
+        qbit_url_base: &str,
     ) -> (Arc<StandaloneBtControlPlane>, Arc<McpServer>, axum::Router) {
         let mut cfg = StandaloneBtConfig::default();
         cfg.daemon.data_dir = tmp.path.join("data");
@@ -908,7 +1008,10 @@ mod tests {
         cfg.bt.resume_dir = tmp.path.join("resume");
         cfg.bt.listen_addr = "127.0.0.1:0".to_string();
         cfg.daemon.download_roots = vec![cfg.bt.download_dir.clone()];
-        cfg.mcp.auth_token = token.map(SecretString::new);
+        cfg.mcp.auth_token = mcp_token.map(SecretString::new);
+        cfg.qbit.enabled = qbit_enabled;
+        cfg.qbit.password = qbit_password.map(SecretString::new);
+        cfg.qbit.url_base = qbit_url_base.to_string();
         cfg.validate().expect("test config validates");
 
         std::fs::create_dir_all(&cfg.daemon.data_dir).unwrap();
@@ -931,16 +1034,23 @@ mod tests {
         ));
         let router = build_router(
             HttpState::new(Arc::clone(&control), Arc::clone(&mcp), None),
-            &cfg.mcp.http_path,
+            &cfg,
         );
         (control, mcp, router)
+    }
+
+    async fn build_test_harness(
+        tmp: &TempDirGuard,
+        token: Option<&str>,
+    ) -> (Arc<StandaloneBtControlPlane>, Arc<McpServer>, axum::Router) {
+        build_test_harness_with_qbit(tmp, token, false, None, "").await
     }
 
     #[test]
     fn init_creates_0600_config_and_0700_dirs_and_respects_force() {
         let tmp = TempDirGuard::new("init");
         let target = tmp.path.join("workspace");
-        cmd_init(&target, false).expect("init succeeds");
+        cmd_init(&target, false, false, "").expect("init succeeds");
 
         let toml_path = target.join("monarr-bt.toml");
         assert!(toml_path.is_file());
@@ -963,6 +1073,7 @@ mod tests {
         }
 
         let loaded = StandaloneBtConfig::load(&toml_path).expect("generated config loads");
+        assert!(!loaded.qbit.enabled);
         let tok_len = loaded
             .mcp
             .auth_token
@@ -972,13 +1083,17 @@ mod tests {
         assert_eq!(tok_len, 64, "32-byte random hex token must be 64 hex chars");
 
         assert!(
-            cmd_init(&target, false).is_err(),
+            cmd_init(&target, false, false, "").is_err(),
             "must refuse overwrite without --force"
         );
         assert!(
-            cmd_init(&target, true).is_ok(),
-            "must overwrite with --force"
+            cmd_init(&target, true, true, "/qbit/").is_ok(),
+            "must overwrite with --force and --qbit"
         );
+        let qbit_loaded = StandaloneBtConfig::load(&toml_path).expect("qbit config loads");
+        assert!(qbit_loaded.qbit.enabled);
+        assert_eq!(qbit_loaded.qbit.url_base, "/qbit");
+        assert!(qbit_loaded.effective_qbit_password().is_some());
     }
 
     #[tokio::test]
@@ -1164,12 +1279,16 @@ mod tests {
             .patch_config(json!({ "bt": { "blocked_trackers": [] } }))
             .await
             .is_err());
-        control
-            .patch_config(json!({ "bt": { "use_default_strict_whitelist": true } }))
-            .await
-            .expect("enabling use_default_strict_whitelist succeeds");
         assert!(control
             .patch_config(json!({ "bt": { "use_default_strict_whitelist": false } }))
+            .await
+            .is_err());
+        assert!(control
+            .patch_config(json!({ "bt": { "user_agent": "Monarr/0.9.9" } }))
+            .await
+            .is_err());
+        assert!(control
+            .patch_config(json!({ "bt": { "peer_id_prefix": "-MN0999-" } }))
             .await
             .is_err());
         assert!(control
@@ -1526,6 +1645,485 @@ mod tests {
         assert!(m_text.contains("monarr_bt_public_discovery_compiled 0"));
         assert!(!m_text.contains(token));
 
+        // 7. When [qbit].enabled = false, qBit endpoints return 404 and doctor/status reflect disabled state.
+        let qbit_404 = client
+            .get(format!("{base_url}/api/v2/app/version"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(qbit_404.status(), reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(st_json["qbit_compat"]["enabled"], false);
+        assert!(doc_json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "qbit_compat_boundary" && c["status"] == "ok"));
+
         server_task.abort();
+    }
+
+    fn sample_large_torrent_bytes(name: &str, announce: &str, piece_count: usize) -> Vec<u8> {
+        let mut info = BTreeMap::new();
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(name.as_bytes().to_vec()),
+        );
+        info.insert(
+            b"length".to_vec(),
+            BencodeValue::Int((piece_count as i64) * 16384),
+        );
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+        info.insert(
+            b"pieces".to_vec(),
+            BencodeValue::Bytes(vec![0x5A; piece_count * 20]),
+        );
+        info.insert(b"private".to_vec(), BencodeValue::Int(1));
+
+        let mut root = BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(announce.as_bytes().to_vec()),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        BencodeValue::Dict(root).encode()
+    }
+
+    #[tokio::test]
+    async fn qbit_standalone_auth_isolation_lockout_csrf_and_url_base() {
+        let tmp = TempDirGuard::new("qbit-auth");
+        let mcp_token = "mcp-only-bearer-token-0123456789";
+        let qbit_pass = "qbit-only-secret-token-987654321";
+        let (control, _mcp, router) =
+            build_test_harness_with_qbit(&tmp, Some(mcp_token), true, Some(qbit_pass), "/qbit")
+                .await;
+
+        // Runtime config patch must reject mutating qBit boundary settings.
+        for patch in [
+            json!({ "qbit": { "enabled": false } }),
+            json!({ "qbit": { "username": "other" } }),
+            json!({ "qbit": { "password": "new-password-012345" } }),
+            json!({ "qbit": { "url_base": "/other" } }),
+        ] {
+            assert!(
+                control.patch_config(patch.clone()).await.is_err(),
+                "patch_config must reject {patch}"
+            );
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .cookie_store(true)
+            .build()
+            .unwrap();
+
+        // 1. [mcp].auth_token must NOT authenticate qBit API; [qbit].password must NOT authenticate MCP/v1.
+        let wrong_login = client
+            .post(format!("{base_url}/qbit/api/v2/auth/login"))
+            .form(&[("username", "admin"), ("password", mcp_token)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_login.status(), reqwest::StatusCode::OK);
+        assert!(wrong_login
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .is_none());
+        assert_eq!(wrong_login.text().await.unwrap(), "Fails.");
+
+        let mcp_bearer_on_qbit = client
+            .get(format!("{base_url}/qbit/api/v2/app/version"))
+            .bearer_auth(mcp_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mcp_bearer_on_qbit.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let qbit_bearer_on_status = client
+            .get(format!("{base_url}/api/v1/status"))
+            .bearer_auth(qbit_pass)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            qbit_bearer_on_status.status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+
+        // 2. Cross-origin POST /qbit/api/v2/auth/login blocked with 403 CSRF even without SID.
+        let csrf_login = client
+            .post(format!("{base_url}/qbit/api/v2/auth/login"))
+            .header(reqwest::header::ORIGIN, "http://evil.example")
+            .form(&[("username", "admin"), ("password", qbit_pass)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csrf_login.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 3. Valid login sets SID cookie; status reflects active_sessions = 1 & qbit.password source.
+        let ok_login = client
+            .post(format!("{base_url}/qbit/api/v2/auth/login"))
+            .form(&[("username", "admin"), ("password", qbit_pass)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_login.status(), reqwest::StatusCode::OK);
+        assert_eq!(ok_login.text().await.unwrap(), "Ok.");
+
+        let ver = client
+            .get(format!("{base_url}/qbit/api/v2/app/version"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ver.status(), reqwest::StatusCode::OK);
+        assert_eq!(ver.text().await.unwrap(), "v5.0.0");
+
+        let st_json = get_authed_json(&format!("{base_url}/api/v1/status"), Some(mcp_token))
+            .await
+            .unwrap();
+        assert_eq!(st_json["qbit_compat"]["enabled"], true);
+        assert_eq!(st_json["qbit_compat"]["url_base"], "/qbit");
+        assert_eq!(st_json["qbit_compat"]["password_source"], "qbit.password");
+        assert_eq!(st_json["qbit_compat"]["active_sessions"], 1);
+
+        let doc_json = get_authed_json(&format!("{base_url}/api/v1/doctor"), Some(mcp_token))
+            .await
+            .unwrap();
+        assert_eq!(doc_json["ok"], true);
+        assert!(doc_json["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "qbit_compat_boundary" && c["status"] == "ok"));
+
+        // 4. Cross-origin CSRF on cookie-authenticated POST is rejected with 403.
+        let csrf_post = client
+            .post(format!("{base_url}/qbit/api/v2/torrents/pause"))
+            .header(reqwest::header::ORIGIN, "http://127.0.0.1:9999")
+            .form(&[("hashes", "all")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csrf_post.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 5. 5 failed logins from a client IP lock out the 6th attempt with 429 + Retry-After.
+        let raw_client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for _ in 0..5 {
+            let r = raw_client
+                .post(format!("{base_url}/qbit/api/v2/auth/login"))
+                .header("x-forwarded-for", "198.51.100.77")
+                .form(&[("username", "admin"), ("password", "wrong-pw")])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::OK);
+        }
+        let locked = raw_client
+            .post(format!("{base_url}/qbit/api/v2/auth/login"))
+            .header("x-forwarded-for", "198.51.100.77")
+            .form(&[("username", "admin"), ("password", qbit_pass)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(locked.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert!(locked.headers().get(reqwest::header::RETRY_AFTER).is_some());
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn qbit_standalone_enforces_private_ssrf_savepath_large_torrent_hardlink_and_maindata() {
+        let tmp = TempDirGuard::new("qbit-policy");
+        let token = "qbit-test-token-0123456789abcdef";
+        let (control, _mcp, router) =
+            build_test_harness_with_qbit(&tmp, Some(token), true, None, "").await;
+        control
+            .patch_config(json!({
+                "daemon": {
+                    "blocked_trackers": ["evil.tracker"]
+                }
+            }))
+            .await
+            .expect("add blocked_trackers");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .cookie_store(true)
+            .build()
+            .unwrap();
+
+        let login = client
+            .post(format!("{base_url}/api/v2/auth/login"))
+            .form(&[("username", "admin"), ("password", token)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login.status(), reqwest::StatusCode::OK);
+
+        // 1. Rejects magnet:, SSRF, BTN, and blocked_trackers URLs.
+        for blocked_url in [
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:9999/secret.torrent",
+            "https://broadcasthe.net/torrents.php?action=download&id=1",
+            "https://sub.evil.tracker/torrents.php?id=9&passkey=sekret",
+        ] {
+            let res = client
+                .post(format!("{base_url}/api/v2/torrents/add"))
+                .form(&[("urls", blocked_url)])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "must reject URL {blocked_url}"
+            );
+            let txt = res.text().await.unwrap();
+            assert!(!txt.contains("sekret"), "passkey leaked in {txt}");
+        }
+
+        // 2. Rejects private=0 and blocked_trackers .torrent multipart uploads.
+        async fn post_multipart(
+            client: &reqwest::Client,
+            base_url: &str,
+            bytes: Vec<u8>,
+            extra: &[(&str, &str)],
+        ) -> reqwest::Response {
+            let boundary = "----monarrQbitTestBoundary";
+            let mut body = Vec::new();
+            for (k, v) in extra {
+                body.extend_from_slice(
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"torrents\"; filename=\"test.torrent\"\r\nContent-Type: application/x-bittorrent\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(&bytes);
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            client
+                .post(format!("{base_url}/api/v2/torrents/add"))
+                .header(
+                    reqwest::header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(body)
+                .send()
+                .await
+                .unwrap()
+        }
+
+        let pub_bytes = sample_torrent_bytes("pub-iso", "https://good.tracker/announce", false);
+        assert_eq!(
+            post_multipart(&client, &base_url, pub_bytes, &[("paused", "true")])
+                .await
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+
+        let blk_bytes = sample_torrent_bytes(
+            "blk-rel",
+            "https://sub.evil.tracker/announce?passkey=tok999",
+            true,
+        );
+        let blk_resp = post_multipart(&client, &base_url, blk_bytes, &[("paused", "true")]).await;
+        assert_eq!(blk_resp.status(), reqwest::StatusCode::FORBIDDEN);
+        assert!(!blk_resp.text().await.unwrap().contains("tok999"));
+
+        // 3. Rejects outside-root savepath and broken symlinks.
+        let priv_bytes = sample_torrent_bytes("priv-rel", "https://good.tracker/announce", true);
+        let outside = tmp.path.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        assert_eq!(
+            post_multipart(
+                &client,
+                &base_url,
+                priv_bytes.clone(),
+                &[("paused", "true"), ("savepath", outside.to_str().unwrap())],
+            )
+            .await
+            .status(),
+            reqwest::StatusCode::BAD_REQUEST
+        );
+
+        #[cfg(unix)]
+        {
+            let broken = tmp.path.join("downloads").join("broken_escape");
+            std::os::unix::fs::symlink(outside.join("missing"), &broken).unwrap();
+            assert_eq!(
+                post_multipart(
+                    &client,
+                    &base_url,
+                    priv_bytes,
+                    &[("paused", "true"), ("savepath", broken.to_str().unwrap())],
+                )
+                .await
+                .status(),
+                reqwest::StatusCode::BAD_REQUEST
+            );
+        }
+
+        // 4. Accepts >2 MiB private=1 .torrent while /mcp remains capped at 2 MiB (413).
+        let large_bytes = sample_large_torrent_bytes(
+            "Large.Private.Release",
+            "https://good.tracker/ann",
+            125_000,
+        );
+        assert!(large_bytes.len() > 2 * 1024 * 1024);
+        let large_res =
+            post_multipart(&client, &base_url, large_bytes, &[("paused", "true")]).await;
+        assert_eq!(large_res.status(), reqwest::StatusCode::OK);
+
+        let oversized_mcp = vec![b' '; MAX_MCP_MESSAGE_BYTES + 1024];
+        let mcp_413 = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(oversized_mcp)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mcp_413.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 5. setPreferences {"dht": true} -> 403 Forbidden.
+        let dht_res = client
+            .post(format!("{base_url}/api/v2/app/setPreferences"))
+            .body(r#"{"dht":true}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dht_res.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 6. sync/maindata rid=0 -> rid=1 delta sync.
+        let md0: Value = client
+            .get(format!("{base_url}/api/v2/sync/maindata?rid=0"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(md0["full_update"], true);
+        let rid1 = md0["rid"].as_u64().unwrap();
+        assert_eq!(rid1, 1);
+        let torrents_map = md0["torrents"].as_object().unwrap();
+        assert_eq!(torrents_map.len(), 1);
+        let added_hash = torrents_map.keys().next().unwrap().clone();
+
+        let md1: Value = client
+            .get(format!("{base_url}/api/v2/sync/maindata?rid={rid1}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(md1["full_update"], false);
+        assert_eq!(md1["rid"], 2);
+
+        // 7. deleteFiles=true maps strictly to SafeHardlink, preserving hardlinked library files.
+        let dl_file = tmp.path.join("downloads").join("Large.Private.Release");
+        std::fs::write(&dl_file, b"golden-media-bytes").unwrap();
+        let lib_file = tmp.path.join("library_hardlink.bin");
+        std::fs::hard_link(&dl_file, &lib_file).unwrap();
+
+        let del_res = client
+            .post(format!("{base_url}/api/v2/torrents/delete"))
+            .form(&[("hashes", added_hash.as_str()), ("deleteFiles", "true")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            std::fs::read(&lib_file).expect("hardlink sibling must survive deleteFiles=true"),
+            b"golden-media-bytes"
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn boot_preserves_download_dir_permissions_and_cli_qbit_override_fails_closed() {
+        let tmp = TempDirGuard::new("boot-perms");
+        let data_dir = tmp.path.join("data");
+        let dl_dir = tmp.path.join("shared_downloads");
+        let resume_dir = data_dir.join("bt-resume");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dl_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let cfg_path = tmp.path.join("monarr-bt.toml");
+        let toml_raw = format!(
+            r#"
+[daemon]
+data_dir = "{}"
+download_roots = ["{}"]
+
+[bt]
+listen_addr = "127.0.0.1:0"
+download_dir = "{}"
+resume_dir = "{}"
+"#,
+            data_dir.display(),
+            dl_dir.display(),
+            dl_dir.display(),
+            resume_dir.display(),
+        );
+        std::fs::write(&cfg_path, toml_raw).unwrap();
+
+        // --qbit CLI override must fail closed when no password or mcp.auth_token is configured.
+        let fail_closed = boot_standalone_bundle(&cfg_path, Some(true)).await;
+        assert!(fail_closed.is_err());
+
+        // Normal boot keeps existing download_dir 0755 permissions intact while securing data_dir/resume_dir 0700.
+        let bundle = boot_standalone_bundle(&cfg_path, None)
+            .await
+            .expect("boot succeeds");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dl_mode = std::fs::metadata(&dl_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                dl_mode, 0o755,
+                "download_dir mode must not be forced to 0700"
+            );
+            let data_mode = std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(data_mode, 0o700);
+            let res_mode = std::fs::metadata(&resume_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(res_mode, 0o700);
+        }
+        shutdown_standalone_bundle(&bundle).await;
     }
 }

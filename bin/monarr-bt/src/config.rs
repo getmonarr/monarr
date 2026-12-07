@@ -1,8 +1,10 @@
 use monarr_bt::net_guard::validate_interface_name;
-use monarr_bt::policy::{generate_honest_peer_id, validate_honest_user_agent};
+use monarr_bt::policy::{
+    compiled_wire_identity, generate_honest_peer_id, validate_honest_user_agent,
+};
 use monarr_core::config::{BtNativeConfig, McpConfig, PrivateTrackerMode};
 use monarr_core::secret::redact_json_secrets;
-use monarr_core::{MonarrError, Result};
+use monarr_core::{MonarrError, Result, SecretString};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::net::SocketAddr;
@@ -38,6 +40,29 @@ impl Default for DaemonConfig {
     }
 }
 
+/// Optional qBittorrent WebAPI v2 compatibility server settings (`[qbit]`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QbitConfig {
+    pub enabled: bool,
+    pub username: String,
+    pub password: Option<SecretString>,
+    pub url_base: String,
+    pub cookie_secure: bool,
+}
+
+impl Default for QbitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            username: "admin".to_string(),
+            password: None,
+            url_base: String::new(),
+            cookie_secure: false,
+        }
+    }
+}
+
 /// Standalone `monarr-bt` configuration loaded from `monarr-bt.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -53,6 +78,8 @@ pub struct StandaloneBtConfig {
         deserialize_with = "deserialize_standalone_mcp_config"
     )]
     pub mcp: McpConfig,
+    #[serde(default)]
+    pub qbit: QbitConfig,
 }
 
 impl Default for StandaloneBtConfig {
@@ -65,19 +92,24 @@ impl Default for StandaloneBtConfig {
             daemon,
             bt,
             mcp: default_standalone_mcp_config(),
+            qbit: QbitConfig::default(),
         }
     }
 }
 
 pub fn default_standalone_bt_config() -> BtNativeConfig {
     let data_dir = PathBuf::from(DEFAULT_DATA_DIR);
+    let (wire_ua, wire_prefix) = compiled_wire_identity()
+        .unwrap_or_else(|_| ("Monarr/0.1.0".to_string(), "-MN0100-".to_string()));
     BtNativeConfig {
         listen_addr: "0.0.0.0:6881".to_string(),
         download_dir: data_dir.join("downloads"),
         resume_dir: data_dir.join("bt-resume"),
+        peer_id_prefix: wire_prefix,
+        user_agent: wire_ua,
         private_tracker_mode: PrivateTrackerMode::AlwaysStrict,
         require_private_torrents: true,
-        use_default_strict_whitelist: false,
+        use_default_strict_whitelist: true,
         blocked_trackers: Vec::new(),
         enable_dht_public: false,
         enable_pex_public: false,
@@ -242,13 +274,36 @@ impl StandaloneBtConfig {
                 .mcp
                 .auth_token
                 .as_ref()
-                .map(|s| s.expose_secret().trim())
-                .is_some_and(|tok| {
-                    tok.len() >= MIN_NON_LOOPBACK_TOKEN_LEN && !tok.chars().any(char::is_whitespace)
-                });
+                .is_some_and(is_strong_non_loopback_secret);
             if !valid_token {
                 return Err(MonarrError::Policy(format!(
                     "refusing non-loopback [daemon].http_bind '{}' without [mcp].auth_token (>= {MIN_NON_LOOPBACK_TOKEN_LEN} non-whitespace chars)",
+                    self.daemon.http_bind
+                )));
+            }
+        }
+
+        let qbit_user = self.qbit.username.trim().to_string();
+        if qbit_user.is_empty() {
+            return Err(MonarrError::Config(
+                "[qbit].username must not be empty".into(),
+            ));
+        }
+        self.qbit.username = qbit_user;
+
+        let mcp_norm = self.mcp.http_path.trim().trim_end_matches('/').to_string();
+        self.qbit.url_base = normalize_and_validate_qbit_url_base(&self.qbit.url_base, &mcp_norm)?;
+
+        if self.qbit.enabled {
+            let Some(qbit_pw) = self.effective_qbit_password() else {
+                return Err(MonarrError::Policy(
+                    "refusing startup with [qbit].enabled = true without [qbit].password or [mcp].auth_token (anonymous qBit API is forbidden)"
+                        .into(),
+                ));
+            };
+            if !http_addr.ip().is_loopback() && !is_strong_non_loopback_secret(qbit_pw) {
+                return Err(MonarrError::Policy(format!(
+                    "refusing non-loopback [daemon].http_bind '{}' with [qbit].enabled = true without strong qBit password (>= {MIN_NON_LOOPBACK_TOKEN_LEN} non-whitespace chars)",
                     self.daemon.http_bind
                 )));
             }
@@ -287,6 +342,18 @@ impl StandaloneBtConfig {
 
         validate_honest_user_agent(&self.bt.user_agent)?;
         generate_honest_peer_id(&self.bt.peer_id_prefix)?;
+        let (compiled_ua, compiled_prefix) = compiled_wire_identity()?;
+        if self.bt.user_agent != compiled_ua || self.bt.peer_id_prefix != compiled_prefix {
+            tracing::warn!(
+                configured_ua = %self.bt.user_agent,
+                configured_prefix = %self.bt.peer_id_prefix,
+                compiled_ua = %compiled_ua,
+                compiled_prefix = %compiled_prefix,
+                "overriding legacy TOML wire identity with compiled binary identity"
+            );
+            self.bt.user_agent = compiled_ua;
+            self.bt.peer_id_prefix = compiled_prefix;
+        }
 
         if let Some(ref iface) = self.bt.bind_interface {
             if !iface.trim().is_empty() {
@@ -358,6 +425,21 @@ impl StandaloneBtConfig {
         self.daemon.data_dir.join("monarr-bt.db")
     }
 
+    /// Return the effective qBittorrent WebAPI password (`[qbit].password` if non-empty,
+    /// otherwise `[mcp].auth_token` if non-empty).
+    pub fn effective_qbit_password(&self) -> Option<&SecretString> {
+        self.qbit
+            .password
+            .as_ref()
+            .filter(|s| !s.expose_secret().trim().is_empty())
+            .or_else(|| {
+                self.mcp
+                    .auth_token
+                    .as_ref()
+                    .filter(|s| !s.expose_secret().trim().is_empty())
+            })
+    }
+
     pub fn effective_download_roots(&self) -> Vec<PathBuf> {
         let roots: Vec<PathBuf> = self
             .daemon
@@ -390,13 +472,16 @@ impl StandaloneBtConfig {
         let prev = self.clone();
         let mut updated: Self = serde_json::from_value(current)
             .map_err(|e| MonarrError::Config(format!("invalid config patch: {e}")))?;
-        if let Some(ref tok) = updated.mcp.auth_token {
-            if tok.expose_secret() == "[REDACTED]" {
-                updated.mcp.auth_token = prev.mcp.auth_token.clone();
-            }
-        } else if patch.pointer("/mcp/auth_token").and_then(Value::as_str) == Some("[REDACTED]") {
-            updated.mcp.auth_token = prev.mcp.auth_token.clone();
-        }
+        preserve_redacted_secret(
+            &mut updated.mcp.auth_token,
+            &prev.mcp.auth_token,
+            patch.pointer("/mcp/auth_token"),
+        );
+        preserve_redacted_secret(
+            &mut updated.qbit.password,
+            &prev.qbit.password,
+            patch.pointer("/qbit/password"),
+        );
         updated.validate()?;
         *self = updated;
         if self.daemon.require_private_torrents {
@@ -424,14 +509,78 @@ fn toml_path_literal(path: &Path) -> String {
     serde_json::to_string(&path.display().to_string()).unwrap_or_else(|_| "\"\"".to_string())
 }
 
-/// Render a well-commented standalone `monarr-bt.toml` configuration for `monarr-bt init`.
-pub fn render_annotated_example_toml(token: &str, data_dir: &Path) -> String {
+fn is_strong_non_loopback_secret(secret: &SecretString) -> bool {
+    let tok = secret.expose_secret().trim();
+    tok.len() >= MIN_NON_LOOPBACK_TOKEN_LEN && !tok.chars().any(char::is_whitespace)
+}
+
+fn preserve_redacted_secret(
+    updated: &mut Option<SecretString>,
+    prev: &Option<SecretString>,
+    patch_val: Option<&Value>,
+) {
+    if let Some(ref tok) = updated {
+        if tok.expose_secret() == "[REDACTED]" {
+            *updated = prev.clone();
+        }
+    } else if patch_val.and_then(Value::as_str) == Some("[REDACTED]") {
+        *updated = prev.clone();
+    }
+}
+
+fn normalize_and_validate_qbit_url_base(raw: &str, mcp_http_path: &str) -> Result<String> {
+    if raw.chars().any(char::is_whitespace) || raw.contains('?') || raw.contains('#') {
+        return Err(MonarrError::Config(format!(
+            "invalid [qbit].url_base '{raw}'; must not contain whitespace, '?', or '#'"
+        )));
+    }
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    if !raw.starts_with('/') {
+        return Err(MonarrError::Config(format!(
+            "invalid [qbit].url_base '{raw}'; must be empty or start with '/'"
+        )));
+    }
+    if raw.contains("//") {
+        return Err(MonarrError::Config(format!(
+            "invalid [qbit].url_base '{raw}'; must not contain '//'"
+        )));
+    }
+    let norm = raw.trim_end_matches('/');
+    if norm.is_empty() {
+        return Ok(String::new());
+    }
+    for reserved in ["/api/v1", "/healthz", "/metrics", "/mcp", mcp_http_path] {
+        if reserved.is_empty() {
+            continue;
+        }
+        if norm == reserved
+            || norm.starts_with(&format!("{reserved}/"))
+            || reserved.starts_with(&format!("{norm}/api/v2"))
+        {
+            return Err(MonarrError::Config(format!(
+                "invalid [qbit].url_base '{norm}'; collides with reserved daemon route '{reserved}'"
+            )));
+        }
+    }
+    Ok(norm.to_string())
+}
+
+/// Render a well-commented standalone `monarr-bt.toml` configuration with optional `[qbit]` settings.
+pub fn render_annotated_example_toml_with_options(
+    token: &str,
+    data_dir: &Path,
+    qbit_enabled: bool,
+    qbit_url_base: &str,
+) -> String {
     let downloads_dir = data_dir.join("downloads");
     let resume_dir = data_dir.join("bt-resume");
     let data_lit = toml_path_literal(data_dir);
     let dl_lit = toml_path_literal(&downloads_dir);
     let resume_lit = toml_path_literal(&resume_dir);
     let tok_lit = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
+    let qbit_base_lit = serde_json::to_string(qbit_url_base).unwrap_or_else(|_| "\"\"".to_string());
 
     format!(
         r#"# monarr-bt standalone private-tracker BitTorrent + MCP configuration
@@ -458,15 +607,14 @@ listen_addr = "0.0.0.0:6881"
 download_dir = {dl_lit}
 resume_dir = {resume_lit}
 max_peers_per_torrent = 50
-# Honest client identification per private-tracker staff compliance rules.
-peer_id_prefix = "-MN0100-"
-user_agent = "Monarr/0.1.0"
+# Wire identity (User-Agent + -MNxxxx- Peer-ID prefix) is compile-time immutable
+# and derived directly from the binary version to prevent config impersonation.
 # Always keep DHT, PEX, LSD, BEP-10, and WebSeeds hard-disabled engine-wide.
 private_tracker_mode = "always_strict"
 require_private_torrents = true
-# Opt-in strict-whitelist interlock for broadcasthe.net, landof.tv, passthepopcorn.me.
-# Set true to block those domains unless explicitly listed in approved_private_trackers.
-use_default_strict_whitelist = false
+# Built-in strict-whitelist interlock for broadcasthe.net, landof.tv, passthepopcorn.me.
+# Stays enabled by default until explicit staff whitelisting is granted.
+use_default_strict_whitelist = true
 blocked_trackers = []
 approved_private_trackers = []
 enable_dht_public = false
@@ -500,6 +648,17 @@ require_explicit_confirm_for_destructive = true
 fence_untrusted_data = true
 # Standalone least-privilege MCP toolsets (excludes media/plex/livetv/arr/guardian/email/youtube).
 toolsets = ["core", "bt", "transfers"]
+
+[qbit]
+# Optional qBittorrent WebAPI v2 compatibility server for Sonarr, Radarr, and cross-seed.
+# Disabled by default; enable via `monarr-bt init --qbit` or `monarr-bt serve --qbit`.
+enabled = {qbit_enabled}
+username = "admin"
+# Optional dedicated qBit password; falls back to [mcp].auth_token when omitted/empty.
+# password = ""
+# Optional URL base prefix (e.g. "/qbit"); leave "" to mount /api/v2/* at root.
+url_base = {qbit_base_lit}
+cookie_secure = false
 "#
     )
 }
@@ -525,7 +684,7 @@ mod tests {
         assert!(!std::hint::black_box(monarr_bt::PUBLIC_DISCOVERY_COMPILED));
         assert!(cfg.daemon.require_private_torrents);
         assert!(cfg.bt.require_private_torrents);
-        assert!(!cfg.bt.use_default_strict_whitelist);
+        assert!(cfg.bt.use_default_strict_whitelist);
         assert!(cfg.bt.blocked_trackers.is_empty());
         assert_eq!(
             cfg.bt.private_tracker_mode,
@@ -621,7 +780,8 @@ read_only = true
     #[test]
     fn rendered_example_toml_round_trips_and_validates() {
         let tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let rendered = render_annotated_example_toml(tok, Path::new("/tmp/bt-init"));
+        let rendered =
+            render_annotated_example_toml_with_options(tok, Path::new("/tmp/bt-init"), false, "");
         let parsed = StandaloneBtConfig::from_toml_str(&rendered)
             .expect("rendered config must parse and validate");
         assert_eq!(
@@ -634,7 +794,7 @@ read_only = true
         );
         assert!(parsed.daemon.require_private_torrents);
         assert!(parsed.bt.require_private_torrents);
-        assert!(!parsed.bt.use_default_strict_whitelist);
+        assert!(parsed.bt.use_default_strict_whitelist);
         assert!(parsed.bt.blocked_trackers.is_empty());
         assert_eq!(
             parsed.daemon.download_roots,
@@ -667,5 +827,115 @@ require_private_torrents = false
         let relaxed_cfg = StandaloneBtConfig::from_toml_str(relaxed).expect("relaxed validates");
         assert!(!relaxed_cfg.daemon.require_private_torrents);
         assert!(!relaxed_cfg.bt.require_private_torrents);
+    }
+
+    #[test]
+    fn qbit_config_enforces_password_username_url_base_and_redaction() {
+        // 1. Fail closed on loopback when qbit.enabled = true without any password/token.
+        let mut cfg = StandaloneBtConfig::default();
+        cfg.qbit.enabled = true;
+        cfg.qbit.password = None;
+        cfg.mcp.auth_token = None;
+        assert!(
+            cfg.validate().is_err(),
+            "anonymous qBit API must fail closed"
+        );
+
+        // 2. Falls back to [mcp].auth_token when [qbit].password is empty/whitespace.
+        cfg.mcp.auth_token = Some(SecretString::new("mcp-token-0123456789"));
+        cfg.qbit.password = Some(SecretString::new("   "));
+        cfg.validate().expect("falls back to mcp.auth_token");
+        assert_eq!(
+            cfg.effective_qbit_password()
+                .map(SecretString::expose_secret),
+            Some("mcp-token-0123456789")
+        );
+
+        // 3. Dedicated [qbit].password takes precedence over [mcp].auth_token.
+        cfg.qbit.password = Some(SecretString::new("qbit-pass-0123456789"));
+        cfg.validate().expect("dedicated password validates");
+        assert_eq!(
+            cfg.effective_qbit_password()
+                .map(SecretString::expose_secret),
+            Some("qbit-pass-0123456789")
+        );
+
+        // 4. Non-loopback bind rejects weak qBit password (< 16 chars) even if mcp.auth_token is strong.
+        cfg.daemon.http_bind = "0.0.0.0:8790".to_string();
+        cfg.qbit.password = Some(SecretString::new("short"));
+        assert!(cfg.validate().is_err());
+
+        cfg.qbit.password = Some(SecretString::new("qbit-strong-secret-1234"));
+        cfg.validate()
+            .expect("strong non-loopback qBit password passes");
+
+        // 5. Empty username rejected.
+        cfg.qbit.username = "  ".to_string();
+        assert!(cfg.validate().is_err());
+        cfg.qbit.username = "admin".to_string();
+
+        // 6. url_base validation and normalization.
+        for bad in [
+            "qbit",
+            "/qbit?foo=1",
+            "/qbit#frag",
+            "/qbit bad",
+            "/api/v1",
+            "/api/v1/sub",
+            "/healthz",
+            "/metrics",
+            "/mcp",
+        ] {
+            cfg.qbit.url_base = bad.to_string();
+            assert!(cfg.validate().is_err(), "url_base '{bad}' must be rejected");
+        }
+        cfg.qbit.url_base = "/qbit/".to_string();
+        cfg.validate().expect("trailing slash normalized");
+        assert_eq!(cfg.qbit.url_base, "/qbit");
+
+        cfg.qbit.url_base = "/".to_string();
+        cfg.validate().expect("root slash normalized to empty");
+        assert_eq!(cfg.qbit.url_base, "");
+
+        // 7. Redaction and patch preservation for [qbit].password.
+        let redacted = cfg.to_redacted_json().expect("redact");
+        assert_eq!(redacted["qbit"]["password"], "[REDACTED]");
+        cfg.apply_json_patch(&serde_json::json!({
+            "qbit": {
+                "password": "[REDACTED]",
+                "cookie_secure": true
+            }
+        }))
+        .expect("patch preserving [REDACTED] password");
+        assert_eq!(
+            cfg.qbit.password.as_ref().map(SecretString::expose_secret),
+            Some("qbit-strong-secret-1234")
+        );
+        assert!(cfg.qbit.cookie_secure);
+    }
+
+    #[test]
+    fn validate_overrides_legacy_monarr_identity_and_rejects_spoof() {
+        let legacy = r#"
+[bt]
+user_agent = "Monarr/0.0.9"
+peer_id_prefix = "-MN0009-"
+"#;
+        let parsed = StandaloneBtConfig::from_toml_str(legacy).expect("legacy monarr ID overrides");
+        let (compiled_ua, compiled_prefix) = compiled_wire_identity().expect("compiled id");
+        assert_eq!(parsed.bt.user_agent, compiled_ua);
+        assert_eq!(parsed.bt.peer_id_prefix, compiled_prefix);
+
+        let spoof_ua = r#"
+[bt]
+user_agent = "qBittorrent/5.0.4"
+"#;
+        assert!(StandaloneBtConfig::from_toml_str(spoof_ua).is_err());
+
+        let spoof_prefix = r#"
+[bt]
+peer_id_prefix = "-qB5040-"
+"#;
+        assert!(StandaloneBtConfig::from_toml_str(spoof_prefix).is_err());
     }
 }

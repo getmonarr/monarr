@@ -2,11 +2,27 @@ networks:
   bt_lab_isolated:
     driver: bridge
     internal: true
+    ipam:
+      config:
+        - subnet: "${BT_LAB_SUBNET:-172.30.240.0/24}"
 
 services:
+  net_anchor:
+    image: alpine:3.21
+    command: ["sleep", "infinity"]
+    init: true
+    mem_limit: 32m
+    memswap_limit: 32m
+    networks:
+      bt_lab_isolated:
+        aliases:
+          - monarr-bt
+
   tracker_oracle:
     image: python:3.12-alpine
-    container_name: monarr-bt-interop-oracle
+    user: "${LAB_UID:-1000}:${LAB_GID:-1000}"
+    mem_limit: 128m
+    memswap_limit: 128m
     command:
       - python3
       - /lab/tracker_oracle.py
@@ -18,6 +34,10 @@ services:
       - /torrents
       - --log
       - /logs/announces.jsonl
+      - --interval
+      - "15"
+      - --min-interval
+      - "5"
     volumes:
       - ./tracker_oracle.py:/lab/tracker_oracle.py:ro
       - ${LAB_DIR:-./.lab_state}/torrents:/torrents:ro
@@ -36,56 +56,70 @@ services:
       timeout: 3s
       retries: 15
 
-  monarr-bt:
-    build:
-      context: ../..
-      dockerfile: deploy/monarr-bt/Dockerfile
-    container_name: monarr-bt-interop-client
-    user: "1000:1000"
-    stop_grace_period: 15s
-    depends_on:
-      tracker_oracle:
-        condition: service_healthy
-    command: ["serve", "--config", "/config/monarr-bt.toml"]
-    volumes:
-      - ${LAB_DIR:-./.lab_state}/monarr-config:/config:rw
-      - ${LAB_DIR:-./.lab_state}/monarr-data:/downloads:rw
-      - ${LAB_DIR:-./.lab_state}/torrents:/torrents:ro
-    networks:
-      - bt_lab_isolated
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8790/healthz"]
-      interval: 2s
-      timeout: 3s
-      retries: 15
-
   tcpdump:
     build:
       context: .
       dockerfile_inline: |
         FROM alpine:3.21
         RUN apk add --no-cache tcpdump
-    container_name: monarr-bt-interop-tcpdump
-    network_mode: "service:monarr-bt"
+        ENTRYPOINT ["tcpdump"]
+    network_mode: "service:net_anchor"
+    cap_drop:
+      - ALL
     cap_add:
       - NET_RAW
       - NET_ADMIN
+      - DAC_OVERRIDE
+      - SETUID
+      - SETGID
     depends_on:
-      monarr-bt:
-        condition: service_healthy
-    command: ["-i", "eth0", "-U", "-s", "0", "-w", "/logs/monarr-bt.pcap"]
+      net_anchor:
+        condition: service_started
+    command: ["-Z", "root", "-i", "eth0", "-U", "-s", "0", "-w", "/logs/monarr-bt.pcap"]
     volumes:
       - ${LAB_DIR:-./.lab_state}/logs:/logs:rw
 
+  monarr-bt:
+    image: ${MONARR_BT_LAB_IMAGE:-monarr-bt:interop}
+    build:
+      context: ../..
+      dockerfile: deploy/monarr-bt/Dockerfile
+    user: "${LAB_UID:-1000}:${LAB_GID:-1000}"
+    mem_limit: 256m
+    memswap_limit: 256m
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 15s
+    network_mode: "service:net_anchor"
+    depends_on:
+      tracker_oracle:
+        condition: service_healthy
+      tcpdump:
+        condition: service_started
+    command: ["serve", "--config", "/config/monarr-bt.toml"]
+    volumes:
+      - ${LAB_DIR:-./.lab_state}/monarr-config:/config:rw
+      - ${LAB_DIR:-./.lab_state}/monarr-data:/downloads:rw
+      - ${LAB_DIR:-./.lab_state}/torrents:/torrents:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8790/healthz"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
   qbittorrent:
-    image: lscr.io/linuxserver/qbittorrent:latest
-    container_name: monarr-bt-interop-qbit
+    image: lscr.io/linuxserver/qbittorrent:5.0.4
     depends_on:
       tracker_oracle:
         condition: service_healthy
     environment:
-      PUID: "1000"
-      PGID: "1000"
+      PUID: "${LAB_UID:-1000}"
+      PGID: "${LAB_GID:-1000}"
       TZ: "UTC"
       WEBUI_PORT: "8080"
       TORRENTING_PORT: "6882"
@@ -97,14 +131,13 @@ services:
       - bt_lab_isolated
 
   transmission:
-    image: lscr.io/linuxserver/transmission:latest
-    container_name: monarr-bt-interop-transmission
+    image: lscr.io/linuxserver/transmission:4.0.6
     depends_on:
       tracker_oracle:
         condition: service_healthy
     environment:
-      PUID: "1000"
-      PGID: "1000"
+      PUID: "${LAB_UID:-1000}"
+      PGID: "${LAB_GID:-1000}"
       TZ: "UTC"
     volumes:
       - ${LAB_DIR:-./.lab_state}/tr-config:/config:rw

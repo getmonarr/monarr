@@ -1,0 +1,35 @@
+# Build outputs & caches
+target/
+target-wasm/
+crates/*/target/
+**/*.rs.bk
+*.pyc
+__pycache__/
+
+# Version control & local agent/IDE state
+.git/
+.agents/
+.claude/
+.turbocalm_vault/
+.DS_Store
+
+# Temporary, log, capture & soak artifacts
+tmp/
+*.log
+*.pcap
+*.jsonl
+soak-run/
+
+# Local runtime state, databases & operator configs (secrets)
+monarr-data/
+monarr-bt-data/
+*.db
+*.db-wal
+*.db-shm
+*.db*
+monarr*.toml
+!monarr.example.toml
+!deploy/monarr-bt/monarr-bt.example.toml
+
+# Private compliance/tracker research never enters build contexts or release images
+docs/private-trackers/

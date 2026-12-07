@@ -18,13 +18,13 @@ blocked_trackers = []
 listen_addr = "0.0.0.0:6881"
 download_dir = "./monarr-bt-data/downloads"
 resume_dir = "./monarr-bt-data/bt-resume"
-peer_id_prefix = "-MN0100-"
-user_agent = "Monarr/0.1.0"
+# Wire identity (peer_id prefix -MNxxxx- and User-Agent Monarr/X.Y.Z) is compile-time
+# immutable and derived from the binary version; it cannot be overridden via config.
 
 # BEP-27 strict private isolation (public discovery compiled out by default).
 private_tracker_mode = "always_strict"
 require_private_torrents = true
-use_default_strict_whitelist = false
+use_default_strict_whitelist = true
 blocked_trackers = []
 approved_private_trackers = []
 enable_dht_public = false
@@ -65,3 +65,12 @@ require_explicit_confirm_for_destructive = true
 fence_untrusted_data = true
 # Standalone least-privilege toolsets (excludes media/plex/livetv/*arr tools):
 toolsets = ["core", "bt", "transfers"]
+
+# Optional qBittorrent /api/v2/* compatibility shim for Sonarr, Radarr, and cross-seed.
+# When enabled = true, set password (or it falls back to [mcp].auth_token).
+# [qbit]
+# enabled = false
+# username = "admin"
+# password = "replace-with-strong-qbit-password"
+# url_base = ""
+# cookie_secure = false

@@ -1,6 +1,6 @@
 [Unit]
 Description=monarr-bt Standalone Private-Tracker BitTorrent & MCP Daemon
-Documentation=https://github.com/monarr/monarr
+Documentation=https://github.com/getmonarr/monarr
 After=network-online.target
 Wants=network-online.target
 

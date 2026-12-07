@@ -108,6 +108,13 @@ fn is_strict_whitelist_domain_entry(raw: &str) -> bool {
         .any(|restricted| host_matches_domain(raw, restricted))
 }
 
+/// Validate a tracker or remote `.torrent` download URL against both `[daemon].blocked_trackers`
+/// and `monarr_bt::policy::check_tracker_url_policy`.
+pub fn check_tracker_and_daemon_url_policy(raw_url: &str, cfg: &StandaloneBtConfig) -> Result<()> {
+    check_blocked_trackers_urls(&[raw_url.to_string()], &cfg.daemon.blocked_trackers)?;
+    check_tracker_url_policy(raw_url, &cfg.bt)
+}
+
 fn check_blocked_trackers_urls(urls: &[String], blocked_trackers: &[String]) -> Result<()> {
     if blocked_trackers.is_empty() {
         return Ok(());
@@ -270,6 +277,34 @@ fn validate_config_patch_policy(
     {
         return Err(MonarrError::Policy(
             "enabling public discovery flags (DHT/PEX/LSD/WebSeeds) in standalone monarr-bt is forbidden"
+                .into(),
+        ));
+    }
+
+    if patch.pointer("/bt/user_agent").is_some()
+        || patch.pointer("/bt/peer_id_prefix").is_some()
+        || candidate.bt.user_agent != current.bt.user_agent
+        || candidate.bt.peer_id_prefix != current.bt.peer_id_prefix
+    {
+        return Err(MonarrError::Policy(
+            "modifying bt.user_agent or bt.peer_id_prefix via runtime config patch is forbidden; wire identity is compile-time immutable"
+                .into(),
+        ));
+    }
+
+    let qbit_pw_changed = candidate.qbit.password.as_ref().map(|s| s.expose_secret())
+        != current.qbit.password.as_ref().map(|s| s.expose_secret());
+    let qbit_pw_probed = patch
+        .pointer("/qbit/password")
+        .is_some_and(|v| v.as_str() != Some("[REDACTED]"));
+    if candidate.qbit.enabled != current.qbit.enabled
+        || candidate.qbit.username != current.qbit.username
+        || candidate.qbit.url_base != current.qbit.url_base
+        || qbit_pw_changed
+        || qbit_pw_probed
+    {
+        return Err(MonarrError::Policy(
+            "modifying qbit.enabled, qbit.username, qbit.password, or qbit.url_base via runtime config patch is forbidden; edit monarr-bt.toml directly and restart"
                 .into(),
         ));
     }
@@ -501,8 +536,7 @@ impl ControlPlane for StandaloneBtControlPlane {
         let cfg = self.config.read().await.clone();
 
         if let Some(ref hint) = req.tracker_hint {
-            check_blocked_trackers_urls(&[hint.clone()], &cfg.daemon.blocked_trackers)?;
-            check_tracker_url_policy(hint, &cfg.bt)?;
+            check_tracker_and_daemon_url_policy(hint, &cfg)?;
         }
 
         match &req.source {

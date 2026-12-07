@@ -1,0 +1,709 @@
+name: monarr-bt Release
+
+on:
+  push:
+    tags:
+      - "monarr-bt-v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  pre-flight-verify:
+    name: Pre-Flight Tag, Identity, Audit & Interop Gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.tag_meta.outputs.version }}
+      prerelease: ${{ steps.tag_meta.outputs.prerelease }}
+      user_agent: ${{ steps.tag_meta.outputs.user_agent }}
+      peer_id_prefix: ${{ steps.tag_meta.outputs.peer_id_prefix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Verify tag matches crate versions and immutable wire identity
+        id: tag_meta
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys, tomllib
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          m_tag = re.fullmatch(r"monarr-bt-v(\d+)\.(\d+)\.(\d+)", tag)
+          if not m_tag:
+              sys.exit(f"ERROR: tag '{tag}' must strictly match 'monarr-bt-vM.m.p' with no prerelease/build suffix")
+
+          major, minor, patch = (int(x) for x in m_tag.groups())
+          version = f"{major}.{minor}.{patch}"
+          for comp_name, val, raw in [("major", major, m_tag.group(1)), ("minor", minor, m_tag.group(2)), ("patch", patch, m_tag.group(3))]:
+              if len(raw) > 1 and raw.startswith("0"):
+                  sys.exit(f"ERROR: leading zero in {comp_name} component of '{tag}'")
+          if major > 9 or minor > 9 or patch > 99:
+              sys.exit(f"ERROR: version '{version}' exceeds -MNxxxx- 4-digit limits (M<=9, m<=9, p<=99)")
+
+          root_toml = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          ws_version = root_toml.get("workspace", {}).get("package", {}).get("version")
+
+          def resolve_pkg_version(manifest_path: str) -> str:
+              pkg = tomllib.loads(Path(manifest_path).read_text(encoding="utf-8")).get("package", {})
+              v = pkg.get("version")
+              if isinstance(v, dict) and v.get("workspace") is True:
+                  return str(ws_version)
+              return str(v)
+
+          bt_ver = resolve_pkg_version("crates/monarr-bt/Cargo.toml")
+          cli_ver = resolve_pkg_version("bin/monarr-bt/Cargo.toml")
+          if bt_ver != version or cli_ver != version:
+              sys.exit(
+                  f"ERROR: tag version '{version}' mismatches crates/monarr-bt ('{bt_ver}') or bin/monarr-bt ('{cli_ver}')"
+              )
+
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"], text=True))
+          by_name = {p["name"]: p["version"] for p in meta["packages"]}
+          if by_name.get("monarr-bt") != version or by_name.get("monarr-bt-cli") != version:
+              sys.exit(f"ERROR: cargo metadata mismatch: monarr-bt={by_name.get('monarr-bt')} monarr-bt-cli={by_name.get('monarr-bt-cli')}")
+
+          tracked_priv = subprocess.check_output(["git", "ls-files", "docs/private-trackers"], text=True).strip()
+          if tracked_priv:
+              sys.exit(f"ERROR: private docs tracked in git: {tracked_priv}")
+
+          user_agent = f"Monarr/{version}"
+          peer_id_prefix = f"-MN{major}{minor}{patch:02d}-"
+          prerelease = "true" if (major == 0 and minor == 1) else "false"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"prerelease={prerelease}\n")
+              out.write(f"user_agent={user_agent}\n")
+              out.write(f"peer_id_prefix={peer_id_prefix}\n")
+          print(f"Verified tag={tag} -> version={version}, ua={user_agent}, peer_id_prefix={peer_id_prefix}, prerelease={prerelease}")
+          PY
+
+      - name: Setup Rust toolchain (1.88)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.88"
+          components: rustfmt, clippy
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-preflight
+
+      - name: Install cargo-deny and cargo-audit
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-deny,cargo-audit
+
+      - name: Formatting, Clippy, Audit & Quarantine Gates
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked -p monarr-bt -p monarr-qbit-compat -p monarr-bt-cli --all-targets -- -D warnings
+          cargo clippy --locked -p monarr-bt --all-features --all-targets -- -D warnings
+          cargo deny --manifest-path bin/monarr-bt/Cargo.toml --locked check
+          cargo audit --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2026-0543 --json > /tmp/audit.json || true
+          python3 - <<'PY'
+          import json, subprocess, sys
+          data = json.load(open("/tmp/audit.json", encoding="utf-8"))
+          tree = subprocess.check_output(["cargo", "tree", "--locked", "-p", "monarr-bt-cli", "--prefix", "none"], text=True)
+          bt_pkgs = {f"{p[0]}@{p[1].lstrip('v')}" for l in tree.splitlines() for p in [l.split()] if len(p) >= 2}
+          hits = [
+              (v["advisory"]["id"], v["advisory"]["package"], v["package"]["version"])
+              for v in data.get("vulnerabilities", {}).get("list", [])
+              if f"{v['advisory']['package']}@{v['package']['version']}" in bt_pkgs
+          ]
+          if hits:
+              sys.exit(f"ERROR: cargo-audit vulnerabilities in monarr-bt-cli: {hits}")
+          PY
+          if cargo tree --locked -p monarr-bt-cli -e features | grep -E "bt-public-discovery|openssl-sys|monarr-web|monarr-racer|monarr-plex|monarr-livetv|monarr-arr|monarr-crossseed|monarr-media|argon2"; then
+            echo "ERROR: Forbidden dependency or feature in monarr-bt-cli" >&2
+            exit 1
+          fi
+
+      - name: Run full test gates
+        run: |
+          cargo test --locked -p monarr-bt
+          cargo test --locked -p monarr-qbit-compat
+          cargo test --locked -p monarr-bt-cli
+          cargo test --locked -p monarr-bt --features bt-public-discovery --lib policy
+
+      - name: Set up Docker Buildx and run live interop lab
+        uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
+
+      - name: Run isolated interop lab
+        run: bash scripts/bt_interop_lab/run_interop.sh
+
+  build-linux-x86_64-musl:
+    name: Build x86_64-unknown-linux-musl
+    runs-on: ubuntu-24.04
+    needs: [pre-flight-verify]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Rust toolchain (1.88)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.88"
+          targets: x86_64-unknown-linux-musl
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: build-x86_64-musl
+
+      - name: Install cargo-cyclonedx
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-cyclonedx
+
+      - name: Generate CycloneDX SBOM & cargo-tree lock record
+        env:
+          VER: ${{ needs.pre-flight-verify.outputs.version }}
+        run: |
+          mkdir -p dist oci-bin
+          sbom_base="monarr-bt-v${VER}-x86_64-unknown-linux-musl.cdx"
+          cargo tree --locked -p monarr-bt-cli --target x86_64-unknown-linux-musl -e features > dist/cargo-tree-x86_64-unknown-linux-musl.txt
+          cargo cyclonedx --manifest-path bin/monarr-bt/Cargo.toml --target x86_64-unknown-linux-musl --format json --override-filename "${sbom_base}"
+          if [ -f "bin/monarr-bt/${sbom_base}.json" ]; then
+            mv "bin/monarr-bt/${sbom_base}.json" dist/
+          else
+            mv "${sbom_base}.json" dist/
+          fi
+
+      - name: Build static musl binary and run release gate in rust:1.88-alpine
+        env:
+          EXPECTED_VER: ${{ needs.pre-flight-verify.outputs.version }}
+          EXPECTED_UA: ${{ needs.pre-flight-verify.outputs.user_agent }}
+        run: |
+          mkdir -p "${HOME}/.cargo/registry" "${HOME}/.cargo/git"
+          docker run --rm \
+            -v "${PWD}:/src" \
+            -v "${HOME}/.cargo/registry:/usr/local/cargo/registry" \
+            -v "${HOME}/.cargo/git:/usr/local/cargo/git" \
+            -w /src \
+            -e CARGO_TARGET_DIR=/src/target-musl-x86_64 \
+            -e RUSTFLAGS="-C target-feature=+crt-static" \
+            -e EXPECTED_VER="${EXPECTED_VER}" \
+            -e EXPECTED_UA="${EXPECTED_UA}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            rust:1.88-alpine \
+            sh -eu -c '
+              apk add --no-cache gcc make musl-dev pkgconfig linux-headers binutils
+              cargo test --locked -p monarr-bt --test private_tracker_release_gate
+              cargo build --release --locked -p monarr-bt-cli --bin monarr-bt --no-default-features
+              bin="${CARGO_TARGET_DIR}/release/monarr-bt"
+              if readelf -d "$bin" | grep -q "NEEDED"; then
+                echo "ERROR: dynamic NEEDED entries detected in x86_64 musl binary" >&2
+                readelf -d "$bin" >&2
+                exit 1
+              fi
+              ver_out="$("$bin" --version)"
+              echo "Binary version: ${ver_out}"
+              echo "${ver_out}" | grep -F "${EXPECTED_VER}"
+              smoke="$(mktemp -d)"
+              "$bin" init --dir "${smoke}/cfg"
+              "$bin" verify-config --config "${smoke}/cfg/monarr-bt.toml"
+              rm -rf "${smoke}"
+              cp "$bin" /src/oci-bin/monarr-bt
+              chmod 0755 /src/oci-bin/monarr-bt
+              chown -R "${HOST_UID}:${HOST_GID}" /src/oci-bin "${CARGO_TARGET_DIR}"
+            '
+
+      - name: Package release tarball & verify zero private-tracker leaks
+        env:
+          VER: ${{ needs.pre-flight-verify.outputs.version }}
+        run: |
+          stage="monarr-bt-v${VER}-x86_64-unknown-linux-musl"
+          mkdir -p "${stage}"
+          cp oci-bin/monarr-bt "${stage}/monarr-bt"
+          cp docs/monarr-bt/README.md docs/monarr-bt/TRACKER_COMPLIANCE.md "${stage}/"
+          cp deploy/monarr-bt/monarr-bt.example.toml "${stage}/"
+          tar -czf "dist/${stage}.tar.gz" "${stage}"
+          rm -rf "${stage}"
+          if tar -tzf "dist/${stage}.tar.gz" | grep -qi "private-trackers"; then
+            echo "ERROR: private-trackers leaked into tarball" >&2
+            exit 1
+          fi
+
+      - name: Upload release artifacts (x86_64-unknown-linux-musl)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-x86_64-unknown-linux-musl
+          path: dist/*
+
+      - name: Upload musl binary for multi-arch OCI
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: oci-bin-linux-amd64
+          path: oci-bin/monarr-bt
+
+  build-linux-aarch64-musl:
+    name: Build aarch64-unknown-linux-musl
+    runs-on: ubuntu-24.04-arm
+    needs: [pre-flight-verify]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Rust toolchain (1.88)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.88"
+          targets: aarch64-unknown-linux-musl
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: build-aarch64-musl
+
+      - name: Install cargo-cyclonedx
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-cyclonedx
+
+      - name: Generate CycloneDX SBOM & cargo-tree lock record
+        env:
+          VER: ${{ needs.pre-flight-verify.outputs.version }}
+        run: |
+          mkdir -p dist oci-bin
+          sbom_base="monarr-bt-v${VER}-aarch64-unknown-linux-musl.cdx"
+          cargo tree --locked -p monarr-bt-cli --target aarch64-unknown-linux-musl -e features > dist/cargo-tree-aarch64-unknown-linux-musl.txt
+          cargo cyclonedx --manifest-path bin/monarr-bt/Cargo.toml --target aarch64-unknown-linux-musl --format json --override-filename "${sbom_base}"
+          if [ -f "bin/monarr-bt/${sbom_base}.json" ]; then
+            mv "bin/monarr-bt/${sbom_base}.json" dist/
+          else
+            mv "${sbom_base}.json" dist/
+          fi
+
+      - name: Build static musl binary and run release gate in rust:1.88-alpine
+        env:
+          EXPECTED_VER: ${{ needs.pre-flight-verify.outputs.version }}
+          EXPECTED_UA: ${{ needs.pre-flight-verify.outputs.user_agent }}
+        run: |
+          mkdir -p "${HOME}/.cargo/registry" "${HOME}/.cargo/git"
+          docker run --rm \
+            -v "${PWD}:/src" \
+            -v "${HOME}/.cargo/registry:/usr/local/cargo/registry" \
+            -v "${HOME}/.cargo/git:/usr/local/cargo/git" \
+            -w /src \
+            -e CARGO_TARGET_DIR=/src/target-musl-aarch64 \
+            -e RUSTFLAGS="-C target-feature=+crt-static" \
+            -e EXPECTED_VER="${EXPECTED_VER}" \
+            -e EXPECTED_UA="${EXPECTED_UA}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            rust:1.88-alpine \
+            sh -eu -c '
+              apk add --no-cache gcc make musl-dev pkgconfig linux-headers binutils
+              cargo test --locked -p monarr-bt --test private_tracker_release_gate
+              cargo build --release --locked -p monarr-bt-cli --bin monarr-bt --no-default-features
+              bin="${CARGO_TARGET_DIR}/release/monarr-bt"
+              if readelf -d "$bin" | grep -q "NEEDED"; then
+                echo "ERROR: dynamic NEEDED entries detected in aarch64 musl binary" >&2
+                readelf -d "$bin" >&2
+                exit 1
+              fi
+              ver_out="$("$bin" --version)"
+              echo "Binary version: ${ver_out}"
+              echo "${ver_out}" | grep -F "${EXPECTED_VER}"
+              smoke="$(mktemp -d)"
+              "$bin" init --dir "${smoke}/cfg"
+              "$bin" verify-config --config "${smoke}/cfg/monarr-bt.toml"
+              rm -rf "${smoke}"
+              cp "$bin" /src/oci-bin/monarr-bt
+              chmod 0755 /src/oci-bin/monarr-bt
+              chown -R "${HOST_UID}:${HOST_GID}" /src/oci-bin "${CARGO_TARGET_DIR}"
+            '
+
+      - name: Package release tarball & verify zero private-tracker leaks
+        env:
+          VER: ${{ needs.pre-flight-verify.outputs.version }}
+        run: |
+          stage="monarr-bt-v${VER}-aarch64-unknown-linux-musl"
+          mkdir -p "${stage}"
+          cp oci-bin/monarr-bt "${stage}/monarr-bt"
+          cp docs/monarr-bt/README.md docs/monarr-bt/TRACKER_COMPLIANCE.md "${stage}/"
+          cp deploy/monarr-bt/monarr-bt.example.toml "${stage}/"
+          tar -czf "dist/${stage}.tar.gz" "${stage}"
+          rm -rf "${stage}"
+          if tar -tzf "dist/${stage}.tar.gz" | grep -qi "private-trackers"; then
+            echo "ERROR: private-trackers leaked into tarball" >&2
+            exit 1
+          fi
+
+      - name: Upload release artifacts (aarch64-unknown-linux-musl)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-aarch64-unknown-linux-musl
+          path: dist/*
+
+      - name: Upload musl binary for multi-arch OCI
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: oci-bin-linux-arm64
+          path: oci-bin/monarr-bt
+
+  build-macos-arm64:
+    name: Build aarch64-apple-darwin
+    runs-on: macos-14
+    needs: [pre-flight-verify]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Rust toolchain (1.88)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.88"
+          targets: aarch64-apple-darwin
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: build-aarch64-darwin
+
+      - name: Install cargo-cyclonedx
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-cyclonedx
+
+      - name: Run release gate, build binary & smoke test
+        env:
+          EXPECTED_VER: ${{ needs.pre-flight-verify.outputs.version }}
+        run: |
+          mkdir -p dist
+          cargo test --locked -p monarr-bt --test private_tracker_release_gate
+          cargo build --release --locked -p monarr-bt-cli --bin monarr-bt --no-default-features --target aarch64-apple-darwin
+          bin="target/aarch64-apple-darwin/release/monarr-bt"
+          otool -L "$bin"
+          if otool -L "$bin" | grep -E "/opt/homebrew|/usr/local"; then
+            echo "ERROR: non-system dylib dependency detected in macOS binary" >&2
+            exit 1
+          fi
+          ver_out="$("$bin" --version)"
+          echo "Binary version: ${ver_out}"
+          echo "${ver_out}" | grep -F "${EXPECTED_VER}"
+          smoke="$(mktemp -d)"
+          "$bin" init --dir "${smoke}/cfg"
+          "$bin" verify-config --config "${smoke}/cfg/monarr-bt.toml"
+          rm -rf "${smoke}"
+
+      - name: Generate CycloneDX SBOM, cargo-tree & tarball
+        env:
+          VER: ${{ needs.pre-flight-verify.outputs.version }}
+        run: |
+          sbom_base="monarr-bt-v${VER}-aarch64-apple-darwin.cdx"
+          cargo tree --locked -p monarr-bt-cli --target aarch64-apple-darwin -e features > dist/cargo-tree-aarch64-apple-darwin.txt
+          cargo cyclonedx --manifest-path bin/monarr-bt/Cargo.toml --target aarch64-apple-darwin --format json --override-filename "${sbom_base}"
+          if [ -f "bin/monarr-bt/${sbom_base}.json" ]; then
+            mv "bin/monarr-bt/${sbom_base}.json" dist/
+          else
+            mv "${sbom_base}.json" dist/
+          fi
+
+          stage="monarr-bt-v${VER}-aarch64-apple-darwin"
+          mkdir -p "${stage}"
+          cp target/aarch64-apple-darwin/release/monarr-bt "${stage}/monarr-bt"
+          cp docs/monarr-bt/README.md docs/monarr-bt/TRACKER_COMPLIANCE.md "${stage}/"
+          cp deploy/monarr-bt/monarr-bt.example.toml "${stage}/"
+          tar -czf "dist/${stage}.tar.gz" "${stage}"
+          rm -rf "${stage}"
+          if tar -tzf "dist/${stage}.tar.gz" | grep -qi "private-trackers"; then
+            echo "ERROR: private-trackers leaked into tarball" >&2
+            exit 1
+          fi
+
+      - name: Upload release artifacts (aarch64-apple-darwin)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-aarch64-apple-darwin
+          path: dist/*
+
+  publish-oci-ghcr:
+    name: Publish Multi-Arch OCI Image (GHCR)
+    runs-on: ubuntu-24.04
+    needs: [pre-flight-verify, build-linux-x86_64-musl, build-linux-aarch64-musl]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download pre-tested linux/amd64 binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: oci-bin-linux-amd64
+          path: oci-ctx/linux/amd64
+
+      - name: Download pre-tested linux/arm64 binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: oci-bin-linux-arm64
+          path: oci-ctx/linux/arm64
+
+      - name: Prepare clean Alpine 3.21 multi-arch OCI context
+        run: |
+          chmod 0755 oci-ctx/linux/amd64/monarr-bt oci-ctx/linux/arm64/monarr-bt
+          python3 - <<'PY'
+          import textwrap
+          from pathlib import Path
+
+          Path("oci-ctx/Dockerfile").write_text(
+              textwrap.dedent(
+                  """\
+                  # syntax=docker/dockerfile:1
+                  FROM alpine:3.21
+                  ARG TARGETPLATFORM
+                  RUN apk add --no-cache \\
+                      ca-certificates \\
+                      tini \\
+                      tzdata \\
+                      wget \\
+                      && addgroup -g 1000 -S monarr \\
+                      && adduser -u 1000 -S -G monarr -h /config -s /sbin/nologin monarr \\
+                      && mkdir -p /config /config/data /config/bt-resume /downloads \\
+                      && chown -R 1000:1000 /config /downloads \\
+                      && chmod 0700 /config /config/data /config/bt-resume
+                  COPY --chmod=0755 ${TARGETPLATFORM}/monarr-bt /usr/local/bin/monarr-bt
+                  USER 1000:1000
+                  WORKDIR /config
+                  ENV HOME=/config \\
+                      TZ=UTC \\
+                      MONARR_BT_HTTP_PORT=8790 \\
+                      MIMALLOC_PURGE_DELAY=0 \\
+                      MIMALLOC_PURGE_DECOMMITS=1 \\
+                      MIMALLOC_ARENA_EAGER_COMMIT=0
+                  EXPOSE 8790 6881/tcp 6881/udp
+                  HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \\
+                      CMD wget -qO- "http://127.0.0.1:${MONARR_BT_HTTP_PORT}/healthz" >/dev/null 2>&1 || exit 1
+                  ENTRYPOINT ["tini", "--", "/usr/local/bin/monarr-bt"]
+                  CMD ["serve", "--config", "/config/monarr-bt.toml"]
+                  """
+              ),
+              encoding="utf-8",
+          )
+          PY
+          if find oci-ctx -iname "*private-trackers*" | grep -q .; then
+            echo "ERROR: private-trackers present in OCI context" >&2
+            exit 1
+          fi
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@318604b99e75e41977312d83839a89be02ca4893 # v5.9.0
+        with:
+          images: ghcr.io/getmonarr/monarr-bt
+          tags: |
+            type=raw,value=v${{ needs.pre-flight-verify.outputs.version }}
+            type=raw,value=${{ needs.pre-flight-verify.outputs.version }}
+            type=raw,value=latest,enable=${{ needs.pre-flight-verify.outputs.prerelease != 'true' }}
+
+      - name: Build and push multi-arch OCI image
+        id: build
+        uses: docker/build-push-action@4f58ea79222b3b9dc2c8bbdd6debcef730109a75 # v6.9.0
+        with:
+          context: oci-ctx
+          file: oci-ctx/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@d58896d6a1865668819e1d91763c7751a165e159 # v3.9.2
+
+      - name: Sign multi-arch OCI manifest with Cosign
+        run: cosign sign --yes "ghcr.io/getmonarr/monarr-bt@${{ steps.build.outputs.digest }}"
+
+      - name: Attest OCI build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-name: ghcr.io/getmonarr/monarr-bt
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  publish-release:
+    name: Checksums, Signatures, Attestations & GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [pre-flight-verify, build-linux-x86_64-musl, build-linux-aarch64-musl, build-macos-arm64, publish-oci-ghcr]
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify artifacts exclude private docs & generate SHA256SUMS.txt
+        run: |
+          cd dist
+          for tb in *.tar.gz; do
+            if tar -tzf "$tb" | grep -qi "private-trackers"; then
+              echo "ERROR: private-trackers found inside $tb" >&2
+              exit 1
+            fi
+          done
+          for f in *; do
+            if grep -qi "private-trackers" "$f"; then
+              echo "ERROR: private-trackers reference found in artifact $f" >&2
+              exit 1
+            fi
+          done
+          sha256sum *.tar.gz *.cdx.json cargo-tree-*.txt > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@d58896d6a1865668819e1d91763c7751a165e159 # v3.9.2
+
+      - name: Sign SHA256SUMS.txt with Cosign blob bundle
+        run: |
+          cosign sign-blob --yes \
+            --bundle dist/SHA256SUMS.txt.sigstore.json \
+            dist/SHA256SUMS.txt
+
+      - name: Attest build provenance for release archives
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: dist/*.tar.gz
+
+      - name: Attest CycloneDX SBOM (x86_64-unknown-linux-musl)
+        uses: actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2.4.0
+        with:
+          subject-path: dist/monarr-bt-v${{ needs.pre-flight-verify.outputs.version }}-x86_64-unknown-linux-musl.tar.gz
+          sbom-path: dist/monarr-bt-v${{ needs.pre-flight-verify.outputs.version }}-x86_64-unknown-linux-musl.cdx.json
+
+      - name: Attest CycloneDX SBOM (aarch64-unknown-linux-musl)
+        uses: actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2.4.0
+        with:
+          subject-path: dist/monarr-bt-v${{ needs.pre-flight-verify.outputs.version }}-aarch64-unknown-linux-musl.tar.gz
+          sbom-path: dist/monarr-bt-v${{ needs.pre-flight-verify.outputs.version }}-aarch64-unknown-linux-musl.cdx.json
+
+      - name: Attest CycloneDX SBOM (aarch64-apple-darwin)
+        uses: actions/attest-sbom@bd218ad0dbcb3e146bd073d1d9c6d78e08aa8a0b # v2.4.0
+        with:
+          subject-path: dist/monarr-bt-v${{ needs.pre-flight-verify.outputs.version }}-aarch64-apple-darwin.tar.gz
+          sbom-path: dist/monarr-bt-v${{ needs.pre-flight-verify.outputs.version }}-aarch64-apple-darwin.cdx.json
+
+      - name: Build release notes
+        env:
+          VER: ${{ needs.pre-flight-verify.outputs.version }}
+          UA: ${{ needs.pre-flight-verify.outputs.user_agent }}
+          PID: ${{ needs.pre-flight-verify.outputs.peer_id_prefix }}
+          PRE: ${{ needs.pre-flight-verify.outputs.prerelease }}
+        run: |
+          python3 - <<'PY'
+          import os, textwrap
+          from pathlib import Path
+
+          ver = os.environ["VER"]
+          ua = os.environ["UA"]
+          pid = os.environ["PID"]
+          pre = os.environ["PRE"]
+          notes = textwrap.dedent(
+              f"""\
+              ## monarr-bt v{ver}
+
+              - **Compiled Immutable Wire Identity:** `{ua}` / Peer-ID prefix `{pid}`
+              - **Private-Only Posture:** `bt-public-discovery` compiled out (`PUBLIC_DISCOVERY_COMPILED == false`), `use_default_strict_whitelist = true`, `require_private_torrents = true`
+              - **OCI Image:** `ghcr.io/getmonarr/monarr-bt:v{ver}` (linux/amd64, linux/arm64)
+              - **Pre-release Flag:** `{pre}` (0.1.x releases are marked pre-release while whitelisting expands)
+
+              ### Verification
+              ```bash
+              sha256sum -c SHA256SUMS.txt
+              cosign verify-blob --bundle SHA256SUMS.txt.sigstore.json \\
+                --certificate-identity-regexp "^https://github.com/getmonarr/monarr/" \\
+                --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \\
+                SHA256SUMS.txt
+              gh attestation verify monarr-bt-v{ver}-x86_64-unknown-linux-musl.tar.gz --owner getmonarr
+              ```
+
+              ### Zero-Ghost-Peer Upgrade
+              1. Gracefully stop the running daemon (`systemctl stop monarr-bt` or `docker compose stop -t 20 monarr-bt`) so `event=stopped` (`numwant=0`) flushes before upgrade.
+              2. Verify the new archive checksum/attestation and replace the binary.
+              3. Run `monarr-bt verify-config --config ... && monarr-bt serve ...` and confirm `monarr-bt doctor` reports `ok: true`.
+              """
+          )
+          Path("release-notes.md").write_text(notes, encoding="utf-8")
+          PY
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          name: monarr-bt v${{ needs.pre-flight-verify.outputs.version }}
+          prerelease: ${{ needs.pre-flight-verify.outputs.prerelease == 'true' }}
+          body_path: release-notes.md
+          generate_release_notes: true
+          files: dist/*
+
+  update-homebrew-tap:
+    name: Update Homebrew Tap Formula (GA only)
+    runs-on: ubuntu-24.04
+    needs: [pre-flight-verify, publish-release]
+    if: ${{ needs.pre-flight-verify.outputs.prerelease != 'true' }}
+    timeout-minutes: 10
+    steps:
+      - name: Download SHA256SUMS.txt from release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-aarch64-apple-darwin
+          path: dist
+
+      - name: Check Homebrew tap configuration
+        id: gate
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO }}
+        run: |
+          if [ -z "${TAP_TOKEN}" ] || [ -z "${TAP_REPO}" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping Homebrew tap bump: HOMEBREW_TAP_TOKEN secret or vars.HOMEBREW_TAP_REPO not set."
+          else
+            VER="${{ needs.pre-flight-verify.outputs.version }}"
+            TARBALL="monarr-bt-v${VER}-aarch64-apple-darwin.tar.gz"
+            SHA256="$(sha256sum "dist/${TARBALL}" | awk '{print $1}')"
+            {
+              echo "enabled=true"
+              echo "sha256=${SHA256}"
+              echo "url=https://github.com/${GITHUB_REPOSITORY}/releases/download/monarr-bt-v${VER}/${TARBALL}"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Bump Homebrew formula
+        if: steps.gate.outputs.enabled == 'true'
+        uses: mislav/bump-homebrew-formula-action@56a283fa15557e9abaa4bdb63b8212abc68e655c # v3.6
+        env:
+          COMMITTER_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        with:
+          formula-name: monarr-bt
+          homebrew-tap: ${{ vars.HOMEBREW_TAP_REPO }}
+          download-url: ${{ steps.gate.outputs.url }}
+          download-sha256: ${{ steps.gate.outputs.sha256 }}

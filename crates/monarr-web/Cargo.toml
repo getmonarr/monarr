@@ -18,6 +18,7 @@ flate2.workspace = true
 futures.workspace = true
 monarr-core.workspace = true
 monarr-kernel.workspace = true
+monarr-qbit-compat.workspace = true
 monarr-scoring.workspace = true
 reqwest.workspace = true
 rustix.workspace = true
@@ -26,6 +27,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 url.workspace = true
@@ -37,4 +39,3 @@ sha2.workspace = true
 
 [dev-dependencies]
 monarr-mcp.workspace = true
-tower.workspace = true

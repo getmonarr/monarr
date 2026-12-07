@@ -23,6 +23,7 @@ members = [
     "crates/monarr-livetv",
     "crates/monarr-plex",
     "crates/monarr-transition",
+    "crates/monarr-qbit-compat",
     "crates/monarr-web",
     "crates/monarr-mcp",
     "bin/monarr",
@@ -36,7 +37,7 @@ edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 authors = ["Monarr Contributors"]
-repository = "https://github.com/monarr/monarr"
+repository = "https://github.com/getmonarr/monarr"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -68,6 +69,7 @@ monarr-mediaserver = { path = "crates/monarr-mediaserver" }
 monarr-livetv = { path = "crates/monarr-livetv" }
 monarr-plex = { path = "crates/monarr-plex" }
 monarr-transition = { path = "crates/monarr-transition" }
+monarr-qbit-compat = { path = "crates/monarr-qbit-compat" }
 monarr-web = { path = "crates/monarr-web" }
 monarr-mcp = { path = "crates/monarr-mcp" }
 
