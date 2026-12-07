@@ -1,10 +1,13 @@
-use super::kit::{btn, btn_dyn, empty, empty_state, sensitive, status_badge};
+use super::kit::{
+    btn, btn_dyn, div_t, el, empty, empty_state, segmented_cb, sensitive, span_t, status_badge,
+};
 use super::model::{
-    is_weekend_col, month_grid_days, parse_calendar_event, sort_day_events, week_days,
-    weekday_headers, CalDate, CalendarEvent, EventStatus, KindFilter, PremieresGroups, WeekStart,
+    is_weekend_col, month_grid_days, normalize_card_size, parse_calendar_event, sort_day_events,
+    week_days, weekday_headers, CalDate, CalendarEvent, EventStatus, KindFilter, PremiereFilter,
+    PremieresGroups, WeekStart,
 };
 use crate::api::{
-    api_post, arr_field, b_field, i_field, s_field, schedule_date_str, strip_html_noise, url_encode,
+    api_post, arr_field, b_field, i_field, s_field, schedule_date_str, set_stored, url_encode,
 };
 use crate::components::icons::{Icon, IconKind};
 use crate::components::primitives::RawJsonDetails;
@@ -954,24 +957,41 @@ fn render_premiere_section(
     .into_any()
 }
 
+pub struct PremieresFilterOpts<'a> {
+    pub kind: KindFilter,
+    pub premiere_filter: PremiereFilter,
+    pub card_size: RwSignal<String>,
+    pub query: &'a str,
+}
+
 pub fn render_premieres_view(
     app: AppState,
     anchor: CalDate,
     premieres: &PremieresGroups,
-    kind: KindFilter,
-    query: &str,
+    opts: PremieresFilterOpts<'_>,
     on_action_busy: RwSignal<Option<String>>,
 ) -> AnyView {
-    let new_tv = filter_premiere_bucket(&premieres.new_tv, kind, query);
-    let returning_tv = filter_premiere_bucket(&premieres.returning_tv, kind, query);
-    let movies = filter_premiere_bucket(&premieres.movies, kind, query);
-
-    if new_tv.is_empty() && returning_tv.is_empty() && movies.is_empty() {
-        return empty_state(
-            "No premieres in this month",
-            "Try another month, adjust filters, or sync Horizon sources.",
-        );
-    }
+    let PremieresFilterOpts {
+        kind,
+        premiere_filter,
+        card_size,
+        query,
+    } = opts;
+    let new_tv = if premiere_filter == PremiereFilter::Returning {
+        Vec::new()
+    } else {
+        filter_premiere_bucket(&premieres.new_tv, kind, query)
+    };
+    let returning_tv = if premiere_filter == PremiereFilter::SeriesPremieres {
+        Vec::new()
+    } else {
+        filter_premiere_bucket(&premieres.returning_tv, kind, query)
+    };
+    let movies = if premiere_filter != PremiereFilter::All {
+        Vec::new()
+    } else {
+        filter_premiere_bucket(&premieres.movies, kind, query)
+    };
 
     let mut sections: Vec<AnyView> = Vec::new();
     if !new_tv.is_empty() {
@@ -999,14 +1019,39 @@ pub fn render_premieres_view(
         ));
     }
 
+    let body = if sections.is_empty() {
+        empty_state(
+            "No premieres match",
+            "Try another month, adjust filters, or sync Horizon sources.",
+        )
+    } else {
+        el("stack", sections)
+    };
+
+    let size_ctl = segmented_cb(
+        vec![("s", "S"), ("m", "M"), ("l", "L"), ("xl", "XL")],
+        card_size,
+        move |sz| {
+            let norm = normalize_card_size(sz);
+            card_size.set(norm.to_string());
+            set_stored("monarr_premieres_card_size", norm, true);
+        },
+    );
+
     let month_heading = format!("{} {} Premieres", anchor.month_name(), anchor.year);
     view! {
-        <div class="cal-premieres-wrap">
+        <div class="cal-premieres-wrap" data-card-size=move || card_size.get()>
             <div class="row">
-                <div class="card-title">{month_heading}</div>
-                <span class="field-hint">"Horizon tracked premieres by category"</span>
+                <div class="flex wrap" style="gap:8px;">
+                    <div class="card-title">{month_heading}</div>
+                    <span class="field-hint">"Horizon tracked premieres by category"</span>
+                </div>
+                <div class="flex" style="gap:6px;">
+                    <span class="field-hint" style="font-weight:600;">"Card Size"</span>
+                    {size_ctl}
+                </div>
             </div>
-            {sections}
+            {body}
         </div>
     }
     .into_any()
@@ -1082,10 +1127,112 @@ fn render_curate_preview_banner(curate_preview: RwSignal<Option<Value>>) -> AnyV
     .into_any()
 }
 
+fn render_radar_card(
+    app: AppState,
+    it: Value,
+    ev: CalendarEvent,
+    raw_date: String,
+    drawer_busy: RwSignal<Option<String>>,
+) -> AnyView {
+    let ico = media_icon_kind(&ev.kind);
+    let poster = match &ev.poster_url {
+        Some(url) => view! {
+            <img class="radar-card-poster" src=url.clone() alt="" loading="lazy" />
+        }
+        .into_any(),
+        None => view! {
+            <div class="radar-card-poster empty">
+                <Icon kind=ico size=20 />
+            </div>
+        }
+        .into_any(),
+    };
+
+    let type_badge = if ev.kind.eq_ignore_ascii_case("movie") {
+        span_t("badge info", "Movie".to_string())
+    } else if ev.is_series_premiere() {
+        span_t("badge premiere-new", "Series Premiere".to_string())
+    } else if ev.is_season_premiere() {
+        span_t("badge premiere-ret", "Season Premiere".to_string())
+    } else {
+        empty()
+    };
+
+    let state = s_field(&it, &["curation_state", "status"]).to_string();
+    let status_chip = if ev.in_library {
+        status_badge("ok", "In Library".to_string())
+    } else if !state.is_empty() {
+        status_badge("info", state)
+    } else {
+        empty()
+    };
+
+    let mut meta: Vec<AnyView> = Vec::new();
+    if let Some(y) = ev.year {
+        meta.push(span_t("badge mono", y.to_string()));
+    }
+    if let Some(code) = &ev.episode_code {
+        meta.push(span_t("badge mono", code.clone()));
+    }
+    if !ev.genre.is_empty() {
+        meta.push(span_t("badge", ev.genre.clone()));
+    }
+    if let Some(r) = ev.rating.filter(|&v| v > 0.0) {
+        meta.push(span_t("badge mono", format!("★ {r:.1}")));
+    }
+    if !ev.network.is_empty() {
+        meta.push(span_t("badge", ev.network.clone()));
+    } else if ev.is_streaming {
+        meta.push(span_t("badge info", "Streaming".to_string()));
+    }
+    if !raw_date.is_empty() {
+        meta.push(span_t("badge mono", raw_date));
+    }
+    if ev.heat_score > 0 {
+        meta.push(status_badge("violet", format!("Heat {}", ev.heat_score)));
+    }
+
+    let links: Vec<AnyView> = ev
+        .external_links()
+        .into_iter()
+        .map(|(lbl, href)| {
+            view! {
+                <a class="radar-ext-link" href=href target="_blank" rel="noopener noreferrer">{lbl}</a>
+            }
+            .into_any()
+        })
+        .collect();
+    let actions = render_event_actions(app, &ev, drawer_busy);
+
+    view! {
+        <article class="card radar-card">
+            <div class="radar-card-main">
+                {poster}
+                <div class="radar-card-body">
+                    <div class="radar-card-head">
+                        <div class="flex wrap" style="gap:6px;min-width:0;">
+                            <strong class="sensitive-text">{ev.display_title.clone()}</strong>
+                            {type_badge}
+                        </div>
+                        {status_chip}
+                    </div>
+                    {(!meta.is_empty()).then(|| el("radar-card-meta", meta))}
+                    {(!ev.overview.is_empty()).then(|| div_t("radar-card-overview sensitive-text", ev.overview.clone()))}
+                    {(!links.is_empty()).then(|| el("radar-card-links", links))}
+                    {(!actions.is_empty()).then(|| el("radar-card-actions", actions))}
+                </div>
+            </div>
+            <RawJsonDetails value=it />
+        </article>
+    }
+    .into_any()
+}
+
 pub fn render_radar_drawer(
     app: AppState,
     open: RwSignal<bool>,
     tab: RwSignal<String>,
+    radar_filter: RwSignal<String>,
     conflicts: RwSignal<Vec<Value>>,
     recent: RwSignal<Vec<Value>>,
     curate_preview: RwSignal<Option<Value>>,
@@ -1267,55 +1414,48 @@ pub fn render_radar_drawer(
                 }
                 .into_any()
             } else {
-                let list = recent.get();
-                if list.is_empty() {
-                    return view! {
-                        <div class="stack">
-                            {preview_banner}
-                            {empty_state("Nothing in queue", "Sync Horizon sources to discover upcoming titles.")}
-                        </div>
-                    }
-                    .into_any();
-                }
-                let cards: Vec<AnyView> = list
+                let rf = radar_filter.get();
+                let filter_bar = segmented_cb(
+                    vec![
+                        ("all", "All"),
+                        ("series_premiere", "Series Premieres"),
+                        ("season_premiere", "Season Premieres"),
+                        ("movie", "Movies"),
+                    ],
+                    radar_filter,
+                    move |v| radar_filter.set(v.to_string()),
+                );
+                let cards: Vec<AnyView> = recent
+                    .get()
                     .into_iter()
-                    .map(|it| {
+                    .filter_map(|it| {
                         let ev = parse_calendar_event(&it, today, !b_field(&it, &["in_library"]));
-                        let raw_date = schedule_date_str(&it);
-                        let net = strip_html_noise(s_field(&it, &["network"]));
-                        let state = s_field(&it, &["curation_state", "status"]).to_string();
-                        let actions = render_event_actions(app, &ev, drawer_busy);
-                        view! {
-                            <div class="card">
-                                <div class="row">
-                                    <div class="flex wrap" style="gap:6px;min-width:0;">
-                                        <Icon kind=media_icon_kind(&ev.kind) size=14 />
-                                        <strong class="sensitive-text">{ev.display_title.clone()}</strong>
-                                        {render_premiere_tag(ev.premiere_tag)}
-                                    </div>
-                                    <div class="flex wrap" style="gap:6px;">
-                                        {(!raw_date.is_empty()).then(|| view! { <span class="badge mono">{raw_date}</span> })}
-                                        {(ev.heat_score > 0).then(|| status_badge("violet", format!("Heat {}", ev.heat_score)))}
-                                        {(!net.is_empty()).then(|| view! { <span class="badge">{net}</span> })}
-                                        {(!state.is_empty()).then(|| status_badge("info", state))}
-                                    </div>
-                                </div>
-                                {(!ev.overview.is_empty()).then(|| view! {
-                                    <div class="cal-insp-overview sensitive-text">{ev.overview.clone()}</div>
-                                })}
-                                {(!actions.is_empty()).then(|| view! {
-                                    <div class="cal-insp-actions">{actions}</div>
-                                })}
-                                <RawJsonDetails value=it />
-                            </div>
+                        let keep = match rf.as_str() {
+                            "series_premiere" => ev.is_series_premiere(),
+                            "season_premiere" => ev.is_season_premiere(),
+                            "movie" => ev.kind.eq_ignore_ascii_case("movie"),
+                            _ => true,
+                        };
+                        if !keep {
+                            return None;
                         }
-                        .into_any()
+                        let raw_date = schedule_date_str(&it);
+                        Some(render_radar_card(app, it, ev, raw_date, drawer_busy))
                     })
                     .collect();
+                let body = if cards.is_empty() {
+                    empty_state(
+                        "Nothing matching filter",
+                        "Try another filter or sync Horizon sources to discover upcoming titles.",
+                    )
+                } else {
+                    el("stack", cards)
+                };
                 view! {
                     <div class="stack">
                         {preview_banner}
-                        {cards}
+                        <div class="row">{filter_bar}</div>
+                        {body}
                     </div>
                 }
                 .into_any()

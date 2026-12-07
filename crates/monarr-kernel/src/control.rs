@@ -894,6 +894,12 @@ pub trait ControlPlane: Send + Sync {
     async fn youtube_process_queue(&self, _max_items: Option<usize>) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
+    async fn youtube_search_wanted(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
+    }
+    async fn youtube_grab_wanted(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
+    }
     async fn secrets_list(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("secrets".into()))
     }
@@ -1028,6 +1034,9 @@ pub trait ControlPlane: Send + Sync {
         _year: Option<i32>,
     ) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
+    }
+    async fn discover_detail(&self, kind: &str, id: &str) -> Result<Value> {
+        self.metadata_lookup(kind, id, None).await
     }
     async fn metadata_refresh(&self, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
@@ -1814,6 +1823,10 @@ pub trait ControlPlane: Send + Sync {
     }
     async fn livetv_vod_sync(&self, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
+
+    async fn mcp_audit_list(&self, _limit: usize) -> Result<Value> {
+        Ok(serde_json::json!({ "items": [] }))
     }
 }
 

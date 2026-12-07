@@ -125,18 +125,6 @@ pub async fn collect(client: &BtnJsonRpcClient, db: &Database) -> Result<SourceB
             .map(|d| d.status.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let excerpt = detail.as_ref().map(|d| {
-            let st = if d.status.trim().is_empty() {
-                "Unknown"
-            } else {
-                d.status.trim()
-            };
-            format!(
-                "BTN series ({st}) — {} torrents, {} seeders",
-                d.torrent_count, d.seeders
-            )
-        });
-
         sightings.push(RawSighting {
             source: "btn".to_string(),
             source_key: format!("btn:series:{}", entry.id),
@@ -167,7 +155,7 @@ pub async fn collect(client: &BtnJsonRpcClient, db: &Database) -> Result<SourceB
             is_new_series: true,
             source_added_at: Some(now),
             source_url: format!("https://broadcasthe.net/series.php?id={}", entry.id),
-            excerpt,
+            excerpt: None,
             ..Default::default()
         });
     }

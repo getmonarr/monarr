@@ -1704,6 +1704,7 @@ struct HorizonAuditParams {
 #[derive(Debug, Deserialize)]
 struct HorizonRecentParams {
     kind: Option<String>,
+    premiere_kind: Option<String>,
     genre: Option<String>,
     network: Option<String>,
     in_library: Option<bool>,
@@ -1734,6 +1735,11 @@ struct KindQueryParams {
 
 #[derive(Debug, Deserialize)]
 struct RecentEventsParams {
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct McpAuditParams {
     limit: Option<usize>,
 }
 
@@ -3009,7 +3015,9 @@ fn build_router_with_telemetry_live_config_and_livetv(
         )
         .route(
             "/api/v1/naming/{kind}",
-            get(api_naming_get).put(api_naming_set),
+            get(api_naming_get)
+                .put(api_naming_set)
+                .patch(api_naming_set),
         )
         .route("/api/v1/guardian/audit", get(api_guardian_audit))
         .route("/api/v1/guardian/prune", post(api_guardian_prune))
@@ -3212,6 +3220,11 @@ fn build_router_with_telemetry_live_config_and_livetv(
         .route("/api/v1/youtube/videos", get(api_youtube_videos_list))
         .route("/api/v1/youtube/grab", post(api_youtube_grab))
         .route(
+            "/api/v1/youtube/search-wanted",
+            post(api_youtube_search_wanted),
+        )
+        .route("/api/v1/youtube/grab-wanted", post(api_youtube_grab_wanted))
+        .route(
             "/api/v1/youtube/videos/{id}/action",
             post(api_youtube_video_action),
         )
@@ -3247,6 +3260,7 @@ fn build_router_with_telemetry_live_config_and_livetv(
             "/api/v1/web/errors/{fingerprint}/dismiss",
             post(api_web_errors_dismiss),
         )
+        .route("/api/v1/mcp/audit", get(api_mcp_audit_list))
         .route("/mcp", post(mcp_http_handler))
         .with_state(state.clone());
 
@@ -7537,6 +7551,7 @@ async fn api_horizon_recent(
     }
     let query = json!({
         "kind": q.kind,
+        "premiere_kind": q.premiere_kind,
         "genre": q.genre,
         "network": q.network,
         "in_library": q.in_library.unwrap_or(false),
@@ -8363,6 +8378,38 @@ async fn api_youtube_grab(
     }
 }
 
+async fn api_youtube_search_wanted(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.youtube_search_wanted(body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => monarr_err_response(&e),
+    }
+}
+
+async fn api_youtube_grab_wanted(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.youtube_grab_wanted(body).await {
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            Json(v).into_response()
+        }
+        Err(e) => monarr_err_response(&e),
+    }
+}
+
 async fn api_youtube_video_action(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -8450,6 +8497,18 @@ async fn mcp_http_handler(
         Some(resp) => Json(resp).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
+}
+
+async fn api_mcp_audit_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(params): Query<McpAuditParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let limit = params.limit.unwrap_or(50).clamp(1, 200);
+    json_control_result(st.control.mcp_audit_list(limit).await)
 }
 
 async fn api_events_recent(
@@ -10068,6 +10127,38 @@ mod tests {
             } else {
                 Err(MonarrError::Policy("invalid OAuth state".into()))
             }
+        }
+        async fn discover_detail(&self, kind: &str, id: &str) -> Result<Value> {
+            let tmdb_id = id.parse::<u64>().unwrap_or(550);
+            Ok(json!({
+                "id": tmdb_id,
+                "tmdb_id": tmdb_id,
+                "media_type": kind,
+                "kind": kind,
+                "title": if kind == "tv" { "Severance" } else { "Fight Club" },
+                "year": 1999,
+                "overview": "Rich detail overview from ControlPlane::discover_detail",
+                "poster_url": "https://image.tmdb.org/t/p/w342/pB8BM7pdSp6B6Ih7QZ4DrQ3PmJK.jpg",
+                "backdrop_url": "https://image.tmdb.org/t/p/w1280/hZkgoQYus5vegHoetLkCJzb17zJ.jpg",
+                "imdb_id": "tt0137523"
+            }))
+        }
+        async fn youtube_search_wanted(&self, req: Value) -> Result<Value> {
+            Ok(json!({
+                "ok": true,
+                "query": req.get("query").and_then(Value::as_str).unwrap_or(""),
+                "candidates": [
+                    { "video_id": "dQw4w9WgXcQ", "title": "Candidate One", "channel": "Channel A" }
+                ]
+            }))
+        }
+        async fn youtube_grab_wanted(&self, req: Value) -> Result<Value> {
+            Ok(json!({
+                "ok": true,
+                "queued": true,
+                "catalog_item_id": req.get("catalog_item_id").and_then(Value::as_str).unwrap_or(""),
+                "video_url": req.get("video_url").and_then(Value::as_str).unwrap_or(""),
+            }))
         }
     }
 
@@ -11782,6 +11873,8 @@ mod tests {
                 r#"{"season":1}"#,
             ),
             ("PUT", "/api/v1/naming/tv", r#"{"renameEpisodes":true}"#),
+            ("PATCH", "/api/v1/naming/tv", r#"{"renameEpisodes":false}"#),
+            ("PATCH", "/api/v1/naming/movie", r#"{"renameMovies":true}"#),
             ("DELETE", "/api/v1/activity/blocklist/bl-1", ""),
         ] {
             let req_b = if body_json.is_empty() {
@@ -12088,6 +12181,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rec_body["items"][0]["title"], "Harry Potter");
+
+        let r_rec_pk = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/horizon/recent?kind=tv&premiere_kind=series_premiere")
+                    .header(header::AUTHORIZATION, "Bearer dop-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_rec_pk.status(), StatusCode::OK);
+        let rec_pk_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(r_rec_pk.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rec_pk_body["query"]["premiere_kind"], "series_premiere");
 
         let r_prem = app
             .oneshot(
@@ -12427,7 +12540,7 @@ mod tests {
         GzDecoder::new(assets::MONARR_UI_CSS_GZ)
             .read_to_string(&mut css)
             .unwrap();
-        assert!(css.contains(":root {"));
+        assert!(css.contains(":root {") || css.contains(":root{"));
         assert_eq!(css.matches('{').count(), css.matches('}').count());
     }
 
@@ -13064,6 +13177,93 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(grab_resp.status(), StatusCode::CREATED);
+
+        // Wanted YouTube search & grab enforce auth and forward payloads.
+        let unauth_search_wanted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/youtube/search-wanted")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "query": "Test Video" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_search_wanted.status(), StatusCode::UNAUTHORIZED);
+
+        let search_wanted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/youtube/search-wanted")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "query": "Test Video" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_wanted.status(), StatusCode::OK);
+        let sw_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(search_wanted.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sw_json["query"], "Test Video");
+        assert_eq!(sw_json["candidates"][0]["video_id"], "dQw4w9WgXcQ");
+
+        let unauth_grab_wanted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/youtube/grab-wanted")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "catalog_item_id": "cat-1",
+                            "video_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_grab_wanted.status(), StatusCode::UNAUTHORIZED);
+
+        let grab_wanted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/youtube/grab-wanted")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "catalog_item_id": "cat-1",
+                            "video_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(grab_wanted.status(), StatusCode::OK);
+        let gw_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(grab_wanted.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(gw_json["queued"], true);
+        assert_eq!(gw_json["catalog_item_id"], "cat-1");
 
         // OAuth callback renders HTML without Bearer header, authenticated by state
         let cb_ok = app
@@ -21095,6 +21295,294 @@ mod tests {
         );
         assert!(big_series <= 120);
         assert!(big_text.contains("monarr_bt_active_torrents 1000"));
+    }
+
+    #[tokio::test]
+    async fn discover_detail_enriches_library_status_and_validates_kind() {
+        let ctrl = Arc::new(TestControl::with_cfg(MonarrConfig::default()));
+        let now = chrono::Utc::now();
+        ctrl.library.write().await.push(monarr_core::CatalogItem {
+            id: "cat-fight-club".to_string(),
+            kind: MediaKind::Movie,
+            title: "Fight Club".to_string(),
+            year: Some(1999),
+            external_id: Some("tmdb:550".to_string()),
+            monitored: true,
+            quality_profile: "HD-1080p".to_string(),
+            root_path: std::path::PathBuf::from("/movies/Fight Club (1999)"),
+            status: "available".to_string(),
+            metadata_json: json!({ "tmdb_id": 550 }),
+            created_at: now,
+            updated_at: now,
+        });
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("disc-secret")),
+                    ..Default::default()
+                },
+                control: ctrl,
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/discover/movie/550")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let bad_kind = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/discover/invalid_kind/550")
+                    .header(header::AUTHORIZATION, "Bearer disc-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_kind.status(), StatusCode::BAD_REQUEST);
+
+        let ok = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/discover/movie/550")
+                    .header(header::AUTHORIZATION, "Bearer disc-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&axum::body::to_bytes(ok.into_body(), 65536).await.unwrap())
+                .unwrap();
+        assert_eq!(body["tmdb_id"], 550);
+        assert_eq!(body["title"], "Fight Club");
+        assert_eq!(body["in_library"], true);
+        assert_eq!(body["catalog_item_id"], "cat-fight-club");
+        assert_eq!(body["availability_status"], "available");
+        assert_eq!(body["imdb_id"], "tt0137523");
+    }
+
+    #[tokio::test]
+    async fn mcp_audit_endpoint_enforces_auth_and_clamps_limit() {
+        struct AuditControl {
+            seen_limits: std::sync::Mutex<Vec<usize>>,
+        }
+        #[async_trait::async_trait]
+        impl ControlPlane for AuditControl {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "status": "ok" }))
+            }
+            async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+                Vec::new()
+            }
+            async fn toggle_module(
+                &self,
+                id: ModuleId,
+                _enabled: bool,
+            ) -> Result<monarr_core::ModuleDescriptor> {
+                Err(MonarrError::ModuleNotCompiled(id))
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn mcp_audit_list(&self, limit: usize) -> Result<Value> {
+                self.seen_limits.lock().unwrap().push(limit);
+                Ok(json!({
+                    "items": [{
+                        "id": 1,
+                        "tool": "monarr_library_search",
+                        "action": "search",
+                        "dry_run": true,
+                        "confirmed": false,
+                        "outcome": "ok",
+                        "detail": "limit checked"
+                    }]
+                }))
+            }
+        }
+
+        let ctrl = Arc::new(AuditControl {
+            seen_limits: std::sync::Mutex::new(Vec::new()),
+        });
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("audit-secret")),
+                    ..Default::default()
+                },
+                control: ctrl.clone(),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/mcp/audit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let def_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/mcp/audit")
+                    .header(header::AUTHORIZATION, "Bearer audit-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(def_resp.status(), StatusCode::OK);
+        let def_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(def_resp.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(def_json["items"][0]["tool"], "monarr_library_search");
+
+        let clamped_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/mcp/audit?limit=999")
+                    .header(header::AUTHORIZATION, "Bearer audit-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clamped_resp.status(), StatusCode::OK);
+        assert_eq!(*ctrl.seen_limits.lock().unwrap(), vec![50, 200]);
+    }
+
+    #[tokio::test]
+    async fn indexer_post_patch_and_flaresolverr_policy_errors_map_cleanly() {
+        struct IndexerPolicyMock;
+        #[async_trait::async_trait]
+        impl ControlPlane for IndexerPolicyMock {
+            async fn status_json(&self) -> Result<Value> {
+                Ok(json!({ "status": "ok" }))
+            }
+            async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+                Vec::new()
+            }
+            async fn toggle_module(
+                &self,
+                id: ModuleId,
+                _enabled: bool,
+            ) -> Result<monarr_core::ModuleDescriptor> {
+                Err(MonarrError::ModuleNotCompiled(id))
+            }
+            async fn get_redacted_config(&self) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn patch_config(&self, _patch: Value) -> Result<Value> {
+                Ok(json!({}))
+            }
+            async fn upsert_native_indexer(&self, req: Value) -> Result<Value> {
+                let kind = req.get("kind").and_then(Value::as_str).unwrap_or("");
+                let fs = req
+                    .get("flaresolverr_enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if fs && matches!(kind, "btn_json_rpc" | "ptp") {
+                    return Err(MonarrError::Policy(
+                        "FlareSolverr forbidden on BTN/PTP".into(),
+                    ));
+                }
+                Ok(json!({ "ok": true, "indexer": req }))
+            }
+            async fn patch_runtime_indexer(&self, id: &str, patch: Value) -> Result<Value> {
+                Ok(json!({ "id": id, "patched": patch }))
+            }
+        }
+
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("idx-pol-secret")),
+                    ..Default::default()
+                },
+                control: Arc::new(IndexerPolicyMock),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        let rejected = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/indexers")
+                    .header(header::AUTHORIZATION, "Bearer idx-pol-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"preset_id":"ptp","kind":"ptp","url":"https://passthepopcorn.me","flaresolverr_enabled":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+
+        let ok_post = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/indexers")
+                    .header(header::AUTHORIZATION, "Bearer idx-pol-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"name":"Generic","kind":"torznab","url":"https://example.org/api","seed_ratio":2.0,"seed_time_mins":1440,"flaresolverr_enabled":true,"credentials":{"api_key":"secret-1"}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_post.status(), StatusCode::OK);
+
+        let ok_patch = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/indexers/generic")
+                    .header(header::AUTHORIZATION, "Bearer idx-pol-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"burst":8,"seed_ratio":3.0,"flaresolverr_enabled":false}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_patch.status(), StatusCode::OK);
     }
 }
 

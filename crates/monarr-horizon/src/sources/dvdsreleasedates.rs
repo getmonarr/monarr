@@ -84,7 +84,7 @@ fn extract_next_month_link(html: &str) -> Option<String> {
 pub fn parse_dvdsreleasedates_page(
     html: &str,
     milestone: &str,
-    base_url: &str,
+    _base_url: &str,
 ) -> Vec<RawSighting> {
     let date_re =
         Regex::new(r#"(?s)<td[^>]*class=['"]reldate[^'"]*['"][^>]*>(?:<a[^>]*></a>)?\s*([^<]+)"#)
@@ -97,8 +97,6 @@ pub fn parse_dvdsreleasedates_page(
             .expect("valid link title regex");
     let poster_re = Regex::new(r#"<img[^>]*src=['"]([^'"]+)['"]"#).expect("valid poster regex");
     let imdb_re = Regex::new(r#"imdb\.com/title/(tt\d+)"#).expect("valid imdb regex");
-    let rating_re =
-        Regex::new(r#"<td class=['"]imdblink right['"]>([^<&]+)"#).expect("valid mpaa regex");
 
     let mut date_spans: Vec<(usize, NaiveDate)> = Vec::new();
     for m in date_re.captures_iter(html) {
@@ -146,11 +144,6 @@ pub fn parse_dvdsreleasedates_page(
                 format!("https://www.dvdsreleasedates.com{src}")
             }
         });
-        let mpaa = rating_re
-            .captures(chunk)
-            .map(|c| decode_html_entities(c[1].trim()))
-            .filter(|s| !s.is_empty());
-
         let observed_time_utc =
             Utc.from_utc_datetime(&rel_date.and_hms_opt(0, 0, 0).expect("valid midnight"));
 
@@ -180,7 +173,7 @@ pub fn parse_dvdsreleasedates_page(
             is_new_series: false,
             source_added_at: None,
             source_url: format!("https://www.dvdsreleasedates.com{movie_path}"),
-            excerpt: mpaa.map(|r| format!("Rated {r} (via {base_url})")),
+            excerpt: None,
             ..Default::default()
         });
     }

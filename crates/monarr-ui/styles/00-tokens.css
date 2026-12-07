@@ -4,6 +4,7 @@
    ========================================================================== */
 
 :root {
+  font-size: 100%;
   color-scheme: dark;
 
   /* Elevation Surfaces (Dark-First Precision Slate/Obsidian) */
@@ -76,23 +77,23 @@
   --text-2xl: 1.75rem;    /* 28px hero heading */
 
   /* Layout & Radii */
-  --rail-w: 224px;
-  --rail-collapsed-w: 64px;
-  --topbar-h: 52px;
+  --rail-w: 14rem;
+  --rail-collapsed-w: 4rem;
+  --topbar-h: 3.25rem;
   --radius-sm: 6px;
   --radius-md: 9px;
   --radius-lg: 13px;
   --radius-pill: 999px;
 
   /* Comfortable Density (Default) */
-  --pad-page: 20px;
-  --pad-card: 16px;
-  --gap-section: 16px;
-  --gap-grid: 14px;
-  --row-py: 10px;
-  --row-px: 12px;
-  --ctrl-h: 36px;
-  --ctrl-h-sm: 30px;
+  --pad-page: 1.25rem;
+  --pad-card: 1rem;
+  --gap-section: 1rem;
+  --gap-grid: 0.875rem;
+  --row-py: 0.625rem;
+  --row-px: 0.75rem;
+  --ctrl-h: 2.25rem;
+  --ctrl-h-sm: 1.875rem;
 
   /* Shadows & Focus */
   --shadow-sm: 0 1px 3px oklch(0.05 0.01 252 / 0.35);
@@ -177,24 +178,31 @@
   --table-hover: oklch(0.945 0.02 225);
 }
 
+/* Global UI Scale (Pure rem scaling — zero CSS zoom) */
+:root[data-scale="90"] { font-size: 90%; }
+:root[data-scale="100"] { font-size: 100%; }
+:root[data-scale="110"] { font-size: 110%; }
+:root[data-scale="125"] { font-size: 125%; }
+
 /* Compact Density Mode (NOC / Wide-Monitor Optimization — replaces html zoom hack) */
 :root[data-density="compact"] {
-  --pad-page: 14px;
-  --pad-card: 12px;
-  --gap-section: 12px;
-  --gap-grid: 10px;
-  --row-py: 6px;
-  --row-px: 10px;
-  --ctrl-h: 32px;
-  --ctrl-h-sm: 26px;
+  --pad-page: 0.875rem;
+  --pad-card: 0.75rem;
+  --gap-section: 0.75rem;
+  --gap-grid: 0.625rem;
+  --row-py: 0.375rem;
+  --row-px: 0.625rem;
+  --ctrl-h: 2rem;
+  --ctrl-h-sm: 1.625rem;
 }
 
 /* Global Incognito / Screenshot Privacy Mask */
 :root[data-incognito="true"] .sensitive-text {
-  filter: blur(6px);
+  filter: blur(7px);
   user-select: none;
   transition: filter 0.15s ease;
 }
 :root[data-incognito="true"] .sensitive-text:hover {
-  filter: blur(2px);
+  filter: blur(0px);
+  transition: filter 0.15s ease 0.2s;
 }

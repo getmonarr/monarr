@@ -57,8 +57,8 @@ else
   echo "==> WARNING: wasm-opt not found; skipping post-link binaryen pass (MONARR_ALLOW_UNOPT_WASM=1)" >&2
 fi
 
-echo "==> Concatenating CSS token stylesheets"
-cat \
+echo "==> Concatenating & minifying CSS token stylesheets"
+python3 - \
   "$UI_CRATE/styles/00-tokens.css" \
   "$UI_CRATE/styles/01-reset.css" \
   "$UI_CRATE/styles/02-layout.css" \
@@ -67,7 +67,67 @@ cat \
   "$UI_CRATE/styles/05-globe.css" \
   "$UI_CRATE/styles/06-portal.css" \
   "$UI_CRATE/styles/07-responsive.css" \
-  > "$DIST_DIR/monarr_ui.css"
+  "$DIST_DIR/monarr_ui.css" << 'PYEOF'
+import sys
+
+def strip_css(src: str) -> str:
+    out = []
+    i = 0
+    n = len(src)
+    in_ws = False
+    while i < n:
+        ch = src[i]
+        if ch in ('"', "'"):
+            if in_ws and out and out[-1] not in '{};,:(':
+                out.append(' ')
+            in_ws = False
+            q = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = src[i]
+                out.append(c)
+                i += 1
+                if c == '\\' and i < n:
+                    out.append(src[i])
+                    i += 1
+                elif c == q:
+                    break
+            continue
+        if ch == '/' and i + 1 < n and src[i + 1] == '*':
+            end = src.find('*/', i + 2)
+            i = n if end == -1 else end + 2
+            in_ws = True
+            continue
+        if ch in ' \t\r\n\f':
+            in_ws = True
+            i += 1
+            continue
+        if ch in '{};,':
+            if ch == '}' and out and out[-1] == ';':
+                out.pop()
+            out.append(ch)
+            in_ws = False
+            i += 1
+            continue
+        if ch == ':':
+            if in_ws and out and out[-1] not in '{};,:(':
+                out.append(' ')
+            out.append(':')
+            in_ws = False
+            i += 1
+            continue
+        if in_ws and out and out[-1] not in '{};,:':
+            out.append(' ')
+        in_ws = False
+        out.append(ch)
+        i += 1
+    return ''.join(out).strip()
+
+raw = "\n".join(open(p, "r", encoding="utf-8").read() for p in sys.argv[1:-1])
+with open(sys.argv[-1], "w", encoding="utf-8") as f:
+    f.write(strip_css(raw))
+PYEOF
 
 cat > "$DIST_DIR/monarr_boot.js" << 'EOF'
 import init from '/assets/monarr-ui.js?v=__WASM_JS_V__';
@@ -79,6 +139,9 @@ import init from '/assets/monarr-ui.js?v=__WASM_JS_V__';
       document.documentElement.dataset.theme = savedTheme === 'light' ? 'light' : 'dark';
       const savedDensity = localStorage.getItem('monarr_density');
       document.documentElement.dataset.density = savedDensity === 'compact' ? 'compact' : 'comfortable';
+      const savedScale = localStorage.getItem('monarr_ui_scale');
+      document.documentElement.dataset.scale =
+        savedScale === '90' || savedScale === '110' || savedScale === '125' ? savedScale : '100';
       const savedIncognito = localStorage.getItem('monarr_incognito');
       if (savedIncognito === 'true') {
         document.documentElement.dataset.incognito = 'true';
@@ -109,7 +172,7 @@ EOF
 
 cat > "$DIST_DIR/index.html" << 'EOF'
 <!doctype html>
-<html lang="en" data-theme="dark" data-density="comfortable">
+<html lang="en" data-theme="dark" data-density="comfortable" data-scale="100">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />

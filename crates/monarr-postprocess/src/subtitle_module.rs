@@ -1,12 +1,14 @@
 use crate::providers::{
     evaluate_profile_for_file, get_item_subtitle_profile, get_subtitle_language_profile,
-    list_subtitle_tracks_for_file, HearingImpairedPolicy, LanguageProfileItem,
-    SubtitleLanguageProfile, SubtitleTrackRow,
+    list_subtitle_provider_states, list_subtitle_tracks_for_file, HearingImpairedPolicy,
+    LanguageProfileItem, SubtitleLanguageProfile, SubtitleTrackRow, WantedLanguageSlot,
 };
 use crate::subtitles::{
     discover_all_sidecars, normalize_lang_code, probe_embedded_tracks_cached, ParsedSidecarMetadata,
 };
-use crate::worker::{enqueue_or_requeue_postprocess_job, EnqueuePostprocessJob};
+use crate::worker::{
+    enqueue_or_requeue_postprocess_job, EnqueuePostprocessJob, PostProcessJobStatus,
+};
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use monarr_core::config::SubtitlesModuleConfig;
@@ -29,6 +31,9 @@ use uuid::Uuid;
 
 const SCAN_CACHE_TTL: Duration = Duration::from_secs(60);
 const SCAN_EMBEDDED_BUDGET_MS: u64 = 2_500;
+const DEFAULT_SWEEP_STARTUP_DELAY: Duration = Duration::from_secs(90);
+
+type MutationLockCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 fn fmt_utc(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Secs, true)
@@ -38,6 +43,8 @@ fn fmt_utc(dt: DateTime<Utc>) -> String {
 pub struct SubtitleScanReport {
     pub scanned_files: usize,
     pub missing_count: usize,
+    #[serde(default)]
+    pub queued_count: usize,
     pub items: Vec<SubtitleFileStatus>,
     #[serde(default)]
     pub truncated_embedded_probes: bool,
@@ -50,8 +57,93 @@ pub struct SubtitleFileStatus {
     pub media_file_id: String,
     pub catalog_item_id: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_code: Option<String>,
     pub present: Vec<SubtitleTrackState>,
     pub missing_languages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_slots: Vec<WantedLanguageSlot>,
+}
+
+/// Deduplicate evaluated subtitle profile slots per normalized `(lang, forced, hi)` key.
+/// When duplicates collide, prefer non-upgrade missing slots over upgrade-only slots.
+pub fn dedupe_wanted_slots(slots: Vec<WantedLanguageSlot>) -> Vec<WantedLanguageSlot> {
+    let mut out: Vec<WantedLanguageSlot> = Vec::with_capacity(slots.len());
+    let mut seen: HashMap<(String, bool, &'static str), usize> = HashMap::new();
+    for mut slot in slots {
+        slot.lang = normalize_lang_code(&slot.lang);
+        let key = (slot.lang.clone(), slot.forced, slot.hi.as_str());
+        if let Some(&idx) = seen.get(&key) {
+            if out[idx].is_upgrade && !slot.is_upgrade {
+                out[idx] = slot;
+            }
+        } else {
+            seen.insert(key, out.len());
+            out.push(slot);
+        }
+    }
+    out
+}
+
+/// Extract basename of a media path safely across path separator conventions.
+pub fn basename_str(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    raw.rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw.as_ref())
+        .to_string()
+}
+
+/// Parse `SxxEyy` episode coordinates from a media file path when DB node coordinates are absent.
+pub fn parse_season_episode_from_path(path: &Path) -> (Option<i32>, Option<i32>) {
+    let fname = basename_str(path);
+    let bytes = fname.as_bytes();
+    for i in 0..bytes.len() {
+        if matches!(bytes[i], b'S' | b's') && i + 4 <= bytes.len() {
+            let mut j = i + 1;
+            let mut s_num = 0i32;
+            let mut s_digits = 0;
+            while j < bytes.len() && bytes[j].is_ascii_digit() && s_digits < 3 {
+                s_num = s_num * 10 + i32::from(bytes[j] - b'0');
+                s_digits += 1;
+                j += 1;
+            }
+            if s_digits > 0 && j < bytes.len() && matches!(bytes[j], b'E' | b'e') {
+                j += 1;
+                let mut e_num = 0i32;
+                let mut e_digits = 0;
+                while j < bytes.len() && bytes[j].is_ascii_digit() && e_digits < 4 {
+                    e_num = e_num * 10 + i32::from(bytes[j] - b'0');
+                    e_digits += 1;
+                    j += 1;
+                }
+                if e_digits > 0 {
+                    return (Some(s_num), Some(e_num));
+                }
+            }
+        }
+    }
+    (None, None)
+}
+
+/// Format canonical `SxxEyy` episode code from DB coordinates or filename fallback.
+pub fn format_episode_code(
+    season: Option<i32>,
+    episode: Option<i32>,
+    fallback_path: &Path,
+) -> Option<String> {
+    let (fs, fe) = if season.is_none() || episode.is_none() {
+        parse_season_episode_from_path(fallback_path)
+    } else {
+        (None, None)
+    };
+    match (season.or(fs), episode.or(fe)) {
+        (Some(s), Some(e)) if s >= 0 && e >= 0 => Some(format!("S{s:02}E{e:02}")),
+        _ => None,
+    }
 }
 
 /// Consolidated Subtitle Manager (`ModuleId::MediaSubtitles`) delegating sidecar discovery,
@@ -70,6 +162,9 @@ pub struct SubtitleModule {
     events: Option<EventBus>,
     scan_cache: Arc<Mutex<Option<(Instant, SubtitleScanReport)>>>,
     wakeup_notify: Arc<RwLock<Option<Arc<Notify>>>>,
+    mutation_lock_check: Option<MutationLockCheck>,
+    sweep_startup_delay: Duration,
+    sweep_interval_override: Option<Duration>,
 }
 
 /// Compatibility alias retained for call sites migrated from `monarr-arr::postops::bazarr`.
@@ -86,6 +181,9 @@ impl SubtitleModule {
             events: None,
             scan_cache: Arc::new(Mutex::new(None)),
             wakeup_notify: Arc::new(RwLock::new(None)),
+            mutation_lock_check: None,
+            sweep_startup_delay: DEFAULT_SWEEP_STARTUP_DELAY,
+            sweep_interval_override: None,
         }
     }
 
@@ -111,6 +209,17 @@ impl SubtitleModule {
 
     pub fn with_wakeup_notify(self, notify: Arc<Notify>) -> Self {
         self.set_wakeup_notify(notify);
+        self
+    }
+
+    pub fn with_mutation_lock_check(mut self, check: MutationLockCheck) -> Self {
+        self.mutation_lock_check = Some(check);
+        self
+    }
+
+    pub fn with_sweep_schedule(mut self, startup_delay: Duration, interval: Duration) -> Self {
+        self.sweep_startup_delay = startup_delay;
+        self.sweep_interval_override = Some(interval.max(Duration::from_millis(10)));
         self
     }
 
@@ -163,6 +272,102 @@ impl SubtitleModule {
         if let Ok(guard) = self.wakeup_notify.read() {
             if let Some(ref notify) = *guard {
                 notify.notify_one();
+            }
+        }
+    }
+
+    fn is_mutations_locked(&self) -> bool {
+        self.mutation_lock_check.as_ref().is_some_and(|chk| chk())
+    }
+
+    fn current_sweep_schedule(&self) -> (Duration, Duration) {
+        let interval = self.sweep_interval_override.unwrap_or_else(|| {
+            let mins = self.current_subtitles_cfg().scan_interval_minutes.max(1);
+            Duration::from_secs(mins.saturating_mul(60))
+        });
+        (self.sweep_startup_delay, interval)
+    }
+
+    async fn has_vault_secret(&self, key: &str) -> bool {
+        let k = key.to_string();
+        self.db
+            .with_conn(move |conn| {
+                let exists: bool = conn
+                    .query_row(
+                        "SELECT 1 FROM secrets_vault WHERE key = ?1 LIMIT 1",
+                        params![k],
+                        |_| Ok(true),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?
+                    .unwrap_or(false);
+                Ok(exists)
+            })
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn has_enabled_provider(&self) -> bool {
+        let cfg = self.current_subtitles_cfg();
+        if !cfg.enabled {
+            return false;
+        }
+        let Ok(states) = list_subtitle_provider_states(&self.db).await else {
+            return false;
+        };
+        let has_os_key = self.current_opensubtitles_api_key().is_some()
+            || self.has_vault_secret("media.opensubtitles_api_key").await;
+        let has_subdl_key = self.has_vault_secret("media.subdl_api_key").await;
+
+        for (pid, configured) in [
+            ("opensubtitles", has_os_key),
+            ("subdl", has_subdl_key),
+            ("podnapisi", true),
+            ("gestdown", true),
+        ] {
+            let state_row = states.iter().find(|s| s.provider.eq_ignore_ascii_case(pid));
+            let cfg_row = cfg
+                .providers
+                .iter()
+                .find(|p| p.id.eq_ignore_ascii_case(pid));
+            let enabled = match (state_row, cfg_row) {
+                (Some(st), _) => st.enabled,
+                (None, Some(cp)) => cp.enabled,
+                (None, None) => configured,
+            };
+            if enabled && configured {
+                return true;
+            }
+        }
+        states.iter().any(|s| {
+            s.enabled
+                && !matches!(
+                    s.provider.to_ascii_lowercase().as_str(),
+                    "opensubtitles" | "opensubtitles_v1" | "subdl" | "podnapisi" | "gestdown"
+                )
+        })
+    }
+
+    async fn run_periodic_sweep(&self) {
+        if self.is_mutations_locked() {
+            debug!("skipping periodic subtitle sweep: runtime mutations locked");
+            return;
+        }
+        if !self.has_enabled_provider().await {
+            debug!("skipping periodic subtitle sweep: no enabled subtitle providers");
+            return;
+        }
+        match self.scan_library(false).await {
+            Ok(rep) => {
+                debug!(
+                    scanned = rep.scanned_files,
+                    missing = rep.missing_count,
+                    queued = rep.queued_count,
+                    "periodic subtitle library sweep complete"
+                );
+            }
+            Err(err) => {
+                warn!(error = %err, "periodic subtitle library sweep failed/skipped");
             }
         }
     }
@@ -354,7 +559,7 @@ impl SubtitleModule {
                 .collect();
 
             let Some(profile) = self.resolve_scan_profile(&mf.catalog_item_id).await? else {
-                scanned.push((mf, present, Vec::new()));
+                scanned.push((mf, present, Vec::new(), Vec::new()));
                 continue;
             };
 
@@ -416,70 +621,90 @@ impl SubtitleModule {
                 });
             }
 
-            let evaluated = evaluate_profile_for_file(
+            let raw_slots: Vec<WantedLanguageSlot> = evaluate_profile_for_file(
                 &profile,
                 &audio_langs,
                 &embedded_tracks,
                 &merged_sidecars,
                 is_movie,
                 now,
-            );
+            )
+            .into_iter()
+            .filter(|s| s.needs_download && !s.is_upgrade)
+            .collect();
+            let missing_slots = dedupe_wanted_slots(raw_slots);
             let mut missing_languages = Vec::new();
-            for slot in evaluated {
-                if slot.needs_download
-                    && !slot.is_upgrade
-                    && !missing_languages.contains(&slot.lang)
-                {
-                    missing_languages.push(slot.lang);
+            for slot in &missing_slots {
+                if !missing_languages.contains(&slot.lang) {
+                    missing_languages.push(slot.lang.clone());
                 }
             }
-            scanned.push((mf, present, missing_languages));
+            scanned.push((mf, present, missing_languages, missing_slots));
         }
 
-        let ep_coords_by_mf: HashMap<String, (Option<i32>, Option<i32>)> =
-            if scanned.iter().any(|(_, _, missing)| !missing.is_empty()) {
-                self.db
-                    .with_conn(|conn| {
-                        let mut stmt = conn
+        let ep_coords_by_mf: HashMap<String, (Option<i32>, Option<i32>)> = if scanned
+            .iter()
+            .any(|(_, _, missing, _)| !missing.is_empty())
+        {
+            self.db
+                .with_conn(|conn| {
+                    let mut stmt = conn
                         .prepare(
-                            "SELECT json_extract(domain_meta, '$.episode_file_id'), season, episode
-                                 FROM catalog_nodes
-                                 WHERE node_kind = 'episode'
-                                   AND json_extract(domain_meta, '$.episode_file_id') IS NOT NULL",
+                            "SELECT COALESCE(
+                                        json_extract(domain_meta_json, '$.episode_file_id'),
+                                        json_extract(domain_meta_json, '$.media_file_id')
+                                    ),
+                                    index_number,
+                                    secondary_index
+                             FROM catalog_nodes
+                             WHERE node_kind = 'episode'
+                               AND (json_extract(domain_meta_json, '$.episode_file_id') IS NOT NULL
+                                    OR json_extract(domain_meta_json, '$.media_file_id') IS NOT NULL)",
                         )
                         .map_err(|e| MonarrError::Database(e.to_string()))?;
-                        let rows = stmt
-                            .query_map([], |r| {
-                                Ok((
-                                    r.get::<_, String>(0)?,
-                                    r.get::<_, Option<i64>>(1)?
-                                        .and_then(|v| i32::try_from(v).ok()),
-                                    r.get::<_, Option<i64>>(2)?
-                                        .and_then(|v| i32::try_from(v).ok()),
-                                ))
-                            })
-                            .map_err(|e| MonarrError::Database(e.to_string()))?;
-                        let mut map = HashMap::new();
-                        for row in rows.flatten() {
-                            map.insert(row.0, (row.1, row.2));
-                        }
-                        Ok(map)
-                    })
-                    .await
-                    .unwrap_or_default()
-            } else {
-                HashMap::new()
-            };
+                    let rows = stmt
+                        .query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, Option<i64>>(1)?
+                                    .and_then(|v| i32::try_from(v).ok()),
+                                r.get::<_, Option<i64>>(2)?
+                                    .and_then(|v| i32::try_from(v).ok()),
+                            ))
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let mut map = HashMap::new();
+                    for row in rows.flatten() {
+                        map.insert(row.0, (row.1, row.2));
+                    }
+                    Ok(map)
+                })
+                .await
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
 
         let mut items = Vec::with_capacity(scanned.len());
         let mut missing_count = 0usize;
+        let mut queued_count = 0usize;
         let mut enqueued_any = false;
 
-        for (mf, present, missing_languages) in scanned {
+        for (mf, present, missing_languages, missing_slots) in scanned {
+            let (db_season, db_episode) =
+                ep_coords_by_mf.get(&mf.id).copied().unwrap_or((None, None));
+            let (fn_season, fn_episode) = if db_season.is_none() || db_episode.is_none() {
+                parse_season_episode_from_path(&mf.path)
+            } else {
+                (None, None)
+            };
+            let season = db_season.or(fn_season);
+            let episode = db_episode.or(fn_episode);
+            let episode_code = format_episode_code(season, episode, &mf.path);
+            let file_name = Some(basename_str(&mf.path));
+
             if !missing_languages.is_empty() {
                 missing_count += 1;
-                let (season, episode) =
-                    ep_coords_by_mf.get(&mf.id).copied().unwrap_or((None, None));
                 let mut spec = EnqueuePostprocessJob::new(
                     format!("bazarr:fetch:{}", mf.id),
                     "subtitles",
@@ -491,24 +716,31 @@ impl SubtitleModule {
                 spec.priority = 70;
                 spec.max_attempts = 5;
                 spec.inode_lock_checked = true;
+                spec.force_requeue = !dry_run;
                 spec.detail_json = json!({
                     "missing_languages": missing_languages,
+                    "missing_slots": missing_slots,
                     "season": season,
                     "episode": episode,
+                    "episode_code": episode_code,
+                    "file_name": file_name,
                 });
-                if enqueue_or_requeue_postprocess_job(&self.db, &spec)
-                    .await
-                    .is_ok()
-                {
+                if let Ok(rec) = enqueue_or_requeue_postprocess_job(&self.db, &spec).await {
                     enqueued_any = true;
+                    if !dry_run && rec.status == PostProcessJobStatus::Queued {
+                        queued_count += 1;
+                    }
                 }
             }
             items.push(SubtitleFileStatus {
                 media_file_id: mf.id,
                 catalog_item_id: mf.catalog_item_id,
                 path: mf.path.to_string_lossy().to_string(),
+                file_name,
+                episode_code,
                 present,
                 missing_languages,
+                missing_slots,
             });
         }
 
@@ -519,6 +751,7 @@ impl SubtitleModule {
         let report = SubtitleScanReport {
             scanned_files: items.len(),
             missing_count,
+            queued_count,
             items,
             truncated_embedded_probes,
             duration_ms: started.elapsed().as_millis() as u64,
@@ -552,12 +785,12 @@ impl SubtitleModule {
                 .with_conn(move |conn| {
                     let row = conn
                         .query_row(
-                            "SELECT season, episode
+                            "SELECT index_number, secondary_index
                              FROM catalog_nodes
                              WHERE catalog_item_id = ?1
                                AND node_kind = 'episode'
-                               AND (json_extract(domain_meta, '$.episode_file_id') = ?2
-                                    OR json_extract(domain_meta, '$.media_file_id') = ?2)
+                               AND (json_extract(domain_meta_json, '$.episode_file_id') = ?2
+                                    OR json_extract(domain_meta_json, '$.media_file_id') = ?2)
                              LIMIT 1",
                             params![cid, mfid],
                             |r| {
@@ -608,6 +841,15 @@ impl SubtitleModule {
     }
 }
 
+async fn recv_bus_event(
+    rx: &mut Option<tokio::sync::broadcast::Receiver<MonarrEvent>>,
+) -> Option<std::result::Result<MonarrEvent, tokio::sync::broadcast::error::RecvError>> {
+    match rx {
+        Some(r) => Some(r.recv().await),
+        None => std::future::pending().await,
+    }
+}
+
 #[async_trait]
 impl Module for SubtitleModule {
     fn id(&self) -> ModuleId {
@@ -623,15 +865,21 @@ impl Module for SubtitleModule {
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
-        let Some(ref bus) = self.events else {
-            cancel.cancelled().await;
-            return Ok(());
-        };
-        let mut rx = bus.subscribe();
+        let mut rx = self.events.as_ref().map(|bus| bus.subscribe());
+        let (startup_delay, _) = self.current_sweep_schedule();
+        let next_sweep = tokio::time::sleep(startup_delay);
+        tokio::pin!(next_sweep);
+
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                recv = rx.recv() => {
+                _ = &mut next_sweep => {
+                    self.run_periodic_sweep().await;
+                    let (_, interval) = self.current_sweep_schedule();
+                    next_sweep.as_mut().reset(tokio::time::Instant::now() + interval);
+                }
+                recv = recv_bus_event(&mut rx) => {
+                    let Some(recv) = recv else { continue; };
                     match recv {
                         Ok(MonarrEvent::MediaProbed { catalog_item_id, media_file_id, kind, .. }) => {
                             if self.should_process_kind(&catalog_item_id, kind).await {
@@ -1256,5 +1504,256 @@ mod tests {
         let mkv_tracks = probe_container_embedded_subtitles(&mkv_path);
         assert_eq!(mkv_tracks.len(), 1);
         assert_eq!(mkv_tracks[0].language.as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn dedupe_wanted_slots_preserves_forced_hi_variants_and_collapses_dupes() {
+        let slot = |lang: &str, forced: bool, hi: HearingImpairedPolicy, is_upgrade: bool| {
+            WantedLanguageSlot {
+                lang: lang.to_string(),
+                forced,
+                hi,
+                needs_download: true,
+                is_upgrade,
+                existing_track_id: None,
+                existing_score: None,
+                existing_hash_matched: false,
+            }
+        };
+        let deduped = dedupe_wanted_slots(vec![
+            slot("eng", false, HearingImpairedPolicy::Exclude, true),
+            slot("en", false, HearingImpairedPolicy::Exclude, false),
+            slot("en", false, HearingImpairedPolicy::Only, false),
+            slot("es", true, HearingImpairedPolicy::Exclude, false),
+            slot("spa", true, HearingImpairedPolicy::Exclude, false),
+        ]);
+        assert_eq!(deduped.len(), 3);
+        assert_eq!(deduped[0].lang, "en");
+        assert!(!deduped[0].is_upgrade);
+        assert_eq!(deduped[1].hi, HearingImpairedPolicy::Only);
+        assert_eq!(deduped[2].lang, "es");
+        assert!(deduped[2].forced);
+    }
+
+    #[tokio::test]
+    async fn scan_library_resolves_episode_code_from_catalog_nodes_and_dedupes_slots() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("subtitles_epcode.db")).unwrap();
+        let now = Utc::now();
+        let mkv_path = dir.path().join("1883.S01E03.River.mkv");
+        std::fs::write(&mkv_path, b"not-mkv").unwrap();
+
+        db.upsert_catalog_item(&CatalogItem {
+            id: "tv-1883".into(),
+            kind: MediaKind::Tv,
+            title: "1883".into(),
+            year: Some(2021),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: dir.path().to_path_buf(),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.insert_media_file(&MediaFileEntry {
+            id: "mf-ep3".into(),
+            catalog_item_id: "tv-1883".into(),
+            path: mkv_path,
+            size_bytes: 7,
+            dev: 1,
+            ino: 3,
+            quality_label: "1080p".into(),
+            score: 100,
+            source_info_hash: None,
+            imported_at: now,
+        })
+        .await
+        .unwrap();
+        let now_s = fmt_utc(now);
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO catalog_nodes (
+                    id, catalog_item_id, node_kind, index_number, secondary_index,
+                    title, monitored, status, domain_meta_json, created_at, updated_at
+                 ) VALUES ('ep-3', 'tv-1883', 'episode', 1, 3, 'River', 1, 'available', ?1, ?2, ?2)",
+                params![json!({ "episode_file_id": "mf-ep3" }).to_string(), now_s],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO subtitle_language_profiles (
+                    id, name, is_default, items_json, created_at, updated_at
+                 ) VALUES (
+                    'prof-dup', 'Dupes', 1,
+                    '[{\"lang\":\"en\",\"forced\":false,\"hi\":\"exclude\"},{\"lang\":\"eng\",\"forced\":false,\"hi\":\"exclude\"},{\"lang\":\"en\",\"forced\":false,\"hi\":\"only\"},{\"lang\":\"es\",\"forced\":true,\"hi\":\"exclude\"}]',
+                    ?1, ?1
+                 )",
+                params![now_s],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO item_subtitle_profiles (catalog_item_id, profile_id, disabled, updated_at)
+                 VALUES ('tv-1883', 'prof-dup', 0, ?1)",
+                params![now_s],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let module = SubtitleModule::new(db.clone(), vec!["en".into()]);
+        let dry = module.scan_library(true).await.unwrap();
+        assert_eq!(dry.missing_count, 1);
+        assert_eq!(dry.queued_count, 0);
+        assert_eq!(dry.items[0].episode_code.as_deref(), Some("S01E03"));
+        assert_eq!(
+            dry.items[0].file_name.as_deref(),
+            Some("1883.S01E03.River.mkv")
+        );
+        assert_eq!(dry.items[0].missing_slots.len(), 3);
+
+        let live = module.scan_library(false).await.unwrap();
+        assert_eq!(live.missing_count, 1);
+        assert_eq!(live.queued_count, 1);
+        let job = get_postprocess_job(&db, "bazarr:fetch:mf-ep3")
+            .await
+            .unwrap()
+            .expect("live scan queued fetch job");
+        assert_eq!(job.detail_json["season"], json!(1));
+        assert_eq!(job.detail_json["episode"], json!(3));
+        assert_eq!(job.detail_json["episode_code"], json!("S01E03"));
+    }
+
+    #[tokio::test]
+    async fn periodic_sweep_runs_when_provider_enabled_and_skips_when_locked_or_disabled() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("sweep.db")).unwrap();
+        let now = Utc::now();
+        let mv = dir.path().join("Movie.2025.mkv");
+        std::fs::write(&mv, b"mv").unwrap();
+        db.upsert_catalog_item(&CatalogItem {
+            id: "mov-s".into(),
+            kind: MediaKind::Movie,
+            title: "Movie".into(),
+            year: Some(2025),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: dir.path().to_path_buf(),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.insert_media_file(&MediaFileEntry {
+            id: "mf-s".into(),
+            catalog_item_id: "mov-s".into(),
+            path: mv,
+            size_bytes: 2,
+            dev: 1,
+            ino: 1,
+            quality_label: "1080p".into(),
+            score: 100,
+            source_info_hash: None,
+            imported_at: now,
+        })
+        .await
+        .unwrap();
+
+        // 1. Mutation lock active -> sweep must skip cleanly.
+        let locked_mod = SubtitleModule::new(db.clone(), vec!["en".into()])
+            .with_mutation_lock_check(Arc::new(|| true))
+            .with_sweep_schedule(Duration::from_millis(15), Duration::from_secs(60));
+        let c1 = CancellationToken::new();
+        let h1 = tokio::spawn({
+            let m = locked_mod.clone();
+            let c = c1.child_token();
+            async move { m.run(c).await }
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        c1.cancel();
+        h1.await.unwrap().unwrap();
+        assert!(get_postprocess_job(&db, "bazarr:fetch:mf-s")
+            .await
+            .unwrap()
+            .is_none());
+
+        // 2. All providers disabled -> sweep must skip cleanly.
+        let now_s = fmt_utc(now);
+        db.with_conn(move |conn| {
+            for pid in ["opensubtitles", "subdl", "podnapisi", "gestdown"] {
+                conn.execute(
+                    "INSERT INTO subtitle_provider_state (provider, enabled, updated_at)
+                     VALUES (?1, 0, ?2)",
+                    params![pid, now_s],
+                )
+                .unwrap();
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let no_prov_mod = SubtitleModule::new(db.clone(), vec!["en".into()])
+            .with_sweep_schedule(Duration::from_millis(15), Duration::from_secs(60));
+        let c2 = CancellationToken::new();
+        let h2 = tokio::spawn({
+            let m = no_prov_mod.clone();
+            let c = c2.child_token();
+            async move { m.run(c).await }
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        c2.cancel();
+        h2.await.unwrap().unwrap();
+        assert!(get_postprocess_job(&db, "bazarr:fetch:mf-s")
+            .await
+            .unwrap()
+            .is_none());
+
+        // 3. Re-enable podnapisi -> sweep runs and queues job + wakes worker.
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE subtitle_provider_state SET enabled = 1 WHERE provider = 'podnapisi'",
+                [],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let notify = Arc::new(Notify::new());
+        let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let w_flag = Arc::clone(&woken);
+        let n_wait = Arc::clone(&notify);
+        let waiter = tokio::spawn(async move {
+            n_wait.notified().await;
+            w_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let live_mod = SubtitleModule::new(db.clone(), vec!["en".into()])
+            .with_wakeup_notify(notify)
+            .with_sweep_schedule(Duration::from_millis(15), Duration::from_secs(60));
+        let c3 = CancellationToken::new();
+        let h3 = tokio::spawn({
+            let m = live_mod.clone();
+            let c = c3.child_token();
+            async move { m.run(c).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("sweep notified worker")
+            .unwrap();
+        assert!(woken.load(std::sync::atomic::Ordering::SeqCst));
+        let job = get_postprocess_job(&db, "bazarr:fetch:mf-s")
+            .await
+            .unwrap()
+            .expect("periodic sweep queued subtitle fetch job");
+        assert_eq!(job.status, PostProcessJobStatus::Queued);
+        c3.cancel();
+        h3.await.unwrap().unwrap();
     }
 }

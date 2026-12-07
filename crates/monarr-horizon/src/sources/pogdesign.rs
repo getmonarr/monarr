@@ -172,7 +172,7 @@ pub fn parse_pogdesign_next_airing(html: &str, now: DateTime<Utc>) -> Result<Vec
             is_new_series: season == 1 && episode == 1,
             source_added_at: None,
             source_url,
-            excerpt: Some(format!("PoGDesign countdown: {}", unt_raw.trim())),
+            excerpt: None,
             ..Default::default()
         });
     }

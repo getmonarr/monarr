@@ -293,9 +293,12 @@ impl KindFilter {
 pub enum StatusFilter {
     All,
     Missing,
+    Today,
+    Scheduled,
     Downloaded,
     Upcoming,
     Radar,
+    Unmonitored,
 }
 
 #[allow(dead_code)]
@@ -304,9 +307,12 @@ impl StatusFilter {
         match self {
             Self::All => "all",
             Self::Missing => "missing",
+            Self::Today => "today",
+            Self::Scheduled => "scheduled",
             Self::Downloaded => "downloaded",
             Self::Upcoming => "upcoming",
             Self::Radar => "radar",
+            Self::Unmonitored => "unmonitored",
         }
     }
 
@@ -314,11 +320,44 @@ impl StatusFilter {
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "missing" => Self::Missing,
+            "today" | "airing_today" => Self::Today,
+            "scheduled" => Self::Scheduled,
             "downloaded" => Self::Downloaded,
             "upcoming" => Self::Upcoming,
             "radar" => Self::Radar,
+            "unmonitored" => Self::Unmonitored,
             _ => Self::All,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum PremiereFilter {
+    All,
+    SeriesPremieres,
+    Returning,
+}
+
+#[allow(dead_code)]
+impl PremiereFilter {
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "series_premiere" | "series_premieres" | "new_series" => Self::SeriesPremieres,
+            "returning" | "season_premiere" | "returning_season" => Self::Returning,
+            _ => Self::All,
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn normalize_card_size(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "s" => "s",
+        "l" => "l",
+        "xl" => "xl",
+        _ => "m",
     }
 }
 
@@ -572,6 +611,8 @@ pub struct CalendarEvent {
     pub node_id: Option<String>,
     pub kind: String,
     pub display_title: String,
+    pub year: Option<u16>,
+    pub genre: String,
     pub episode_code: Option<String>,
     pub episode_title: Option<String>,
     pub milestone_label: Option<String>,
@@ -588,9 +629,93 @@ pub struct CalendarEvent {
     pub monitored: bool,
     pub heat_score: i64,
     pub premiere_tag: Option<&'static str>,
+    pub is_new_series: bool,
+    pub premiere_kind: String,
+    pub season: Option<i64>,
+    pub episode: Option<i64>,
+    pub imdb_id: Option<String>,
+    pub tmdb_id: Option<u64>,
+    pub tvdb_id: Option<u64>,
+    pub tvmaze_id: Option<u64>,
     pub is_streaming: bool,
     pub source_count: i64,
     pub rating: Option<f64>,
+}
+
+#[allow(dead_code)]
+impl CalendarEvent {
+    pub fn is_series_premiere(&self) -> bool {
+        self.kind.eq_ignore_ascii_case("tv")
+            && (self.is_new_series
+                || self.premiere_kind.eq_ignore_ascii_case("new_series")
+                || self.premiere_tag == Some("NEW")
+                || (self.season == Some(1) && self.episode == Some(1)))
+    }
+
+    pub fn is_season_premiere(&self) -> bool {
+        self.kind.eq_ignore_ascii_case("tv")
+            && !self.is_series_premiere()
+            && (self.premiere_kind.eq_ignore_ascii_case("returning_season")
+                || self.premiere_tag == Some("RET")
+                || (self.season.is_some_and(|s| s > 1) && self.episode == Some(1)))
+    }
+
+    pub fn external_links(&self) -> Vec<(&'static str, String)> {
+        let mut links = Vec::new();
+        if let Some(imdb) = self.imdb_id.as_deref().and_then(valid_imdb_id) {
+            links.push(("IMDb", format!("https://www.imdb.com/title/{imdb}/")));
+        }
+        if let Some(tmdb) = self.tmdb_id.filter(|&id| id > 0) {
+            let seg = if self.kind.eq_ignore_ascii_case("movie") {
+                "movie"
+            } else {
+                "tv"
+            };
+            links.push(("TMDB", format!("https://www.themoviedb.org/{seg}/{tmdb}")));
+        }
+        if let Some(tvdb) = self.tvdb_id.filter(|&id| id > 0) {
+            if !self.kind.eq_ignore_ascii_case("movie") {
+                links.push((
+                    "TVDB",
+                    format!("https://thetvdb.com/dereferrer/series/{tvdb}"),
+                ));
+            }
+        }
+        if let Some(tvm) = self.tvmaze_id.filter(|&id| id > 0) {
+            if !self.kind.eq_ignore_ascii_case("movie") {
+                links.push(("TVMaze", format!("https://www.tvmaze.com/shows/{tvm}")));
+            }
+        }
+        links
+    }
+}
+
+pub fn valid_imdb_id(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.len() >= 4 && t.starts_with("tt") && t[2..].bytes().all(|b| b.is_ascii_digit()) {
+        Some(t.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn sanitize_overview(raw: &str) -> String {
+    let cleaned = strip_html_noise(raw);
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.contains("pogdesign countdown:")
+        || lower.contains("(via http")
+        || lower.contains("btn series (")
+        || lower.contains("font/bbrbr")
+        || lower.contains("/font/b")
+        || lower.contains("bfont color=")
+    {
+        String::new()
+    } else {
+        cleaned
+    }
 }
 
 pub fn safe_poster_url(raw: &str) -> Option<String> {
@@ -629,6 +754,27 @@ fn opt_i64(v: &Value, keys: &[&str]) -> Option<i64> {
             }
             if let Some(n) = val.as_u64() {
                 return Some(n as i64);
+            }
+        }
+    }
+    None
+}
+
+fn opt_u64(v: &Value, keys: &[&str]) -> Option<u64> {
+    for k in keys {
+        if let Some(val) = v.get(*k) {
+            if let Some(n) = val.as_u64().filter(|&n| n > 0) {
+                return Some(n);
+            }
+            if let Some(n) = val.as_i64().filter(|&n| n > 0) {
+                return Some(n as u64);
+            }
+            if let Some(n) = val
+                .as_str()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&n| n > 0)
+            {
+                return Some(n);
             }
         }
     }
@@ -776,7 +922,29 @@ pub fn parse_calendar_event(v: &Value, today: CalDate, force_radar: bool) -> Cal
 
     let network = strip_html_noise(s_field(v, &["network", "studio"]));
     let quality_profile = s_field(v, &["quality_profile"]).trim().to_string();
-    let overview = strip_html_noise(s_field(v, &["overview", "summary"]));
+    let overview = sanitize_overview(s_field(v, &["overview", "summary"]));
+    let year = opt_u64(v, &["year"])
+        .and_then(|y| u16::try_from(y).ok())
+        .filter(|&y| (1880..=2100).contains(&y));
+    let genre = opt_str(v, &["genre"])
+        .or_else(|| {
+            v.get("genres").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().or_else(|| x.get("name").and_then(Value::as_str)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+        })
+        .map(|s| strip_html_noise(&s))
+        .unwrap_or_default();
+    let meta = v.get("metadata_json");
+    let imdb_id = opt_str(v, &["imdb_id"])
+        .or_else(|| meta.and_then(|m| opt_str(m, &["imdb_id"])))
+        .and_then(|s| valid_imdb_id(&s));
+    let tmdb_id = opt_u64(v, &["tmdb_id"]).or_else(|| meta.and_then(|m| opt_u64(m, &["tmdb_id"])));
+    let tvdb_id = opt_u64(v, &["tvdb_id"]).or_else(|| meta.and_then(|m| opt_u64(m, &["tvdb_id"])));
+    let tvmaze_id =
+        opt_u64(v, &["tvmaze_id"]).or_else(|| meta.and_then(|m| opt_u64(m, &["tvmaze_id"])));
     let raw_poster = item_poster_url(v);
     let poster_url = safe_poster_url(&raw_poster);
 
@@ -859,6 +1027,8 @@ pub fn parse_calendar_event(v: &Value, today: CalDate, force_radar: bool) -> Cal
         node_id,
         kind,
         display_title,
+        year,
+        genre,
         episode_code,
         episode_title,
         milestone_label,
@@ -875,6 +1045,14 @@ pub fn parse_calendar_event(v: &Value, today: CalDate, force_radar: bool) -> Cal
         monitored,
         heat_score,
         premiere_tag,
+        is_new_series,
+        premiere_kind,
+        season,
+        episode,
+        imdb_id,
+        tmdb_id,
+        tvdb_id,
+        tvmaze_id,
         is_streaming,
         source_count,
         rating,
@@ -934,6 +1112,28 @@ pub fn parse_premieres_response(v: &Value, today: CalDate) -> PremieresGroups {
 }
 
 #[allow(dead_code)]
+pub fn filter_events_with_premiere(
+    events: &[CalendarEvent],
+    kind: KindFilter,
+    status: StatusFilter,
+    premiere: PremiereFilter,
+    query: &str,
+) -> Vec<CalendarEvent> {
+    let base = filter_events(events, kind, status, query);
+    match premiere {
+        PremiereFilter::All => base,
+        PremiereFilter::SeriesPremieres => base
+            .into_iter()
+            .filter(|e| e.is_series_premiere())
+            .collect(),
+        PremiereFilter::Returning => base
+            .into_iter()
+            .filter(|e| e.is_season_premiere())
+            .collect(),
+    }
+}
+
+#[allow(dead_code)]
 pub fn filter_events(
     events: &[CalendarEvent],
     kind: KindFilter,
@@ -956,11 +1156,14 @@ pub fn filter_events(
             let status_ok = match status {
                 StatusFilter::All => true,
                 StatusFilter::Missing => ev.status == EventStatus::Missing,
+                StatusFilter::Today => ev.status == EventStatus::AiringToday,
+                StatusFilter::Scheduled => ev.status == EventStatus::Scheduled,
                 StatusFilter::Downloaded => ev.status == EventStatus::Downloaded,
                 StatusFilter::Upcoming => {
                     matches!(ev.status, EventStatus::AiringToday | EventStatus::Scheduled)
                 }
                 StatusFilter::Radar => ev.status == EventStatus::Radar || ev.is_radar,
+                StatusFilter::Unmonitored => ev.status == EventStatus::Unmonitored,
             };
             if !status_ok {
                 return false;
@@ -1600,5 +1803,64 @@ mod tests {
         assert_eq!(format_utc_to_local_hm("2026-12-06"), None);
         assert_eq!(format_utc_to_local_hm("bad-date-T12:00:00Z"), None);
         assert_eq!(format_utc_to_local_hm(""), None);
+    }
+
+    #[test]
+    fn sanitize_overview_and_external_links_validate_inputs() {
+        assert_eq!(sanitize_overview("PoGDesign countdown: 3 days"), "");
+        assert_eq!(sanitize_overview("font/bbrbr"), "");
+        assert_eq!(
+            sanitize_overview("Rated R (via https://www.dvdsreleasedates.com/)"),
+            ""
+        );
+        assert_eq!(
+            sanitize_overview("BTN series (Continuing) — 10 torrents"),
+            ""
+        );
+        assert_eq!(
+            sanitize_overview("<p>Real plot summary.</p>"),
+            "Real plot summary."
+        );
+
+        assert_eq!(valid_imdb_id("tt1234567").as_deref(), Some("tt1234567"));
+        assert_eq!(valid_imdb_id("javascript:alert(1)"), None);
+        assert_eq!(valid_imdb_id("ttabc"), None);
+
+        let today = CalDate::new(2026, 12, 6).unwrap();
+        let ev = parse_calendar_event(
+            &json!({
+                "kind": "tv",
+                "title": "Sample Show",
+                "year": 2026,
+                "genre": "Drama, Sci-Fi",
+                "imdb_id": "tt7654321",
+                "tmdb_id": 100,
+                "tvdb_id": 200,
+                "tvmaze_id": 300,
+                "is_new_series": true,
+                "season": 1,
+                "episode": 1,
+                "release_date": "2026-12-10"
+            }),
+            today,
+            true,
+        );
+        assert!(ev.is_series_premiere());
+        assert!(!ev.is_season_premiere());
+        let links = ev.external_links();
+        assert_eq!(links.len(), 4);
+        assert_eq!(links[0].1, "https://www.imdb.com/title/tt7654321/");
+        assert_eq!(links[1].1, "https://www.themoviedb.org/tv/100");
+        assert_eq!(links[2].1, "https://thetvdb.com/dereferrer/series/200");
+        assert_eq!(links[3].1, "https://www.tvmaze.com/shows/300");
+
+        let filtered = filter_events_with_premiere(
+            &[ev],
+            KindFilter::All,
+            StatusFilter::All,
+            PremiereFilter::Returning,
+            "",
+        );
+        assert!(filtered.is_empty());
     }
 }

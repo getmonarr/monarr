@@ -384,6 +384,7 @@ pub struct DangerConfirmReq {
     pub subtitle: String,
     pub blast_summary: String,
     pub confirm_label: String,
+    pub ack_label: Option<String>,
     pub endpoint: String,
     pub method: String,
     pub payload: Value,
@@ -410,6 +411,15 @@ pub struct HelpContext {
     pub summary: String,
 }
 
+pub fn normalize_ui_scale(raw: &str) -> &'static str {
+    match raw.trim() {
+        "90" => "90",
+        "110" => "110",
+        "125" => "125",
+        _ => "100",
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct AppState {
     pub route: RwSignal<Route>,
@@ -417,6 +427,7 @@ pub struct AppState {
     pub auth: RwSignal<AuthSession>,
     pub theme: RwSignal<String>,
     pub density: RwSignal<String>,
+    pub ui_scale: RwSignal<String>,
     pub incognito: RwSignal<bool>,
     pub rail_collapsed: RwSignal<bool>,
     pub mobile_rail_open: RwSignal<bool>,
@@ -431,6 +442,7 @@ pub struct AppState {
     pub shortcuts_open: RwSignal<bool>,
     pub modules_popover_open: RwSignal<bool>,
     pub speed_popover_open: RwSignal<bool>,
+    pub display_popover_open: RwSignal<bool>,
     pub detail_target: RwSignal<Option<DetailTarget>>,
     pub isearch_target: RwSignal<Option<ISearchTarget>>,
     pub danger_confirm: RwSignal<Option<DangerConfirmReq>>,
@@ -454,11 +466,23 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(initial_route: Route) -> Self {
-        let theme = get_stored("monarr_theme").unwrap_or_else(|| "dark".to_string());
-        let density = get_stored("monarr_density").unwrap_or_else(|| "comfortable".to_string());
+        let theme = if get_stored("monarr_theme").as_deref() == Some("light") {
+            "light".to_string()
+        } else {
+            "dark".to_string()
+        };
+        let density = if get_stored("monarr_density").as_deref() == Some("compact") {
+            "compact".to_string()
+        } else {
+            "comfortable".to_string()
+        };
+        let ui_scale =
+            normalize_ui_scale(get_stored("monarr_ui_scale").as_deref().unwrap_or("100"))
+                .to_string();
         let incognito = get_stored("monarr_incognito").as_deref() == Some("true");
         set_root_dataset("theme", &theme);
         set_root_dataset("density", &density);
+        set_root_dataset("scale", &ui_scale);
         set_root_dataset("incognito", if incognito { "true" } else { "false" });
 
         Self {
@@ -471,6 +495,7 @@ impl AppState {
             auth: RwSignal::new(AuthSession::default()),
             theme: RwSignal::new(theme),
             density: RwSignal::new(density),
+            ui_scale: RwSignal::new(ui_scale),
             incognito: RwSignal::new(incognito),
             rail_collapsed: RwSignal::new(false),
             mobile_rail_open: RwSignal::new(false),
@@ -485,6 +510,7 @@ impl AppState {
             shortcuts_open: RwSignal::new(false),
             modules_popover_open: RwSignal::new(false),
             speed_popover_open: RwSignal::new(false),
+            display_popover_open: RwSignal::new(false),
             detail_target: RwSignal::new(None),
             isearch_target: RwSignal::new(None),
             danger_confirm: RwSignal::new(None),
@@ -513,6 +539,7 @@ impl AppState {
             self.mobile_rail_open.set(false);
             self.modules_popover_open.set(false);
             self.speed_popover_open.set(false);
+            self.display_popover_open.set(false);
             return;
         }
         if cur != Route::Globe {
@@ -526,6 +553,7 @@ impl AppState {
         self.mobile_rail_open.set(false);
         self.modules_popover_open.set(false);
         self.speed_popover_open.set(false);
+        self.display_popover_open.set(false);
     }
 
     pub fn toast(&self, kind: &str, msg: impl Into<String>) {
@@ -553,15 +581,31 @@ impl AppState {
         cb.forget();
     }
 
+    pub fn set_theme(&self, t: &str) {
+        let next = if t == "light" { "light" } else { "dark" };
+        self.theme.set(next.to_string());
+        set_root_dataset("theme", next);
+        set_stored("monarr_theme", next, true);
+    }
+
     pub fn toggle_theme(&self) {
         let next = if self.theme.get_untracked() == "light" {
             "dark"
         } else {
             "light"
         };
-        self.theme.set(next.to_string());
-        set_root_dataset("theme", next);
-        set_stored("monarr_theme", next, true);
+        self.set_theme(next);
+    }
+
+    pub fn set_density(&self, d: &str) {
+        let next = if d == "compact" {
+            "compact"
+        } else {
+            "comfortable"
+        };
+        self.density.set(next.to_string());
+        set_root_dataset("density", next);
+        set_stored("monarr_density", next, true);
     }
 
     pub fn toggle_density(&self) {
@@ -570,21 +614,34 @@ impl AppState {
         } else {
             "compact"
         };
-        self.density.set(next.to_string());
-        set_root_dataset("density", next);
-        set_stored("monarr_density", next, true);
+        self.set_density(next);
+    }
+
+    pub fn set_ui_scale(&self, s: &str) {
+        let next = normalize_ui_scale(s);
+        self.ui_scale.set(next.to_string());
+        set_root_dataset("scale", next);
+        set_stored("monarr_ui_scale", next, true);
+    }
+
+    pub fn set_incognito(&self, on: bool) {
+        self.incognito.set(on);
+        set_root_dataset("incognito", if on { "true" } else { "false" });
+        set_stored("monarr_incognito", if on { "true" } else { "false" }, true);
+        sync_globe_privacy_mask(on);
     }
 
     pub fn toggle_incognito(&self) {
         let next = !self.incognito.get_untracked();
-        self.incognito.set(next);
-        set_root_dataset("incognito", if next { "true" } else { "false" });
-        set_stored(
-            "monarr_incognito",
-            if next { "true" } else { "false" },
-            true,
-        );
-        sync_globe_privacy_mask(next);
+        self.set_incognito(next);
+        if next {
+            self.toast(
+                "warn",
+                "Privacy Mask ON — titles, trackers, paths & peer IPs blurred for screenshots (Shift+I)",
+            );
+        } else {
+            self.toast("info", "Privacy Mask OFF — normal view restored");
+        }
     }
 
     pub fn trigger_refresh(&self) {

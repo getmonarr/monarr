@@ -35,6 +35,7 @@ enum CmdAction {
     ToggleTheme,
     ToggleDensity,
     ToggleIncognito,
+    SetUiScale(&'static str),
 }
 
 #[component]
@@ -329,6 +330,19 @@ pub fn CmdPalette() -> impl IntoView {
             subtitle: "Blur sensitive titles, trackers & usernames".to_string(),
             action: CmdAction::ToggleIncognito,
         });
+        for (val, lbl) in [
+            ("90", "90%"),
+            ("100", "100%"),
+            ("110", "110%"),
+            ("125", "125%"),
+        ] {
+            all.push(CmdEntry {
+                group: "Action",
+                title: format!("UI Scale: {lbl}"),
+                subtitle: "Adjust global interface scale".to_string(),
+                action: CmdAction::SetUiScale(val),
+            });
+        }
 
         if !q.is_empty() {
             for item in catalog_cache.get().iter() {
@@ -484,6 +498,7 @@ pub fn CmdPalette() -> impl IntoView {
             CmdAction::ToggleTheme => app.toggle_theme(),
             CmdAction::ToggleDensity => app.toggle_density(),
             CmdAction::ToggleIncognito => app.toggle_incognito(),
+            CmdAction::SetUiScale(s) => app.set_ui_scale(s),
         }
     };
 

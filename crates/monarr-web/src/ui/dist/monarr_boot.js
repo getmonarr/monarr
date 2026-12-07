@@ -7,6 +7,9 @@ import init from '/assets/monarr-ui.js?v=__WASM_JS_V__';
       document.documentElement.dataset.theme = savedTheme === 'light' ? 'light' : 'dark';
       const savedDensity = localStorage.getItem('monarr_density');
       document.documentElement.dataset.density = savedDensity === 'compact' ? 'compact' : 'comfortable';
+      const savedScale = localStorage.getItem('monarr_ui_scale');
+      document.documentElement.dataset.scale =
+        savedScale === '90' || savedScale === '110' || savedScale === '125' ? savedScale : '100';
       const savedIncognito = localStorage.getItem('monarr_incognito');
       if (savedIncognito === 'true') {
         document.documentElement.dataset.incognito = 'true';

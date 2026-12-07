@@ -601,8 +601,57 @@ pub fn strip_html_noise(raw: &str) -> String {
     s
 }
 
+fn is_date_only(t: &str) -> bool {
+    t.len() == 10
+        && !t.contains('T')
+        && !t.contains(':')
+        && t.as_bytes().get(4) == Some(&b'-')
+        && t.as_bytes().get(7) == Some(&b'-')
+        && t.bytes()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+}
+
+fn parse_local_date(t: &str) -> Option<(f64, js_sys::Date)> {
+    if t.is_empty() || is_date_only(t) || (!t.contains('T') && !t.contains(':')) {
+        return None;
+    }
+    let ms = js_sys::Date::parse(t);
+    if ms.is_nan() {
+        return None;
+    }
+    let d = js_sys::Date::new(&JsValue::from_f64(ms));
+    Some((ms, d))
+}
+
 pub fn short_iso_time(raw: &str) -> String {
     let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    if is_date_only(t) {
+        return t.to_string();
+    }
+    if !t.contains('T') && !t.contains(':') {
+        return if t.len() >= 10
+            && t.as_bytes().get(4) == Some(&b'-')
+            && t.as_bytes().get(7) == Some(&b'-')
+        {
+            t[..10].to_string()
+        } else {
+            t.to_string()
+        };
+    }
+    if let Some((_, d)) = parse_local_date(t) {
+        return format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            d.get_full_year(),
+            d.get_month() + 1,
+            d.get_date(),
+            d.get_hours(),
+            d.get_minutes(),
+        );
+    }
     if t.len() >= 16 && t.as_bytes().get(10) == Some(&b'T') {
         return format!("{} {}", &t[..10], &t[11..16]);
     }
@@ -610,6 +659,181 @@ pub fn short_iso_time(raw: &str) -> String {
         return t[..10].to_string();
     }
     t.to_string()
+}
+
+pub fn format_local_time_parts(raw: &str) -> (String, String, String) {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let t = raw.trim();
+    if t.is_empty() {
+        return ("—".to_string(), String::new(), String::new());
+    }
+    if is_date_only(t) || (!t.contains('T') && !t.contains(':')) {
+        return (String::new(), t.to_string(), format!("Date: {t}"));
+    }
+    let Some((ms, d)) = parse_local_date(t) else {
+        return (String::new(), t.to_string(), t.to_string());
+    };
+
+    let now_ms = js_sys::Date::now();
+    let diff_s = (now_ms - ms) / 1000.0;
+    let relative_age = if diff_s >= 0.0 {
+        let s = diff_s as u64;
+        if s < 60 {
+            "just now".to_string()
+        } else if s < 3600 {
+            format!("{}m ago", s / 60)
+        } else if s < 86_400 {
+            format!("{}h ago", s / 3600)
+        } else if s < 86_400 * 30 {
+            format!("{}d ago", s / 86_400)
+        } else if s < 86_400 * 365 {
+            format!("{}mo ago", s / (86_400 * 30))
+        } else {
+            format!("{}y ago", s / (86_400 * 365))
+        }
+    } else {
+        let s = (-diff_s) as u64;
+        if s < 60 {
+            "in <1m".to_string()
+        } else if s < 3600 {
+            format!("in {}m", s / 60)
+        } else if s < 86_400 {
+            format!("in {}h", s / 3600)
+        } else {
+            format!("in {}d", s / 86_400)
+        }
+    };
+
+    let year = d.get_full_year();
+    let month_idx = (d.get_month() as usize).min(11);
+    let month = month_idx + 1;
+    let day = d.get_date();
+    let hour24 = d.get_hours();
+    let min = d.get_minutes();
+    let sec = d.get_seconds();
+    let now_year = js_sys::Date::new_0().get_full_year();
+
+    let local_display = if year != now_year {
+        format!("{year:04}-{month:02}-{day:02} {hour24:02}:{min:02}")
+    } else {
+        let (ampm, hour12) = match hour24 {
+            0 => ("AM", 12),
+            1..=11 => ("AM", hour24),
+            12 => ("PM", 12),
+            _ => ("PM", hour24 - 12),
+        };
+        format!("{} {day}, {hour12:02}:{min:02} {ampm}", MONTHS[month_idx])
+    };
+    let full_tooltip =
+        format!("Local: {year:04}-{month:02}-{day:02} {hour24:02}:{min:02}:{sec:02} · UTC: {t}");
+    (relative_age, local_display, full_tooltip)
+}
+
+fn format_channel_label(raw: &str) -> String {
+    let c = raw.trim();
+    match c.to_ascii_lowercase().as_str() {
+        "" => String::new(),
+        "irc" => "IRC".to_string(),
+        "api" | "rpc" | "jsonrpc" | "json-rpc" => "API".to_string(),
+        "prowlarr" => "Prowlarr".to_string(),
+        "jackett" => "Jackett".to_string(),
+        "torznab" => "Torznab".to_string(),
+        "newznab" => "Newznab".to_string(),
+        "rss" => "RSS".to_string(),
+        _ => {
+            let mut chars = c.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+pub fn format_indexer_badge(raw_id: &str, raw_name: &str, raw_channel: &str) -> (String, String) {
+    let id = raw_id.trim();
+    let name = raw_name.trim();
+    let chan = raw_channel.trim();
+    let id_lc = id.to_ascii_lowercase();
+
+    let (derived_name, derived_chan) = if let Some(rest) = id_lc.strip_prefix("irc:") {
+        let orig_rest = id.get(4..).unwrap_or(rest).trim();
+        let label = match rest.trim() {
+            "btn" | "broadcasthenet" => "BTN".to_string(),
+            "ptp" | "passthepopcorn" => "PTP".to_string(),
+            "hdb" | "hdbits" => "HDB".to_string(),
+            "ggn" | "gazellegames" => "GGn".to_string(),
+            "red" | "redacted" => "RED".to_string(),
+            "ops" | "orpheus" => "OPS".to_string(),
+            "" => "IRC".to_string(),
+            _ if orig_rest.chars().any(char::is_uppercase) => orig_rest.to_string(),
+            _ if orig_rest.len() <= 4 => orig_rest.to_ascii_uppercase(),
+            _ => {
+                let mut chars = orig_rest.chars();
+                match chars.next() {
+                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => "IRC".to_string(),
+                }
+            }
+        };
+        (label, "IRC".to_string())
+    } else if id_lc == "btn-rpc" || id_lc == "btn" || id_lc == "btn_rpc" {
+        ("BTN".to_string(), "API".to_string())
+    } else if let Some(suffix) = id_lc.strip_prefix("prowlarr:") {
+        let s = id.get(9..).unwrap_or(suffix).trim();
+        let label = if s.is_empty() {
+            "Prowlarr".to_string()
+        } else {
+            format!("Prowlarr #{s}")
+        };
+        (label, "Prowlarr".to_string())
+    } else if let Some(suffix) = id_lc.strip_prefix("jackett:") {
+        let s = id.get(8..).unwrap_or(suffix).trim();
+        let label = if s.is_empty() {
+            "Jackett".to_string()
+        } else {
+            format!("Jackett #{s}")
+        };
+        (label, "Jackett".to_string())
+    } else if let Some(suffix) = id_lc.strip_prefix("torznab:") {
+        let s = id.get(8..).unwrap_or(suffix).trim();
+        let label = if s.is_empty() {
+            "Torznab".to_string()
+        } else {
+            s.to_string()
+        };
+        (label, "Torznab".to_string())
+    } else if let Some(suffix) = id_lc.strip_prefix("newznab:") {
+        let s = id.get(8..).unwrap_or(suffix).trim();
+        let label = if s.is_empty() {
+            "Newznab".to_string()
+        } else {
+            s.to_string()
+        };
+        (label, "Newznab".to_string())
+    } else if id_lc == "prowlarr" {
+        ("Prowlarr".to_string(), "Prowlarr".to_string())
+    } else if id_lc == "jackett" {
+        ("Jackett".to_string(), "Jackett".to_string())
+    } else if id.is_empty() {
+        ("Unknown".to_string(), String::new())
+    } else {
+        (id.to_string(), String::new())
+    };
+
+    let display_name = if !name.is_empty() {
+        name.to_string()
+    } else {
+        derived_name
+    };
+    let channel_label = if !chan.is_empty() {
+        format_channel_label(chan)
+    } else {
+        derived_chan
+    };
+    (display_name, channel_label)
 }
 
 pub fn schedule_date_str(v: &Value) -> String {
@@ -685,8 +909,15 @@ pub fn format_event_summary(ev: &Value) -> (String, String, String) {
     } else {
         kind.to_string()
     };
-    let ts_raw = s_field(ev, &["at", "timestamp", "created_at", "ts"]);
-    let ts_out = if ts_raw.len() >= 19 && ts_raw.as_bytes().get(10) == Some(&b'T') {
+    let ts_raw = s_field(ev, &["at", "timestamp", "created_at", "ts"]).trim();
+    let ts_out = if let Some((_, d)) = parse_local_date(ts_raw) {
+        format!(
+            "{:02}:{:02}:{:02}",
+            d.get_hours(),
+            d.get_minutes(),
+            d.get_seconds()
+        )
+    } else if ts_raw.len() >= 19 && ts_raw.as_bytes().get(10) == Some(&b'T') {
         ts_raw[11..19].to_string()
     } else {
         short_iso_time(ts_raw)

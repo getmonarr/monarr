@@ -5,10 +5,35 @@ use leptos::prelude::*;
 use serde_json::json;
 use wasm_bindgen_futures::spawn_local;
 
+fn parse_invite_query() -> Option<String> {
+    let search = crate::api::window().location().search().ok()?;
+    for pair in search.trim_start_matches('?').split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.eq_ignore_ascii_case("invite") {
+                let decoded = js_sys::decode_uri_component(v)
+                    .ok()
+                    .and_then(|j| j.as_string())
+                    .unwrap_or_else(|| v.to_string());
+                let code = decoded.trim().to_string();
+                if !code.is_empty() {
+                    return Some(code);
+                }
+            }
+        }
+    }
+    None
+}
+
 #[component]
 pub fn AuthGate(on_unlocked: Callback<()>) -> impl IntoView {
     let app = expect_context::<AppState>();
-    let mode = RwSignal::new("token".to_string());
+    let initial_invite = parse_invite_query();
+    let invite_prefilled = RwSignal::new(initial_invite.is_some());
+    let mode = RwSignal::new(if initial_invite.is_some() {
+        "invite".to_string()
+    } else {
+        "token".to_string()
+    });
     let token_in = RwSignal::new(String::new());
     let reveal_tok = RwSignal::new(false);
     let remember = RwSignal::new(true);
@@ -16,7 +41,7 @@ pub fn AuthGate(on_unlocked: Callback<()>) -> impl IntoView {
     let user_in = RwSignal::new(String::new());
     let pass_in = RwSignal::new(String::new());
 
-    let invite_code = RwSignal::new(String::new());
+    let invite_code = RwSignal::new(initial_invite.unwrap_or_default());
     let invite_user = RwSignal::new(String::new());
     let invite_pass = RwSignal::new(String::new());
 
@@ -280,6 +305,9 @@ pub fn AuthGate(on_unlocked: Callback<()>) -> impl IntoView {
 
                 <Show when=move || mode.get() == "invite">
                     <div class="stack">
+                        <Show when=move || invite_prefilled.get()>
+                            <div class="banner info">"Invite code loaded — set a username & password to join"</div>
+                        </Show>
                         <input
                             type="text"
                             placeholder="Invite code"
@@ -297,6 +325,11 @@ pub fn AuthGate(on_unlocked: Callback<()>) -> impl IntoView {
                             placeholder="Choose password"
                             prop:value=move || invite_pass.get()
                             on:input=move |ev| invite_pass.set(event_target_value(&ev))
+                            on:keydown=move |ev| {
+                                if ev.key() == "Enter" {
+                                    submit_invite(());
+                                }
+                            }
                         />
                         <button class="btn primary" type="button" disabled=move || busy.get() on:click=move |_| submit_invite(())>
                             "Redeem Invite & Sign In"

@@ -1547,6 +1547,419 @@ pub fn build_rfc5322_message_with_html(
     msg
 }
 
+enum SmtpStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for SmtpStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => std::pin::Pin::new(&mut **s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for SmtpStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match &mut *self {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => std::pin::Pin::new(&mut **s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => std::pin::Pin::new(&mut **s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => std::pin::Pin::new(&mut **s).poll_shutdown(cx),
+        }
+    }
+}
+
+async fn connect_smtp_stream(
+    smtp_host: &str,
+    smtp_port: u16,
+    smtp_tls: bool,
+    ehlo_domain: &str,
+) -> Result<(SmtpStream, bool)> {
+    reject_crlf("SMTP EHLO domain", ehlo_domain)?;
+    let tcp = timeout(IO_TIMEOUT, TcpStream::connect((smtp_host, smtp_port)))
+        .await
+        .map_err(|_| {
+            MonarrError::Network(format!(
+                "SMTP connect timed out for {smtp_host}:{smtp_port}"
+            ))
+        })?
+        .map_err(|e| MonarrError::Network(format!("SMTP connect failed: {e}")))?;
+
+    if smtp_tls && smtp_port == 465 {
+        let tls_stream = connect_tls(smtp_host, tcp).await?;
+        Ok((SmtpStream::Tls(Box::new(tls_stream)), false))
+    } else if smtp_tls {
+        let (rd, mut wr) = tokio::io::split(tcp);
+        let mut reader = BufReader::new(rd);
+        smtp_expect(&mut reader, 220).await?;
+        write_all_timeout(&mut wr, format!("EHLO {ehlo_domain}\r\n").as_bytes()).await?;
+        smtp_expect(&mut reader, 250).await?;
+        write_all_timeout(&mut wr, b"STARTTLS\r\n").await?;
+        smtp_expect(&mut reader, 220).await?;
+        let tcp_reunited = reader.into_inner().unsplit(wr);
+        let tls_stream = connect_tls(smtp_host, tcp_reunited).await?;
+        Ok((SmtpStream::Tls(Box::new(tls_stream)), true))
+    } else {
+        Ok((SmtpStream::Plain(tcp), false))
+    }
+}
+
+async fn smtp_authenticate<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut BufReader<R>,
+    wr: &mut W,
+    ehlo_lines: &[String],
+    username: &str,
+    password: &str,
+) -> Result<()> {
+    reject_crlf("SMTP username", username)?;
+    reject_crlf("SMTP password", password)?;
+    let supports_login = ehlo_lines.iter().any(|l| {
+        l.to_ascii_uppercase().contains("LOGIN") && !l.to_ascii_uppercase().contains("PLAIN")
+    });
+    if supports_login {
+        write_all_timeout(wr, b"AUTH LOGIN\r\n").await?;
+        smtp_expect(reader, 334).await?;
+        write_all_timeout(
+            wr,
+            format!("{}\r\n", B64.encode(username.as_bytes())).as_bytes(),
+        )
+        .await?;
+        smtp_expect(reader, 334).await?;
+        write_all_timeout(
+            wr,
+            format!("{}\r\n", B64.encode(password.as_bytes())).as_bytes(),
+        )
+        .await?;
+        smtp_expect(reader, 235).await?;
+    } else {
+        let token = encode_auth_plain(username, password);
+        write_all_timeout(wr, format!("AUTH PLAIN {token}\r\n").as_bytes()).await?;
+        let (code, lines) = smtp_read_reply(reader).await?;
+        if code != 235 {
+            // Fallback to AUTH LOGIN if server rejected AUTH PLAIN.
+            write_all_timeout(wr, b"AUTH LOGIN\r\n").await?;
+            let (c2, _) = smtp_read_reply(reader).await?;
+            if c2 != 334 {
+                return Err(MonarrError::Network(format!(
+                    "SMTP authentication failed ({code}): {}",
+                    lines.join(" | ")
+                )));
+            }
+            write_all_timeout(
+                wr,
+                format!("{}\r\n", B64.encode(username.as_bytes())).as_bytes(),
+            )
+            .await?;
+            smtp_expect(reader, 334).await?;
+            write_all_timeout(
+                wr,
+                format!("{}\r\n", B64.encode(password.as_bytes())).as_bytes(),
+            )
+            .await?;
+            smtp_expect(reader, 235).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn probe_smtp_connection(cfg: &EmailConfig, smtp_host: &str) -> Result<String> {
+    let ehlo_domain = cfg
+        .address
+        .as_deref()
+        .or(cfg.username.as_deref())
+        .and_then(|s| s.split_once('@').map(|(_, d)| d.trim()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("monarr.local");
+    let (stream, skip_greeting) =
+        connect_smtp_stream(smtp_host, cfg.smtp_port, cfg.smtp_tls, ehlo_domain).await?;
+    let (rd, mut wr) = tokio::io::split(stream);
+    let mut reader = BufReader::new(rd);
+    if !skip_greeting {
+        smtp_expect(&mut reader, 220).await?;
+    }
+    write_all_timeout(&mut wr, format!("EHLO {ehlo_domain}\r\n").as_bytes()).await?;
+    let ehlo_lines = smtp_expect(&mut reader, 250).await?;
+
+    let username = cfg
+        .username
+        .as_deref()
+        .or(cfg.address.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let password = cfg
+        .password
+        .as_ref()
+        .map(|s| s.expose_secret().trim())
+        .filter(|s| !s.is_empty());
+    let auth_note = if let (Some(u), Some(p)) = (username, password) {
+        smtp_authenticate(&mut reader, &mut wr, &ehlo_lines, u, p).await?;
+        "auth OK"
+    } else {
+        "TCP/EHLO OK (no password configured)"
+    };
+    let _ = write_all_timeout(&mut wr, b"QUIT\r\n").await;
+    let mode_lbl = if cfg.smtp_tls { "TLS" } else { "plain" };
+    Ok(format!(
+        "{smtp_host}:{} ({mode_lbl}; {auth_note})",
+        cfg.smtp_port
+    ))
+}
+
+fn email_check_row(name: &str, label: &str, ok: bool, detail: impl Into<String>) -> Value {
+    json!({
+        "name": name,
+        "label": label,
+        "ok": ok,
+        "detail": detail.into(),
+    })
+}
+
+async fn run_incoming_check(cfg: &EmailConfig) -> Value {
+    match test_incoming_connection(cfg).await {
+        Ok(v) => {
+            let proto = v.get("protocol").and_then(Value::as_str).unwrap_or("imap");
+            let host = v.get("host").and_then(Value::as_str).unwrap_or("");
+            let port = v.get("port").and_then(Value::as_u64).unwrap_or(993);
+            let msgs = v.get("inbox_messages").and_then(Value::as_u64).unwrap_or(0);
+            email_check_row(
+                "incoming",
+                "Incoming Mailbox",
+                true,
+                format!("{proto}://{host}:{port} OK ({msgs} msg(s) in INBOX)"),
+            )
+        }
+        Err(e) => email_check_row("incoming", "Incoming Mailbox", false, e.to_string()),
+    }
+}
+
+/// Test active email configuration end-to-end (`muddlemail` or `imap_pop`) and
+/// return structured diagnostics `{ ok, mode, checks, summary, error }`.
+pub async fn test_email_connection(cfg: &EmailConfig) -> Result<Value> {
+    let mode = if cfg.mode.trim().eq_ignore_ascii_case("muddlemail") {
+        "muddlemail"
+    } else {
+        "imap_pop"
+    };
+    let mut checks: Vec<Value> = Vec::new();
+    let smtp_host = cfg
+        .smtp_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let incoming_host_configured = if cfg.incoming_protocol.eq_ignore_ascii_case("pop3") {
+        cfg.pop3_host
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    } else {
+        cfg.imap_host
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+
+    if mode == "muddlemail" {
+        let raw_url = cfg
+            .muddlemail_mcp_url
+            .as_deref()
+            .or(cfg.muddlemail_url.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match raw_url {
+            None => checks.push(email_check_row(
+                "muddlemail",
+                "MuddleMail API",
+                false,
+                "muddlemail_url is not configured",
+            )),
+            Some(url_str) => {
+                let tok = cfg
+                    .muddlemail_provision_token
+                    .as_ref()
+                    .map(|s| s.expose_secret().trim())
+                    .filter(|s| !s.is_empty() && *s != "[REDACTED]");
+                match reqwest::Client::builder()
+                    .user_agent("Monarr/0.1.0")
+                    .timeout(IO_TIMEOUT)
+                    .build()
+                {
+                    Err(e) => checks.push(email_check_row(
+                        "muddlemail",
+                        "MuddleMail API",
+                        false,
+                        e.to_string(),
+                    )),
+                    Ok(http) => {
+                        if let Some(token) = tok {
+                            match resolve_muddlemail_mcp_url(url_str) {
+                                Err(e) => checks.push(email_check_row(
+                                    "muddlemail",
+                                    "MuddleMail MCP",
+                                    false,
+                                    e.to_string(),
+                                )),
+                                Ok(mcp_url) => match call_muddlemail_mcp(
+                                    &http,
+                                    &mcp_url,
+                                    token,
+                                    "list_domains",
+                                    json!({}),
+                                )
+                                .await
+                                {
+                                    Ok(v) => {
+                                        let doms = v
+                                            .get("domains")
+                                            .and_then(Value::as_array)
+                                            .map_or(0, Vec::len);
+                                        checks.push(email_check_row(
+                                            "muddlemail",
+                                            "MuddleMail MCP",
+                                            true,
+                                            format!("{mcp_url} OK ({doms} domain(s))"),
+                                        ));
+                                    }
+                                    Err(e) => checks.push(email_check_row(
+                                        "muddlemail",
+                                        "MuddleMail MCP",
+                                        false,
+                                        e.to_string(),
+                                    )),
+                                },
+                            }
+                        } else {
+                            let reach_url = cfg
+                                .muddlemail_url
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(url_str);
+                            match http.get(reach_url).send().await {
+                                Ok(resp) if resp.status().as_u16() < 500 => {
+                                    checks.push(email_check_row(
+                                        "muddlemail",
+                                        "MuddleMail Endpoint",
+                                        true,
+                                        format!(
+                                        "{reach_url} reachable (HTTP {}; provision token not set)",
+                                        resp.status().as_u16()
+                                    ),
+                                    ))
+                                }
+                                Ok(resp) => checks.push(email_check_row(
+                                    "muddlemail",
+                                    "MuddleMail Endpoint",
+                                    false,
+                                    format!("{reach_url} returned HTTP {}", resp.status().as_u16()),
+                                )),
+                                Err(e) => checks.push(email_check_row(
+                                    "muddlemail",
+                                    "MuddleMail Endpoint",
+                                    false,
+                                    format!("{reach_url} unreachable: {e}"),
+                                )),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if incoming_host_configured {
+            checks.push(run_incoming_check(cfg).await);
+        }
+        if let Some(host) = smtp_host {
+            match probe_smtp_connection(cfg, host).await {
+                Ok(detail) => checks.push(email_check_row("smtp", "SMTP Outbound", true, detail)),
+                Err(e) => checks.push(email_check_row(
+                    "smtp",
+                    "SMTP Outbound",
+                    false,
+                    e.to_string(),
+                )),
+            }
+        }
+    } else {
+        checks.push(run_incoming_check(cfg).await);
+        if let Some(host) = smtp_host {
+            match probe_smtp_connection(cfg, host).await {
+                Ok(detail) => checks.push(email_check_row("smtp", "SMTP Outbound", true, detail)),
+                Err(e) => checks.push(email_check_row(
+                    "smtp",
+                    "SMTP Outbound",
+                    false,
+                    e.to_string(),
+                )),
+            }
+        }
+    }
+
+    let total = checks.len();
+    let passed = checks
+        .iter()
+        .filter(|c| c.get("ok").and_then(Value::as_bool) == Some(true))
+        .count();
+    let ok = total > 0 && passed == total;
+    let failed_msgs: Vec<String> = checks
+        .iter()
+        .filter(|c| c.get("ok").and_then(Value::as_bool) != Some(true))
+        .map(|c| {
+            format!(
+                "{}: {}",
+                c.get("label").and_then(Value::as_str).unwrap_or("Check"),
+                c.get("detail").and_then(Value::as_str).unwrap_or("failed")
+            )
+        })
+        .collect();
+    let error = if ok {
+        Value::Null
+    } else {
+        Value::String(failed_msgs.join("; "))
+    };
+    let summary = if ok {
+        format!("{passed}/{total} email check(s) passed ({mode})")
+    } else {
+        format!(
+            "{}/{total} check(s) failed ({mode}): {}",
+            total - passed,
+            failed_msgs.join("; ")
+        )
+    };
+    Ok(json!({
+        "ok": ok,
+        "mode": mode,
+        "checks": checks,
+        "summary": summary,
+        "error": error,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn smtp_finish_session<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
@@ -1579,53 +1992,7 @@ async fn smtp_finish_session<S: AsyncRead + AsyncWrite + Unpin>(
     }
     write_all_timeout(&mut wr, format!("EHLO {ehlo_domain}\r\n").as_bytes()).await?;
     let ehlo_lines = smtp_expect(&mut reader, 250).await?;
-
-    let supports_login = ehlo_lines.iter().any(|l| {
-        l.to_ascii_uppercase().contains("LOGIN") && !l.to_ascii_uppercase().contains("PLAIN")
-    });
-    if supports_login {
-        write_all_timeout(&mut wr, b"AUTH LOGIN\r\n").await?;
-        smtp_expect(&mut reader, 334).await?;
-        write_all_timeout(
-            &mut wr,
-            format!("{}\r\n", B64.encode(username.as_bytes())).as_bytes(),
-        )
-        .await?;
-        smtp_expect(&mut reader, 334).await?;
-        write_all_timeout(
-            &mut wr,
-            format!("{}\r\n", B64.encode(password.as_bytes())).as_bytes(),
-        )
-        .await?;
-        smtp_expect(&mut reader, 235).await?;
-    } else {
-        let token = encode_auth_plain(username, password);
-        write_all_timeout(&mut wr, format!("AUTH PLAIN {token}\r\n").as_bytes()).await?;
-        let (code, lines) = smtp_read_reply(&mut reader).await?;
-        if code != 235 {
-            // Fallback to AUTH LOGIN if server rejected AUTH PLAIN.
-            write_all_timeout(&mut wr, b"AUTH LOGIN\r\n").await?;
-            let (c2, _) = smtp_read_reply(&mut reader).await?;
-            if c2 != 334 {
-                return Err(MonarrError::Network(format!(
-                    "SMTP authentication failed ({code}): {}",
-                    lines.join(" | ")
-                )));
-            }
-            write_all_timeout(
-                &mut wr,
-                format!("{}\r\n", B64.encode(username.as_bytes())).as_bytes(),
-            )
-            .await?;
-            smtp_expect(&mut reader, 334).await?;
-            write_all_timeout(
-                &mut wr,
-                format!("{}\r\n", B64.encode(password.as_bytes())).as_bytes(),
-            )
-            .await?;
-            smtp_expect(&mut reader, 235).await?;
-        }
-    }
+    smtp_authenticate(&mut reader, &mut wr, &ehlo_lines, username, password).await?;
 
     write_all_timeout(&mut wr, format!("MAIL FROM:<{from_addr}>\r\n").as_bytes()).await?;
     smtp_expect(&mut reader, 250).await?;
@@ -1687,77 +2054,24 @@ pub async fn send_smtp_email_custom_html(
         .map(|(_, d)| d)
         .unwrap_or("localhost");
 
-    let tcp = timeout(IO_TIMEOUT, TcpStream::connect((smtp_host, smtp_port)))
-        .await
-        .map_err(|_| {
-            MonarrError::Network(format!(
-                "SMTP connect timed out for {smtp_host}:{smtp_port}"
-            ))
-        })?
-        .map_err(|e| MonarrError::Network(format!("SMTP connect failed: {e}")))?;
-
-    if smtp_tls && smtp_port == 465 {
-        let tls_stream = connect_tls(smtp_host, tcp).await?;
-        smtp_finish_session(
-            tls_stream,
-            false,
-            ehlo_domain,
-            from_addr,
-            display_name,
-            username,
-            password,
-            recipients,
-            subject,
-            body,
-            html_body,
-            reply_to,
-            message_id,
-        )
-        .await
-    } else if smtp_tls {
-        let (rd, mut wr) = tokio::io::split(tcp);
-        let mut reader = BufReader::new(rd);
-        smtp_expect(&mut reader, 220).await?;
-        write_all_timeout(&mut wr, format!("EHLO {ehlo_domain}\r\n").as_bytes()).await?;
-        smtp_expect(&mut reader, 250).await?;
-        write_all_timeout(&mut wr, b"STARTTLS\r\n").await?;
-        smtp_expect(&mut reader, 220).await?;
-        let tcp_reunited = reader.into_inner().unsplit(wr);
-        let tls_stream = connect_tls(smtp_host, tcp_reunited).await?;
-        smtp_finish_session(
-            tls_stream,
-            true,
-            ehlo_domain,
-            from_addr,
-            display_name,
-            username,
-            password,
-            recipients,
-            subject,
-            body,
-            html_body,
-            reply_to,
-            message_id,
-        )
-        .await
-    } else {
-        smtp_finish_session(
-            tcp,
-            false,
-            ehlo_domain,
-            from_addr,
-            display_name,
-            username,
-            password,
-            recipients,
-            subject,
-            body,
-            html_body,
-            reply_to,
-            message_id,
-        )
-        .await
-    }
+    let (stream, skip_greeting) =
+        connect_smtp_stream(smtp_host, smtp_port, smtp_tls, ehlo_domain).await?;
+    smtp_finish_session(
+        stream,
+        skip_greeting,
+        ehlo_domain,
+        from_addr,
+        display_name,
+        username,
+        password,
+        recipients,
+        subject,
+        body,
+        html_body,
+        reply_to,
+        message_id,
+    )
+    .await
 }
 
 pub async fn send_smtp_email_html(
@@ -3440,5 +3754,114 @@ mod tests {
             Some("mx.mail.example"),
             true,
         ));
+    }
+
+    #[tokio::test]
+    async fn test_email_connection_reports_structured_checks_for_both_modes() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        // 1. Misconfigured imap_pop returns structured failure instead of opaque error.
+        let bad_imap = EmailConfig {
+            mode: "imap_pop".into(),
+            ..Default::default()
+        };
+        let res_bad = test_email_connection(&bad_imap).await.unwrap();
+        assert_eq!(res_bad["ok"], false);
+        assert_eq!(res_bad["mode"], "imap_pop");
+        assert_eq!(res_bad["checks"][0]["ok"], false);
+        assert!(res_bad["error"].is_string());
+
+        // 2. Working imap_pop (IMAP + SMTP local TCP mocks) passes both checks.
+        let imap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let imap_port = imap_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((sock, _)) = imap_listener.accept().await {
+                let (rd, mut wr) = tokio::io::split(sock);
+                let mut r = BufReader::new(rd);
+                let _ = wr.write_all(b"* OK mock IMAP ready\r\n").await;
+                let mut line = String::new();
+                while r.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let tag = line.split_whitespace().next().unwrap_or("a1").to_string();
+                    if line.contains("SELECT INBOX") {
+                        let _ = wr.write_all(b"* 3 EXISTS\r\n").await;
+                    }
+                    let _ = wr.write_all(format!("{tag} OK done\r\n").as_bytes()).await;
+                    if line.contains("LOGOUT") {
+                        break;
+                    }
+                    line.clear();
+                }
+            }
+        });
+
+        let smtp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let smtp_port = smtp_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((sock, _)) = smtp_listener.accept().await {
+                let (rd, mut wr) = tokio::io::split(sock);
+                let mut r = BufReader::new(rd);
+                let _ = wr.write_all(b"220 mock SMTP ready\r\n").await;
+                let mut line = String::new();
+                while r.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let upper = line.to_ascii_uppercase();
+                    if upper.starts_with("EHLO") {
+                        let _ = wr.write_all(b"250-mock\r\n250 AUTH PLAIN\r\n").await;
+                    } else if upper.starts_with("AUTH PLAIN") {
+                        let _ = wr.write_all(b"235 Auth OK\r\n").await;
+                    } else if upper.starts_with("QUIT") {
+                        let _ = wr.write_all(b"221 Bye\r\n").await;
+                        break;
+                    }
+                    line.clear();
+                }
+            }
+        });
+
+        let ok_imap_cfg = EmailConfig {
+            mode: "imap_pop".into(),
+            address: Some("monarr@example.com".into()),
+            username: Some("monarr@example.com".into()),
+            password: Some(SecretString::new("secret")),
+            incoming_protocol: "imap".into(),
+            imap_host: Some("127.0.0.1".into()),
+            imap_port,
+            imap_tls: false,
+            smtp_host: Some("127.0.0.1".into()),
+            smtp_port,
+            smtp_tls: false,
+            ..Default::default()
+        };
+        let res_ok = test_email_connection(&ok_imap_cfg).await.unwrap();
+        assert_eq!(res_ok["ok"], true);
+        assert_eq!(res_ok["checks"].as_array().unwrap().len(), 2);
+        assert!(res_ok["error"].is_null());
+
+        // 3. MuddleMail mode with mock MCP server passes even before mailbox hosts are provisioned.
+        let mcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mcp_port = mcp_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = mcp_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+                let body = r#"{"jsonrpc":"2.0","id":"1","result":{"structuredContent":{"domains":[{"domain":"getmonarr.com"}]}}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let mm_cfg = EmailConfig {
+            mode: "muddlemail".into(),
+            muddlemail_url: Some(format!("http://127.0.0.1:{mcp_port}")),
+            muddlemail_provision_token: Some(SecretString::new("tok_123")),
+            ..Default::default()
+        };
+        let res_mm = test_email_connection(&mm_cfg).await.unwrap();
+        assert_eq!(res_mm["ok"], true);
+        assert_eq!(res_mm["mode"], "muddlemail");
+        assert_eq!(res_mm["checks"][0]["ok"], true);
     }
 }

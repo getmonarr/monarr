@@ -187,6 +187,7 @@ pub struct HorizonCardView {
 #[derive(Debug, Clone, Default)]
 pub struct HorizonRecentQuery {
     pub kind: Option<String>,
+    pub premiere_kind: Option<String>,
     pub genre: Option<String>,
     pub network: Option<String>,
     pub in_library_only: bool,
@@ -196,6 +197,19 @@ pub struct HorizonRecentQuery {
     pub sort: Option<String>, // "recent" | "popularity"
     pub limit: usize,
     pub offset: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HorizonTmdbEnrichment {
+    pub title_id: String,
+    pub tmdb_id: Option<u64>,
+    pub imdb_id: Option<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub overview: Option<String>,
+    pub rating: Option<f64>,
+    pub genre: Option<String>,
+    pub year: Option<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -1990,6 +2004,34 @@ impl Database {
                 clauses.push(format!("t.kind = ?{}", sql_params.len()));
             }
         }
+        if let Some(ref pk) = q.premiere_kind {
+            match pk.trim().to_ascii_lowercase().as_str() {
+                "series_premiere" | "new_series" => {
+                    clauses.push(
+                        "(t.kind = 'tv' AND (t.is_new_series = 1 OR EXISTS (\
+                         SELECT 1 FROM horizon_events e \
+                         WHERE e.title_id = t.id \
+                           AND (e.premiere_kind = 'new_series' OR (e.season = 1 AND e.episode = 1))\
+                        )))"
+                        .to_string(),
+                    );
+                }
+                "season_premiere" | "returning_season" => {
+                    clauses.push(
+                        "(t.kind = 'tv' AND EXISTS (\
+                         SELECT 1 FROM horizon_events e \
+                         WHERE e.title_id = t.id \
+                           AND (e.premiere_kind = 'returning_season' OR (e.season > 1 AND e.episode = 1))\
+                        ))"
+                        .to_string(),
+                    );
+                }
+                "movie" | "movies" => {
+                    clauses.push("t.kind = 'movie'".to_string());
+                }
+                _ => {}
+            }
+        }
         if let Some(ref genre) = q.genre {
             let g = genre.trim().to_ascii_lowercase();
             if !g.is_empty() {
@@ -2138,7 +2180,31 @@ impl Database {
                             catalog_item_id: t.catalog_item_id,
                             premiere_kind: first
                                 .and_then(|c| c.premiere_kind.clone())
-                                .or_else(|| if t.is_new_series { Some("new_series".into()) } else { None }),
+                                .filter(|pk| pk != "episode")
+                                .or_else(|| {
+                                    if t.is_new_series {
+                                        Some("new_series".into())
+                                    } else {
+                                        chips.iter().find_map(|c| {
+                                            c.premiere_kind
+                                                .as_deref()
+                                                .filter(|pk| {
+                                                    *pk == "new_series" || *pk == "returning_season"
+                                                })
+                                                .map(str::to_string)
+                                                .or_else(|| match (c.season, c.episode) {
+                                                    (Some(1), Some(1)) => {
+                                                        Some("new_series".into())
+                                                    }
+                                                    (Some(s), Some(1)) if s > 1 => {
+                                                        Some("returning_season".into())
+                                                    }
+                                                    _ => None,
+                                                })
+                                        })
+                                    }
+                                })
+                                .or_else(|| first.and_then(|c| c.premiere_kind.clone())),
                             season: first.and_then(|c| c.season),
                             episode: first.and_then(|c| c.episode),
                             episode_title: first.and_then(|c| c.episode_title.clone()),
@@ -3012,6 +3078,135 @@ impl Database {
         })
         .await
     }
+
+    pub async fn horizon_cleanup_synthetic_overviews(&self) -> Result<(usize, usize)> {
+        const COND_OVERVIEW: &str = "(LOWER(overview) LIKE '%pogdesign countdown:%' \
+            OR LOWER(overview) LIKE '%(via http%' \
+            OR LOWER(overview) LIKE '%btn series (%' \
+            OR LOWER(overview) LIKE '%font/bbrbr%' \
+            OR LOWER(overview) LIKE '%/font/b%' \
+            OR LOWER(overview) LIKE '%bfont color=%')";
+        const COND_EXCERPT: &str = "(LOWER(excerpt) LIKE '%pogdesign countdown:%' \
+            OR LOWER(excerpt) LIKE '%(via http%' \
+            OR LOWER(excerpt) LIKE '%btn series (%' \
+            OR LOWER(excerpt) LIKE '%font/bbrbr%' \
+            OR LOWER(excerpt) LIKE '%/font/b%' \
+            OR LOWER(excerpt) LIKE '%bfont color=%')";
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let titles_cleared = tx
+                .execute(
+                    &format!(
+                        "UPDATE horizon_titles SET overview = NULL WHERE overview IS NOT NULL AND {COND_OVERVIEW}"
+                    ),
+                    [],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let events_cleared = tx
+                .execute(
+                    &format!(
+                        "UPDATE horizon_events SET overview = NULL WHERE overview IS NOT NULL AND {COND_OVERVIEW}"
+                    ),
+                    [],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let _obs_cleared = tx
+                .execute(
+                    &format!(
+                        "UPDATE horizon_observations SET excerpt = NULL WHERE excerpt IS NOT NULL AND {COND_EXCERPT}"
+                    ),
+                    [],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok((titles_cleared, events_cleared))
+        })
+        .await
+    }
+
+    pub async fn horizon_list_titles_for_tmdb_enrichment(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<HorizonTitleRow>> {
+        let limit = limit.clamp(1, 200) as i64;
+        let window_start = (Utc::now() - chrono::Duration::days(2)).to_rfc3339();
+        self.with_conn_map(
+            move |conn| {
+                let sql = format!(
+                    "SELECT {TITLE_SELECT_COLS} FROM horizon_titles t
+                     WHERE t.curation_state != 'ignored'
+                       AND (
+                           t.poster_url IS NULL OR t.poster_url = '' OR t.poster_url LIKE '%pogd.es%'
+                           OR t.tmdb_id IS NULL
+                           OR t.overview IS NULL OR t.overview = ''
+                       )
+                     ORDER BY
+                       CASE WHEN EXISTS (
+                           SELECT 1 FROM horizon_events e
+                           WHERE e.title_id = t.id AND e.release_time_utc >= ?1
+                       ) THEN 0 ELSE 1 END ASC,
+                       CASE WHEN t.kind = 'movie' THEN 0 ELSE 1 END ASC,
+                       CASE WHEN EXISTS (
+                           SELECT 1 FROM horizon_events e
+                           WHERE e.title_id = t.id AND e.release_time_utc >= ?1
+                             AND (e.premiere_kind IN ('new_series', 'returning_season') OR e.episode = 1)
+                       ) THEN 0 ELSE 1 END ASC,
+                       CASE WHEN t.poster_url IS NULL OR t.poster_url = '' THEN 0 ELSE 1 END ASC,
+                       t.heat_score DESC,
+                       t.popularity_users DESC,
+                       COALESCE(t.source_added_at, t.first_seen_at) DESC
+                     LIMIT ?2"
+                );
+                let mut stmt = conn
+                    .prepare_cached(&sql)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                crate::collect_rows(&mut stmt, params![window_start, limit], map_raw_title_row)
+            },
+            |raw| Ok(raw.into_iter().map(build_title_row).collect()),
+        )
+        .await
+    }
+
+    pub async fn horizon_apply_tmdb_enrichment(&self, patch: HorizonTmdbEnrichment) -> Result<()> {
+        let now_s = Utc::now().to_rfc3339();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE horizon_titles
+                 SET tmdb_id = COALESCE(tmdb_id, ?2),
+                     imdb_id = COALESCE(NULLIF(imdb_id, ''), ?3),
+                     poster_url = CASE
+                         WHEN ?4 IS NOT NULL AND (poster_url IS NULL OR poster_url = '' OR poster_url LIKE '%pogd.es%')
+                         THEN ?4 ELSE poster_url END,
+                     backdrop_url = CASE
+                         WHEN ?5 IS NOT NULL AND (backdrop_url IS NULL OR backdrop_url = '' OR backdrop_url LIKE '%pogd.es%')
+                         THEN ?5 ELSE backdrop_url END,
+                     overview = COALESCE(NULLIF(overview, ''), ?6),
+                     rating = COALESCE(rating, ?7),
+                     genre = COALESCE(NULLIF(genre, ''), ?8),
+                     year = COALESCE(year, ?9),
+                     updated_at = ?10
+                 WHERE id = ?1",
+                params![
+                    patch.title_id,
+                    patch.tmdb_id.map(|v| v as i64),
+                    patch.imdb_id,
+                    patch.poster_url,
+                    patch.backdrop_url,
+                    patch.overview,
+                    patch.rating,
+                    patch.genre,
+                    patch.year.map(|y| y as i64),
+                    now_s,
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 pub fn normalize_title_key(raw: &str) -> String {
@@ -3034,4 +3229,141 @@ pub fn normalize_title_key(raw: &str) -> String {
         .or_else(|| trimmed.strip_prefix("an "))
         .unwrap_or(trimmed);
     stripped.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[tokio::test]
+    async fn recent_additions_filters_by_premiere_kind() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 5, 12, 0, 0).unwrap();
+
+        let mk_title = |id: &str, kind: &str, title: &str, is_new: bool| HorizonTitleRow {
+            id: id.into(),
+            kind: kind.into(),
+            title: title.into(),
+            normalized_title: normalize_title_key(title),
+            year: Some(2026),
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            tvmaze_id: None,
+            network: None,
+            genre: None,
+            overview: None,
+            poster_url: None,
+            backdrop_url: None,
+            popularity_users: 10,
+            heat_score: 50,
+            heat_signals: serde_json::json!({}),
+            show_type: None,
+            language: None,
+            rating: None,
+            series_status: None,
+            is_streaming: false,
+            air_schedule: None,
+            is_new_series: is_new,
+            first_seen_at: now,
+            source_added_at: Some(now),
+            status: "upcoming".into(),
+            curation_state: "active".into(),
+            catalog_item_id: None,
+            updated_at: now,
+        };
+
+        db.horizon_upsert_title(&mk_title("tv:new", "tv", "Brand New Show", true))
+            .await
+            .unwrap();
+        db.horizon_upsert_title(&mk_title("tv:s1e1", "tv", "Pilot Without Flag", false))
+            .await
+            .unwrap();
+        db.horizon_upsert_event(&HorizonEventRow {
+            id: "tv:s1e1:s01e01".into(),
+            title_id: "tv:s1e1".into(),
+            kind: "tv".into(),
+            milestone: "episode_air".into(),
+            premiere_kind: None,
+            season: Some(1),
+            episode: Some(1),
+            episode_title: None,
+            release_time_utc: now,
+            has_exact_time: false,
+            overview: None,
+            episode_flags: vec![],
+            primary_source: "tvmaze".into(),
+            source_count: 1,
+            confidence: 0.9,
+            pinned_observation_id: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        db.horizon_upsert_title(&mk_title("tv:ret", "tv", "Returning Show", false))
+            .await
+            .unwrap();
+        db.horizon_upsert_event(&HorizonEventRow {
+            id: "tv:ret:s03e01".into(),
+            title_id: "tv:ret".into(),
+            kind: "tv".into(),
+            milestone: "episode_air".into(),
+            premiere_kind: Some("returning_season".into()),
+            season: Some(3),
+            episode: Some(1),
+            episode_title: None,
+            release_time_utc: now,
+            has_exact_time: false,
+            overview: None,
+            episode_flags: vec![],
+            primary_source: "tvmaze".into(),
+            source_count: 1,
+            confidence: 0.9,
+            pinned_observation_id: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        db.horizon_upsert_title(&mk_title("movie:m1", "movie", "Winter Film", false))
+            .await
+            .unwrap();
+
+        let (series, _, _, _) = db
+            .horizon_list_recent_additions(HorizonRecentQuery {
+                premiere_kind: Some("series_premiere".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let series_ids: Vec<&str> = series.iter().map(|c| c.title_id.as_str()).collect();
+        assert!(series_ids.contains(&"tv:new"));
+        assert!(series_ids.contains(&"tv:s1e1"));
+        assert_eq!(series_ids.len(), 2);
+
+        let (season, _, _, _) = db
+            .horizon_list_recent_additions(HorizonRecentQuery {
+                premiere_kind: Some("season_premiere".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(season.len(), 1);
+        assert_eq!(season[0].title_id, "tv:ret");
+
+        let (movies, _, _, _) = db
+            .horizon_list_recent_additions(HorizonRecentQuery {
+                premiere_kind: Some("movie".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(movies.len(), 1);
+        assert_eq!(movies[0].title_id, "movie:m1");
+    }
 }

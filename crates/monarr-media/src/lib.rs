@@ -43,13 +43,28 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+fn default_true() -> bool {
+    true
+}
+
+fn deserialize_media_kind<'de, D>(deserializer: D) -> std::result::Result<MediaKind, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    MediaKind::parse(&raw)
+        .ok_or_else(|| serde::de::Error::custom(format!("unknown media kind '{raw}'")))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AddCatalogRequest {
+    #[serde(deserialize_with = "deserialize_media_kind")]
     pub kind: MediaKind,
     pub title: String,
     pub year: Option<u16>,
     pub external_id: Option<String>,
     pub quality_profile: Option<String>,
+    #[serde(default = "default_true")]
     pub monitored: bool,
     pub root_path: Option<PathBuf>,
 }
@@ -387,35 +402,89 @@ impl MediaManager {
 
     pub async fn add_item(&self, req: AddCatalogRequest) -> Result<CatalogItem> {
         let now = Utc::now();
+        let title = req.title.trim().to_string();
+        if title.is_empty() {
+            return Err(MonarrError::Parse("title cannot be empty".into()));
+        }
         let default_profile = match req.kind {
             MediaKind::Music => "lossless-flac",
             _ => "default",
         };
-        let item = CatalogItem {
+        let external_id = req
+            .external_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let quality_profile = req
+            .quality_profile
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_profile.to_string());
+        let custom_root = req.root_path.and_then(|p| {
+            let raw = p.to_string_lossy();
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
+            }
+        });
+        if let Some(ref p) = custom_root {
+            if has_parent_dir_component(p) {
+                return Err(MonarrError::Policy(
+                    "root_path cannot contain parent traversal ('..')".into(),
+                ));
+            }
+        }
+        let root_path = custom_root.unwrap_or_else(|| self.default_root_for(req.kind));
+        let mut item = CatalogItem {
             id: Uuid::new_v4().to_string(),
             kind: req.kind,
-            title: req.title.trim().to_string(),
+            title,
             year: req.year,
-            external_id: req.external_id,
+            external_id,
             monitored: req.monitored,
-            quality_profile: req
-                .quality_profile
-                .unwrap_or_else(|| default_profile.to_string()),
-            root_path: req
-                .root_path
-                .unwrap_or_else(|| self.default_root_for(req.kind)),
+            quality_profile,
+            root_path,
             status: "wanted".to_string(),
             metadata_json: serde_json::json!({}),
             created_at: now,
             updated_at: now,
         };
+        enrich_item_youtube_feed_metadata(&mut item, false, None);
         self.db.upsert_catalog_item(&item).await?;
         Ok(item)
     }
 
     pub async fn list_items(&self, kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
         let items = self.db.list_catalog_items(kind).await?;
-        Ok(deduplicate_catalog_items(items))
+        let mut deduped = deduplicate_catalog_items(items);
+        if deduped
+            .iter()
+            .any(|it| matches!(it.kind, MediaKind::Tv | MediaKind::ChannelFeed))
+        {
+            let yt_item_ids: HashSet<String> = self
+                .db
+                .list_youtube_channels(None, None, None, 1000, 0)
+                .await
+                .map(|(rows, _)| rows.into_iter().filter_map(|c| c.catalog_item_id).collect())
+                .unwrap_or_default();
+            let rss_feed_kinds: HashMap<String, String> = self
+                .db
+                .list_rss_feeds(None, 500, 0)
+                .await
+                .map(|(rows, _)| {
+                    rows.into_iter()
+                        .filter_map(|f| f.catalog_item_id.map(|cid| (cid, f.feed_kind)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for item in &mut deduped {
+                let yt_linked = yt_item_ids.contains(&item.id);
+                let rss_kind = rss_feed_kinds.get(&item.id).map(String::as_str);
+                enrich_item_youtube_feed_metadata(item, yt_linked, rss_kind);
+            }
+        }
+        Ok(deduped)
     }
 
     pub async fn list_wanted(&self, kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
@@ -2915,6 +2984,33 @@ impl MediaManager {
                 "wanted"
             };
 
+            let mut meta = serde_json::json!({
+                "source_app": "filesystem",
+                "discovered_root": entry.root_path.to_string_lossy(),
+                "file_count": entry.file_count,
+                "size_bytes": entry.size_bytes,
+            });
+            if entry.kind == MediaKind::ChannelFeed {
+                let dir_name = entry
+                    .root_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                if dir_name.eq_ignore_ascii_case("podcasts")
+                    || dir_name.eq_ignore_ascii_case("podcast")
+                    || path_has_component(&entry.child_path, &["podcast", "podcasts"])
+                {
+                    meta["feed_type"] = serde_json::json!("podcast");
+                } else if path_has_youtube_component(&entry.root_path)
+                    || path_has_youtube_component(&entry.child_path)
+                {
+                    meta["feed_type"] = serde_json::json!("youtube");
+                    meta["is_youtube"] = serde_json::json!(true);
+                } else {
+                    meta["feed_type"] = serde_json::json!("feed");
+                }
+            }
+
             new_fs_items.push(CatalogItem {
                 id: fs_id,
                 kind: entry.kind,
@@ -2925,12 +3021,7 @@ impl MediaManager {
                 quality_profile: quality_profile.to_string(),
                 root_path: entry.child_path,
                 status: status.to_string(),
-                metadata_json: serde_json::json!({
-                    "source_app": "filesystem",
-                    "discovered_root": entry.root_path.to_string_lossy(),
-                    "file_count": entry.file_count,
-                    "size_bytes": entry.size_bytes,
-                }),
+                metadata_json: meta,
                 created_at: now,
                 updated_at: now,
             });
@@ -3134,6 +3225,38 @@ fn arr_row_to_catalog_item(
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0);
 
+            let network = row.get("network").and_then(Value::as_str);
+            let is_youtube = network.is_some_and(|n| n.trim().eq_ignore_ascii_case("youtube"))
+                || path_has_youtube_component(&root_path)
+                || path_has_youtube_component(Path::new(root_folder_path));
+            let mut meta_json = serde_json::json!({
+                "source_app": src.id,
+                "sonarr_id": arr_id,
+                "tvdb_id": tvdb_id,
+                "imdb_id": imdb_id,
+                "tmdb_id": row.get("tmdbId").and_then(Value::as_u64).filter(|&v| v > 0),
+                "tvmaze_id": row.get("tvMazeId").and_then(Value::as_u64).filter(|&v| v > 0),
+                "series_type": row.get("seriesType").and_then(Value::as_str).unwrap_or("standard"),
+                "series_status": row.get("status").and_then(Value::as_str).unwrap_or("continuing"),
+                "season_folder": row.get("seasonFolder").and_then(Value::as_bool).unwrap_or(true),
+                "use_scene_numbering": row.get("useSceneNumbering").and_then(Value::as_bool).unwrap_or(false),
+                "runtime": row.get("runtime").and_then(Value::as_u64).unwrap_or(0),
+                "network": network,
+                "certification": row.get("certification").and_then(Value::as_str),
+                "overview": row.get("overview").and_then(Value::as_str),
+                "poster_url": poster_url,
+                "fanart_url": fanart_url,
+                "season_count": season_count,
+                "episode_file_count": episode_file_count,
+                "episode_count": episode_count,
+                "size_on_disk": size_on_disk,
+                "percent_of_episodes": percent_of_episodes,
+                "root_folder_path": root_folder_path,
+            });
+            if is_youtube {
+                meta_json["is_youtube"] = serde_json::json!(true);
+            }
+
             Some(CatalogItem {
                 id: format!("sonarr:{tvdb_id_or_id}"),
                 kind: MediaKind::Tv,
@@ -3149,30 +3272,7 @@ fn arr_row_to_catalog_item(
                     "wanted"
                 }
                 .to_string(),
-                metadata_json: serde_json::json!({
-                    "source_app": src.id,
-                    "sonarr_id": arr_id,
-                    "tvdb_id": tvdb_id,
-                    "imdb_id": imdb_id,
-                    "tmdb_id": row.get("tmdbId").and_then(Value::as_u64).filter(|&v| v > 0),
-                    "tvmaze_id": row.get("tvMazeId").and_then(Value::as_u64).filter(|&v| v > 0),
-                    "series_type": row.get("seriesType").and_then(Value::as_str).unwrap_or("standard"),
-                    "series_status": row.get("status").and_then(Value::as_str).unwrap_or("continuing"),
-                    "season_folder": row.get("seasonFolder").and_then(Value::as_bool).unwrap_or(true),
-                    "use_scene_numbering": row.get("useSceneNumbering").and_then(Value::as_bool).unwrap_or(false),
-                    "runtime": row.get("runtime").and_then(Value::as_u64).unwrap_or(0),
-                    "network": row.get("network").and_then(Value::as_str),
-                    "certification": row.get("certification").and_then(Value::as_str),
-                    "overview": row.get("overview").and_then(Value::as_str),
-                    "poster_url": poster_url,
-                    "fanart_url": fanart_url,
-                    "season_count": season_count,
-                    "episode_file_count": episode_file_count,
-                    "episode_count": episode_count,
-                    "size_on_disk": size_on_disk,
-                    "percent_of_episodes": percent_of_episodes,
-                    "root_folder_path": root_folder_path,
-                }),
+                metadata_json: meta_json,
                 created_at: now,
                 updated_at: now,
             })
@@ -3504,6 +3604,18 @@ fn merge_fs_into_preferred(preferred: &mut CatalogItem, fs_dup: &CatalogItem) ->
                 changed = true;
             }
         }
+        if fs_meta.get("is_youtube").and_then(Value::as_bool) == Some(true)
+            && pref_meta.get("is_youtube").and_then(Value::as_bool) != Some(true)
+        {
+            pref_meta.insert("is_youtube".to_string(), Value::Bool(true));
+            changed = true;
+        }
+        if !pref_meta.contains_key("feed_type") {
+            if let Some(ft) = fs_meta.get("feed_type").cloned() {
+                pref_meta.insert("feed_type".to_string(), ft);
+                changed = true;
+            }
+        }
     }
     changed
 }
@@ -3567,12 +3679,111 @@ fn should_skip_dir_name(name: &str) -> bool {
         )
 }
 
+fn path_has_component(path: &Path, needles: &[&str]) -> bool {
+    let raw = path.to_string_lossy();
+    raw.split(['/', '\\']).any(|seg| {
+        let s = seg.trim();
+        !s.is_empty() && needles.iter().any(|n| s.eq_ignore_ascii_case(n))
+    })
+}
+
+pub(crate) fn path_has_youtube_component(path: &Path) -> bool {
+    path_has_component(path, &["youtube", "yt"])
+}
+
+pub(crate) fn is_youtube_origin(root_path: &Path, meta: &Value) -> bool {
+    if meta.get("is_youtube").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if meta
+        .get("feed_type")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("youtube"))
+    {
+        return true;
+    }
+    if meta
+        .get("source")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("youtube") || s.eq_ignore_ascii_case("yt-dlp"))
+    {
+        return true;
+    }
+    if meta
+        .get("network")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("youtube"))
+    {
+        return true;
+    }
+    path_has_youtube_component(root_path)
+        || meta
+            .get("root_folder_path")
+            .and_then(Value::as_str)
+            .is_some_and(|p| path_has_youtube_component(Path::new(p)))
+        || meta
+            .get("discovered_root")
+            .and_then(Value::as_str)
+            .is_some_and(|p| path_has_youtube_component(Path::new(p)))
+        || meta
+            .get("fs_root_path")
+            .and_then(Value::as_str)
+            .is_some_and(|p| path_has_youtube_component(Path::new(p)))
+}
+
+fn enrich_item_youtube_feed_metadata(
+    item: &mut CatalogItem,
+    yt_linked: bool,
+    rss_feed_kind: Option<&str>,
+) {
+    let is_yt = yt_linked || is_youtube_origin(&item.root_path, &item.metadata_json);
+    if !item.metadata_json.is_object() {
+        item.metadata_json = serde_json::json!({});
+    }
+    let Some(obj) = item.metadata_json.as_object_mut() else {
+        return;
+    };
+    if is_yt {
+        obj.insert("is_youtube".to_string(), Value::Bool(true));
+    }
+    if item.kind == MediaKind::ChannelFeed {
+        let has_feed_type = obj
+            .get("feed_type")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_feed_type {
+            let inferred = if rss_feed_kind.is_some_and(|k| k.eq_ignore_ascii_case("podcast"))
+                || (rss_feed_kind.is_some() && !is_yt)
+                || obj
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("rss"))
+                || path_has_component(&item.root_path, &["podcast", "podcasts"])
+            {
+                "podcast"
+            } else if is_yt {
+                "youtube"
+            } else {
+                rss_feed_kind
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("feed")
+            };
+            obj.insert("feed_type".to_string(), Value::String(inferred.to_string()));
+            if inferred.eq_ignore_ascii_case("youtube") {
+                obj.insert("is_youtube".to_string(), Value::Bool(true));
+            }
+        }
+    }
+}
+
 fn classify_library_dir(name: &str) -> Option<MediaKind> {
     match name.to_ascii_lowercase().as_str() {
         "movies" | "movie" | "films" => Some(MediaKind::Movie),
         "tv" | "shows" | "series" => Some(MediaKind::Tv),
         "music" | "audio" => Some(MediaKind::Music),
         "books" | "audiobooks" => Some(MediaKind::Book),
+        "youtube" | "yt" | "feeds" | "podcasts" => Some(MediaKind::ChannelFeed),
         _ => None,
     }
 }
@@ -5808,5 +6019,106 @@ mod tests {
         tv_cancel_2.cancel();
         tv_task_2.await.unwrap();
         assert_eq!(mgr.active_shared_loop_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn add_item_defaults_monitored_normalizes_empty_root_and_flags_youtube_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let ev = EventBus::default();
+        let router = TransferRouter::new(monarr_core::config::ExternalClientsConfig::default());
+        let idx = IndexerHub::from_configs(&[], db.clone(), ev.clone()).unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let cfg = MediaConfig {
+            movie_root: dir.path().join("movies"),
+            tv_root: dir.path().join("tv"),
+            ..Default::default()
+        };
+        let mgr = MediaManager::new(
+            cfg.clone(),
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            idx,
+            router,
+            ev,
+        );
+
+        // 1. AddCatalogRequest omits `monitored`, passes whitespace `root_path` and `"youtube"` kind.
+        let req: AddCatalogRequest = serde_json::from_value(serde_json::json!({
+            "kind": "youtube",
+            "title": "  Mark Rober  ",
+            "root_path": "   "
+        }))
+        .unwrap();
+        assert!(req.monitored);
+        assert_eq!(req.kind, MediaKind::ChannelFeed);
+
+        let added = mgr.add_item(req).await.unwrap();
+        assert_eq!(added.title, "Mark Rober");
+        assert_eq!(added.root_path, cfg.tv_root.join("feeds"));
+
+        // 2. Reject `..` traversal in custom root_path.
+        let bad_req = AddCatalogRequest {
+            kind: MediaKind::Movie,
+            title: "Bad Path".into(),
+            year: Some(2024),
+            external_id: None,
+            quality_profile: None,
+            monitored: true,
+            root_path: Some(PathBuf::from("/data/media/movies/../etc")),
+        };
+        assert!(mgr.add_item(bad_req).await.is_err());
+
+        // 3. classify_library_dir recognizes youtube/yt/feeds/podcasts.
+        assert_eq!(
+            classify_library_dir("youtube"),
+            Some(MediaKind::ChannelFeed)
+        );
+        assert_eq!(classify_library_dir("YT"), Some(MediaKind::ChannelFeed));
+        assert_eq!(classify_library_dir("feeds"), Some(MediaKind::ChannelFeed));
+        assert_eq!(
+            classify_library_dir("podcasts"),
+            Some(MediaKind::ChannelFeed)
+        );
+
+        // 4. Sonarr import with network=YouTube or /youtube/ path sets is_youtube=true while keeping MediaKind::Tv.
+        let src = ArrSourceConfig {
+            id: "sonarr-1".into(),
+            name: "Sonarr".into(),
+            kind: ArrAppKind::Sonarr,
+            url: "http://127.0.0.1:8989".into(),
+            api_key: monarr_core::SecretString::new("k"),
+            enabled: true,
+            sync_indexers: false,
+            sync_library: true,
+        };
+        let row = serde_json::json!({
+            "id": 42,
+            "tvdbId": 999111,
+            "title": "Blippi",
+            "year": 2014,
+            "network": "YouTube",
+            "path": "/data/media/youtube/Blippi",
+            "rootFolderPath": "/data/media/youtube",
+            "monitored": true
+        });
+        let blippi =
+            arr_row_to_catalog_item(&src, ArrAppKind::Sonarr, &row, &HashMap::new(), Utc::now())
+                .unwrap();
+        assert_eq!(blippi.kind, MediaKind::Tv);
+        assert_eq!(blippi.metadata_json["is_youtube"], serde_json::json!(true));
+
+        // 5. Legacy DB row without is_youtube flag gets enriched during list_items.
+        let mut legacy = blippi.clone();
+        legacy.id = "sonarr:legacy-yt".into();
+        legacy.metadata_json = serde_json::json!({ "network": "YouTube" });
+        db.upsert_catalog_item(&legacy).await.unwrap();
+        let listed = mgr.list_items(Some(MediaKind::Tv)).await.unwrap();
+        let enriched = listed.iter().find(|i| i.id == "sonarr:legacy-yt").unwrap();
+        assert_eq!(
+            enriched.metadata_json["is_youtube"],
+            serde_json::json!(true)
+        );
     }
 }

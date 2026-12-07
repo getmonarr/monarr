@@ -7,8 +7,8 @@ use base64::Engine as _;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, Utc};
 use monarr_core::config::{FeedsDomainConfig, YouTubeOAuthConfig};
 use monarr_core::{
-    mask_secret_hint, mediainfo_fingerprint, CatalogItem, EventBus, MediaAudioTrack,
-    MediaInfoSummary, MediaKind, MonarrError, MonarrEvent, PostProcessJobKind, Result,
+    mask_secret_hint, mediainfo_fingerprint, CatalogItem, CatalogNode, EventBus, MediaAudioTrack,
+    MediaInfoSummary, MediaKind, MonarrError, MonarrEvent, NodeStatus, PostProcessJobKind, Result,
     SecretString, SecretVault,
 };
 use monarr_db::metadata::CatalogArtworkRow;
@@ -232,6 +232,8 @@ pub struct YouTubeEngine {
     active_progress: Arc<Mutex<HashMap<String, FeedProgressSnapshot>>>,
     run_cancel: Arc<RwLock<Option<CancellationToken>>>,
 }
+
+pub type YoutubeManager = YouTubeEngine;
 
 impl YouTubeEngine {
     pub fn new(cfg: FeedsDomainConfig, db: Database, events: EventBus) -> Self {
@@ -2235,6 +2237,367 @@ impl YouTubeEngine {
         self.queue_notify.notify_one();
         let row = self.db.get_youtube_video(&video_id).await?;
         Ok(json!({ "queued": true, "video": row }))
+    }
+
+    /// Search YouTube candidates via pure-Rust InnerTube (`/youtubei/v1/search`), safe on
+    /// `FROM scratch` containers without external `yt-dlp`.
+    pub async fn search_youtube_candidates(&self, query: &str, limit: usize) -> Result<Vec<Value>> {
+        youtube_native_extractor::search_videos_innertube(&self.http, query, limit).await
+    }
+
+    /// Download and import a specific YouTube video for a wanted catalog item (and optional
+    /// episode `node_id`), using pure-Rust InnerTube + native MP4 muxer with optional `yt-dlp`
+    /// fallback when available.
+    pub async fn grab_wanted_video(
+        &self,
+        catalog_item_id: &str,
+        node_id: Option<&str>,
+        video_url: &str,
+    ) -> Result<Value> {
+        let (canonical_url, video_id) = validate_wanted_youtube_url(video_url)?;
+        let item = self
+            .db
+            .get_catalog_item(catalog_item_id)
+            .await?
+            .ok_or_else(|| {
+                MonarrError::NotFound(format!("catalog item '{catalog_item_id}' not found"))
+            })?;
+        validate_catalog_root_path(&item.root_path)?;
+
+        let clean_node_id = node_id.map(str::trim).filter(|s| !s.is_empty());
+        let target_node = match clean_node_id {
+            Some(nid) => {
+                let nodes = self.db.list_catalog_nodes(&item.id).await?;
+                let found = nodes.into_iter().find(|n| n.id == nid).ok_or_else(|| {
+                    MonarrError::NotFound(format!(
+                        "catalog node '{nid}' not found for item '{}'",
+                        item.id
+                    ))
+                })?;
+                Some(found)
+            }
+            None => None,
+        };
+
+        let cfg = self.cfg.read().await.clone();
+        let mut spec = self.resolve_effective_spec(&cfg, None).await;
+        spec.output_root = item.root_path.clone();
+        spec.container = "mp4".to_string();
+        spec.min_duration_secs = None;
+        spec.max_duration_secs = None;
+        spec.skip_shorts = false;
+        spec.download_after = None;
+
+        let staging_dir = item
+            .root_path
+            .join(".staging")
+            .join(format!("wanted-{}", sanitize_path_segment(&video_id)));
+        tokio::fs::create_dir_all(&staging_dir)
+            .await
+            .map_err(|e| MonarrError::Storage(format!("failed creating staging dir: {e}")))?;
+
+        let now = Utc::now();
+        let synth_title = target_node
+            .as_ref()
+            .map(|n| n.title.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| item.title.clone());
+        let synth_video = YouTubeVideoRow {
+            video_id: video_id.clone(),
+            channel_id: None,
+            channel_title: Some(item.title.clone()),
+            extractor: "youtube".to_string(),
+            title: synth_title.clone(),
+            webpage_url: canonical_url.clone(),
+            description: None,
+            thumbnail_url: None,
+            published_at: target_node.as_ref().and_then(|n| n.air_or_release_at),
+            duration_secs: None,
+            is_short: false,
+            is_live: false,
+            status: "downloading".to_string(),
+            skip_reason: None,
+            error_message: None,
+            retry_count: 0,
+            media_file_id: None,
+            file_path: None,
+            file_size_bytes: None,
+            quality_label: Some(spec.quality.clone()),
+            downloaded_at: None,
+            created_at: now,
+            updated_at: now,
+            playlist_index: None,
+            season_number: target_node.as_ref().and_then(|n| n.index_number),
+            episode_number: target_node.as_ref().and_then(|n| n.secondary_index),
+            video_codec: None,
+            audio_codec: None,
+        };
+
+        let permit = self
+            .dl_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| MonarrError::Internal(format!("download semaphore closed: {e}")))?;
+        let _admission_permit = self.admission.acquire(AdmissionKind::Ytdlp).await?;
+        if let Ok(mut guard) = self.active_downloads.lock() {
+            guard.insert(video_id.clone());
+        }
+
+        let cancel = self
+            .run_cancel
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(CancellationToken::new);
+        let timeout_secs = cfg.download_timeout_secs.max(60);
+        let native_res = self
+            .download_single_video_native(
+                &synth_video,
+                &spec,
+                &staging_dir,
+                timeout_secs,
+                cancel.clone(),
+            )
+            .await;
+
+        let stream_res = match native_res {
+            Ok(meta) => Ok(meta),
+            Err(native_err) if !cancel.is_cancelled() => {
+                let (engine, _, _) = self.probe_engine_and_binaries().await;
+                if engine.downloader.external_fallback.available {
+                    warn!(
+                        video_id = %video_id,
+                        error = %native_err,
+                        "built-in wanted grab failed; retrying via external fallback"
+                    );
+                    clean_staging_media_preserving_cookies(&staging_dir, None).await;
+                    let output_tpl = staging_dir
+                        .join("%(id)s.%(ext)s")
+                        .to_string_lossy()
+                        .to_string();
+                    let args = presets::build_yt_dlp_args_from_spec(
+                        &cfg,
+                        &spec,
+                        &output_tpl,
+                        &canonical_url,
+                        None,
+                        false,
+                        true,
+                    )?;
+                    self.run_yt_dlp_streaming(
+                        &cfg.yt_dlp_bin,
+                        &args,
+                        &video_id,
+                        None,
+                        &synth_title,
+                        timeout_secs,
+                        cancel,
+                    )
+                    .await
+                } else {
+                    Err(native_err)
+                }
+            }
+            Err(native_err) => Err(native_err),
+        };
+
+        if let Ok(mut guard) = self.active_downloads.lock() {
+            guard.remove(&video_id);
+        }
+        if let Ok(mut guard) = self.active_progress.lock() {
+            guard.remove(&video_id);
+        }
+        drop(permit);
+
+        let printed_meta = match stream_res {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                return Err(e);
+            }
+        };
+
+        let produced_file = match find_staged_media_file(&staging_dir).await? {
+            Some(f) => f,
+            None => {
+                let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+                return Err(MonarrError::Storage(format!(
+                    "wanted download for '{video_id}' produced no media file"
+                )));
+            }
+        };
+
+        let res = self
+            .finalize_wanted_download(
+                item,
+                target_node,
+                &video_id,
+                &produced_file,
+                printed_meta.as_ref(),
+                &spec.quality,
+            )
+            .await;
+        let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+        res
+    }
+
+    async fn finalize_wanted_download(
+        &self,
+        mut item: CatalogItem,
+        target_node: Option<CatalogNode>,
+        video_id: &str,
+        src_file: &Path,
+        printed_meta: Option<&PrintedYtDlpMeta>,
+        quality_label: &str,
+    ) -> Result<Value> {
+        validate_catalog_root_path(&item.root_path)?;
+        let ext = src_file
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("mp4");
+        let resolved_title = printed_meta
+            .and_then(|m| m.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| target_node.as_ref().map(|n| n.title.clone()))
+            .unwrap_or_else(|| item.title.clone());
+        let safe_show = sanitize_path_segment(&item.title);
+        let safe_vid = sanitize_path_segment(video_id);
+
+        let dest_path = if let Some(ref node) = target_node {
+            let season = node.index_number.unwrap_or(1).max(0);
+            let episode = node.secondary_index.unwrap_or(1).max(0);
+            let ep_title = if !node.title.trim().is_empty() {
+                node.title.as_str()
+            } else {
+                resolved_title.as_str()
+            };
+            let safe_ep = truncate_str(&sanitize_path_segment(ep_title), 100);
+            let season_dir = if season == 0 {
+                "Specials".to_string()
+            } else {
+                format!("Season {season:02}")
+            };
+            item.root_path.join(season_dir).join(format!(
+                "{safe_show} - S{season:02}E{episode:02} - {safe_ep} [{safe_vid}].{ext}"
+            ))
+        } else {
+            let safe_title = truncate_str(&sanitize_path_segment(&resolved_title), 120);
+            item.root_path
+                .join(format!("{safe_title} [{safe_vid}].{ext}"))
+        };
+
+        if dest_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+            || !dest_path.starts_with(&item.root_path)
+        {
+            return Err(MonarrError::Policy(
+                "wanted destination path escaped catalog item root_path".into(),
+            ));
+        }
+
+        if let Some(parent) = dest_path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| MonarrError::Storage(format!("failed creating target dir: {e}")))?;
+        }
+        move_file_safe(src_file, &dest_path).await?;
+
+        let file_size = tokio::fs::metadata(&dest_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let (dev, ino) = stat_dev_ino(&dest_path);
+        let now = Utc::now();
+        let media_file_id = Uuid::new_v4().to_string();
+        self.db
+            .insert_media_file(&MediaFileEntry {
+                id: media_file_id.clone(),
+                catalog_item_id: item.id.clone(),
+                path: dest_path.clone(),
+                size_bytes: file_size,
+                dev,
+                ino,
+                quality_label: quality_label.to_string(),
+                score: 100,
+                source_info_hash: None,
+                imported_at: now,
+            })
+            .await?;
+
+        let mut node_id_out: Option<String> = None;
+        let mut node_status_out: Option<String> = None;
+        let mut season_opt = None;
+        let mut episode_opt = None;
+
+        if let Some(mut node) = target_node {
+            season_opt = node.index_number;
+            episode_opt = node.secondary_index;
+            node.status = NodeStatus::Available;
+            node.cutoff_met = true;
+            node.updated_at = now;
+            self.db.upsert_catalog_node(&node).await?;
+            node_id_out = Some(node.id);
+            node_status_out = Some(NodeStatus::Available.as_str().to_string());
+        }
+
+        let nodes = self
+            .db
+            .list_catalog_nodes(&item.id)
+            .await
+            .unwrap_or_default();
+        item.status = compute_wanted_item_status(&item, &nodes, now);
+        if !item.metadata_json.is_object() {
+            item.metadata_json = json!({});
+        }
+        if let Some(obj) = item.metadata_json.as_object_mut() {
+            obj.insert("is_youtube".to_string(), json!(true));
+        }
+        item.updated_at = now;
+        self.db.upsert_catalog_item(&item).await?;
+
+        self.emit_progress_event(
+            "youtube",
+            video_id,
+            None,
+            &resolved_title,
+            "finished",
+            Some(100.0),
+            file_size,
+            Some(file_size),
+            None,
+            Some(0),
+        );
+        self.events.publish(MonarrEvent::FileImported {
+            catalog_item_id: item.id.clone(),
+            kind: item.kind,
+            source_path: dest_path.clone(),
+            dest_path: dest_path.clone(),
+            hardlinked: false,
+            media_file_id: Some(media_file_id.clone()),
+            is_upgrade: false,
+            quality_label: Some(quality_label.to_string()),
+            release_group: Some("YouTube".to_string()),
+            custom_format_score: Some(100),
+            season: season_opt,
+            episode: episode_opt,
+            at: now,
+        });
+
+        Ok(json!({
+            "ok": true,
+            "catalog_item_id": item.id,
+            "node_id": node_id_out,
+            "video_id": video_id,
+            "title": resolved_title,
+            "media_file_id": media_file_id,
+            "file_path": dest_path.to_string_lossy(),
+            "size_bytes": file_size,
+            "item_status": item.status,
+            "node_status": node_status_out,
+        }))
     }
 
     async fn resolve_effective_spec(
@@ -4751,6 +5114,92 @@ pub fn validate_http_url(raw: &str) -> Result<url::Url> {
             "unsupported URL scheme '{other}'; only http/https allowed"
         ))),
     }
+}
+
+pub fn validate_wanted_youtube_url(raw: &str) -> Result<(String, String)> {
+    let trimmed = raw.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| MonarrError::Policy(format!("invalid YouTube URL '{raw}': {e}")))?;
+    if parsed.scheme() != "https" {
+        return Err(MonarrError::Policy(
+            "wanted YouTube URL must use https://".into(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        return Err(MonarrError::Policy(
+            "wanted YouTube URL cannot contain credentials or custom ports".into(),
+        ));
+    }
+    if !youtube_native_extractor::is_youtube_url(trimmed) {
+        return Err(MonarrError::Policy(
+            "wanted URL must target youtube.com or youtu.be".into(),
+        ));
+    }
+    let vid = youtube_native_extractor::extract_video_id(trimmed).ok_or_else(|| {
+        MonarrError::Policy("wanted YouTube URL must include a valid 11-character video ID".into())
+    })?;
+    Ok((format!("https://www.youtube.com/watch?v={vid}"), vid))
+}
+
+fn validate_catalog_root_path(root: &Path) -> Result<()> {
+    if root.as_os_str().is_empty() || root.to_string_lossy().trim().is_empty() {
+        return Err(MonarrError::Config(
+            "catalog item has empty root_path".into(),
+        ));
+    }
+    if root.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(MonarrError::Policy(
+            "catalog item root_path cannot contain parent traversal ('..')".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn compute_wanted_item_status(
+    item: &CatalogItem,
+    nodes: &[CatalogNode],
+    now: DateTime<Utc>,
+) -> String {
+    if item.kind == MediaKind::Tv {
+        if nodes.is_empty() {
+            return "available".to_string();
+        }
+        #[cfg(feature = "sonarr")]
+        {
+            return crate::domains::sonarr::SonarrDomain::compute_tv_item_status(
+                nodes,
+                item.monitored,
+                now,
+            )
+            .to_string();
+        }
+        #[cfg(not(feature = "sonarr"))]
+        {
+            let eps: Vec<&CatalogNode> = nodes
+                .iter()
+                .filter(|n| n.node_kind == monarr_core::CatalogNodeKind::Episode)
+                .collect();
+            let any_avail = eps.iter().any(|e| e.status == NodeStatus::Available);
+            let aired_mon: Vec<&CatalogNode> = eps
+                .iter()
+                .copied()
+                .filter(|e| e.monitored && e.air_or_release_at.is_some_and(|dt| dt <= now))
+                .collect();
+            if !aired_mon.is_empty() && aired_mon.iter().all(|e| e.status == NodeStatus::Available)
+            {
+                return "available".to_string();
+            }
+            if any_avail {
+                return "partial".to_string();
+            }
+            return if item.monitored {
+                "wanted".to_string()
+            } else {
+                "unmonitored".to_string()
+            };
+        }
+    }
+    "available".to_string()
 }
 
 pub fn evaluate_channel_filters(
@@ -8488,5 +8937,141 @@ echo 'MONARR_META|{"title":"Mock Episode","id":"dQw4w9WgXcQ","duration":125.0,"v
             &with_sponsorblock,
             true,
         ));
+    }
+
+    #[tokio::test]
+    async fn wanted_youtube_url_validation_and_finalize_import_work() {
+        assert_eq!(
+            validate_wanted_youtube_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=5").unwrap(),
+            (
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+                "dQw4w9WgXcQ".into()
+            )
+        );
+        assert_eq!(
+            validate_wanted_youtube_url("https://youtu.be/RH9qr5iXpIA?si=test").unwrap(),
+            (
+                "https://www.youtube.com/watch?v=RH9qr5iXpIA".into(),
+                "RH9qr5iXpIA".into()
+            )
+        );
+        assert!(validate_wanted_youtube_url("http://www.youtube.com/watch?v=dQw4w9WgXcQ").is_err());
+        assert!(validate_wanted_youtube_url("https://evil.com/watch?v=dQw4w9WgXcQ").is_err());
+        assert!(validate_wanted_youtube_url("https://www.youtube.com/channel/UC123").is_err());
+        assert!(validate_wanted_youtube_url("file:///etc/passwd").is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let show_root = tmp.path().join("youtube").join("Blippi");
+        std::fs::create_dir_all(&show_root).unwrap();
+        let staging = show_root.join(".staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let staged_file = staging.join("RH9qr5iXpIA.mp4");
+        std::fs::write(&staged_file, b"muxed-mp4-bytes").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let engine = YouTubeEngine::new(
+            FeedsDomainConfig::default(),
+            db.clone(),
+            EventBus::default(),
+        );
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "sonarr:blippi".into(),
+            kind: MediaKind::Tv,
+            title: "Blippi".into(),
+            year: Some(2014),
+            external_id: Some("tvdb:999111".into()),
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: show_root.clone(),
+            status: "wanted".into(),
+            metadata_json: json!({ "network": "YouTube" }),
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_catalog_item(&item).await.unwrap();
+
+        let ep1 = CatalogNode {
+            id: "ep-1".into(),
+            catalog_item_id: item.id.clone(),
+            parent_node_id: None,
+            node_kind: monarr_core::CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(2),
+            title: "Fire Truck".into(),
+            monitored: true,
+            air_or_release_at: Some(now - ChronoDuration::days(2)),
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        let ep2 = CatalogNode {
+            id: "ep-2".into(),
+            catalog_item_id: item.id.clone(),
+            parent_node_id: None,
+            node_kind: monarr_core::CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(3),
+            title: "Garbage Truck".into(),
+            monitored: true,
+            air_or_release_at: Some(now - ChronoDuration::days(1)),
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_catalog_nodes_batch(&[ep1.clone(), ep2])
+            .await
+            .unwrap();
+
+        // Reject missing item / missing node / non-youtube URL cleanly before network.
+        assert!(engine
+            .grab_wanted_video("missing-id", None, "https://youtu.be/RH9qr5iXpIA")
+            .await
+            .is_err());
+        assert!(engine
+            .grab_wanted_video(
+                &item.id,
+                Some("missing-node"),
+                "https://youtu.be/RH9qr5iXpIA"
+            )
+            .await
+            .is_err());
+        assert!(engine
+            .grab_wanted_video(&item.id, Some("ep-1"), "http://youtu.be/RH9qr5iXpIA")
+            .await
+            .is_err());
+
+        // Verify post-download finalization places S01E02 in Season 01, inserts MediaFile, updates node & item.
+        let out = engine
+            .finalize_wanted_download(
+                item.clone(),
+                Some(ep1),
+                "RH9qr5iXpIA",
+                &staged_file,
+                None,
+                "720p",
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["node_status"], "available");
+        assert_eq!(out["item_status"], "partial");
+        let dest = PathBuf::from(out["file_path"].as_str().unwrap());
+        assert!(dest.exists());
+        assert!(dest
+            .to_string_lossy()
+            .ends_with("Season 01/Blippi - S01E02 - Fire Truck [RH9qr5iXpIA].mp4"));
+
+        let files = db.list_media_files(Some(item.id.clone())).await.unwrap();
+        assert_eq!(files.len(), 1);
+        let nodes_after = db.list_catalog_nodes(&item.id).await.unwrap();
+        assert_eq!(
+            nodes_after.iter().find(|n| n.id == "ep-1").unwrap().status,
+            NodeStatus::Available
+        );
     }
 }

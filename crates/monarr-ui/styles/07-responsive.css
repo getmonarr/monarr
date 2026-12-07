@@ -25,6 +25,12 @@
   }
 }
 
+@media (max-width: 1024px) {
+  .ops-split-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 @media (max-width: 900px) {
   .app-shell,
   .app-shell.rail-collapsed {
@@ -359,6 +365,11 @@
   .cal-nav-btn {
     min-width: 44px;
   }
+  .vscroll-table {
+    height: auto;
+    max-height: 68vh;
+    min-height: 300px;
+  }
 }
 
 @media (max-width: 900px), (pointer: coarse) {
@@ -388,7 +399,10 @@
   .globe-search-item,
   .cal-nav-btn,
   .cal-today-btn,
-  .cal-weekstart-toggle {
+  .cal-weekstart-toggle,
+  .cal-legend-item.clickable,
+  .radar-ext-link,
+  .token-pill {
     min-height: 44px;
     height: auto;
   }
@@ -549,7 +563,22 @@
     font-size: 13.5px;
   }
   .topbar-right .btn.sm {
-    padding: 0 8px;
+    padding: 0 7px;
+    font-size: 11.5px;
+  }
+  .req-detail-hero {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    min-height: 0;
+    padding: 14px;
+  }
+  .req-detail-poster {
+    width: 84px;
+  }
+  .cal-premiere-poster {
+    max-width: 34vw;
+    height: auto;
+    aspect-ratio: 2 / 3;
   }
   .three-col {
     grid-template-columns: minmax(0, 1fr);
@@ -634,5 +663,72 @@
     flex: 1 1 160px;
     min-width: 0;
     width: auto !important;
+  }
+  .ops-workflow-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ops-header-bar {
+    align-items: stretch;
+    gap: 8px;
+  }
+  .ops-action-bar {
+    width: 100%;
+    gap: 8px;
+  }
+  .ops-action-bar select.input-sm,
+  .card-head select.input-sm {
+    width: 100%;
+    max-width: 100% !important;
+  }
+  .ops-filter-bar {
+    align-items: stretch;
+    gap: 8px;
+  }
+  .ops-filter-bar .chip-bar {
+    flex: 1 1 100%;
+  }
+  .ops-filter-bar input[type="search"],
+  .ops-filter-bar input[type="text"] {
+    flex: 1 1 100%;
+    max-width: 100%;
+  }
+  .ops-drawer-toggle,
+  .ops-header-bar .btn,
+  .ops-header-bar .seg-btn,
+  .ops-action-bar .btn,
+  .ops-filter-bar .btn,
+  .ops-filter-bar .chip,
+  .ops-job-row .btn,
+  .ops-callout .btn,
+  .ops-step .btn,
+  .ops-header-bar select,
+  .ops-action-bar select,
+  .ops-filter-bar select,
+  .ops-header-bar input:not([type="checkbox"]):not([type="radio"]),
+  .ops-filter-bar input:not([type="checkbox"]):not([type="radio"]) {
+    min-height: 44px;
+  }
+  .ops-drawer-toggle,
+  .ops-header-bar .btn,
+  .ops-header-bar .seg-btn,
+  .ops-action-bar .btn,
+  .ops-filter-bar .btn,
+  .ops-filter-bar .chip,
+  .ops-job-row .btn,
+  .ops-callout .btn,
+  .ops-step .btn {
+    min-width: 44px;
+  }
+  .backdrop {
+    padding: 10px;
+  }
+  .modal-card,
+  .modal-card.wide,
+  .modal-card.narrow {
+    width: 100%;
+    max-height: 92dvh;
+  }
+  .stepper-rail {
+    grid-template-columns: minmax(0, 1fr);
   }
 }

@@ -279,6 +279,10 @@ struct WantedSubtitleRecord {
     kind: MediaKind,
     media_file_id: String,
     path: std::path::PathBuf,
+    file_name: String,
+    episode_code: Option<String>,
+    season: Option<i32>,
+    episode: Option<i32>,
     profile_id: String,
     missing_slots: Vec<monarr_postprocess::WantedLanguageSlot>,
     unsynced_track_ids: Vec<String>,
@@ -293,6 +297,10 @@ impl WantedSubtitleRecord {
             "kind": self.kind,
             "media_file_id": self.media_file_id,
             "path": self.path,
+            "file_name": self.file_name,
+            "episode_code": self.episode_code,
+            "season": self.season,
+            "episode": self.episode,
             "profile_id": self.profile_id,
             "missing_slots": self.missing_slots,
             "unsynced_track_ids": self.unsynced_track_ids,
@@ -848,6 +856,9 @@ impl MonarrRuntime {
             )
             .await;
 
+        let shared_cfg = Arc::new(RwLock::new(cfg.clone()));
+        let live_web_cfg = Arc::new(RwLock::new(cfg.web.clone()));
+
         #[cfg(feature = "media-subtitles")]
         let (os_user_sec, os_pass_sec, subdl_key_sec) = (
             read_vault_secret_opt(&db, &vault, "media.opensubtitles_username").await,
@@ -855,15 +866,24 @@ impl MonarrRuntime {
             read_vault_secret_opt(&db, &vault, "media.subdl_api_key").await,
         );
         #[cfg(feature = "media-subtitles")]
-        let bazarr = SubtitleModule::new(db.clone(), cfg.media.subtitle_languages.clone())
-            .with_events(events.clone())
-            .with_api_key(
-                cfg.media
-                    .opensubtitles_api_key
-                    .as_ref()
-                    .map(|s| s.expose_secret().to_string()),
-            )
-            .with_subtitles_config(cfg.arr.subtitles.clone());
+        let bazarr = {
+            let lock_cfg = Arc::clone(&shared_cfg);
+            SubtitleModule::new(db.clone(), cfg.media.subtitle_languages.clone())
+                .with_events(events.clone())
+                .with_api_key(
+                    cfg.media
+                        .opensubtitles_api_key
+                        .as_ref()
+                        .map(|s| s.expose_secret().to_string()),
+                )
+                .with_subtitles_config(cfg.arr.subtitles.clone())
+                .with_mutation_lock_check(Arc::new(move || {
+                    lock_cfg
+                        .try_read()
+                        .map(|c| c.general.lock_runtime_mutations)
+                        .unwrap_or(true)
+                }))
+        };
         #[cfg(feature = "media-subtitles")]
         registry
             .register(
@@ -1070,9 +1090,6 @@ impl MonarrRuntime {
                 cfg.modules.is_enabled(ModuleId::Integrity),
             )
             .await;
-
-        let shared_cfg = Arc::new(RwLock::new(cfg.clone()));
-        let live_web_cfg = Arc::new(RwLock::new(cfg.web.clone()));
 
         #[cfg(feature = "collections")]
         let kometa = {
@@ -3052,7 +3069,11 @@ impl MonarrRuntime {
     fn gate_media_kind(&self, kind: Option<MediaKind>) -> Result<()> {
         match kind {
             Some(k) => self.gate(Self::media_kind_module(k)),
-            None => self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies]),
+            None => self.gate_any(&[
+                ModuleId::MediaTv,
+                ModuleId::MediaMovies,
+                ModuleId::MediaFeeds,
+            ]),
         }
     }
 
@@ -4453,8 +4474,19 @@ impl ControlPlane for MonarrRuntime {
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
-    async fn add_library_item(&self, req: Value) -> Result<CatalogItem> {
-        self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
+    async fn add_library_item(&self, mut req: Value) -> Result<CatalogItem> {
+        self.gate_any(&[
+            ModuleId::MediaTv,
+            ModuleId::MediaMovies,
+            ModuleId::MediaFeeds,
+        ])?;
+        if let Some(obj) = req.as_object_mut() {
+            if let Some(k) = obj.get("kind").and_then(Value::as_str) {
+                if k.trim().eq_ignore_ascii_case("youtube") {
+                    obj.insert("kind".to_string(), json!("channel_feed"));
+                }
+            }
+        }
         let parsed: AddCatalogRequest = serde_json::from_value(req.clone())
             .map_err(|e| MonarrError::Parse(format!("invalid library item payload: {e}")))?;
         self.gate(Self::media_kind_module(parsed.kind))?;
@@ -6700,6 +6732,68 @@ impl ControlPlane for MonarrRuntime {
         self.gate_media_kind(kind)?;
         let mut val = self.media.list_wanted_missing(kind).await?;
         deduplicate_wanted_payload(&mut val);
+        let catalog_items = self.db.list_catalog_items(None).await.unwrap_or_default();
+        let by_id: std::collections::HashMap<&str, &CatalogItem> =
+            catalog_items.iter().map(|c| (c.id.as_str(), c)).collect();
+        let mut seen_feed_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Some(arr) = val.get_mut("items").and_then(Value::as_array_mut) {
+            for row in arr.iter_mut() {
+                let Some(obj) = row.as_object_mut() else {
+                    continue;
+                };
+                let cid = obj
+                    .get("catalog_item_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Some(cat) = by_id.get(cid).copied() {
+                    if cat.kind == MediaKind::ChannelFeed {
+                        seen_feed_ids.insert(cat.id.clone());
+                    }
+                    let is_yt = is_youtube_catalog_item(cat);
+                    obj.entry("is_youtube".to_string())
+                        .or_insert_with(|| json!(is_yt));
+                    if let Some(net) = cat
+                        .metadata_json
+                        .get("network")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        obj.entry("network".to_string())
+                            .or_insert_with(|| json!(net));
+                    }
+                    obj.entry("root_path".to_string())
+                        .or_insert_with(|| json!(cat.root_path.to_string_lossy()));
+                }
+            }
+            if (kind.is_none() || kind == Some(MediaKind::ChannelFeed))
+                && self.registry.is_enabled_sync(ModuleId::MediaFeeds)
+            {
+                for cat in &catalog_items {
+                    if cat.kind == MediaKind::ChannelFeed
+                        && cat.monitored
+                        && cat.status != "available"
+                        && !seen_feed_ids.contains(&cat.id)
+                    {
+                        arr.push(json!({
+                            "kind": "channel_feed",
+                            "catalog_item_id": cat.id,
+                            "title": cat.title,
+                            "year": cat.year,
+                            "availability_state": "missing_released",
+                            "quality_profile": cat.quality_profile,
+                            "status": cat.status,
+                            "is_youtube": true,
+                            "network": cat.metadata_json.get("network").cloned().unwrap_or_else(|| json!("YouTube")),
+                            "root_path": cat.root_path.to_string_lossy(),
+                        }));
+                    }
+                }
+            }
+            let total = arr.len();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("count".to_string(), json!(total));
+            }
+        }
         Ok(val)
     }
 
@@ -6739,7 +6833,14 @@ impl ControlPlane for MonarrRuntime {
             .db
             .list_recent_grab_history(item_id, limit.clamp(1, 500))
             .await?;
-        serde_json::to_value(rows).map_err(|e| MonarrError::Internal(e.to_string()))
+        let mut val =
+            serde_json::to_value(rows).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        if val.as_array().is_some_and(|a| !a.is_empty()) {
+            let report = self.indexer_status_report_for_enrichment().await;
+            let map = build_indexer_display_map(&report);
+            enrich_indexer_rows(&mut val, &map, "indexer_id");
+        }
+        Ok(val)
     }
 
     async fn blocklist_list(&self, item_id: Option<&str>) -> Result<Value> {
@@ -6749,7 +6850,14 @@ impl ControlPlane for MonarrRuntime {
             self.gate_any(&[ModuleId::MediaTv, ModuleId::MediaMovies])?;
         }
         let rows = self.db.list_blocklist_entries(item_id).await?;
-        serde_json::to_value(rows).map_err(|e| MonarrError::Internal(e.to_string()))
+        let mut val =
+            serde_json::to_value(rows).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        if val.as_array().is_some_and(|a| !a.is_empty()) {
+            let report = self.indexer_status_report_for_enrichment().await;
+            let map = build_indexer_display_map(&report);
+            enrich_indexer_rows(&mut val, &map, "indexer");
+        }
+        Ok(val)
     }
 
     async fn blocklist_remove(&self, id: &str) -> Result<Value> {
@@ -7328,6 +7436,11 @@ impl ControlPlane for MonarrRuntime {
         let q_struct = HorizonRecentQuery {
             kind: query
                 .get("kind")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            premiere_kind: query
+                .get("premiere_kind")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
@@ -8129,7 +8242,7 @@ impl ControlPlane for MonarrRuntime {
 
     async fn email_test(&self) -> Result<Value> {
         let email_cfg = self.config.read().await.email.clone();
-        crate::email::test_incoming_connection(&email_cfg).await
+        crate::email::test_email_connection(&email_cfg).await
     }
 
     async fn email_send(&self, body: Value) -> Result<Value> {
@@ -9057,6 +9170,54 @@ impl ControlPlane for MonarrRuntime {
             .await
     }
 
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_search_wanted(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
+        let query = req
+            .get("query")
+            .or_else(|| req.get("q"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MonarrError::Parse("missing search 'query'".into()))?;
+        let limit = req
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(8)
+            .clamp(1, 10);
+        let candidates = self.youtube.search_youtube_candidates(query, limit).await?;
+        Ok(json!({ "candidates": candidates }))
+    }
+
+    #[cfg(feature = "media-feeds")]
+    async fn youtube_grab_wanted(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::MediaFeeds)?;
+        self.ensure_mutations_allowed("youtube_grab_wanted").await?;
+        let catalog_item_id = req
+            .get("catalog_item_id")
+            .or_else(|| req.get("item_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MonarrError::Parse("missing 'catalog_item_id'".into()))?;
+        let node_id = req
+            .get("node_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let video_url = req
+            .get("video_url")
+            .or_else(|| req.get("url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MonarrError::Parse("missing 'video_url'".into()))?;
+        self.youtube
+            .grab_wanted_video(catalog_item_id, node_id, video_url)
+            .await
+    }
+
     async fn secrets_list(&self) -> Result<Value> {
         let cfg = self.config.read().await.clone();
         let stored = self.db.list_vault_secrets_meta().await?;
@@ -9917,20 +10078,8 @@ impl ControlPlane for MonarrRuntime {
         checks.push(json!({
             "id": "guardian",
             "label": "HnR Guardian Dry-Run Guard",
-            "status": if guardian_locked || mode == "live" { "ok" } else { "warn" },
-            "detail": if guardian_locked {
-                format!(
-                    "dry_run={}, lock_dry_run={}",
-                    cfg.guardian.dry_run, cfg.guardian.lock_dry_run
-                )
-            } else if mode == "live" {
-                "live enforcement active (dry_run=false, lock_dry_run=false)".to_string()
-            } else {
-                format!(
-                    "dry_run={}, lock_dry_run={} (unlocked in {mode} mode)",
-                    cfg.guardian.dry_run, cfg.guardian.lock_dry_run
-                )
-            }
+            "status": if guardian_locked { "ok" } else { "warn" },
+            "detail": format!("dry_run={}, lock_dry_run={}", cfg.guardian.dry_run, cfg.guardian.lock_dry_run)
         }));
         checks.push(json!({
             "id": "bt_whitelist",
@@ -10233,6 +10382,127 @@ impl ControlPlane for MonarrRuntime {
         };
         self.gate(Self::media_kind_module(mk))?;
         self.media.metadata_lookup(mk, query, year).await
+    }
+
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+    async fn discover_detail(&self, kind: &str, id: &str) -> Result<Value> {
+        let mk = match kind.trim().to_ascii_lowercase().as_str() {
+            "tv" | "series" | "show" | "shows" => MediaKind::Tv,
+            _ => MediaKind::Movie,
+        };
+        let mt = if mk == MediaKind::Tv { "tv" } else { "movie" };
+        self.gate_any(&[ModuleId::Requests, Self::media_kind_module(mk)])?;
+
+        let trimmed = id.trim();
+        let mut tmdb_id = trimmed
+            .strip_prefix("tmdb:")
+            .unwrap_or(trimmed)
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n > 0);
+        if tmdb_id.is_none() {
+            let imdb_cand = trimmed.strip_prefix("imdb:").unwrap_or(trimmed);
+            if imdb_cand.starts_with("tt") {
+                if let Some(tmdb) = self.media.tmdb_client() {
+                    if let Ok(found) = tmdb.find_by_external_id(imdb_cand, "imdb_id").await {
+                        tmdb_id = if mk == MediaKind::Tv {
+                            found.tv_id
+                        } else {
+                            found.movie_id
+                        };
+                    }
+                }
+            }
+        }
+
+        if let Some(tid) = tmdb_id {
+            if let Some((api_key, base)) =
+                resolve_tmdb_api_key_and_base(&self.config, &self.db, &self.vault).await
+            {
+                let res = fetch_tmdb_json_with_config(
+                    &self.http_pool,
+                    &api_key,
+                    &base,
+                    &format!("{mt}/{tid}"),
+                    &[
+                        ("language".to_string(), "en-US".to_string()),
+                        (
+                            "append_to_response".to_string(),
+                            "external_ids,release_dates,content_ratings".to_string(),
+                        ),
+                    ],
+                    false,
+                )
+                .await;
+                match res {
+                    Ok(mut val) => {
+                        normalize_discover_detail_value(&mut val, mt, tid);
+                        #[cfg(feature = "requests")]
+                        if self.registry.is_enabled_sync(ModuleId::Requests) {
+                            let catalog = self
+                                .db
+                                .list_catalog_items(Some(mk))
+                                .await
+                                .unwrap_or_default();
+                            let plex_items =
+                                self.db.list_plex_items(None).await.unwrap_or_default();
+                            let requests = self.seerr.list_requests().await.unwrap_or_default();
+                            let idx = DiscoverEnrichIndex::build(&catalog, &plex_items, &requests);
+                            let cid_opt = idx.enrich_item(&mut val, mk);
+                            if mk == MediaKind::Tv {
+                                if let Some(cid) = cid_opt.as_deref() {
+                                    if let Ok(nodes) = self.db.list_catalog_nodes(cid).await {
+                                        attach_tv_season_media_info(&mut val, &nodes);
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(val);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if let Ok(items) = self.db.list_catalog_items(Some(mk)).await {
+                if let Some(cat) = items.into_iter().find(|c| {
+                    c.metadata_json.get("tmdb_id").and_then(Value::as_u64) == Some(tid)
+                        || c.external_id.as_deref() == Some(&format!("tmdb:{tid}"))
+                }) {
+                    let mut val = json!({
+                        "id": tid,
+                        "tmdb_id": tid,
+                        "media_type": mt,
+                        "kind": mt,
+                        "title": cat.title,
+                        "year": cat.year,
+                        "overview": cat.metadata_json.get("overview").cloned().unwrap_or(Value::Null),
+                        "poster_url": cat.metadata_json.get("poster_url").cloned().unwrap_or(Value::Null),
+                        "backdrop_url": cat.metadata_json.get("fanart_url").cloned().unwrap_or(Value::Null),
+                        "imdb_id": cat.metadata_json.get("imdb_id").cloned().unwrap_or(Value::Null),
+                        "tvdb_id": cat.metadata_json.get("tvdb_id").cloned().unwrap_or(Value::Null),
+                        "catalog_item_id": cat.id,
+                        "in_library": true,
+                        "monarr_status": cat.status,
+                    });
+                    normalize_discover_detail_value(&mut val, mt, tid);
+                    return Ok(val);
+                }
+            }
+            return Err(MonarrError::Config(
+                "TMDB API key is not configured for detailed discovery lookup".into(),
+            ));
+        }
+
+        let mut lookup = self.media.metadata_lookup(mk, trimmed, None).await?;
+        if let Some(mut first) = lookup
+            .get_mut("candidates")
+            .and_then(Value::as_array_mut)
+            .and_then(|arr| (!arr.is_empty()).then(|| arr.remove(0)))
+        {
+            let cand_tid = first.get("tmdb_id").and_then(Value::as_u64).unwrap_or(0);
+            normalize_discover_detail_value(&mut first, mt, cand_tid);
+            return Ok(first);
+        }
+        Ok(lookup)
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
@@ -13393,7 +13663,21 @@ impl ControlPlane for MonarrRuntime {
             self.ensure_mutations_allowed("kometa_overlay_apply")
                 .await?;
         }
-        let target_item = req.get("item_id").and_then(Value::as_str);
+        let eff_plex = self.config.read().await.effective_plex_config();
+        let config_plex_ok = eff_plex
+            .url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+            && eff_plex
+                .token
+                .as_ref()
+                .is_some_and(|t| !t.expose_secret().trim().is_empty());
+        let plex_configured = config_plex_ok && self.plex.build_client().is_ok();
+
+        let target_item = req
+            .get("item_id")
+            .or_else(|| req.get("catalog_item_id"))
+            .and_then(Value::as_str);
         let target_rk = req.get("rating_key").and_then(Value::as_str);
         let style: monarr_arr::postops::kometa::overlays::OverlayStyleConfig = req
             .get("style")
@@ -13403,7 +13687,6 @@ impl ControlPlane for MonarrRuntime {
         let tx = RuntimePlexCollectionTransport {
             plex: self.plex.clone(),
         };
-        let mi_map = monarr_arr::postops::kometa::db::load_item_mediainfo_map(&self.db).await?;
         let cat_map: std::collections::HashMap<String, CatalogItem> = self
             .db
             .list_catalog_items(None)
@@ -13412,6 +13695,14 @@ impl ControlPlane for MonarrRuntime {
             .map(|i| (i.id.clone(), i))
             .collect();
         let plex_items = self.db.list_plex_items(None).await?;
+        let total_plex_items = plex_items.len();
+        let mi_map = if plex_configured && total_plex_items > 0 {
+            monarr_arr::postops::kometa::db::load_item_mediainfo_map(&self.db).await?
+        } else {
+            std::collections::HashMap::new()
+        };
+
+        let mut eligible_plex_items = 0usize;
         let mut results = Vec::new();
         for pitem in plex_items {
             if let Some(rk) = target_rk {
@@ -13435,6 +13726,10 @@ impl ControlPlane for MonarrRuntime {
             if cat_item.kind == MediaKind::ChannelFeed {
                 continue;
             }
+            eligible_plex_items += 1;
+            if !plex_configured {
+                continue;
+            }
             let res = self
                 .kometa
                 .compositor()
@@ -13450,7 +13745,38 @@ impl ControlPlane for MonarrRuntime {
                 .await?;
             results.push(res);
         }
-        Ok(json!({ "dry_run": dry_run, "count": results.len(), "results": results }))
+        let applied = results.iter().filter(|r| r.uploaded).count();
+        let skipped = results.iter().filter(|r| r.skipped_unchanged).count();
+        let reason: Option<String> = if applied > 0 {
+            None
+        } else if !plex_configured {
+            Some("Plex is not configured. Connect a Plex server in Settings → Media Servers before applying poster overlays.".to_string())
+        } else if total_plex_items == 0 {
+            Some("No Plex library items have been synced yet. Run a Plex library sync first so Monarr can match items to your catalog.".to_string())
+        } else if eligible_plex_items == 0 {
+            Some("No synced Plex items matched eligible library catalog entries (or the requested item filter).".to_string())
+        } else if dry_run {
+            let would_apply = results.iter().filter(|r| !r.skipped_unchanged).count();
+            Some(format!(
+                "Dry-run preview complete: {would_apply} item(s) would receive overlay updates and {skipped} already up-to-date (0 posters uploaded)."
+            ))
+        } else if skipped > 0 {
+            Some(format!(
+                "All {skipped} eligible Plex item(s) already have up-to-date overlays; 0 posters needed re-uploading."
+            ))
+        } else {
+            Some("No poster overlays were applied.".to_string())
+        };
+        Ok(json!({
+            "dry_run": dry_run,
+            "plex_configured": plex_configured,
+            "eligible_plex_items": eligible_plex_items,
+            "applied": applied,
+            "skipped": skipped,
+            "count": results.len(),
+            "reason": reason,
+            "results": results,
+        }))
     }
 
     #[cfg(all(feature = "collections", feature = "plex"))]
@@ -13492,6 +13818,11 @@ impl ControlPlane for MonarrRuntime {
         }
         Ok(json!({ "reverted": reverted }))
     }
+
+    async fn mcp_audit_list(&self, limit: usize) -> Result<Value> {
+        let rows = self.db.list_mcp_audit(limit.clamp(1, 200)).await?;
+        Ok(json!({ "items": rows }))
+    }
 }
 
 #[cfg(feature = "media-subtitles")]
@@ -13504,7 +13835,171 @@ fn futures_config_os_key(cfg: &Arc<RwLock<MonarrConfig>>) -> Option<String> {
     })
 }
 
+fn build_indexer_display_map(
+    report: &Value,
+) -> std::collections::HashMap<String, (String, String)> {
+    let mut map = std::collections::HashMap::new();
+    let Some(arr) = report.get("indexers").and_then(Value::as_array) else {
+        return map;
+    };
+    for idx in arr {
+        let Some(id) = idx
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let name = idx
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id);
+        let kind = idx.get("kind").and_then(Value::as_str).unwrap_or("");
+        let source_app = idx.get("source_app").and_then(Value::as_str).unwrap_or("");
+        let id_lower = id.to_ascii_lowercase();
+        let channel = if id_lower.starts_with("prowlarr:")
+            || source_app.eq_ignore_ascii_case("prowlarr")
+        {
+            "Prowlarr"
+        } else if id_lower.starts_with("sonarr:") || source_app.eq_ignore_ascii_case("sonarr") {
+            "Sonarr"
+        } else if id_lower.starts_with("radarr:") || source_app.eq_ignore_ascii_case("radarr") {
+            "Radarr"
+        } else if kind.eq_ignore_ascii_case("btn_json_rpc")
+            || id_lower == "btn-rpc"
+            || id_lower == "btn"
+        {
+            "API"
+        } else if kind.eq_ignore_ascii_case("torznab") {
+            "Torznab"
+        } else if kind.eq_ignore_ascii_case("newznab") {
+            "Newznab"
+        } else if kind.eq_ignore_ascii_case("torrent_rss") || kind.eq_ignore_ascii_case("nyaa") {
+            "RSS"
+        } else if kind.eq_ignore_ascii_case("cardigann") {
+            "Cardigann"
+        } else if !kind.is_empty() {
+            "API"
+        } else {
+            ""
+        };
+        map.insert(id_lower, (name.to_string(), channel.to_string()));
+    }
+    map
+}
+
+fn resolve_indexer_display(
+    raw_id: &str,
+    map: &std::collections::HashMap<String, (String, String)>,
+) -> (String, String) {
+    let trimmed = raw_id.trim();
+    if trimmed.is_empty() {
+        return (String::new(), String::new());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(slug) = lower.strip_prefix("irc:") {
+        let s = slug.trim();
+        let name = match s {
+            "btn" | "broadcasthe.net" => "BTN".to_string(),
+            "ptp" | "passthepopcorn.me" => "PTP".to_string(),
+            "bhd" | "beyond-hd.me" => "BHD".to_string(),
+            "hdb" | "hdbits" | "hdbits.org" => "HDB".to_string(),
+            "tl" | "torrentleech" => "TL".to_string(),
+            "fl" | "filelist" => "FL".to_string(),
+            "avz" | "avistaz" => "AvistaZ".to_string(),
+            "mtv" | "morethantv" => "MTV".to_string(),
+            "ar" | "alpharatio" => "AlphaRatio".to_string(),
+            "ipt" | "iptorrents" => "IPT".to_string(),
+            "" => "IRC".to_string(),
+            other => other.to_ascii_uppercase(),
+        };
+        return (name, "IRC".to_string());
+    }
+    if lower == "btn-rpc" || lower == "btn" {
+        return ("BTN".to_string(), "API".to_string());
+    }
+    if let Some((name, channel)) = map.get(&lower) {
+        return (name.clone(), channel.clone());
+    }
+    if let Some(rest) = lower.strip_prefix("prowlarr:") {
+        let label = if rest.is_empty() {
+            "Prowlarr".to_string()
+        } else {
+            format!("Prowlarr #{rest}")
+        };
+        return (label, "Prowlarr".to_string());
+    }
+    if let Some(rest) = lower.strip_prefix("sonarr:") {
+        let label = if rest.is_empty() {
+            "Sonarr".to_string()
+        } else {
+            format!("Sonarr #{rest}")
+        };
+        return (label, "Sonarr".to_string());
+    }
+    if let Some(rest) = lower.strip_prefix("radarr:") {
+        let label = if rest.is_empty() {
+            "Radarr".to_string()
+        } else {
+            format!("Radarr #{rest}")
+        };
+        return (label, "Radarr".to_string());
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("racer:")
+        .or_else(|| trimmed.strip_prefix("RACER:"))
+    {
+        let suffix = rest.trim();
+        return (
+            if suffix.is_empty() {
+                "Racer".to_string()
+            } else {
+                suffix.to_string()
+            },
+            "IRC".to_string(),
+        );
+    }
+    (trimmed.to_string(), String::new())
+}
+
+fn enrich_indexer_rows(
+    rows: &mut Value,
+    map: &std::collections::HashMap<String, (String, String)>,
+    id_key: &str,
+) {
+    let Some(arr) = rows.as_array_mut() else {
+        return;
+    };
+    for item in arr {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        let raw_id = obj
+            .get(id_key)
+            .or_else(|| obj.get("indexer_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let (name, channel) = resolve_indexer_display(raw_id, map);
+        obj.insert("indexer_name".to_string(), json!(name));
+        obj.insert("indexer_channel".to_string(), json!(channel));
+    }
+}
+
 impl MonarrRuntime {
+    async fn indexer_status_report_for_enrichment(&self) -> Value {
+        #[cfg(feature = "indexers")]
+        {
+            self.indexers.status_report().await
+        }
+        #[cfg(not(feature = "indexers"))]
+        {
+            Value::Null
+        }
+    }
+
     async fn build_library_artwork_enrichment(&self) -> Result<Value> {
         let plex_cfg = self.config.read().await.effective_plex_config();
         let plex_mode = if self.registry.is_enabled_sync(ModuleId::Plex) {
@@ -15341,7 +15836,12 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-#[cfg(any(feature = "requests", feature = "collections"))]
+#[cfg(any(
+    feature = "media-tv",
+    feature = "media-movies",
+    feature = "requests",
+    feature = "collections"
+))]
 #[allow(dead_code)]
 async fn resolve_tmdb_api_key_and_base(
     config: &Arc<RwLock<MonarrConfig>>,
@@ -15374,7 +15874,12 @@ async fn resolve_tmdb_api_key_and_base(
     None
 }
 
-#[cfg(any(feature = "requests", feature = "collections"))]
+#[cfg(any(
+    feature = "media-tv",
+    feature = "media-movies",
+    feature = "requests",
+    feature = "collections"
+))]
 #[allow(dead_code)]
 async fn fetch_tmdb_json_with_config(
     http_pool: &HttpClientPool,
@@ -16062,6 +16567,7 @@ impl MonarrRuntime {
             langs_json: Option<String>,
             sub_tracks_json: Option<String>,
             audio_langs_json: Option<String>,
+            node_ids_json: String,
         }
 
         fn parse_utc_rfc3339(raw: &str) -> chrono::DateTime<chrono::Utc> {
@@ -16282,6 +16788,52 @@ impl MonarrRuntime {
             return Ok(Vec::new());
         }
 
+        let need_episode_coords = catalog_map
+            .values()
+            .any(|c| matches!(c.kind, MediaKind::Tv | MediaKind::ChannelFeed));
+        let (ep_by_node_id, ep_by_file_id) = if need_episode_coords {
+            self.db
+                .with_conn(|conn| {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT id, index_number, secondary_index,
+                                    json_extract(domain_meta_json, '$.episode_file_id')
+                             FROM catalog_nodes
+                             WHERE node_kind = 'episode'",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, Option<i32>>(1)?,
+                                r.get::<_, Option<i32>>(2)?,
+                                r.get::<_, Option<String>>(3)?,
+                            ))
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let mut by_node = std::collections::HashMap::new();
+                    let mut by_file = std::collections::HashMap::new();
+                    for row in rows {
+                        let (nid, s, e, fid_opt) =
+                            row.map_err(|err| MonarrError::Database(err.to_string()))?;
+                        let coords = (s, e);
+                        by_node.insert(nid, coords);
+                        if let Some(fid) = fid_opt.filter(|v| !v.trim().is_empty()) {
+                            by_file.insert(fid, coords);
+                        }
+                    }
+                    Ok((by_node, by_file))
+                })
+                .await
+                .unwrap_or_default()
+        } else {
+            (
+                std::collections::HashMap::new(),
+                std::collections::HashMap::new(),
+            )
+        };
+
         let mut tracks_by_file: std::collections::HashMap<
             String,
             Vec<monarr_postprocess::SubtitleTrackRow>,
@@ -16406,7 +16958,8 @@ impl MonarrRuntime {
                                    AND mfd.mediainfo_json IS NOT NULL AND json_valid(mfd.mediainfo_json) = 1
                               THEN NULLIF(json_extract(mfd.mediainfo_json, '$.audio_languages'), '[]')
                               ELSE NULL
-                            END
+                            END,
+                            COALESCE(mfd.node_ids_json, '[]')
                      ",
                     $tail
                 )
@@ -16463,6 +17016,7 @@ impl MonarrRuntime {
                             langs_json: r.get(3)?,
                             sub_tracks_json: r.get(4)?,
                             audio_langs_json: r.get(5)?,
+                            node_ids_json: r.get(6)?,
                         })
                     };
                     let rows = match (kind_filter, cur) {
@@ -16518,7 +17072,7 @@ impl MonarrRuntime {
             let audio_langs = monarr_postprocess::subtitles::parse_cached_audio_languages_json(
                 mf.langs_json.as_deref().or(mf.audio_langs_json.as_deref()),
             );
-            let slots: Vec<monarr_postprocess::WantedLanguageSlot> =
+            let raw_slots: Vec<monarr_postprocess::WantedLanguageSlot> =
                 monarr_postprocess::evaluate_profile_for_file(
                     profile,
                     &audio_langs,
@@ -16530,12 +17084,45 @@ impl MonarrRuntime {
                 .into_iter()
                 .filter(|s| s.needs_download || s.is_upgrade)
                 .collect();
+            let slots = monarr_postprocess::subtitle_module::dedupe_wanted_slots(raw_slots);
             let unsynced_tracks: Vec<String> = db_tracks
                 .iter()
                 .filter(|t| !t.synced)
                 .map(|t| t.id.clone())
                 .collect();
             if !slots.is_empty() || !unsynced_tracks.is_empty() {
+                let path = std::path::PathBuf::from(&mf.path);
+                let file_name = monarr_postprocess::subtitle_module::basename_str(&path);
+                let (season, episode) =
+                    if matches!(cat.kind, MediaKind::Tv | MediaKind::ChannelFeed) {
+                        let from_file = ep_by_file_id.get(&mf.id).copied();
+                        let from_nodes = if from_file.is_some() {
+                            from_file
+                        } else {
+                            serde_json::from_str::<Vec<String>>(&mf.node_ids_json)
+                                .ok()
+                                .and_then(|ids| {
+                                    ids.into_iter()
+                                        .find_map(|nid| ep_by_node_id.get(&nid).copied())
+                                })
+                        };
+                        let (mut s, mut e) = from_nodes.unwrap_or((None, None));
+                        if s.is_none() || e.is_none() {
+                            let (ps, pe) =
+                                monarr_postprocess::subtitle_module::parse_season_episode_from_path(
+                                    &path,
+                                );
+                            s = s.or(ps);
+                            e = e.or(pe);
+                        }
+                        (s, e)
+                    } else {
+                        (None, None)
+                    };
+                let episode_code = match (season, episode) {
+                    (Some(s), Some(e)) => Some(format!("S{s:02}E{e:02}")),
+                    _ => None,
+                };
                 kept.push((
                     cat.rank,
                     WantedSubtitleRecord {
@@ -16543,7 +17130,11 @@ impl MonarrRuntime {
                         title: cat.title.clone(),
                         kind: cat.kind,
                         media_file_id: mf.id,
-                        path: std::path::PathBuf::from(mf.path),
+                        path,
+                        file_name,
+                        episode_code,
+                        season,
+                        episode,
                         profile_id: profile.id.clone(),
                         missing_slots: slots,
                         unsynced_track_ids: unsynced_tracks,
@@ -18837,10 +19428,10 @@ fn parse_indexer_kind(raw: &str) -> Result<monarr_core::config::IndexerKind> {
         "newznab" => Ok(IndexerKind::Newznab),
         "gazelle" => Ok(IndexerKind::Gazelle),
         "unit3d" => Ok(IndexerKind::Unit3d),
-        "btn_json_rpc" => Ok(IndexerKind::BtnJsonRpc),
+        "btn" | "btn_json_rpc" => Ok(IndexerKind::BtnJsonRpc),
         "ptp" => Ok(IndexerKind::Ptp),
         "hdbits" => Ok(IndexerKind::Hdbits),
-        "beyond_hd" => Ok(IndexerKind::BeyondHd),
+        "bhd" | "beyondhd" | "beyond_hd" => Ok(IndexerKind::BeyondHd),
         "filelist" | "file_list" => Ok(IndexerKind::FileList),
         "avistaz" => Ok(IndexerKind::Avistaz),
         "torrent_rss" => Ok(IndexerKind::TorrentRss),
@@ -19040,6 +19631,151 @@ fn wanted_source_priority(catalog_item_id: &str) -> u8 {
         0
     } else {
         1
+    }
+}
+
+#[cfg(any(feature = "media-tv", feature = "media-movies"))]
+fn is_youtube_catalog_item(item: &CatalogItem) -> bool {
+    if item.kind == MediaKind::ChannelFeed {
+        return true;
+    }
+    if item
+        .metadata_json
+        .get("is_youtube")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    if item
+        .metadata_json
+        .get("network")
+        .and_then(Value::as_str)
+        .is_some_and(|n| n.trim().eq_ignore_ascii_case("youtube"))
+    {
+        return true;
+    }
+    item.root_path.components().any(|c| {
+        c.as_os_str().to_str().is_some_and(|s| {
+            let l = s.trim().to_ascii_lowercase();
+            l == "youtube" || l == "yt"
+        })
+    })
+}
+
+#[cfg(any(feature = "media-tv", feature = "media-movies"))]
+fn normalize_discover_detail_value(val: &mut Value, mt: &str, tmdb_id: u64) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    obj.entry("media_type".to_string())
+        .or_insert_with(|| json!(mt));
+    obj.entry("kind".to_string()).or_insert_with(|| json!(mt));
+    if tmdb_id > 0 {
+        obj.entry("tmdb_id".to_string())
+            .or_insert_with(|| json!(tmdb_id));
+        obj.entry("id".to_string())
+            .or_insert_with(|| json!(tmdb_id));
+    }
+    if obj
+        .get("title")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        if let Some(name) = obj
+            .get("name")
+            .or_else(|| obj.get("original_title"))
+            .or_else(|| obj.get("original_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        {
+            obj.insert("title".to_string(), json!(name));
+        }
+    }
+    if obj.get("year").and_then(Value::as_u64).is_none() {
+        let yr = obj
+            .get("release_date")
+            .or_else(|| obj.get("first_air_date"))
+            .and_then(Value::as_str)
+            .and_then(|s| s.get(..4))
+            .and_then(|s| s.parse::<u16>().ok());
+        if let Some(y) = yr {
+            obj.insert("year".to_string(), json!(y));
+        }
+    }
+    if obj
+        .get("poster_url")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        if let Some(p) = obj
+            .get("poster_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| s.starts_with('/'))
+        {
+            obj.insert(
+                "poster_url".to_string(),
+                json!(format!("https://image.tmdb.org/t/p/w342{p}")),
+            );
+        }
+    }
+    if obj
+        .get("backdrop_url")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        if let Some(b) = obj
+            .get("backdrop_path")
+            .or_else(|| obj.get("fanart_url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let full = if b.starts_with('/') {
+                format!("https://image.tmdb.org/t/p/w1280{b}")
+            } else {
+                b.to_string()
+            };
+            obj.insert("backdrop_url".to_string(), json!(full));
+        }
+    }
+    if obj
+        .get("imdb_id")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        if let Some(imdb) = obj
+            .get("external_ids")
+            .and_then(|e| e.get("imdb_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        {
+            obj.insert("imdb_id".to_string(), json!(imdb));
+        }
+    }
+    if obj.get("tvdb_id").and_then(Value::as_u64).is_none() {
+        if let Some(tvdb) = obj
+            .get("external_ids")
+            .and_then(|e| e.get("tvdb_id"))
+            .and_then(Value::as_u64)
+        {
+            obj.insert("tvdb_id".to_string(), json!(tvdb));
+        }
+    }
+    if obj.get("runtime").and_then(Value::as_u64).unwrap_or(0) == 0 {
+        if let Some(rt) = obj
+            .get("episode_run_time")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_u64)
+        {
+            obj.insert("runtime".to_string(), json!(rt));
+        }
     }
 }
 
@@ -22556,86 +23292,377 @@ mod tests {
         );
     }
 
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+    #[test]
+    fn normalize_discover_detail_value_populates_tmdb_artwork_external_ids_and_runtime() {
+        let mut tv = json!({
+            "name": "Severance",
+            "first_air_date": "2022-02-18",
+            "poster_path": "/lFf6LLrQjYldcZItzOkGmMMigP7.jpg",
+            "backdrop_path": "/49WJfeN0moxb9IPfGn8AIqMGskD.jpg",
+            "external_ids": {
+                "imdb_id": "tt11280740",
+                "tvdb_id": 371980
+            },
+            "episode_run_time": [47]
+        });
+        normalize_discover_detail_value(&mut tv, "tv", 95396);
+        assert_eq!(tv["media_type"], "tv");
+        assert_eq!(tv["kind"], "tv");
+        assert_eq!(tv["tmdb_id"], 95396);
+        assert_eq!(tv["id"], 95396);
+        assert_eq!(tv["title"], "Severance");
+        assert_eq!(tv["year"], 2022);
+        assert_eq!(
+            tv["poster_url"],
+            "https://image.tmdb.org/t/p/w342/lFf6LLrQjYldcZItzOkGmMMigP7.jpg"
+        );
+        assert_eq!(
+            tv["backdrop_url"],
+            "https://image.tmdb.org/t/p/w1280/49WJfeN0moxb9IPfGn8AIqMGskD.jpg"
+        );
+        assert_eq!(tv["imdb_id"], "tt11280740");
+        assert_eq!(tv["tvdb_id"], 371980);
+        assert_eq!(tv["runtime"], 47);
+    }
+
+    #[cfg(all(
+        feature = "media-tv",
+        feature = "media-movies",
+        feature = "media-feeds"
+    ))]
     #[tokio::test]
-    async fn cutover_readiness_guardian_check_respects_live_vs_shadow_mode() {
-        let tmp = TempDirGuard::new("monarr-readiness-guardian");
+    async fn add_library_item_normalizes_youtube_and_wanted_missing_enriches_rows() {
+        let tmp = TempDirGuard::new("monarr-yt-wanted-enrich");
         let rt = build_test_runtime(&tmp.0).await;
+        rt.toggle_module(ModuleId::MediaFeeds, true)
+            .await
+            .expect("enable media-feeds");
+        rt.toggle_module(ModuleId::MediaTv, true)
+            .await
+            .expect("enable media-tv");
 
-        let guardian_check = |readiness: &Value| -> Value {
-            readiness["checks"]
-                .as_array()
-                .expect("checks array")
-                .iter()
-                .find(|c| c["id"] == "guardian")
-                .cloned()
-                .expect("guardian check present")
+        let feed_root = tmp.0.join("youtube").join("Tech Channel");
+        let created = rt
+            .add_library_item(json!({
+                "kind": "youtube",
+                "title": "Tech Channel",
+                "root_path": feed_root,
+                "monitored": true
+            }))
+            .await
+            .expect("add_library_item with kind=youtube");
+        assert_eq!(created.kind, MediaKind::ChannelFeed);
+
+        let now = chrono::Utc::now();
+        let now_s = now.to_rfc3339();
+        let yt_show_root = tmp.0.join("youtube").join("YT Web Series");
+        rt.db
+            .upsert_catalog_item(&CatalogItem {
+                id: "tv-yt-show".into(),
+                kind: MediaKind::Tv,
+                title: "YT Web Series".into(),
+                year: Some(2025),
+                external_id: None,
+                monitored: true,
+                quality_profile: "HD-1080p".into(),
+                root_path: yt_show_root.clone(),
+                status: "continuing".into(),
+                metadata_json: json!({ "network": "YouTube" }),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        rt.db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO catalog_nodes (id, catalog_item_id, parent_node_id, node_kind, index_number, secondary_index, title, monitored, air_or_release_at, status, cutoff_met, domain_meta_json, created_at, updated_at)
+                     VALUES ('ep-yt-1', 'tv-yt-show', NULL, 'episode', 1, 2, 'Pilot Followup', 1, '2020-01-01T00:00:00Z', 'wanted', 0, '{}', ?1, ?1)",
+                    monarr_db::rusqlite::params![now_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let all_missing = rt.wanted_missing(None).await.expect("wanted_missing all");
+        let items = all_missing["items"].as_array().expect("items array");
+        assert_eq!(all_missing["count"], items.len());
+        let feed_row = items
+            .iter()
+            .find(|r| r["catalog_item_id"] == created.id)
+            .expect("channel_feed row included");
+        assert_eq!(feed_row["kind"], "channel_feed");
+        assert_eq!(feed_row["is_youtube"], true);
+
+        let tv_row = items
+            .iter()
+            .find(|r| r["catalog_item_id"] == "tv-yt-show")
+            .expect("tv row included");
+        assert_eq!(tv_row["is_youtube"], true);
+        assert_eq!(tv_row["network"], "YouTube");
+        assert_eq!(
+            tv_row["root_path"].as_str(),
+            Some(yt_show_root.to_string_lossy().as_ref())
+        );
+
+        let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
+    }
+
+    #[cfg(feature = "media-subtitles")]
+    #[tokio::test]
+    async fn compute_wanted_subtitle_records_db_resolves_episode_code_and_dedupes_slots() {
+        let tmp = TempDirGuard::new("monarr-wanted-subs-ep");
+        let rt = build_test_runtime(&tmp.0).await;
+        let now = chrono::Utc::now();
+        let now_s = now.to_rfc3339();
+
+        rt.db
+            .upsert_catalog_item(&CatalogItem {
+                id: "tv-ep".into(),
+                kind: MediaKind::Tv,
+                title: "Severance".into(),
+                year: Some(2022),
+                external_id: None,
+                monitored: true,
+                quality_profile: "HD-1080p".into(),
+                root_path: tmp.0.join("tv-ep"),
+                status: "available".into(),
+                metadata_json: json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+        rt.db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO subtitle_language_profiles (id, name, is_default, items_json, created_at, updated_at)
+                     VALUES ('dup-en', 'Dup English', 0, '[{\"lang\":\"en\",\"forced\":false,\"hi\":\"exclude\",\"audio_exclude\":false},{\"lang\":\"en\",\"forced\":false,\"hi\":\"exclude\",\"audio_exclude\":false},{\"lang\":\"en\",\"forced\":true,\"hi\":\"exclude\",\"audio_exclude\":false}]', ?1, ?1)",
+                    monarr_db::rusqlite::params![now_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                conn.execute(
+                    "INSERT INTO item_subtitle_profiles (catalog_item_id, profile_id, disabled, updated_at)
+                     VALUES ('tv-ep', 'dup-en', 0, ?1)",
+                    monarr_db::rusqlite::params![now_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                conn.execute(
+                    "INSERT INTO media_files (id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, imported_at, superseded)
+                     VALUES ('mf-ep-node', 'tv-ep', '/tv/Severance/Season 2/chapter_five.mkv', 1000, 0, 0, '1080p', 0, ?1, 0),
+                            ('mf-ep-path', 'tv-ep', '/tv/Severance/Severance.S03E09.1080p.mkv', 1000, 0, 0, '1080p', 0, ?1, 0)",
+                    monarr_db::rusqlite::params![now_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                conn.execute(
+                    "INSERT INTO catalog_nodes (id, catalog_item_id, parent_node_id, node_kind, index_number, secondary_index, title, monitored, status, domain_meta_json, created_at, updated_at)
+                     VALUES ('cn-ep-node', 'tv-ep', NULL, 'episode', 2, 5, 'Trojan Horse', 1, 'available', '{\"episode_file_id\":\"mf-ep-node\"}', ?1, ?1)",
+                    monarr_db::rusqlite::params![now_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let records = rt
+            .compute_wanted_subtitle_records_db(Some(MediaKind::Tv))
+            .await
+            .expect("compute wanted subtitle records");
+        let rec_node = records
+            .iter()
+            .find(|r| r.media_file_id == "mf-ep-node")
+            .expect("node record");
+        assert_eq!(rec_node.episode_code.as_deref(), Some("S02E05"));
+        assert_eq!(rec_node.season, Some(2));
+        assert_eq!(rec_node.episode, Some(5));
+        assert_eq!(rec_node.file_name, "chapter_five.mkv");
+        assert_eq!(rec_node.missing_slots.len(), 2);
+        let j = rec_node.to_json();
+        assert_eq!(j["episode_code"], "S02E05");
+        assert_eq!(j["file_name"], "chapter_five.mkv");
+
+        let rec_path = records
+            .iter()
+            .find(|r| r.media_file_id == "mf-ep-path")
+            .expect("path fallback record");
+        assert_eq!(rec_path.episode_code.as_deref(), Some("S03E09"));
+        assert_eq!(rec_path.file_name, "Severance.S03E09.1080p.mkv");
+        assert_eq!(rec_path.missing_slots.len(), 2);
+
+        let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
+    async fn activity_history_and_blocklist_enrich_indexer_names_and_channels() {
+        let tmp = TempDirGuard::new("monarr-hist-enrich");
+        let rt = build_test_runtime(&tmp.0).await;
+        for id in [ModuleId::MediaTv, ModuleId::Indexers] {
+            rt.toggle_module(id, true).await.expect("enable module");
+        }
+        #[cfg(feature = "indexers")]
+        {
+            rt.indexers
+                .upsert_runtime_indexer_with_meta(
+                    monarr_core::config::IndexerConfig {
+                        id: "prowlarr:2".into(),
+                        name: "TorrentLeech".into(),
+                        kind: monarr_core::config::IndexerKind::Torznab,
+                        url: "http://127.0.0.1:9696/2/api".into(),
+                        api_key: None,
+                        cookie: None,
+                        enabled: true,
+                        requests_per_minute: 60,
+                        burst: 10,
+                        priority: 10,
+                        categories: vec![5000],
+                        proxy_url: None,
+                        max_queries_per_hour: Some(100),
+                        interactive_reserve: Some(10),
+                        hunt_enabled: true,
+                        seed_ratio: None,
+                        seed_time_mins: None,
+                        flaresolverr_enabled: false,
+                        passkey: None,
+                        extra_params: std::collections::BTreeMap::new(),
+                        ..Default::default()
+                    },
+                    "prowlarr",
+                    None,
+                    None,
+                )
+                .await;
+        }
+
+        let item = rt
+            .media
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Tv,
+                title: "Enrich Show".into(),
+                year: Some(2025),
+                external_id: Some("tvdb:998877".into()),
+                quality_profile: Some("default".into()),
+                monitored: true,
+                root_path: Some(tmp.0.join("tv")),
+            })
+            .await
+            .expect("add series");
+
+        let now = chrono::Utc::now();
+        for (idx, indexer_id) in ["irc:btn", "btn-rpc", "prowlarr:2"].iter().enumerate() {
+            rt.db
+                .insert_grab_history(&monarr_core::GrabHistoryRecord {
+                    id: format!("gh-{idx}"),
+                    indexer_id: (*indexer_id).to_string(),
+                    catalog_item_id: item.id.clone(),
+                    node_id: None,
+                    info_hash: Some(format!("hash-{idx}")),
+                    release_title: format!("Enrich.Show.S01E0{}", idx + 1),
+                    score: 100,
+                    outcome: "snatched".into(),
+                    reason: Some("matched".into()),
+                    created_at: now + chrono::Duration::seconds(idx as i64),
+                })
+                .await
+                .expect("insert grab history");
+        }
+        rt.db
+            .insert_blocklist_entry(&monarr_db::BlocklistEntryRow {
+                id: "bl-prowlarr".into(),
+                catalog_item_id: Some(item.id.clone()),
+                node_ids: vec![],
+                source_title: "Bad.Release.1080p".into(),
+                info_hash: None,
+                protocol: "torrent".into(),
+                indexer: Some("prowlarr:2".into()),
+                quality_json: json!({}),
+                languages_json: json!([]),
+                message: Some("rejected".into()),
+                created_at: now,
+            })
+            .await
+            .expect("insert blocklist");
+
+        let hist = rt
+            .activity_history(None, 50)
+            .await
+            .expect("activity_history");
+        let rows = hist.as_array().expect("array");
+        let by_id = |iid: &str| {
+            rows.iter()
+                .find(|r| r["indexer_id"] == iid)
+                .expect("matching history row")
         };
+        assert_eq!(by_id("irc:btn")["indexer_name"], "BTN");
+        assert_eq!(by_id("irc:btn")["indexer_channel"], "IRC");
+        assert_eq!(by_id("btn-rpc")["indexer_name"], "BTN");
+        assert_eq!(by_id("btn-rpc")["indexer_channel"], "API");
+        #[cfg(feature = "indexers")]
+        {
+            assert_eq!(by_id("prowlarr:2")["indexer_name"], "TorrentLeech");
+            assert_eq!(by_id("prowlarr:2")["indexer_channel"], "Prowlarr");
+        }
 
-        // 1. shadow_locked + unlocked guardian -> warn (fail-closed invariant)
+        let bl = rt.blocklist_list(None).await.expect("blocklist_list");
+        let bl_rows = bl.as_array().expect("blocklist array");
+        assert_eq!(bl_rows[0]["indexer"], "prowlarr:2");
+        #[cfg(feature = "indexers")]
+        {
+            assert_eq!(bl_rows[0]["indexer_name"], "TorrentLeech");
+            assert_eq!(bl_rows[0]["indexer_channel"], "Prowlarr");
+        }
+
+        let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
+    }
+
+    #[cfg(all(feature = "collections", feature = "plex"))]
+    #[tokio::test]
+    async fn kometa_overlay_apply_reports_plex_status_eligible_counts_and_reason() {
+        let tmp = TempDirGuard::new("monarr-overlay-shape");
+        let rt = build_test_runtime(&tmp.0).await;
+        for id in [ModuleId::Collections, ModuleId::Plex] {
+            rt.toggle_module(id, true).await.expect("enable module");
+        }
+
+        // 1. Plex unconfigured -> returns diagnostic fields with plex_configured=false and reason.
+        let unconf = rt
+            .kometa_overlay_apply(json!({ "dry_run": true }))
+            .await
+            .expect("overlay apply unconfigured");
+        assert_eq!(unconf["dry_run"], true);
+        assert_eq!(unconf["plex_configured"], false);
+        assert_eq!(unconf["eligible_plex_items"], 0);
+        assert_eq!(unconf["applied"], 0);
+        assert_eq!(unconf["skipped"], 0);
+        assert_eq!(unconf["count"], 0);
+        assert!(unconf["reason"]
+            .as_str()
+            .is_some_and(|s| s.contains("Plex")));
+        assert!(unconf["results"].is_array());
+
+        // 2. Plex configured with 0 synced items -> plex_configured=true, actionable reason.
         {
             let mut cfg = rt.config.write().await;
-            cfg.general.lock_runtime_mutations = true;
-            cfg.general.allow_tv_mutations_in_shadow = false;
-            cfg.general.allow_movie_mutations_in_shadow = false;
-            cfg.guardian.dry_run = false;
-            cfg.guardian.lock_dry_run = false;
+            cfg.plex.url = Some("http://127.0.0.1:32400".into());
+            cfg.plex.token = Some(SecretString::new("test-plex-token"));
+            rt.plex.update_config(&cfg);
         }
-        let shadow_unlocked = rt.cutover_readiness().await.expect("shadow unlocked");
-        assert_eq!(shadow_unlocked["mode"], "shadow_locked");
-        let check = guardian_check(&shadow_unlocked);
-        assert_eq!(check["status"], "warn");
-        assert_eq!(
-            check["detail"],
-            "dry_run=false, lock_dry_run=false (unlocked in shadow_locked mode)"
-        );
-
-        // 2. canary_shadow + unlocked guardian -> warn
-        {
-            let mut cfg = rt.config.write().await;
-            cfg.general.allow_tv_mutations_in_shadow = true;
-        }
-        let canary_unlocked = rt.cutover_readiness().await.expect("canary unlocked");
-        assert_eq!(canary_unlocked["mode"], "canary_shadow");
-        let check = guardian_check(&canary_unlocked);
-        assert_eq!(check["status"], "warn");
-        assert_eq!(
-            check["detail"],
-            "dry_run=false, lock_dry_run=false (unlocked in canary_shadow mode)"
-        );
-
-        // 3. live mode + unlocked guardian -> ok with live enforcement detail
-        {
-            let mut cfg = rt.config.write().await;
-            cfg.general.lock_runtime_mutations = false;
-            cfg.general.allow_tv_mutations_in_shadow = false;
-            cfg.guardian.dry_run = false;
-            cfg.guardian.lock_dry_run = false;
-        }
-        let live = rt.cutover_readiness().await.expect("live");
-        assert_eq!(live["mode"], "live");
-        let check = guardian_check(&live);
-        assert_eq!(check["status"], "ok");
-        assert!(
-            check["detail"]
-                .as_str()
-                .unwrap_or("")
-                .contains("live enforcement active"),
-            "unexpected guardian detail in live mode: {:?}",
-            check["detail"]
-        );
-
-        // 4. shadow_locked + dry_run=true -> ok
-        {
-            let mut cfg = rt.config.write().await;
-            cfg.general.lock_runtime_mutations = true;
-            cfg.guardian.dry_run = true;
-            cfg.guardian.lock_dry_run = false;
-        }
-        let shadow_locked = rt.cutover_readiness().await.expect("shadow locked");
-        assert_eq!(shadow_locked["mode"], "shadow_locked");
-        let check = guardian_check(&shadow_locked);
-        assert_eq!(check["status"], "ok");
-        assert_eq!(check["detail"], "dry_run=true, lock_dry_run=false");
+        let no_items = rt
+            .kometa_overlay_apply(json!({ "dry_run": false }))
+            .await
+            .expect("overlay apply configured empty");
+        assert_eq!(no_items["dry_run"], false);
+        assert_eq!(no_items["plex_configured"], true);
+        assert_eq!(no_items["eligible_plex_items"], 0);
+        assert_eq!(no_items["applied"], 0);
+        assert_eq!(no_items["skipped"], 0);
+        assert!(no_items["reason"]
+            .as_str()
+            .is_some_and(|s| s.contains("synced")));
 
         let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
     }

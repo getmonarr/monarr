@@ -3,8 +3,8 @@ use crate::sources::{RawSighting, SourceBatchResult};
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use monarr_core::Result;
 use monarr_db::Database;
-use quick_xml::events::Event;
-use quick_xml::Reader;
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::{Reader, XmlVersion};
 use regex::Regex;
 
 const BLURAY_RSS_URL: &str = "https://www.blu-ray.com/rss/newreleasesfeed.xml";
@@ -37,9 +37,76 @@ pub async fn collect(http: &PoliteHttpClient, db: &Database) -> Result<SourceBat
     }
 }
 
+fn sanitize_rss_poster(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || t.chars().any(char::is_control) {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        Some(t.to_string())
+    } else if t.starts_with('/') && !t.starts_with("//") {
+        Some(format!("https://www.blu-ray.com{t}"))
+    } else {
+        None
+    }
+}
+
+fn extract_media_poster(e: &BytesStart<'_>, tag_name: &str) -> Option<String> {
+    let local = tag_name
+        .rsplit(':')
+        .next()
+        .unwrap_or(tag_name)
+        .to_ascii_lowercase();
+    let is_media_thumb = tag_name.eq_ignore_ascii_case("media:thumbnail") || local == "thumbnail";
+    let is_media_content = tag_name.eq_ignore_ascii_case("media:content");
+    let is_enclosure = local == "enclosure";
+    if !is_media_thumb && !is_media_content && !is_enclosure {
+        return None;
+    }
+
+    let mut url: Option<String> = None;
+    let mut mime: Option<String> = None;
+    let mut medium: Option<String> = None;
+    for attr in e.attributes().flatten() {
+        let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+        let v = attr
+            .normalized_value(XmlVersion::Implicit1_0)
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|_| String::from_utf8_lossy(attr.value.as_ref()).into_owned());
+        match k.as_str() {
+            "url" => url = Some(v),
+            "type" => mime = Some(v),
+            "medium" => medium = Some(v),
+            _ => {}
+        }
+    }
+    let candidate = url.as_deref().and_then(sanitize_rss_poster)?;
+    if is_media_thumb {
+        return Some(candidate);
+    }
+    let mime_is_img = mime
+        .as_deref()
+        .is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("image/"));
+    let medium_is_img = medium
+        .as_deref()
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("image"));
+    let ext_is_img = {
+        let lower = candidate.to_ascii_lowercase();
+        let path = lower.split('?').next().unwrap_or(&lower);
+        [".jpg", ".jpeg", ".png", ".webp", ".avif"]
+            .iter()
+            .any(|ext| path.ends_with(ext))
+    };
+    if mime_is_img || medium_is_img || (is_enclosure && (mime.is_none() || ext_is_img)) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 pub fn parse_bluray_rss(xml: &str) -> Result<Vec<RawSighting>> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
 
     let mut out = Vec::new();
     let mut buf = Vec::new();
@@ -50,12 +117,31 @@ pub fn parse_bluray_rss(xml: &str) -> Result<Vec<RawSighting>> {
     let mut guid = String::new();
     let mut desc = String::new();
     let mut pub_date = String::new();
+    let mut item_poster: Option<String> = None;
 
     let year_re = Regex::new(r"\b(19\d{2}|20\d{2})\b").expect("valid year regex");
+    let img_re = Regex::new(r#"(?i)<img\b[^>]*\bsrc=['"]([^'"]+)['"]"#).expect("valid img regex");
+
+    let append_field = |tag: &str,
+                        txt: &str,
+                        title: &mut String,
+                        link: &mut String,
+                        guid: &mut String,
+                        desc: &mut String,
+                        pub_date: &mut String| {
+        match tag {
+            "title" => title.push_str(txt),
+            "link" => link.push_str(txt),
+            "guid" => guid.push_str(txt),
+            "description" => desc.push_str(txt),
+            "pubDate" => pub_date.push_str(txt),
+            _ => {}
+        }
+    };
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
+            Ok(Event::Start(ref e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
                 if name == "item" {
                     in_item = true;
@@ -64,36 +150,79 @@ pub fn parse_bluray_rss(xml: &str) -> Result<Vec<RawSighting>> {
                     guid.clear();
                     desc.clear();
                     pub_date.clear();
+                    item_poster = None;
                 } else if in_item {
+                    if item_poster.is_none() {
+                        item_poster = extract_media_poster(e, &name);
+                    }
                     cur_tag = name;
                 }
             }
+            Ok(Event::Empty(ref e)) if in_item => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                if item_poster.is_none() {
+                    item_poster = extract_media_poster(e, &name);
+                }
+            }
             Ok(Event::Text(e)) if in_item => {
-                let txt = decode_html_entities(&String::from_utf8_lossy(e.as_ref()));
-                match cur_tag.as_str() {
-                    "title" => title.push_str(&txt),
-                    "link" => link.push_str(&txt),
-                    "guid" => guid.push_str(&txt),
-                    "description" => desc.push_str(&txt),
-                    "pubDate" => pub_date.push_str(&txt),
-                    _ => {}
+                let txt = String::from_utf8_lossy(e.as_ref());
+                append_field(
+                    &cur_tag,
+                    &txt,
+                    &mut title,
+                    &mut link,
+                    &mut guid,
+                    &mut desc,
+                    &mut pub_date,
+                );
+            }
+            Ok(Event::GeneralRef(ref e)) if in_item => {
+                let resolved = if let Ok(Some(ch)) = e.resolve_char_ref() {
+                    ch.to_string()
+                } else {
+                    let raw = e.decode().unwrap_or_default();
+                    quick_xml::escape::resolve_xml_entity(&raw)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| decode_html_entities(&format!("&{raw};")))
+                };
+                if !resolved.is_empty() {
+                    append_field(
+                        &cur_tag,
+                        &resolved,
+                        &mut title,
+                        &mut link,
+                        &mut guid,
+                        &mut desc,
+                        &mut pub_date,
+                    );
                 }
             }
             Ok(Event::CData(e)) if in_item => {
                 let txt = String::from_utf8_lossy(e.as_ref()).into_owned();
-                match cur_tag.as_str() {
-                    "title" => title.push_str(&txt),
-                    "description" => desc.push_str(&txt),
-                    _ => {}
-                }
+                append_field(
+                    &cur_tag,
+                    &txt,
+                    &mut title,
+                    &mut link,
+                    &mut guid,
+                    &mut desc,
+                    &mut pub_date,
+                );
             }
             Ok(Event::End(e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
                 if name == "item" && in_item {
                     in_item = false;
-                    if let Some(sighting) =
-                        build_bluray_sighting(&title, &link, &guid, &desc, &pub_date, &year_re)
-                    {
+                    if let Some(sighting) = build_bluray_sighting(
+                        &title,
+                        &link,
+                        &guid,
+                        &desc,
+                        &pub_date,
+                        item_poster.take(),
+                        &year_re,
+                        &img_re,
+                    ) {
                         out.push(sighting);
                     }
                 }
@@ -113,13 +242,16 @@ pub fn parse_bluray_rss(xml: &str) -> Result<Vec<RawSighting>> {
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_bluray_sighting(
     raw_title: &str,
     link: &str,
     guid: &str,
     desc_raw: &str,
     pub_date: &str,
+    media_poster: Option<String>,
     year_re: &Regex,
+    img_re: &Regex,
 ) -> Option<RawSighting> {
     let raw = decode_html_entities(raw_title.trim());
     if raw.is_empty() {
@@ -145,12 +277,22 @@ fn build_bluray_sighting(
         return None;
     }
 
-    let desc_clean = strip_html_tags(desc_raw);
+    let desc_html = if desc_raw.contains("&lt;") || desc_raw.contains("&gt;") {
+        decode_html_entities(desc_raw)
+    } else {
+        desc_raw.to_string()
+    };
+    let poster_url = media_poster.or_else(|| {
+        img_re
+            .captures(&desc_html)
+            .and_then(|c| sanitize_rss_poster(&c[1]))
+    });
+    let desc_clean = strip_html_tags(&desc_html);
     let year = year_re
         .captures(&desc_clean)
         .and_then(|c| c[1].parse::<u16>().ok());
 
-    let observed_time_utc = parse_rfc2822_or_desc_date(pub_date, &desc_clean)?;
+    let observed_time_utc = parse_rfc2822_or_desc_date(pub_date.trim(), &desc_clean)?;
 
     let studio = desc_clean
         .split('|')
@@ -184,7 +326,7 @@ fn build_bluray_sighting(
         has_exact_time: false,
         network: studio,
         genre: None,
-        poster_url: None,
+        poster_url,
         backdrop_url: None,
         popularity_users: 0,
         air_schedule: None,

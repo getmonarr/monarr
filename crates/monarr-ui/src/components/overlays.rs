@@ -59,6 +59,10 @@ pub fn DangerConfirmModal() -> impl IntoView {
                 let subtitle = req.subtitle.clone();
                 let blast = req.blast_summary.clone();
                 let confirm_label = req.confirm_label.clone();
+                let ack_label = req.ack_label.clone().unwrap_or_else(|| {
+                    "I have reviewed the impact above and want to execute this live action."
+                        .to_string()
+                });
                 let payload_policy = req
                     .payload
                     .get("delete_policy")
@@ -155,7 +159,7 @@ pub fn DangerConfirmModal() -> impl IntoView {
                                         prop:checked=move || ack.get()
                                         on:change=move |ev| ack.set(event_target_checked(&ev))
                                     />
-                                    <span>"I have verified the dry-run scope, hardlink/HnR safety status, and want to execute this live action."</span>
+                                    <span>{ack_label}</span>
                                 </label>
                             </div>
                             <div class="modal-foot">

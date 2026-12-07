@@ -1189,7 +1189,7 @@ async fn enrich_discover_value(
             .unwrap_or_default();
         let yr = item_year(&obj_val);
 
-        let in_library = lib_items.iter().any(|c| {
+        let matched_lib = lib_items.iter().find(|c| {
             let (ctmdb, ctvdb, cimdb) = extract_ext_ids(&c.metadata_json);
             (tmdb.is_some() && tmdb == ctmdb)
                 || (tvdb.is_some() && tvdb == ctvdb)
@@ -1198,6 +1198,7 @@ async fn enrich_discover_value(
                     && c.title.trim().to_ascii_lowercase() == title_lc
                     && (yr.is_none() || c.year.is_none() || yr == c.year.map(i32::from)))
         });
+        let in_library = matched_lib.is_some();
 
         let available_on_plex = plex_items.iter().any(|p| {
             let (ptmdb, ptvdb, pimdb) = extract_ext_ids(p);
@@ -1266,6 +1267,10 @@ async fn enrich_discover_value(
 
         obj.entry("in_library".to_string())
             .or_insert_with(|| json!(in_library));
+        if let Some(cat) = matched_lib {
+            obj.entry("catalog_item_id".to_string())
+                .or_insert_with(|| json!(cat.id));
+        }
         obj.entry("available_on_plex".to_string())
             .or_insert_with(|| json!(available_on_plex));
         if obj.get("request_status").is_none_or(Value::is_null) && req_status.is_some() {
@@ -1588,7 +1593,11 @@ async fn api_discover_detail(
         );
     }
     let kind = kind_raw.trim().to_ascii_lowercase();
-    match st.control.metadata_lookup(&kind, &id, None).await {
+    let trimmed_id = id.trim();
+    if trimmed_id.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "missing discover item id");
+    }
+    match st.control.discover_detail(&kind, trimmed_id).await {
         Ok(v) => Json(enrich_discover_value(&st, v, &DiscoverQuery::default(), false).await)
             .into_response(),
         Err(e) => monarr_err_response(&e),

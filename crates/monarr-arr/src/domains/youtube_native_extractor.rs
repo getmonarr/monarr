@@ -18,8 +18,10 @@ use tokio_util::sync::CancellationToken;
 
 const INNERTUBE_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const INNERTUBE_BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
+const INNERTUBE_SEARCH_URL: &str = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false";
 const INNERTUBE_RESOLVE_URL: &str =
     "https://www.youtube.com/youtubei/v1/navigation/resolve_url?prettyPrint=false";
+const MAX_INNERTUBE_SEARCH_BYTES: usize = 4 * 1024 * 1024;
 
 const UA_ANDROID_VR: &str =
     "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
@@ -932,6 +934,173 @@ pub async fn resolve_channel_innertube(
     Ok(bid.map(|id| (id, None)))
 }
 
+fn parse_duration_text(raw: &str) -> Option<u64> {
+    let parts: Option<Vec<u64>> = raw
+        .trim()
+        .split(':')
+        .map(|p| p.trim().parse::<u64>().ok())
+        .collect();
+    let nums = parts?;
+    match nums.as_slice() {
+        [s] => Some(*s),
+        [m, s] => Some(m.saturating_mul(60).saturating_add(*s)),
+        [h, m, s] => Some(
+            h.saturating_mul(3600)
+                .saturating_add(m.saturating_mul(60))
+                .saturating_add(*s),
+        ),
+        _ => None,
+    }
+}
+
+fn collect_search_videos(
+    node: &Value,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<Value>,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    match node {
+        Value::Object(map) => {
+            if let Some(vr) = map.get("videoRenderer") {
+                if let Some(vid) = vr.get("videoId").and_then(Value::as_str) {
+                    if is_valid_video_id(vid) && seen.insert(vid.to_string()) {
+                        let title =
+                            extract_text(vr.get("title")).unwrap_or_else(|| vid.to_string());
+                        let channel = extract_text(
+                            vr.get("ownerText")
+                                .or_else(|| vr.get("longBylineText"))
+                                .or_else(|| vr.get("shortBylineText")),
+                        )
+                        .unwrap_or_default();
+                        let duration_secs = extract_text(vr.get("lengthText"))
+                            .and_then(|s| parse_duration_text(&s));
+                        let upload_date =
+                            extract_text(vr.get("publishedTimeText")).unwrap_or_default();
+                        let raw_thumb = vr
+                            .get("thumbnail")
+                            .and_then(|t| t.get("thumbnails"))
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.last())
+                            .and_then(|t| t.get("url"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let thumbnail_url = match raw_thumb {
+                            Some(u) if u.starts_with("//") => format!("https:{u}"),
+                            Some(u) if u.starts_with("http://") => {
+                                u.replacen("http://", "https://", 1)
+                            }
+                            Some(u) => u.to_string(),
+                            None => format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg"),
+                        };
+                        let webpage_url = format!("https://www.youtube.com/watch?v={vid}");
+                        out.push(json!({
+                            "video_id": vid,
+                            "title": title,
+                            "channel": channel,
+                            "duration_secs": duration_secs,
+                            "upload_date": upload_date,
+                            "thumbnail_url": thumbnail_url,
+                            "webpage_url": webpage_url,
+                        }));
+                        if out.len() >= limit {
+                            return;
+                        }
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_search_videos(v, seen, out, limit);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_search_videos(v, seen, out, limit);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract bounded video search candidates from an InnerTube `/youtubei/v1/search` response.
+pub fn parse_innertube_search_response(val: &Value, limit: usize) -> Vec<Value> {
+    let limit = limit.clamp(1, 10);
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(limit);
+    collect_search_videos(val, &mut seen, &mut out, limit);
+    out
+}
+
+/// Search YouTube via pure-Rust InnerTube `/youtubei/v1/search` (zero external `yt-dlp` binary).
+pub async fn search_videos_innertube(
+    http: &reqwest::Client,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    let clean_query: String = query
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if clean_query.is_empty() {
+        return Err(MonarrError::Parse("search query cannot be empty".into()));
+    }
+    let limit = limit.clamp(1, 10);
+    let body = json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20241120.01.00",
+                "hl": "en",
+                "gl": "US"
+            }
+        },
+        "query": clean_query,
+    });
+
+    let mut resp = http
+        .post(INNERTUBE_SEARCH_URL)
+        .header(reqwest::header::USER_AGENT, UA_WEB)
+        .timeout(Duration::from_secs(20))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| MonarrError::Network(format!("youtube search request failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(MonarrError::Network(format!(
+            "youtube search returned HTTP {}",
+            resp.status()
+        )));
+    }
+
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| MonarrError::Network(format!("youtube search read failed: {e}")))?
+    {
+        let remaining = MAX_INNERTUBE_SEARCH_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+    }
+
+    let val: Value = serde_json::from_slice(&buf)
+        .map_err(|e| MonarrError::Network(format!("youtube search invalid JSON: {e}")))?;
+    Ok(parse_innertube_search_response(&val, limit))
+}
+
 #[allow(dead_code)]
 fn _arc_keepalive(_a: Arc<()>) {}
 
@@ -1068,5 +1237,60 @@ mod tests {
         assert_eq!(out[0].video_id, "RH9qr5iXpIA");
         assert_eq!(out[0].title, "Blippi Episode 1");
         assert_eq!(tokens, vec!["CONT_TOKEN_123"]);
+    }
+
+    #[test]
+    fn parses_innertube_search_results_and_durations() {
+        assert_eq!(parse_duration_text("4:13"), Some(253));
+        assert_eq!(parse_duration_text("1:02:03"), Some(3723));
+        assert_eq!(parse_duration_text("LIVE"), None);
+
+        let payload = json!({
+            "contents": {
+                "twoColumnSearchResultsRenderer": {
+                    "primaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{
+                                "itemSectionRenderer": {
+                                    "contents": [
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "RH9qr5iXpIA",
+                                                "title": { "runs": [{ "text": "Blippi Visits the Fire Station" }] },
+                                                "ownerText": { "runs": [{ "text": "Blippi - Educational Videos for Kids" }] },
+                                                "lengthText": { "simpleText": "14:05" },
+                                                "publishedTimeText": { "simpleText": "2 years ago" },
+                                                "thumbnail": { "thumbnails": [{ "url": "//i.ytimg.com/vi/RH9qr5iXpIA/hq720.jpg" }] }
+                                            }
+                                        },
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "RH9qr5iXpIA",
+                                                "title": { "runs": [{ "text": "Duplicate should be skipped" }] }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let rows = parse_innertube_search_response(&payload, 5);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["video_id"], "RH9qr5iXpIA");
+        assert_eq!(rows[0]["title"], "Blippi Visits the Fire Station");
+        assert_eq!(rows[0]["channel"], "Blippi - Educational Videos for Kids");
+        assert_eq!(rows[0]["duration_secs"], 845);
+        assert_eq!(rows[0]["upload_date"], "2 years ago");
+        assert_eq!(
+            rows[0]["thumbnail_url"],
+            "https://i.ytimg.com/vi/RH9qr5iXpIA/hq720.jpg"
+        );
+        assert_eq!(
+            rows[0]["webpage_url"],
+            "https://www.youtube.com/watch?v=RH9qr5iXpIA"
+        );
     }
 }

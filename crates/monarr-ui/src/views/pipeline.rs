@@ -1,7 +1,8 @@
 use crate::api::{
-    api_get, api_patch, api_post, api_post_urlencoded, arr_field, b_field, document_is_visible,
-    f_field, fmt_bytes, fmt_duration, fmt_speed, i_field, s_field, schedule_date_str,
-    schedule_detail_str, short_iso_time, spawn_mutation, url_encode, window,
+    api_get, api_patch, api_post, api_post_form, api_post_urlencoded, api_req, arr_field, b_field,
+    document_is_visible, f_field, fmt_bytes, fmt_duration, fmt_speed, format_indexer_badge,
+    format_local_time_parts, i_field, s_field, schedule_date_str, schedule_detail_str,
+    short_iso_time, spawn_mutation, url_encode, window,
 };
 use crate::components::icons::{Icon, IconKind};
 use crate::components::modals::ui_kit as k;
@@ -9,7 +10,7 @@ use crate::components::primitives::{
     calc_virtual_window, on_virtual_scroll, EmptyState, KpiCard, SensitiveText, StatusBadge,
 };
 use crate::state::{
-    AppState, DetailTarget, ISearchTarget, PipelineTab, Route, TransferRemoveTarget,
+    AppState, DetailTarget, ISearchTarget, PipelineTab, Route, SettingsTab, TransferRemoveTarget,
 };
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -30,13 +31,18 @@ struct TransferRow {
     tracker_status: String,
     backend: String,
     category: String,
+    tags: Vec<String>,
     is_private: bool,
     pct: f64,
     dl: u64,
     ul: u64,
     total_bytes: u64,
+    downloaded_bytes: u64,
+    uploaded_bytes: u64,
     ratio: f64,
     seed_secs: i64,
+    added_at: String,
+    last_activity_at: String,
 }
 
 impl TransferRow {
@@ -46,19 +52,91 @@ impl TransferRow {
         Self {
             hash: s_field(t, &["info_hash", "hash"]).to_string(),
             name: s_field(t, &["name"]).to_string(),
-            tracker: s_field(t, &["tracker_domain", "tracker_host", "category"]).to_string(),
+            tracker: s_field(t, &["tracker_domain", "tracker_host"]).to_string(),
             state: s_field(t, &["state"]).to_string(),
             client_state: s_field(t, &["client_state"]).to_string(),
             tracker_status: s_field(t, &["tracker_status"]).to_string(),
             backend: s_field(t, &["backend", "client"]).to_string(),
             category: s_field(t, &["category"]).to_string(),
+            tags: arr_field(t, &["tags"])
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect(),
             is_private: b_field(t, &["is_private"]),
             pct,
             dl: i_field(t, &["download_rate_bps", "dl_speed_bps", "download_rate"]).max(0) as u64,
             ul: i_field(t, &["upload_rate_bps", "ul_speed_bps", "upload_rate"]).max(0) as u64,
             total_bytes: i_field(t, &["total_bytes", "size_bytes", "total_size"]).max(0) as u64,
+            downloaded_bytes: i_field(t, &["downloaded_bytes", "completed_bytes"]).max(0) as u64,
+            uploaded_bytes: i_field(t, &["uploaded_bytes"]).max(0) as u64,
             ratio: f_field(t, &["ratio"]),
             seed_secs: i_field(t, &["seeding_time_secs", "seed_time_secs"]),
+            added_at: s_field(t, &["added_at"]).to_string(),
+            last_activity_at: s_field(t, &["last_activity_at"]).to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransferBucket {
+    Error,
+    Checking,
+    Queued,
+    StalledDl,
+    Downloading,
+    Seeding,
+    Paused,
+}
+
+fn transfer_bucket(state: &str, client_state: &str) -> TransferBucket {
+    let st = state.to_ascii_lowercase();
+    let cs = client_state.to_ascii_lowercase();
+    if st.contains("err") || cs.contains("missing") || cs.contains("error") {
+        TransferBucket::Error
+    } else if st.contains("check")
+        || cs.contains("check")
+        || st.contains("meta")
+        || cs.contains("metadl")
+    {
+        TransferBucket::Checking
+    } else if st.contains("queue") || cs.contains("queued") {
+        TransferBucket::Queued
+    } else if cs == "stalledup" || (st.contains("seed") && cs.contains("stall")) {
+        TransferBucket::Seeding
+    } else if cs.contains("stall") || st.contains("stall") {
+        TransferBucket::StalledDl
+    } else if st.contains("pause")
+        || st.contains("stop")
+        || st.contains("complet")
+        || cs.contains("paused")
+        || cs.contains("stopped")
+    {
+        TransferBucket::Paused
+    } else if st.contains("seed") || cs.contains("up") {
+        TransferBucket::Seeding
+    } else if st.contains("down") || cs.contains("dl") {
+        TransferBucket::Downloading
+    } else {
+        TransferBucket::Paused
+    }
+}
+
+fn transfer_matches_state(t: &TransferRow, filter: &str) -> bool {
+    let b = transfer_bucket(&t.state, &t.client_state);
+    match filter {
+        "all" => true,
+        "active" => t.dl > 0 || t.ul > 0,
+        "downloading" => matches!(b, TransferBucket::Downloading | TransferBucket::StalledDl),
+        "seeding" => b == TransferBucket::Seeding,
+        "stalled_dl" | "stalled" => b == TransferBucket::StalledDl,
+        "paused" => b == TransferBucket::Paused,
+        "queued" => b == TransferBucket::Queued,
+        "checking" => b == TransferBucket::Checking,
+        "error" => b == TransferBucket::Error,
+        other => {
+            t.state.to_ascii_lowercase().contains(other)
+                || t.client_state.to_ascii_lowercase().contains(other)
         }
     }
 }
@@ -73,20 +151,22 @@ fn transfer_status_visual(state: &str, client_state: &str) -> (&'static str, Ico
             "error".to_string()
         };
         ("danger", IconKind::Alert, lbl)
-    } else if cs.contains("stalled") || st.contains("stall") {
-        let lbl = if !client_state.is_empty() {
-            client_state.to_string()
-        } else {
-            "stalled".to_string()
-        };
-        ("warn", IconKind::Warn, lbl)
+    } else if cs == "stalledup" || (st.contains("seed") && cs.contains("stall")) {
+        ("ok", IconKind::Check, "seeding (idle)".to_string())
+    } else if cs.contains("stall") || st.contains("stall") {
+        ("warn", IconKind::Warn, "stalled".to_string())
     } else if st.contains("meta") || cs.contains("metadl") {
-        ("accent", IconKind::Search, "fetching_metadata".to_string())
+        ("accent", IconKind::Search, "fetching metadata".to_string())
     } else if st.contains("check") || cs.contains("check") {
         ("violet", IconKind::Refresh, "checking".to_string())
     } else if st.contains("queue") || cs.contains("queued") {
         ("info", IconKind::Clock, "queued".to_string())
-    } else if st.contains("pause") || st.contains("stop") || cs.contains("paused") {
+    } else if st.contains("pause")
+        || st.contains("stop")
+        || st.contains("complet")
+        || cs.contains("paused")
+        || cs.contains("stopped")
+    {
         ("info", IconKind::Pause, "paused".to_string())
     } else if st.contains("seed") || cs.contains("up") {
         ("ok", IconKind::Check, "seeding".to_string())
@@ -217,7 +297,9 @@ fn TransfersWorkspace() -> impl IntoView {
     let search_seq = RwSignal::new(0u64);
     let state_filter = RwSignal::new("all".to_string());
     let backend_filter = RwSignal::new("all".to_string());
-    let sort_col = RwSignal::new("name".to_string());
+    let tracker_filter = RwSignal::new("all".to_string());
+    let category_filter = RwSignal::new("all".to_string());
+    let sort_col = RwSignal::new("activity".to_string());
     let sort_asc = RwSignal::new(true);
     let scroll_top = RwSignal::new(0.0f64);
     let selected_hashes = RwSignal::new(BTreeSet::<String>::new());
@@ -464,25 +546,24 @@ fn TransfersWorkspace() -> impl IntoView {
         let q = search_debounced.get().trim().to_lowercase();
         let sf = state_filter.get();
         let bf = backend_filter.get();
+        let tf = tracker_filter.get();
+        let cf = category_filter.get();
         let col = sort_col.get();
         let asc = sort_asc.get();
         let mut out: Vec<TransferRow> = transfers
             .get()
             .into_iter()
             .filter(|t| {
-                if sf != "all" {
-                    let st = t.state.to_lowercase();
-                    let cs = t.client_state.to_lowercase();
-                    let matched = match sf.as_str() {
-                        "stalled" => cs.contains("stalled") || st.contains("stall"),
-                        "error" => st.contains("err") || cs.contains("missing"),
-                        other => st.contains(other) || cs.contains(other),
-                    };
-                    if !matched {
-                        return false;
-                    }
+                if !transfer_matches_state(t, &sf) {
+                    return false;
                 }
                 if bf != "all" && !t.backend.to_lowercase().contains(&bf) {
+                    return false;
+                }
+                if tf != "all" && t.tracker != tf {
+                    return false;
+                }
+                if cf != "all" && t.category != cf {
                     return false;
                 }
                 if !q.is_empty() {
@@ -490,7 +571,8 @@ fn TransfersWorkspace() -> impl IntoView {
                         || t.hash.to_lowercase().contains(&q)
                         || t.tracker.to_lowercase().contains(&q)
                         || t.category.to_lowercase().contains(&q)
-                        || t.client_state.to_lowercase().contains(&q);
+                        || t.client_state.to_lowercase().contains(&q)
+                        || t.tags.iter().any(|tg| tg.to_lowercase().contains(&q));
                     if !hit {
                         return false;
                     }
@@ -501,6 +583,25 @@ fn TransfersWorkspace() -> impl IntoView {
 
         out.sort_by(|a, b| {
             let ord = match col.as_str() {
+                "activity" => {
+                    let rank = |t: &TransferRow| -> (u8, std::cmp::Reverse<u64>) {
+                        if t.dl > 0 || t.ul > 0 {
+                            return (0, std::cmp::Reverse(t.dl.saturating_add(t.ul)));
+                        }
+                        let tier = match transfer_bucket(&t.state, &t.client_state) {
+                            TransferBucket::Checking => 1,
+                            TransferBucket::Queued => 2,
+                            TransferBucket::StalledDl | TransferBucket::Error => 3,
+                            TransferBucket::Downloading => 3,
+                            TransferBucket::Seeding => 4,
+                            TransferBucket::Paused => 5,
+                        };
+                        (tier, std::cmp::Reverse(0))
+                    };
+                    rank(a)
+                        .cmp(&rank(b))
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                }
                 "state" => a
                     .state
                     .cmp(&b.state)
@@ -529,7 +630,7 @@ fn TransfersWorkspace() -> impl IntoView {
             .collect()
     });
 
-    // Virtual window tied to density
+    // Virtual window tied to density & dynamic viewport height
     let vwin = Memo::new(move |_| {
         let total = filtered_rows.with(|v| v.len());
         let row_h = if app.density.get() == "compact" {
@@ -537,7 +638,14 @@ fn TransfersWorkspace() -> impl IntoView {
         } else {
             58.0
         };
-        calc_virtual_window(total, scroll_top.get(), 560.0, row_h, 6)
+        let vp_h = window()
+            .inner_height()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .filter(|h| *h > 0.0)
+            .unwrap_or(720.0);
+        let table_vp = (vp_h - 290.0).max(420.0);
+        calc_virtual_window(total, scroll_top.get(), table_vp, row_h, 6)
     });
 
     // Keyboard row navigation (j/k/Space/Enter), cleaned up on unmount
@@ -916,15 +1024,20 @@ fn TransfersWorkspace() -> impl IntoView {
                         type="search"
                         class="input-sm"
                         style="width:220px;"
-                        placeholder="Filter name, hash, tracker..."
+                        placeholder="Filter name, hash, tracker, tag..."
                         prop:value=move || search_raw.get()
                         on:input=move |ev| search_raw.set(event_target_value(&ev))
                     />
-                    <select class="input-sm" on:change=move |ev| { state_filter.set(event_target_value(&ev)); scroll_top.set(0.0); }>
+                    <select
+                        class="input-sm"
+                        prop:value=move || state_filter.get()
+                        on:change=move |ev| { state_filter.set(event_target_value(&ev)); scroll_top.set(0.0); }
+                    >
                         <option value="all">"All States"</option>
+                        <option value="active">"Active"</option>
                         <option value="downloading">"Downloading"</option>
                         <option value="seeding">"Seeding"</option>
-                        <option value="stalled">"Stalled"</option>
+                        <option value="stalled_dl">"Stalled DL"</option>
                         <option value="paused">"Paused"</option>
                         <option value="queued">"Queued"</option>
                         <option value="checking">"Checking"</option>
@@ -941,11 +1054,114 @@ fn TransfersWorkspace() -> impl IntoView {
                                 .collect_view()
                         }}
                     </select>
+                    <Show when=move || sort_col.get() != "activity">
+                        <button
+                            class="btn xs"
+                            type="button"
+                            title="Reset sort to active speed / activity order"
+                            on:click=move |_| {
+                                sort_col.set("activity".to_string());
+                                sort_asc.set(true);
+                                scroll_top.set(0.0);
+                            }
+                        >"Sort: Activity"</button>
+                    </Show>
                     <span class="badge mono" title="Filtered / total transfers">
                         {move || format!("{}/{}", filtered_rows.with(|v| v.len()), transfers.with(|v| v.len()))}
                     </span>
                 </div>
             </div>
+
+            // Fleet Summary & Status Filter Strip
+            {move || {
+                let all = transfers.get();
+                let mut c_active = 0usize;
+                let mut c_dl = 0usize;
+                let mut c_seed = 0usize;
+                let mut c_stalled = 0usize;
+                let mut c_paused = 0usize;
+                let mut c_err = 0usize;
+                let mut total_sz = 0u64;
+                let mut total_dl = 0u64;
+                let mut total_ul = 0u64;
+                let mut trackers = BTreeSet::<String>::new();
+                let mut cats = BTreeSet::<String>::new();
+                for t in &all {
+                    total_sz = total_sz.saturating_add(t.total_bytes);
+                    total_dl = total_dl.saturating_add(t.dl);
+                    total_ul = total_ul.saturating_add(t.ul);
+                    if t.dl > 0 || t.ul > 0 {
+                        c_active += 1;
+                    }
+                    match transfer_bucket(&t.state, &t.client_state) {
+                        TransferBucket::Downloading => c_dl += 1,
+                        TransferBucket::StalledDl => { c_dl += 1; c_stalled += 1; }
+                        TransferBucket::Seeding => c_seed += 1,
+                        TransferBucket::Paused => c_paused += 1,
+                        TransferBucket::Error => c_err += 1,
+                        TransferBucket::Checking | TransferBucket::Queued => {}
+                    }
+                    if !t.tracker.is_empty() {
+                        trackers.insert(t.tracker.clone());
+                    }
+                    if !t.category.is_empty() {
+                        cats.insert(t.category.clone());
+                    }
+                }
+                let chips = [
+                    ("all", "All", all.len()),
+                    ("active", "Active", c_active),
+                    ("downloading", "Downloading", c_dl),
+                    ("seeding", "Seeding", c_seed),
+                    ("stalled_dl", "Stalled DL", c_stalled),
+                    ("paused", "Paused", c_paused),
+                    ("error", "Error", c_err),
+                ];
+                view! {
+                    <div class="transfers-summary-bar" role="region" aria-label="Fleet Summary and Filters">
+                        <div class="chip-bar">
+                            {chips.into_iter().map(|(id, lbl, cnt)| {
+                                view! {
+                                    <button
+                                        class=move || if state_filter.get() == id { "chip active" } else { "chip" }
+                                        type="button"
+                                        on:click=move |_| {
+                                            state_filter.set(id.to_string());
+                                            scroll_top.set(0.0);
+                                        }
+                                    >
+                                        <span>{lbl}</span>
+                                        <span class="mono">{cnt.to_string()}</span>
+                                    </button>
+                                }
+                            }).collect_view()}
+                        </div>
+                        <div class="toolbar-group">
+                            <select
+                                class="input-sm"
+                                aria-label="Filter by tracker"
+                                prop:value=move || tracker_filter.get()
+                                on:change=move |ev| { tracker_filter.set(event_target_value(&ev)); scroll_top.set(0.0); }
+                            >
+                                <option value="all">"All Trackers"</option>
+                                {trackers.into_iter().map(|tr| view! { <option value=tr.clone()>{tr.clone()}</option> }).collect_view()}
+                            </select>
+                            <select
+                                class="input-sm"
+                                aria-label="Filter by category"
+                                prop:value=move || category_filter.get()
+                                on:change=move |ev| { category_filter.set(event_target_value(&ev)); scroll_top.set(0.0); }
+                            >
+                                <option value="all">"All Categories"</option>
+                                {cats.into_iter().map(|c| view! { <option value=c.clone()>{c.clone()}</option> }).collect_view()}
+                            </select>
+                            <span class="badge mono" title="Fleet total size & live transfer speed">
+                                {format!("{} · ↓ {} · ↑ {}", fmt_bytes(total_sz), fmt_speed(total_dl), fmt_speed(total_ul))}
+                            </span>
+                        </div>
+                    </div>
+                }
+            }}
 
             // Sticky Batch Action Toolbar
             <Show when=move || !selected_hashes.with(|s| s.is_empty())>
@@ -1397,8 +1613,8 @@ fn TransfersWorkspace() -> impl IntoView {
                                     <th class="sortable-th" on:click=move |_| toggle_sort("progress")>{move || format!("Progress{}", sort_arrow("progress"))}</th>
                                     <th class="sortable-th" on:click=move |_| toggle_sort("speed")>{move || format!("Speed (↓ / ↑){}", sort_arrow("speed"))}</th>
                                     <th class="sortable-th" on:click=move |_| toggle_sort("size")>{move || format!("Size{}", sort_arrow("size"))}</th>
-                                    <th class="sortable-th" on:click=move |_| toggle_sort("ratio")>{move || format!("Ratio{}", sort_arrow("ratio"))}</th>
-                                    <th>"Globe"</th>
+                                    <th class="sortable-th" on:click=move |_| toggle_sort("ratio")>{move || format!("Ratio / Up{}", sort_arrow("ratio"))}</th>
+                                    <th>"Actions"</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -1433,7 +1649,7 @@ fn TransfersWorkspace() -> impl IntoView {
                                         let h_spd = hash.clone();
                                         let h_sz = hash.clone();
                                         let h_rat = hash.clone();
-                                        let h_globe = hash.clone();
+                                        let h_act = hash.clone();
                                         let row_h_style = move || {
                                             let h = if app.density.get() == "compact" { 46 } else { 58 };
                                             format!("height:{h}px;")
@@ -1482,6 +1698,13 @@ fn TransfersWorkspace() -> impl IntoView {
                                                                 || r.state.to_ascii_lowercase().contains("err")
                                                                 || r.tracker_status.to_ascii_lowercase().contains("err")
                                                                 || r.tracker_status.to_ascii_lowercase().contains("unregistered"));
+                                                        let tracker_line = if show_err_hint && !r.tracker.is_empty() {
+                                                            format!("{} · {}", r.tracker, r.tracker_status)
+                                                        } else if show_err_hint {
+                                                            r.tracker_status.clone()
+                                                        } else {
+                                                            r.tracker.clone()
+                                                        };
                                                         view! {
                                                             <div class="flex" style="gap:6px;min-width:0;">
                                                                 <span class="sensitive-text trunc" style="font-weight:600;">{r.name}</span>
@@ -1492,12 +1715,16 @@ fn TransfersWorkspace() -> impl IntoView {
                                                                     </span>
                                                                 })}
                                                             </div>
-                                                            <div class="field-hint sensitive-text trunc">
-                                                                {if show_err_hint {
-                                                                    format!("{} · {}", r.tracker, r.tracker_status)
-                                                                } else {
-                                                                    r.tracker
-                                                                }}
+                                                            <div class="flex" style="gap:4px;min-width:0;overflow:hidden;">
+                                                                {(!tracker_line.is_empty()).then(|| view! {
+                                                                    <span class="field-hint sensitive-text trunc">{tracker_line}</span>
+                                                                })}
+                                                                {(!r.category.is_empty()).then(|| view! {
+                                                                    <span class="badge info">{r.category}</span>
+                                                                })}
+                                                                {r.tags.into_iter().take(2).map(|tg| view! {
+                                                                    <span class="badge">{tg}</span>
+                                                                }).collect_view()}
                                                             </div>
                                                         }.into_any()
                                                     }}
@@ -1522,11 +1749,26 @@ fn TransfersWorkspace() -> impl IntoView {
                                                 </td>
                                                 <td style="min-width:120px;">
                                                     {move || {
-                                                        let pct = row_by_hash.with(|m| m.get(&h_pct).map(|r| r.pct).unwrap_or(0.0));
+                                                        let Some(r) = row_by_hash.with(|m| m.get(&h_pct).cloned()) else {
+                                                            return view! { <span></span> }.into_any();
+                                                        };
+                                                        let eta = if r.pct < 100.0 && r.dl > 0 && r.total_bytes > r.downloaded_bytes {
+                                                            let secs = ((r.total_bytes - r.downloaded_bytes) / r.dl) as i64;
+                                                            format!(" · ETA {}", fmt_duration(secs))
+                                                        } else {
+                                                            String::new()
+                                                        };
+                                                        let fill_cls = match transfer_bucket(&r.state, &r.client_state) {
+                                                            TransferBucket::Error => "progress-fill danger",
+                                                            TransferBucket::StalledDl => "progress-fill warn",
+                                                            TransferBucket::Seeding => "progress-fill ok",
+                                                            _ if r.pct >= 100.0 => "progress-fill ok",
+                                                            _ => "progress-fill",
+                                                        };
                                                         view! {
-                                                            <div class="mono" style="font-size:12px;">{format!("{pct:.1}%")}</div>
-                                                            <div class="progress-track"><div class="progress-fill" style=format!("width:{pct:.1}%;")></div></div>
-                                                        }
+                                                            <div class="mono" style="font-size:12px;">{format!("{:.1}%{eta}", r.pct)}</div>
+                                                            <div class="progress-track"><div class=fill_cls style=format!("width:{:.1}%;", r.pct)></div></div>
+                                                        }.into_any()
                                                     }}
                                                 </td>
                                                 <td class="mono nowrap">
@@ -1543,24 +1785,92 @@ fn TransfersWorkspace() -> impl IntoView {
                                                 </td>
                                                 <td class="mono nowrap sensitive-text">
                                                     {move || {
-                                                        let (ratio, seed_secs) = row_by_hash.with(|m| m.get(&h_rat).map(|r| (r.ratio, r.seed_secs)).unwrap_or((0.0, 0)));
-                                                        if seed_secs > 0 {
+                                                        let (ratio, seed_secs, up_b) = row_by_hash.with(|m| {
+                                                            m.get(&h_rat)
+                                                                .map(|r| (r.ratio, r.seed_secs, r.uploaded_bytes))
+                                                                .unwrap_or((0.0, 0, 0))
+                                                        });
+                                                        let top = if seed_secs > 0 {
                                                             format!("{ratio:.2} · {}", fmt_duration(seed_secs))
                                                         } else {
                                                             format!("{ratio:.2}")
+                                                        };
+                                                        let tip = row_by_hash.with(|m| {
+                                                            m.get(&h_rat).map(|r| {
+                                                                format!(
+                                                                    "Added: {} · Last active: {}",
+                                                                    if r.added_at.is_empty() { "—".to_string() } else { short_iso_time(&r.added_at) },
+                                                                    if r.last_activity_at.is_empty() { "—".to_string() } else { short_iso_time(&r.last_activity_at) },
+                                                                )
+                                                            }).unwrap_or_default()
+                                                        });
+                                                        view! {
+                                                            <div title=tip>
+                                                                <div>{top}</div>
+                                                                <div class="field-hint">{format!("↑ {}", fmt_bytes(up_b))}</div>
+                                                            </div>
                                                         }
                                                     }}
                                                 </td>
                                                 <td>
-                                                    <button
-                                                        class="btn xs"
-                                                        type="button"
-                                                        on:click=move |ev| {
-                                                            ev.stop_propagation();
-                                                            app.globe_hash_filter.set(Some(h_globe.clone()));
-                                                            app.navigate(Route::Globe);
+                                                    {move || {
+                                                        let is_paused = row_by_hash.with(|m| {
+                                                            m.get(&h_act)
+                                                                .is_some_and(|r| transfer_bucket(&r.state, &r.client_state) == TransferBucket::Paused)
+                                                        });
+                                                        let act_busy = RwSignal::new(false);
+                                                        let h_i = h_act.clone();
+                                                        let h_c = h_act.clone();
+                                                        let h_g = h_act.clone();
+                                                        let act = if is_paused { "resume" } else { "pause" };
+                                                        let act_lbl = if is_paused { "Resume" } else { "Pause" };
+                                                        view! {
+                                                            <div class="flex" style="gap:4px;">
+                                                                <button
+                                                                    class="btn xs"
+                                                                    type="button"
+                                                                    on:click=move |ev| {
+                                                                        ev.stop_propagation();
+                                                                        focused_idx.set(Some(idx));
+                                                                        open_inspector(h_i.clone());
+                                                                    }
+                                                                >"Inspect"</button>
+                                                                <button
+                                                                    class="btn xs"
+                                                                    type="button"
+                                                                    disabled=move || act_busy.get()
+                                                                    on:click=move |ev| {
+                                                                        ev.stop_propagation();
+                                                                        act_busy.set(true);
+                                                                        let h = h_c.clone();
+                                                                        spawn_local(async move {
+                                                                            let res = api_post(
+                                                                                &format!("/api/v1/transfers/{}/control", url_encode(&h)),
+                                                                                json!({ "action": act }),
+                                                                            ).await;
+                                                                            let _ = act_busy.try_set(false);
+                                                                            match res {
+                                                                                Ok(_) => {
+                                                                                    app.toast("ok", format!("Transfer {act}d"));
+                                                                                    fetch_transfers();
+                                                                                }
+                                                                                Err(e) => app.toast("danger", e.to_string()),
+                                                                            }
+                                                                        });
+                                                                    }
+                                                                >{act_lbl}</button>
+                                                                <button
+                                                                    class="btn xs"
+                                                                    type="button"
+                                                                    on:click=move |ev| {
+                                                                        ev.stop_propagation();
+                                                                        app.globe_hash_filter.set(Some(h_g.clone()));
+                                                                        app.navigate(Route::Globe);
+                                                                    }
+                                                                >"Globe"</button>
+                                                            </div>
                                                         }
-                                                    >"Globe"</button>
+                                                    }}
                                                 </td>
                                             </tr>
                                         }
@@ -1911,6 +2221,7 @@ fn TransferInspectorDrawer(
                                 subtitle: h_b.clone(),
                                 blast_summary: "Marks release blocklisted so it is never re-grabbed and removes transfer.".to_string(),
                                 confirm_label: "Blocklist Transfer".to_string(),
+                                ack_label: Some("I understand this will blocklist the release and remove the transfer.".to_string()),
                                 endpoint: format!("/api/v1/transfers/{}/blocklist", url_encode(&h_b)),
                                 method: "POST".to_string(),
                                 payload: json!({ "reason": "manual_blocklist" }),
@@ -2508,11 +2819,161 @@ fn TransferInspectorDrawer(
     }
 }
 
+fn is_youtube_wanted(v: &Value) -> bool {
+    if b_field(v, &["is_youtube"]) {
+        return true;
+    }
+    let kind = s_field(v, &["kind", "media_kind"]);
+    if kind.eq_ignore_ascii_case("channel_feed") || kind.eq_ignore_ascii_case("youtube") {
+        return true;
+    }
+    if s_field(v, &["network"]).eq_ignore_ascii_case("youtube") {
+        return true;
+    }
+    if let Some(meta) = v.get("metadata_json") {
+        if b_field(meta, &["is_youtube"])
+            || s_field(meta, &["network"]).eq_ignore_ascii_case("youtube")
+        {
+            return true;
+        }
+    }
+    let rp = s_field(v, &["root_path", "path"]).to_ascii_lowercase();
+    rp.contains("/youtube/")
+        || rp.contains("\\youtube\\")
+        || rp.ends_with("/youtube")
+        || rp.ends_with("\\youtube")
+}
+
+fn wanted_yt_query(r: &Value) -> String {
+    let series = s_field(r, &["series_title"]);
+    let title = s_field(r, &["title"]);
+    let s = i_field(r, &["season"]);
+    let e = i_field(r, &["episode"]);
+    if !series.is_empty() && !title.is_empty() && !series.eq_ignore_ascii_case(title) {
+        format!("{series} {title}")
+    } else if !series.is_empty() && (s > 0 || e > 0) {
+        format!("{series} S{s:02}E{e:02}")
+    } else if !series.is_empty() {
+        series.to_string()
+    } else {
+        title.to_string()
+    }
+}
+
+fn parse_ep_code_str(r: &Value) -> String {
+    let direct = s_field(r, &["episode_code"]).trim();
+    if !direct.is_empty() {
+        return direct.to_string();
+    }
+    let s = i_field(r, &["season"]);
+    let e = i_field(r, &["episode"]);
+    if s > 0 || e > 0 {
+        return format!("S{s:02}E{e:02}");
+    }
+    let path = s_field(r, &["file_name", "path"]);
+    let fname = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let b = fname.as_bytes();
+    for i in 0..b.len() {
+        if matches!(b[i], b'S' | b's') && i + 4 <= b.len() {
+            let mut j = i + 1;
+            let mut sn = 0i32;
+            let mut sd = 0;
+            while j < b.len() && b[j].is_ascii_digit() && sd < 3 {
+                sn = sn * 10 + i32::from(b[j] - b'0');
+                sd += 1;
+                j += 1;
+            }
+            if sd > 0 && j < b.len() && matches!(b[j], b'E' | b'e') {
+                j += 1;
+                let mut en = 0i32;
+                let mut ed = 0;
+                while j < b.len() && b[j].is_ascii_digit() && ed < 4 {
+                    en = en * 10 + i32::from(b[j] - b'0');
+                    ed += 1;
+                    j += 1;
+                }
+                if ed > 0 {
+                    return format!("S{sn:02}E{en:02}");
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn format_missing_slot_label(ms: &Value) -> String {
+    let ml = s_field(ms, &["lang"]);
+    let prefix = if b_field(ms, &["is_upgrade"]) {
+        "Upgrade"
+    } else {
+        "Missing"
+    };
+    let forced = b_field(ms, &["forced"]);
+    let hi_s = s_field(ms, &["hi"]);
+    let hi = b_field(ms, &["hearing_impaired"]) || hi_s.eq_ignore_ascii_case("only");
+    let mut out = format!("{prefix}:{ml}");
+    if forced {
+        out.push_str(" (Forced)");
+    }
+    if hi {
+        out.push_str(" (HI)");
+    } else if hi_s.eq_ignore_ascii_case("prefer") {
+        out.push_str(" (HI pref)");
+    }
+    out
+}
+
+fn dedupe_slot_labels(slots: &[Value]) -> Vec<String> {
+    let mut out: Vec<(bool, String)> = Vec::new();
+    let mut seen: HashMap<(String, bool, String), usize> = HashMap::new();
+    for ms in slots {
+        let lang = s_field(ms, &["lang"]).trim().to_ascii_lowercase();
+        let forced = b_field(ms, &["forced"]);
+        let hi_key = if b_field(ms, &["hearing_impaired"]) {
+            "only".to_string()
+        } else {
+            s_field(ms, &["hi"]).trim().to_ascii_lowercase()
+        };
+        let is_up = b_field(ms, &["is_upgrade"]);
+        let lbl = format_missing_slot_label(ms);
+        let key = (lang, forced, hi_key);
+        if let Some(&idx) = seen.get(&key) {
+            if out[idx].0 && !is_up {
+                out[idx] = (is_up, lbl);
+            }
+        } else {
+            seen.insert(key, out.len());
+            out.push((is_up, lbl));
+        }
+    }
+    out.into_iter().map(|(_, s)| s).collect()
+}
+
 #[component]
 fn WantedWorkspace() -> impl IntoView {
     let app = expect_context::<AppState>();
     let sub = RwSignal::new("missing".to_string()); // missing | cutoff | unreleased | subtitles | queue
+    let missing_kind = RwSignal::new("all".to_string()); // all | tv | movie | youtube
     let rows = RwSignal::new(Vec::<Value>::new());
+    let scan_busy = RwSignal::new(false);
+    let scan_report = RwSignal::new(Option::<(bool, Value)>::None);
+
+    // Bug #15 YouTube picker modal signals
+    let yt_target = RwSignal::new(Option::<(String, Option<String>, String)>::None);
+    let yt_query = RwSignal::new(String::new());
+    let yt_loading = RwSignal::new(false);
+    let yt_grabbing_url = RwSignal::new(Option::<String>::None);
+    let yt_results = RwSignal::new(Vec::<Value>::new());
+    let yt_err = RwSignal::new(Option::<String>::None);
+
+    let last_esc = RwSignal::new(app.escape_tick.get_untracked());
+    Effect::new(move |_| {
+        let cur = app.escape_tick.get();
+        if cur != last_esc.get_untracked() {
+            last_esc.set(cur);
+            yt_target.set(None);
+        }
+    });
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
@@ -2538,6 +2999,64 @@ fn WantedWorkspace() -> impl IntoView {
         });
     });
 
+    let run_sub_scan = move |dry_run: bool| {
+        scan_busy.set(true);
+        spawn_local(async move {
+            let res = api_post("/api/v1/subtitles/scan", json!({ "dry_run": dry_run })).await;
+            let _ = scan_busy.try_set(false);
+            match res {
+                Ok(v) => {
+                    let sc = i_field(&v, &["scanned_files"]);
+                    let ms = i_field(&v, &["missing_count"]);
+                    let qd = i_field(&v, &["queued_count"]);
+                    let _ = scan_report.try_set(Some((dry_run, v)));
+                    let msg = if dry_run {
+                        format!("Dry-run: {sc} scanned · {ms} missing")
+                    } else {
+                        format!("Queued {qd} subtitle fetch job(s) ({ms} missing)")
+                    };
+                    app.toast("ok", msg);
+                    app.trigger_refresh();
+                }
+                Err(e) => app.toast("danger", e.to_string()),
+            }
+        });
+    };
+
+    let run_yt_search = move |cid: String, nid: Option<String>, q: String| {
+        let trimmed = q.trim().to_string();
+        if trimmed.is_empty() {
+            yt_err.set(Some("Enter a YouTube search query".to_string()));
+            return;
+        }
+        yt_loading.set(true);
+        yt_err.set(None);
+        yt_results.set(Vec::new());
+        spawn_local(async move {
+            let res = api_post(
+                "/api/v1/youtube/search-wanted",
+                json!({
+                    "query": trimmed,
+                    "catalog_item_id": cid,
+                    "node_id": nid,
+                    "limit": 8,
+                }),
+            )
+            .await;
+            let _ = yt_loading.try_set(false);
+            match res {
+                Ok(v) => {
+                    let list = arr_field(&v, &["candidates", "items", "results"]).to_vec();
+                    let _ = yt_results.try_set(list);
+                }
+                Err(e) => {
+                    let _ = yt_err.try_set(Some(e.to_string()));
+                    app.toast("danger", format!("YouTube search failed: {e}"));
+                }
+            }
+        });
+    };
+
     view! {
         <div class="page-wrap">
             <div class="toolbar">
@@ -2553,86 +3072,329 @@ fn WantedWorkspace() -> impl IntoView {
                     }).collect_view()}
                 </div>
                 <Show when=move || app.is_module_compiled("media-subtitles")>
-                    <button
-                        class="btn sm"
-                        type="button"
-                        disabled=move || !app.is_module_running("media-subtitles")
-                        on:click=move |_| {
-                            spawn_local(async move {
-                                match api_post("/api/v1/subtitles/scan", json!({ "dry_run": true })).await {
-                                    Ok(_) => {
-                                        app.toast("ok", "Subtitle dry-run scan complete");
-                                        app.trigger_refresh();
-                                    }
-                                    Err(e) => app.toast("danger", e.to_string()),
-                                }
-                            });
-                        }
-                    >"Scan Subtitles (Dry-Run)"</button>
+                    <div class="toolbar-group">
+                        <button
+                            class="btn sm primary"
+                            type="button"
+                            disabled=move || scan_busy.get() || !app.is_module_running("media-subtitles")
+                            on:click=move |_| run_sub_scan(false)
+                        >{move || if scan_busy.get() { "Scanning..." } else { "Scan & Download Missing" }}</button>
+                        <button
+                            class="btn sm"
+                            type="button"
+                            disabled=move || scan_busy.get() || !app.is_module_running("media-subtitles")
+                            on:click=move |_| run_sub_scan(true)
+                        >"Dry-Run Scan"</button>
+                    </div>
                 </Show>
             </div>
 
+            {move || scan_report.get().map(|(dry, v)| {
+                let sc = i_field(&v, &["scanned_files"]);
+                let ms = i_field(&v, &["missing_count"]);
+                let qd = i_field(&v, &["queued_count"]);
+                let dur = i_field(&v, &["duration_ms"]);
+                let mode_tag = if dry { " (dry-run)" } else { "" };
+                view! {
+                    <div class="banner info" role="status">
+                        <span>{format!("Scanned {sc} files · {ms} missing · {qd} queued ({dur} ms){mode_tag}")}</span>
+                        <button class="btn xs" type="button" on:click=move |_| scan_report.set(None)>"Dismiss"</button>
+                    </div>
+                }
+            })}
+
             {move || {
-                if sub.get() == "subtitles" {
+                let cur_sub = sub.get();
+                if cur_sub == "subtitles" {
                     return render_subtitles_wanted_panel(app);
                 }
-                let list = rows.get();
-                if list.is_empty() {
-                    return view! { <EmptyState title="Queue is clear".to_string() /> }.into_any();
+                let all_list = rows.get();
+                let is_missing = cur_sub == "missing";
+                let kind_f = missing_kind.get();
+                let mut c_tv = 0usize;
+                let mut c_mov = 0usize;
+                let mut c_yt = 0usize;
+                if is_missing {
+                    for r in &all_list {
+                        let rk = s_field(r, &["kind"]);
+                        if rk.eq_ignore_ascii_case("tv") {
+                            c_tv += 1;
+                        } else if rk.eq_ignore_ascii_case("movie") {
+                            c_mov += 1;
+                        }
+                        if is_youtube_wanted(r) {
+                            c_yt += 1;
+                        }
+                    }
                 }
+                let list: Vec<Value> = if is_missing && kind_f != "all" {
+                    all_list
+                        .iter()
+                        .filter(|r| match kind_f.as_str() {
+                            "tv" => s_field(r, &["kind"]).eq_ignore_ascii_case("tv"),
+                            "movie" => s_field(r, &["kind"]).eq_ignore_ascii_case("movie"),
+                            "youtube" => is_youtube_wanted(r),
+                            _ => true,
+                        })
+                        .cloned()
+                        .collect()
+                } else {
+                    all_list.clone()
+                };
+                let chip_bar = is_missing.then(|| {
+                    let chips = [
+                        ("all", "All", all_list.len()),
+                        ("tv", "TV", c_tv),
+                        ("movie", "Movies", c_mov),
+                        ("youtube", "YouTube", c_yt),
+                    ];
+                    view! {
+                        <div class="chip-bar">
+                            {chips.into_iter().map(|(id, lbl, cnt)| {
+                                view! {
+                                    <button
+                                        class=move || if missing_kind.get() == id { "chip active" } else { "chip" }
+                                        type="button"
+                                        on:click=move |_| missing_kind.set(id.to_string())
+                                    >
+                                        <span>{lbl}</span>
+                                        <span class="mono">{cnt.to_string()}</span>
+                                    </button>
+                                }
+                            }).collect_view()}
+                        </div>
+                    }
+                });
+                let table_view = if list.is_empty() {
+                    view! { <EmptyState title="Queue is clear".to_string() /> }.into_any()
+                } else {
+                    view! {
+                        <div class="table-wrap">
+                            <table>
+                                <thead><tr><th>"Title"</th><th>"Detail"</th><th>"Action"</th></tr></thead>
+                                <tbody>
+                                    {list.into_iter().map(|r| {
+                                        let id = s_field(&r, &["catalog_item_id", "catalog_id", "item_id", "id"]).to_string();
+                                        let node_id = s_field(&r, &["node_id"]).to_string();
+                                        let title = s_field(&r, &["series_title", "title"]).to_string();
+                                        let is_yt = is_youtube_wanted(&r);
+                                        let yt_q = wanted_yt_query(&r);
+                                        let det_base = schedule_detail_str(&r);
+                                        let air_d = schedule_date_str(&r);
+                                        let qual = s_field(&r, &["current_quality", "quality_profile", "availability_label", "availability_state"]);
+                                        let extra = s_field(&r, &["reason", "status", "language"]);
+                                        let mut det_parts: Vec<String> = Vec::new();
+                                        if !det_base.is_empty() {
+                                            det_parts.push(det_base);
+                                        }
+                                        if !air_d.is_empty() {
+                                            det_parts.push(air_d);
+                                        }
+                                        if !qual.is_empty() {
+                                            det_parts.push(qual.to_string());
+                                        } else if !extra.is_empty() {
+                                            det_parts.push(extra.to_string());
+                                        }
+                                        let detail = det_parts.join(" · ");
+                                        let id_s = id.clone();
+                                        let id_yt = id.clone();
+                                        let t_s = title.clone();
+                                        let t_yt = title.clone();
+                                        let nid = if node_id.is_empty() { None } else { Some(node_id) };
+                                        let nid_yt = nid.clone();
+                                        view! {
+                                            <tr>
+                                                <td>
+                                                    <div class="flex wrap" style="gap:6px;">
+                                                        <SensitiveText text=title />
+                                                        {is_yt.then(|| view! { <span class="badge accent">"YouTube"</span> })}
+                                                    </div>
+                                                </td>
+                                                <td class="field-hint">{detail}</td>
+                                                <td>
+                                                    <div class="flex wrap" style="gap:4px;">
+                                                        {(!id_s.is_empty()).then(|| view! {
+                                                            <button
+                                                                class=if is_yt { "btn xs" } else { "btn xs primary" }
+                                                                type="button"
+                                                                on:click=move |_| {
+                                                                    app.isearch_target.set(Some(ISearchTarget {
+                                                                        item_id: id_s.clone(),
+                                                                        title: t_s.clone(),
+                                                                        query: t_s.clone(),
+                                                                        node_id: nid.clone(),
+                                                                    }));
+                                                                }
+                                                            >"Search"</button>
+                                                        })}
+                                                        {(is_missing && !id_yt.is_empty()).then(|| {
+                                                            let q_btn = yt_q.clone();
+                                                            view! {
+                                                                <button
+                                                                    class=if is_yt { "btn xs primary" } else { "btn xs" }
+                                                                    type="button"
+                                                                    on:click=move |_| {
+                                                                        yt_query.set(q_btn.clone());
+                                                                        yt_target.set(Some((id_yt.clone(), nid_yt.clone(), t_yt.clone())));
+                                                                        run_yt_search(id_yt.clone(), nid_yt.clone(), q_btn.clone());
+                                                                    }
+                                                                >"Search YouTube"</button>
+                                                            }
+                                                        })}
+                                                    </div>
+                                                </td>
+                                            </tr>
+                                        }
+                                    }).collect_view()}
+                                </tbody>
+                            </table>
+                        </div>
+                    }.into_any()
+                };
                 view! {
-                    <div class="table-wrap">
-                        <table>
-                            <thead><tr><th>"Title"</th><th>"Detail"</th><th>"Action"</th></tr></thead>
-                            <tbody>
-                                {list.into_iter().map(|r| {
-                                    let id = s_field(&r, &["catalog_item_id", "catalog_id", "item_id", "id"]).to_string();
-                                    let node_id = s_field(&r, &["node_id"]).to_string();
-                                    let title = s_field(&r, &["series_title", "title"]).to_string();
-                                    let det_base = schedule_detail_str(&r);
-                                    let air_d = schedule_date_str(&r);
-                                    let qual = s_field(&r, &["current_quality", "quality_profile", "availability_label", "availability_state"]);
-                                    let extra = s_field(&r, &["reason", "status", "language"]);
-                                    let mut det_parts: Vec<String> = Vec::new();
-                                    if !det_base.is_empty() {
-                                        det_parts.push(det_base);
-                                    }
-                                    if !air_d.is_empty() {
-                                        det_parts.push(air_d);
-                                    }
-                                    if !qual.is_empty() {
-                                        det_parts.push(qual.to_string());
-                                    } else if !extra.is_empty() {
-                                        det_parts.push(extra.to_string());
-                                    }
-                                    let detail = det_parts.join(" · ");
-                                    let id_s = id.clone();
-                                    let t_s = title.clone();
-                                    let nid = if node_id.is_empty() { None } else { Some(node_id) };
-                                    view! {
-                                        <tr>
-                                            <td><SensitiveText text=title /></td>
-                                            <td class="field-hint">{detail}</td>
-                                            <td>
-                                                {(!id_s.is_empty()).then(|| view! {
-                                                    <button class="btn xs primary" type="button" on:click=move |_| {
-                                                        app.isearch_target.set(Some(ISearchTarget {
-                                                            item_id: id_s.clone(),
-                                                            title: t_s.clone(),
-                                                            query: t_s.clone(),
-                                                            node_id: nid.clone(),
-                                                        }));
-                                                    }>"Search"</button>
-                                                })}
-                                            </td>
-                                        </tr>
-                                    }
-                                }).collect_view()}
-                            </tbody>
-                        </table>
+                    <div class="stack">
+                        {chip_bar}
+                        {table_view}
                     </div>
                 }.into_any()
             }}
+
+            // YouTube Candidate Picker Modal (Bug #15)
+            {move || yt_target.get().map(|(cid, nid, disp_title)| {
+                    let cid_go = cid.clone();
+                    let nid_go = nid.clone();
+                    let cid_ent = cid.clone();
+                    let nid_ent = nid.clone();
+                    let cid_sv = StoredValue::new(cid);
+                    let nid_sv = StoredValue::new(nid);
+                    view! {
+                        <div class="backdrop" on:click=move |_| yt_target.set(None)>
+                            <div class="modal-card" role="dialog" aria-modal="true" aria-label="YouTube Search Picker" on:click=move |ev| ev.stop_propagation()>
+                                <div class="modal-head">
+                                    <div>
+                                        <h3 class="sensitive-text">{format!("YouTube Search — {disp_title}")}</h3>
+                                        <div class="card-sub">"Search YouTube & grab matching video directly into library"</div>
+                                    </div>
+                                    <button class="btn sm" type="button" on:click=move |_| yt_target.set(None)>"Close"</button>
+                                </div>
+                                <div class="modal-body">
+                                    <div class="flex" style="gap:8px;">
+                                        <input
+                                            type="search"
+                                            style="flex:1;"
+                                            placeholder="Search YouTube..."
+                                            prop:value=move || yt_query.get()
+                                            on:input=move |ev| yt_query.set(event_target_value(&ev))
+                                            on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                                if ev.key() == "Enter" {
+                                                    ev.prevent_default();
+                                                    run_yt_search(cid_ent.clone(), nid_ent.clone(), yt_query.get_untracked());
+                                                }
+                                            }
+                                        />
+                                        <button
+                                            class="btn sm primary"
+                                            type="button"
+                                            disabled=move || yt_loading.get()
+                                            on:click=move |_| run_yt_search(cid_go.clone(), nid_go.clone(), yt_query.get_untracked())
+                                        >{move || if yt_loading.get() { "Searching..." } else { "Search" }}</button>
+                                    </div>
+
+                                    {move || yt_err.get().map(|err| view! {
+                                        <div class="banner danger" role="alert"><span>{err}</span></div>
+                                    })}
+
+                                    <Show when=move || yt_loading.get()>
+                                        <div class="skeleton" style="height:120px;"></div>
+                                    </Show>
+
+                                    <Show when=move || !yt_loading.get()>
+                                        {move || {
+                                            let cands = yt_results.get();
+                                            if cands.is_empty() {
+                                                return view! { <EmptyState title="No YouTube candidates found".to_string() /> }.into_any();
+                                            }
+                                            view! {
+                                                <div class="stack">
+                                                    {cands.into_iter().map(|c| {
+                                                        let vid = s_field(&c, &["video_id", "id"]).to_string();
+                                                        let wurl = {
+                                                            let u = s_field(&c, &["webpage_url", "url"]).to_string();
+                                                            if u.is_empty() && !vid.is_empty() {
+                                                                format!("https://www.youtube.com/watch?v={vid}")
+                                                            } else {
+                                                                u
+                                                            }
+                                                        };
+                                                        let vtitle = s_field(&c, &["title"]).to_string();
+                                                        let chan = s_field(&c, &["channel", "uploader"]).to_string();
+                                                        let dur_s = i_field(&c, &["duration_secs", "duration"]);
+                                                        let up_date = s_field(&c, &["upload_date", "published"]).to_string();
+                                                        let thumb = s_field(&c, &["thumbnail_url", "thumbnail"]).to_string();
+                                                        let safe_thumb = thumb.starts_with("https://") || thumb.starts_with("http://") || thumb.starts_with('/');
+                                                        let url_ok = wurl.starts_with("https://") || wurl.starts_with("http://");
+                                                        let mut meta_parts = Vec::new();
+                                                        if !chan.is_empty() { meta_parts.push(chan); }
+                                                        if dur_s > 0 { meta_parts.push(fmt_duration(dur_s)); }
+                                                        if !up_date.is_empty() { meta_parts.push(up_date); }
+                                                        let u_dl = wurl.clone();
+                                                        let cid_dl = cid_sv.get_value();
+                                                        let nid_dl = nid_sv.get_value();
+                                                        view! {
+                                                            <div class="subbox row" style="gap:12px;align-items:center;">
+                                                                {safe_thumb.then(|| view! {
+                                                                    <img src=thumb alt="" style="width:112px;height:63px;object-fit:cover;border-radius:var(--radius-sm);flex-shrink:0;" />
+                                                                })}
+                                                                <div style="flex:1;min-width:0;">
+                                                                    <div style="font-weight:600;" class="sensitive-text">{vtitle}</div>
+                                                                    <div class="field-hint">{meta_parts.join(" · ")}</div>
+                                                                </div>
+                                                                <button
+                                                                    class="btn sm primary"
+                                                                    type="button"
+                                                                    disabled=move || yt_grabbing_url.get().is_some() || !url_ok
+                                                                    on:click=move |_| {
+                                                                        let url_s = u_dl.clone();
+                                                                        let cid_s = cid_dl.clone();
+                                                                        let nid_s = nid_dl.clone();
+                                                                        yt_grabbing_url.set(Some(url_s.clone()));
+                                                                        yt_err.set(None);
+                                                                        spawn_local(async move {
+                                                                            let res = api_post(
+                                                                                "/api/v1/youtube/grab-wanted",
+                                                                                json!({
+                                                                                    "catalog_item_id": cid_s,
+                                                                                    "node_id": nid_s,
+                                                                                    "video_url": url_s,
+                                                                                }),
+                                                                            ).await;
+                                                                            let _ = yt_grabbing_url.try_set(None);
+                                                                            match res {
+                                                                                Ok(_) => {
+                                                                                    let _ = yt_target.try_set(None);
+                                                                                    app.toast("ok", "YouTube video downloaded to library");
+                                                                                    app.trigger_refresh();
+                                                                                }
+                                                                                Err(e) => {
+                                                                                    let _ = yt_err.try_set(Some(e.to_string()));
+                                                                                    app.toast("danger", format!("Download failed: {e}"));
+                                                                                }
+                                                                            }
+                                                                        });
+                                                                    }
+                                                                >{move || if yt_grabbing_url.get().as_deref() == Some(wurl.as_str()) { "Downloading..." } else { "Download" }}</button>
+                                                            </div>
+                                                        }
+                                                    }).collect_view()}
+                                                </div>
+                                            }.into_any()
+                                        }}
+                                    </Show>
+                                </div>
+                            </div>
+                        </div>
+                    }
+            })}
         </div>
     }
 }
@@ -2640,6 +3402,8 @@ fn WantedWorkspace() -> impl IntoView {
 fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
     let mode = RwSignal::new("wanted".to_string());
     let rows = RwSignal::new(Vec::<Value>::new());
+    let providers = RwSignal::new(Vec::<Value>::new());
+    let sub_filter = RwSignal::new(String::new());
     let search_target = RwSignal::new(Option::<(String, String, Value)>::None);
     let local_tick = RwSignal::new(0u64);
 
@@ -2668,12 +3432,73 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
                 }
                 Err(e) => app.toast("danger", format!("Failed to load subtitles {m}: {e}")),
             }
+            if let Ok(pv) = api_get("/api/v1/subtitles/providers").await {
+                let _ = providers.try_set(arr_field(&pv, &["providers", "items"]).to_vec());
+            }
         });
     });
 
+    let provider_strip = k::dyn_v(Box::new(move || {
+        if !app.is_module_running("media-subtitles") {
+            return ().into_any();
+        }
+        let plist = providers.get();
+        let active: Vec<String> = plist
+            .iter()
+            .filter(|p| {
+                b_field(p, &["enabled"])
+                    && p.get("configured").and_then(Value::as_bool).unwrap_or(true)
+            })
+            .map(|p| {
+                let nm = s_field(p, &["name", "provider"]);
+                if nm.is_empty() {
+                    "provider".to_string()
+                } else {
+                    nm.to_string()
+                }
+            })
+            .collect();
+        let cfg_btn = k::btn(
+            "btn xs",
+            "Configure Providers",
+            Box::new(move || app.navigate(Route::Settings(SettingsTab::Profiles))),
+        );
+        if active.is_empty() && !plist.is_empty() {
+            k::div(
+                "banner warn",
+                vec![
+                    k::span(
+                        "",
+                        "No active subtitle providers — automatic sweeps paused".to_string(),
+                    ),
+                    cfg_btn,
+                ],
+            )
+        } else {
+            let lbl = if active.is_empty() {
+                "Checking providers...".to_string()
+            } else {
+                format!("Providers ({}): {}", active.len(), active.join(", "))
+            };
+            k::div(
+                "subbox row",
+                vec![
+                    k::div(
+                        "flex wrap",
+                        vec![
+                            view! { <StatusBadge tone=if active.is_empty() { "info" } else { "ok" } label=lbl /> }.into_any(),
+                            k::span("field-hint", "Auto-sweep: Every 6h + on import".to_string()),
+                        ],
+                    ),
+                    cfg_btn,
+                ],
+            )
+        }
+    }));
+
     let chips = k::dyn_v(Box::new(move || {
         let cur = mode.get();
-        let btns: Vec<AnyView> = [
+        let mut btns: Vec<AnyView> = [
             ("wanted", "Wanted"),
             ("history", "History"),
             ("blacklist", "Blacklist"),
@@ -2687,12 +3512,28 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
             )
         })
         .collect();
+        if cur == "wanted" {
+            btns.push(
+                view! {
+                    <input
+                        type="search"
+                        class="input-sm"
+                        style="width:220px;margin-left:auto;"
+                        placeholder="Filter title, SxxEyy, file, lang..."
+                        prop:value=move || sub_filter.get()
+                        on:input=move |ev| sub_filter.set(event_target_value(&ev))
+                    />
+                }
+                .into_any(),
+            );
+        }
         k::div("chip-bar", btns)
     }));
 
     k::div(
         "stack",
         vec![
+            provider_strip,
             chips,
             k::show_if(
                 Box::new(move || !app.is_module_running("media-subtitles")),
@@ -2811,89 +3652,252 @@ fn render_subtitles_wanted_panel(app: AppState) -> AnyView {
                         )
                     }
                     _ => {
+                        let q = sub_filter.get().trim().to_ascii_lowercase();
                         let trows: Vec<Vec<AnyView>> = list
                             .into_iter()
-                            .map(|r| {
-                                let cid = s_field(&r, &["catalog_item_id", "item_id", "id"]).to_string();
+                            .filter_map(|r| {
+                                let cid =
+                                    s_field(&r, &["catalog_item_id", "item_id", "id"]).to_string();
                                 let fid = s_field(&r, &["media_file_id"]).to_string();
                                 let title = s_field(&r, &["title", "series_title"]).to_string();
+                                let ep_code = parse_ep_code_str(&r);
+                                let path = s_field(&r, &["path"]).to_string();
+                                let file_name = {
+                                    let fn_field = s_field(&r, &["file_name"]);
+                                    if !fn_field.is_empty() {
+                                        fn_field.to_string()
+                                    } else {
+                                        path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string()
+                                    }
+                                };
+                                let display_title = if ep_code.is_empty() {
+                                    title.clone()
+                                } else {
+                                    format!("{title} · {ep_code}")
+                                };
                                 let slots = arr_field(&r, &["missing_slots"]);
                                 let unsynced = arr_field(&r, &["unsynced_track_ids"]).len();
-                                let first_lang = slots
-                                    .first()
+                                let first_slot = slots.first();
+                                let first_lang = first_slot
                                     .map(|s| s_field(s, &["lang"]))
                                     .filter(|s| !s.is_empty())
                                     .unwrap_or("en")
                                     .to_string();
-                                let mut parts: Vec<String> = slots
-                                    .iter()
-                                    .map(|ms| {
-                                        let ml = s_field(ms, &["lang"]);
-                                        if b_field(ms, &["is_upgrade"]) { format!("Upgrade:{ml}") } else { format!("Missing:{ml}") }
-                                    })
-                                    .collect();
+                                let first_forced =
+                                    first_slot.is_some_and(|s| b_field(s, &["forced"]));
+                                let first_hi = first_slot.is_some_and(|s| {
+                                    b_field(s, &["hearing_impaired"])
+                                        || s_field(s, &["hi"]).eq_ignore_ascii_case("only")
+                                });
+                                let mut parts = dedupe_slot_labels(slots);
                                 if unsynced > 0 {
                                     parts.push(format!("{unsynced} unsynced"));
                                 }
                                 let summary = parts.join(" · ");
+                                if !q.is_empty()
+                                    && !display_title.to_ascii_lowercase().contains(&q)
+                                    && !file_name.to_ascii_lowercase().contains(&q)
+                                    && !summary.to_ascii_lowercase().contains(&q)
+                                {
+                                    return None;
+                                }
                                 let mut acts: Vec<AnyView> = Vec::new();
                                 if !cid.is_empty() {
                                     let id_c = cid.clone();
                                     let f_c = fid.clone();
-                                    let title_c = title.clone();
-                                    acts.push(k::btn("btn xs primary", "Search", Box::new(move || {
-                                        let id_s = id_c.clone();
-                                        let f_s = f_c.clone();
-                                        let t_s = title_c.clone();
-                                        spawn_local(async move {
-                                            let body = if f_s.is_empty() { json!({}) } else { json!({ "file_id": f_s }) };
-                                            match api_post(&format!("/api/v1/subtitles/items/{}/search", url_encode(&id_s)), body).await {
-                                                Ok(v) => {
-                                                    let cnt = arr_field(&v, &["candidates"]).len();
-                                                    let _ = search_target.try_set(Some((t_s, id_s, v)));
-                                                    app.toast("ok", format!("Found {cnt} subtitle candidate(s)"));
+                                    let title_c = display_title.clone();
+                                    acts.push(k::btn(
+                                        "btn xs primary",
+                                        "Search",
+                                        Box::new(move || {
+                                            let id_s = id_c.clone();
+                                            let f_s = f_c.clone();
+                                            let t_s = title_c.clone();
+                                            spawn_local(async move {
+                                                let body = if f_s.is_empty() {
+                                                    json!({})
+                                                } else {
+                                                    json!({ "file_id": f_s })
+                                                };
+                                                match api_post(
+                                                    &format!(
+                                                        "/api/v1/subtitles/items/{}/search",
+                                                        url_encode(&id_s)
+                                                    ),
+                                                    body,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(v) => {
+                                                        let cnt =
+                                                            arr_field(&v, &["candidates"]).len();
+                                                        let _ = search_target
+                                                            .try_set(Some((t_s, id_s, v)));
+                                                        app.toast(
+                                                            "ok",
+                                                            format!(
+                                                                "Found {cnt} subtitle candidate(s)"
+                                                            ),
+                                                        );
+                                                    }
+                                                    Err(e) => app.toast("danger", e.to_string()),
                                                 }
-                                                Err(e) => app.toast("danger", e.to_string()),
-                                            }
-                                        });
-                                    })));
+                                            });
+                                        }),
+                                    ));
                                 }
                                 if !fid.is_empty() {
                                     let cid_dl = cid.clone();
                                     let fid_dl = fid;
-                                    acts.push(k::btn("btn xs", "Download", Box::new(move || {
-                                        spawn_mutation(
-                                            app,
-                                            "POST",
-                                            format!("/api/v1/subtitles/files/{}/download", url_encode(&fid_dl)),
-                                            Some(json!({ "catalog_item_id": cid_dl, "media_file_id": fid_dl, "language": first_lang })),
-                                            "Subtitle download queued",
-                                            Some(local_tick),
-                                        );
-                                    })));
+                                    acts.push(k::btn(
+                                        "btn xs",
+                                        "Download",
+                                        Box::new(move || {
+                                            spawn_mutation(
+                                                app,
+                                                "POST",
+                                                format!(
+                                                    "/api/v1/subtitles/files/{}/download",
+                                                    url_encode(&fid_dl)
+                                                ),
+                                                Some(json!({
+                                                    "catalog_item_id": cid_dl,
+                                                    "media_file_id": fid_dl,
+                                                    "language": first_lang,
+                                                    "forced": first_forced,
+                                                    "hearing_impaired": first_hi,
+                                                })),
+                                                "Subtitle download queued",
+                                                Some(local_tick),
+                                            );
+                                        }),
+                                    ));
                                 }
                                 if !cid.is_empty() {
                                     let cid_det = cid;
-                                    acts.push(k::btn("btn xs", "Tracks", Box::new(move || {
-                                        app.detail_target.set(Some(DetailTarget {
-                                            item_id: cid_det.clone(),
-                                            initial_tab: "subtitles".to_string(),
-                                        }));
-                                    })));
+                                    acts.push(k::btn(
+                                        "btn xs",
+                                        "Tracks",
+                                        Box::new(move || {
+                                            app.detail_target.set(Some(DetailTarget {
+                                                item_id: cid_det.clone(),
+                                                initial_tab: "subtitles".to_string(),
+                                            }));
+                                        }),
+                                    ));
                                 }
-                                vec![
-                                    k::span("sensitive-text", title),
+                                let title_col = k::div(
+                                    "",
+                                    vec![
+                                        view! { <SensitiveText text=display_title /> }.into_any(),
+                                        if !file_name.is_empty() {
+                                            k::div_text(
+                                                "field-hint mono trunc sensitive-text",
+                                                file_name,
+                                            )
+                                        } else {
+                                            ().into_any()
+                                        },
+                                    ],
+                                );
+                                Some(vec![
+                                    title_col,
                                     k::span("field-hint", summary),
                                     k::div("flex", acts),
-                                ]
+                                ])
                             })
                             .collect();
-                        k::table(&["Title", "Missing / Status", "Actions"], trows, "")
+                        if trows.is_empty() {
+                            return view! { <EmptyState title="No wanted subtitles match filter".to_string() /> }.into_any();
+                        }
+                        k::table(&["Title & File", "Missing / Status", "Actions"], trows, "")
                     }
                 }
             })),
         ],
     )
+}
+
+const MAX_CROSSSEED_UPLOAD_BYTES: f64 = (2 * 1024 * 1024) as f64;
+
+fn format_token_label(raw: &str) -> String {
+    let cleaned = raw.trim().replace('_', " ");
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    cleaned
+        .split_whitespace()
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn time_cell_view(raw: &str) -> AnyView {
+    let (rel, local, tip) = format_local_time_parts(raw);
+    if (rel.is_empty() || rel == "—") && local.is_empty() {
+        return view! { <span class="field-hint">"—"</span> }.into_any();
+    }
+    view! {
+        <div class="time-cell" title=tip>
+            {(!rel.is_empty()).then(|| view! { <span class="time-rel">{rel}</span> })}
+            {(!local.is_empty()).then(|| view! { <span class="time-local">{local}</span> })}
+        </div>
+    }
+    .into_any()
+}
+
+fn compact_ts_age(label: &str, raw: &str) -> (String, String) {
+    let (rel, _, tip) = format_local_time_parts(raw);
+    if raw.trim().is_empty() || rel.is_empty() || rel == "—" {
+        (format!("{label}: idle"), String::new())
+    } else {
+        (format!("{label}: {rel}"), tip)
+    }
+}
+
+fn history_outcome_badge(outcome: &str, is_blocklist: bool) -> (&'static str, String) {
+    let lc = outcome.trim().to_ascii_lowercase();
+    if lc.is_empty() && is_blocklist {
+        return ("warn", "Blocklisted".to_string());
+    }
+    match lc.as_str() {
+        "snatched" => ("info", "Snatched".to_string()),
+        "grabbed" => ("info", "Grabbed".to_string()),
+        "imported" => ("ok", "Imported".to_string()),
+        "completed" => ("ok", "Completed".to_string()),
+        "failed" | "rejected" | "error" => ("danger", format_token_label(&lc)),
+        "blocklisted" | "blocked" | "skipped" => ("warn", format_token_label(&lc)),
+        "" => ("info", "Recorded".to_string()),
+        _ => ("info", format_token_label(outcome)),
+    }
+}
+
+fn crossseed_outcome_badge(o: &Value) -> (&'static str, String) {
+    let injected = b_field(o, &["injected"]);
+    let verified = b_field(o, &["piece_verified"]);
+    let partial = b_field(o, &["partial_match"]);
+    let matched_files = i_field(o, &["matched_files"]).max(0);
+    let total_files = i_field(o, &["total_files"]).max(0);
+    let reason_lc = s_field(o, &["reason"]).to_ascii_lowercase();
+    if injected {
+        ("ok", "Injected".to_string())
+    } else if verified {
+        ("accent", "Verified".to_string())
+    } else if matched_files > 0 && partial {
+        ("warn", format!("Partial {matched_files}/{total_files}"))
+    } else if matched_files > 0 {
+        ("info", format!("Matched {matched_files}/{total_files}"))
+    } else if reason_lc.contains("error") || reason_lc.contains("fail") {
+        ("danger", "Error".to_string())
+    } else {
+        ("warn", "Skipped".to_string())
+    }
 }
 
 #[component]
@@ -2902,6 +3906,12 @@ fn CrossSeedWorkspace() -> impl IntoView {
     let status = RwSignal::new(Value::Null);
     let diag = RwSignal::new(Value::Null);
     let matches = RwSignal::new(Vec::<Value>::new());
+    let cs_config = RwSignal::new(Value::Null);
+    let search_busy = RwSignal::new(false);
+    let search_report = RwSignal::new(Option::<Value>::None);
+    let upload_busy = RwSignal::new(false);
+    let upload_result = RwSignal::new(Option::<Value>::None);
+    let explainer_open = RwSignal::new(true);
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
@@ -2915,6 +3925,9 @@ fn CrossSeedWorkspace() -> impl IntoView {
             if let Ok(v) = api_get("/api/v1/crossseed/matches").await {
                 let _ = matches.try_set(arr_field(&v, &["matches", "items"]).to_vec());
             }
+            if let Ok(v) = api_get("/api/v1/crossseed/config").await {
+                let _ = cs_config.try_set(v);
+            }
         });
     });
 
@@ -2922,23 +3935,42 @@ fn CrossSeedWorkspace() -> impl IntoView {
         <div class="page-wrap">
             <div class="toolbar">
                 <div class="toolbar-group">
-                    <button class="btn sm" type="button" on:click=move |_| {
-                        spawn_local(async move {
-                            match api_post("/api/v1/crossseed/search", json!({ "dry_run": true })).await {
-                                Ok(_) => {
-                                    app.toast("ok", "Cross-seed dry-run search complete");
-                                    app.trigger_refresh();
-                                }
-                                Err(e) => app.toast("danger", format!("Cross-seed dry-run failed: {e}")),
+                    <button
+                        class="btn sm"
+                        type="button"
+                        disabled=move || search_busy.get()
+                        on:click=move |_| {
+                            if search_busy.get_untracked() {
+                                return;
                             }
-                        });
-                    }>"Run Search (Dry-Run)"</button>
+                            search_busy.set(true);
+                            spawn_local(async move {
+                                match api_post("/api/v1/crossseed/search", json!({ "dry_run": true })).await {
+                                    Ok(v) => {
+                                        let searched = i_field(&v, &["targets_searched"]).max(0);
+                                        let matched = i_field(&v, &["matched_count"]).max(0);
+                                        let _ = search_report.try_set(Some(v));
+                                        app.toast(
+                                            "ok",
+                                            format!("Dry-run search complete: {searched} searched, {matched} matched"),
+                                        );
+                                        app.trigger_refresh();
+                                    }
+                                    Err(e) => app.toast("danger", format!("Cross-seed dry-run failed: {e}")),
+                                }
+                                let _ = search_busy.try_set(false);
+                            });
+                        }
+                    >
+                        {move || if search_busy.get() { "Searching (Dry-Run)..." } else { "Run Search (Dry-Run)" }}
+                    </button>
                     <button class="btn sm primary" type="button" on:click=move |_| {
                         app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
                             title: "Execute Live Cross-Seed Search & Inject".to_string(),
                             subtitle: "Injects matched .torrent entries into target clients".to_string(),
                             blast_summary: "Matches piece/size hashes across configured indexers and injects paused/linked cross-seed torrents.".to_string(),
                             confirm_label: "Run Live Cross-Seed".to_string(),
+                            ack_label: Some("I have verified hardlink safety and want to run live cross-seed injection.".to_string()),
                             endpoint: "/api/v1/crossseed/search".to_string(),
                             method: "POST".to_string(),
                             payload: json!({ "dry_run": false }),
@@ -2946,83 +3978,552 @@ fn CrossSeedWorkspace() -> impl IntoView {
                         }));
                     }>"Run Search (Live)"</button>
                 </div>
+                <div class="toolbar-group">
+                    <button
+                        class="btn sm"
+                        type="button"
+                        on:click=move |_| explainer_open.update(|v| *v = !*v)
+                    >
+                        {move || if explainer_open.get() { "Hide Guide" } else { "How Cross-Seed Works" }}
+                    </button>
+                </div>
             </div>
+
+            <Show when=move || explainer_open.get()>
+                <div class="explainer-banner">
+                    <div class="explainer-banner-body" style="gap:8px;">
+                        <div class="row">
+                            <span class="explainer-banner-title">"How Cross-Seed Works"</span>
+                            <span class="explainer-banner-text">"Zero extra disk usage via piece-verified same-filesystem hardlinks"</span>
+                        </div>
+                        <div class="three-col" style="gap:8px;">
+                            <div class="subbox">
+                                <div class="field-label">"1. Piece & Size Match"</div>
+                                <div class="field-hint">"Matches candidate .torrent files across other trackers against existing files by exact piece SHA-1 and byte size."</div>
+                            </div>
+                            <div class="subbox">
+                                <div class="field-label">"2. Hardlink Storage"</div>
+                                <div class="field-hint">"Hardlinks matched files into link_dir on the same filesystem so cross-seeded torrents consume zero extra disk space."</div>
+                            </div>
+                            <div class="subbox">
+                                <div class="field-label">"3. Safe Client Inject"</div>
+                                <div class="field-hint">"Verifies pieces before injecting into your target BT client (paused when configured) with full dry-run support."</div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </Show>
 
             {move || {
                 let st = status.get();
                 let d = diag.get();
                 let counts = st.get("counts");
-                let saved_bytes = counts
-                    .map(|c| i_field(c, &["saved_bytes"]))
-                    .unwrap_or(0)
-                    .max(0) as u64;
                 let total_matched = counts
                     .map(|c| i_field(c, &["total_matched"]))
                     .unwrap_or(0)
-                    .max(matches.get().len() as i64);
+                    .max(matches.get().len() as i64)
+                    .max(0) as u64;
+                let injected_count = counts
+                    .map(|c| i_field(c, &["injected_count"]).max(0) as u64)
+                    .unwrap_or(0);
+                let unique_trackers = counts
+                    .map(|c| i_field(c, &["unique_trackers"]).max(0) as u64)
+                    .unwrap_or(0);
+                let crossseed_bytes = counts
+                    .and_then(|c| c.get("crossseed_saved_bytes").and_then(Value::as_u64))
+                    .unwrap_or_else(|| {
+                        if total_matched > 0 {
+                            counts
+                                .map(|c| i_field(c, &["saved_bytes"]).max(0) as u64)
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        }
+                    });
+                let lib_saved = counts
+                    .and_then(|c| c.get("library_hardlink_saved_bytes").and_then(Value::as_u64))
+                    .unwrap_or_else(|| {
+                        counts
+                            .map(|c| i_field(c, &["saved_bytes"]).max(0) as u64)
+                            .unwrap_or(0)
+                    });
+
                 let safe = b_field(&d, &["all_hardlink_safe", "ok", "safe"]);
                 let link_type = s_field(&d, &["link_type"]);
+                let link_lbl = if link_type.is_empty() {
+                    "Device check".to_string()
+                } else {
+                    format_token_label(link_type)
+                };
+
                 let cursor = st.get("search_cursor");
-                let pending = cursor.map(|c| i_field(c, &["pending_targets"])).unwrap_or(0);
-                let total_targets = cursor.map(|c| i_field(c, &["total_targets"])).unwrap_or(0);
+                let pending = cursor
+                    .map(|c| i_field(c, &["pending_targets"]).max(0) as u64)
+                    .unwrap_or(0);
+                let total_targets = cursor
+                    .map(|c| i_field(c, &["total_targets"]).max(0) as u64)
+                    .unwrap_or(0);
+                let quota_deferred = cursor
+                    .map(|c| i_field(c, &["quota_deferred_targets"]).max(0) as u64)
+                    .unwrap_or(0);
+                let searched = total_targets.saturating_sub(pending);
+                let queue_pct = if total_targets > 0 {
+                    ((searched as f64 / total_targets as f64) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                let last_searched_raw = cursor
+                    .map(|c| s_field(c, &["last_searched_at"]))
+                    .unwrap_or("");
+                let (last_q_rel, _, last_q_tip) = format_local_time_parts(last_searched_raw);
+
+                let rt = st.get("runtime");
+                let announces = rt
+                    .map(|r| i_field(r, &["announces_evaluated"]).max(0) as u64)
+                    .unwrap_or(0);
+                let pre_skipped = rt
+                    .map(|r| i_field(r, &["announces_pre_fetch_skipped"]).max(0) as u64)
+                    .unwrap_or(0);
+                let rss_sweeps = rt
+                    .map(|r| i_field(r, &["rss_sweeps"]).max(0) as u64)
+                    .unwrap_or(0);
+                let search_cycles = rt
+                    .map(|r| i_field(r, &["search_cycles"]).max(0) as u64)
+                    .unwrap_or(0);
+                let (ann_age, ann_tip) =
+                    compact_ts_age("IRC", rt.map(|r| s_field(r, &["last_announce_at"])).unwrap_or(""));
+                let (rss_age, rss_tip) =
+                    compact_ts_age("RSS", rt.map(|r| s_field(r, &["last_rss_sweep_at"])).unwrap_or(""));
+                let (sch_age, sch_tip) =
+                    compact_ts_age("Search", rt.map(|r| s_field(r, &["last_search_at"])).unwrap_or(""));
+
                 let enabled = app.is_module_running("cross-seed")
                     || app.is_module_running("crossseed")
                     || b_field(&st, &["enabled"]);
-                let saved_det = if saved_bytes > 0 {
-                    format!("{} hardlink-saved", fmt_bytes(saved_bytes))
-                } else {
-                    "Zero extra disk usage".to_string()
-                };
-                let safe_det = if link_type.is_empty() {
-                    "Device boundary check".to_string()
-                } else {
-                    link_type.to_string()
-                };
-                let status_det = if total_targets > 0 {
-                    format!("{pending}/{total_targets} targets pending")
-                } else {
-                    "Scheduler ready".to_string()
-                };
+
+                let matches_det = format!(
+                    "{injected_count} injected · {unique_trackers} trackers · {} saved",
+                    fmt_bytes(crossseed_bytes)
+                );
+                let safe_det = format!(
+                    "{link_lbl} · Library hardlinks: {} deduped",
+                    fmt_bytes(lib_saved)
+                );
+
                 view! {
                     <div class="kpi-grid">
                         <KpiCard
                             label="Cross-Seed Matches".to_string()
                             value=total_matched.to_string()
-                            detail=saved_det
+                            detail=matches_det
                         />
                         <KpiCard
                             label="Hardlink Safety".to_string()
-                            value={if safe { "Verified".to_string() } else { "Check".to_string() }}
+                            value={if d.is_null() {
+                                "Checking...".to_string()
+                            } else if safe {
+                                "Verified".to_string()
+                            } else {
+                                "Check".to_string()
+                            }}
                             detail=safe_det
                         />
-                        <KpiCard
-                            label="Status".to_string()
-                            value={if enabled { "Active".to_string() } else { "Disabled".to_string() }}
-                            detail=status_det
-                        />
+                        <div class="kpi-card">
+                            <div class="kpi-label">
+                                <span>"Search Queue"</span>
+                                {(!last_searched_raw.trim().is_empty() && !last_q_rel.is_empty() && last_q_rel != "—").then(|| view! {
+                                    <span class="mono" title=last_q_tip.clone()>{last_q_rel.clone()}</span>
+                                })}
+                            </div>
+                            <div class="kpi-value">{format!("{searched}/{total_targets}")}</div>
+                            <div class="progress-track">
+                                <div class="progress-fill ok" style=format!("width:{queue_pct:.1}%;")></div>
+                            </div>
+                            <div class="kpi-detail" title=last_q_tip>
+                                {format!("{pending} pending · {quota_deferred} quota-deferred")}
+                            </div>
+                        </div>
+                        <div class="kpi-card">
+                            <div class="kpi-label">
+                                <span>"Intake Pipelines"</span>
+                                <StatusBadge
+                                    tone={if enabled { "ok" } else { "warn" }}
+                                    label={if enabled { "Active".to_string() } else { "Disabled".to_string() }}
+                                />
+                            </div>
+                            <div class="kpi-value" style="font-size:15px;">
+                                {format!("{announces} IRC · {rss_sweeps} RSS · {search_cycles} search")}
+                            </div>
+                            <div class="kpi-detail">
+                                {format!("{pre_skipped} IRC pre-skipped")}
+                            </div>
+                            <div class="kpi-detail flex wrap" style="gap:6px;">
+                                <span title=ann_tip>{ann_age}</span>
+                                <span>"·"</span>
+                                <span title=rss_tip>{rss_age}</span>
+                                <span>"·"</span>
+                                <span title=sch_tip>{sch_age}</span>
+                            </div>
+                        </div>
+                    </div>
+                }
+            }}
+
+            <Show when=move || search_report.get().is_some()>
+                {move || {
+                    let rep = search_report.get().unwrap_or(Value::Null);
+                    let discovered = i_field(&rep, &["targets_discovered"]).max(0);
+                    let searched = i_field(&rep, &["targets_searched"]).max(0);
+                    let evals = i_field(&rep, &["candidates_evaluated"]).max(0);
+                    let skipped = i_field(&rep, &["pre_fetch_skipped"]).max(0);
+                    let matched = i_field(&rep, &["matched_count"]).max(0);
+                    let deferred = i_field(&rep, &["quota_deferred"]).max(0);
+                    let errs: Vec<String> = arr_field(&rep, &["errors"])
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect();
+                    let err_cnt = errs.len();
+                    view! {
+                        <div class="card">
+                            <div class="card-head">
+                                <div>
+                                    <div class="card-title">"Dry-Run Search Report"</div>
+                                    <div class="card-sub">"Immediate summary from manual dry-run scan"</div>
+                                </div>
+                                <div class="flex">
+                                    <StatusBadge tone="info" label="Dry-Run".to_string() />
+                                    <button class="btn xs" type="button" on:click=move |_| search_report.set(None)>"Dismiss"</button>
+                                </div>
+                            </div>
+                            <div class="chip-bar">
+                                <span class="badge">{format!("Targets Discovered: {discovered}")}</span>
+                                <span class="badge info">{format!("Searched: {searched}")}</span>
+                                <span class="badge">{format!("Candidates Evaluated: {evals}")}</span>
+                                <span class="badge">{format!("Pre-Fetch Skipped: {skipped}")}</span>
+                                <span class={if matched > 0 { "badge ok" } else { "badge" }}>{format!("Matched: {matched}")}</span>
+                                <span class={if deferred > 0 { "badge warn" } else { "badge" }}>{format!("Quota Deferred: {deferred}")}</span>
+                                <span class={if err_cnt > 0 { "badge danger" } else { "badge ok" }}>{format!("Errors: {err_cnt}")}</span>
+                            </div>
+                            {(!errs.is_empty()).then(|| view! {
+                                <div class="subbox stack" style="gap:4px;">
+                                    {errs.into_iter().take(6).map(|err| view! {
+                                        <div class="field-hint mono">{err}</div>
+                                    }).collect_view()}
+                                </div>
+                            })}
+                        </div>
+                    }
+                }}
+            </Show>
+
+            {move || {
+                let cfg = cs_config.get();
+                let cfg_dry = if cfg.is_null() { true } else { b_field(&cfg, &["dry_run"]) };
+                let match_mode = s_field(&cfg, &["match_mode"]);
+                let link_type = s_field(&cfg, &["link_type"]);
+                let link_dir = s_field(&cfg, &["link_dir"]).to_string();
+                let verify = b_field(&cfg, &["verify_pieces_before_inject"]);
+                let paused = b_field(&cfg, &["inject_paused"]);
+                let rss_on = b_field(&cfg, &["rss_enabled"]);
+                let search_on = b_field(&cfg, &["search_enabled"]);
+                let ann_on = b_field(&cfg, &["enabled_on_announce"]);
+                let comp_on = b_field(&cfg, &["enabled_on_complete"]);
+                let mut triggers = Vec::new();
+                if comp_on { triggers.push("Complete"); }
+                if ann_on { triggers.push("IRC"); }
+                if rss_on { triggers.push("RSS"); }
+                if search_on { triggers.push("Search"); }
+                let trig_lbl = if triggers.is_empty() { "Manual only".to_string() } else { triggers.join(" · ") };
+
+                view! {
+                    <div class="card">
+                        <div class="card-head">
+                            <div>
+                                <div class="card-title">"Active Cross-Seed Policy & .torrent Test"</div>
+                                <div class="card-sub">"Configured engine policy and dry-run single-torrent verification"</div>
+                            </div>
+                            <div class="flex wrap">
+                                <StatusBadge
+                                    tone={if cfg_dry { "info" } else { "ok" }}
+                                    label={if cfg_dry { "Dry-Run Policy".to_string() } else { "Live Policy".to_string() }}
+                                />
+                                <button
+                                    class="btn xs"
+                                    type="button"
+                                    on:click=move |_| app.navigate(Route::Settings(SettingsTab::System))
+                                >"Settings"</button>
+                            </div>
+                        </div>
+                        <div class="chip-bar">
+                            {(!match_mode.is_empty()).then(|| view! {
+                                <span class="badge">{format!("Mode: {}", format_token_label(match_mode))}</span>
+                            })}
+                            {(!link_type.is_empty()).then(|| view! {
+                                <span class="badge">{format!("Link: {}", format_token_label(link_type))}</span>
+                            })}
+                            <span class="badge">{format!("Verify Pieces: {}", if verify { "On" } else { "Off" })}</span>
+                            <span class="badge">{format!("Inject Paused: {}", if paused { "Yes" } else { "No" })}</span>
+                            <span class="badge">{format!("Triggers: {trig_lbl}")}</span>
+                            {(!link_dir.is_empty()).then(|| view! {
+                                <span class="badge mono sensitive-text">{format!("Dir: {link_dir}")}</span>
+                            })}
+                        </div>
+                        <div class="file-drop-row">
+                            <div class="stack" style="gap:4px;flex:1;min-width:220px;">
+                                <label class="field-label">"Test .torrent File (Dry-Run)"</label>
+                                <div class="field-hint">"Uploads a .torrent (≤ 2 MiB) to /api/v1/crossseed/upload?dry_run=true without injecting."</div>
+                            </div>
+                            <div class="flex wrap">
+                                <input
+                                    type="file"
+                                    accept=".torrent,application/x-bittorrent"
+                                    disabled=move || upload_busy.get()
+                                    on:change=move |ev| {
+                                        let Some(input) = ev
+                                            .target()
+                                            .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+                                        else {
+                                            return;
+                                        };
+                                        let Some(file) = input.files().and_then(|fl| fl.get(0)) else {
+                                            return;
+                                        };
+                                        let size = file.size();
+                                        if !size.is_finite() || size <= 0.0 || size > MAX_CROSSSEED_UPLOAD_BYTES {
+                                            input.set_value("");
+                                            app.toast("warn", "Test .torrent file must be between 1 B and 2 MiB");
+                                            return;
+                                        }
+                                        let Ok(form) = web_sys::FormData::new() else {
+                                            app.toast("danger", "Failed to prepare upload form");
+                                            return;
+                                        };
+                                        let fname = file.name();
+                                        let _ = form.append_with_blob_and_filename("torrent", &file, &fname);
+                                        input.set_value("");
+                                        upload_busy.set(true);
+                                        spawn_local(async move {
+                                            match api_post_form("/api/v1/crossseed/upload?dry_run=true", &form).await {
+                                                Ok(v) => {
+                                                    let mf = i_field(&v, &["matched_files"]).max(0);
+                                                    let tf = i_field(&v, &["total_files"]).max(0);
+                                                    let _ = upload_result.try_set(Some(v));
+                                                    app.toast("ok", format!("Tested {fname}: {mf}/{tf} files matched (dry-run)"));
+                                                    app.trigger_refresh();
+                                                }
+                                                Err(e) => app.toast("danger", format!("Test upload failed: {e}")),
+                                            }
+                                            let _ = upload_busy.try_set(false);
+                                        });
+                                    }
+                                />
+                                {move || upload_busy.get().then(|| view! {
+                                    <span class="badge info">"Testing..."</span>
+                                })}
+                            </div>
+                        </div>
+                        <Show when=move || upload_result.get().is_some()>
+                            {move || {
+                                let res = upload_result.get().unwrap_or(Value::Null);
+                                let cname = s_field(&res, &["candidate_name", "name"]).to_string();
+                                let tracker = s_field(&res, &["tracker_domain", "tracker"]).to_string();
+                                let mf = i_field(&res, &["matched_files"]).max(0);
+                                let tf = i_field(&res, &["total_files"]).max(0);
+                                let mbytes = i_field(&res, &["matched_bytes"]).max(0) as u64;
+                                let verified = b_field(&res, &["piece_verified"]);
+                                let reason = s_field(&res, &["reason"]).to_string();
+                                let tone = if verified { "ok" } else if mf > 0 { "info" } else { "warn" };
+                                let lbl = if verified {
+                                    "Piece Verified (Dry-Run)".to_string()
+                                } else {
+                                    format!("{mf}/{tf} Files Matched")
+                                };
+                                view! {
+                                    <div class="subbox stack" style="gap:6px;">
+                                        <div class="row">
+                                            <div class="flex wrap">
+                                                <StatusBadge tone=tone label=lbl />
+                                                {(!cname.is_empty()).then(|| view! { <SensitiveText text=cname /> })}
+                                                {(!tracker.is_empty()).then(|| view! { <span class="badge sensitive-text">{tracker}</span> })}
+                                                {(mbytes > 0).then(|| view! { <span class="badge mono">{fmt_bytes(mbytes)}</span> })}
+                                            </div>
+                                            <button class="btn xs" type="button" on:click=move |_| upload_result.set(None)>"Clear"</button>
+                                        </div>
+                                        {(!reason.is_empty()).then(|| view! { <div class="field-hint">{reason}</div> })}
+                                    </div>
+                                }
+                            }}
+                        </Show>
                     </div>
                 }
             }}
 
             <div class="card">
-                <div class="card-title">"Cross-Seed Matches"</div>
+                <div class="card-head">
+                    <div>
+                        <div class="card-title">"Recent Engine Decisions"</div>
+                        <div class="card-sub">"Per-candidate evaluation outcomes across IRC, RSS, search, and manual tests"</div>
+                    </div>
+                    {move || {
+                        let cnt = status
+                            .get()
+                            .get("runtime")
+                            .map(|r| arr_field(r, &["recent_outcomes"]).len())
+                            .unwrap_or(0);
+                        view! { <span class="badge mono">{format!("{cnt} recent")}</span> }
+                    }}
+                </div>
                 {move || {
-                    let list = matches.get();
-                    if list.is_empty() {
-                        return view! { <EmptyState title="No cross-seed matches logged yet".to_string() /> }.into_any();
+                    let st = status.get();
+                    let outcomes = st
+                        .get("runtime")
+                        .map(|r| arr_field(r, &["recent_outcomes"]).to_vec())
+                        .unwrap_or_default();
+                    if outcomes.is_empty() {
+                        return view! {
+                            <EmptyState
+                                title="No recent engine decisions yet".to_string()
+                                detail="Run a Dry-Run Search or test a .torrent file above to inspect candidate match and skip reasons.".to_string()
+                            />
+                        }.into_any();
                     }
                     view! {
                         <div class="table-wrap">
                             <table>
-                                <thead><tr><th>"Release"</th><th>"Tracker"</th><th>"Mode"</th><th>"Status"</th></tr></thead>
+                                <thead>
+                                    <tr>
+                                        <th>"Candidate"</th>
+                                        <th>"Tracker"</th>
+                                        <th>"Outcome"</th>
+                                        <th>"Reason"</th>
+                                        <th>"Time"</th>
+                                    </tr>
+                                </thead>
                                 <tbody>
-                                    {list.into_iter().map(|m| {
+                                    {outcomes.into_iter().map(|o| {
+                                        let name = s_field(&o, &["name", "candidate_name", "release_title"]).to_string();
+                                        let tracker = s_field(&o, &["tracker_domain", "tracker"]).to_string();
+                                        let trig = s_field(&o, &["trigger_source"]).to_string();
+                                        let (tone, lbl) = crossseed_outcome_badge(&o);
+                                        let reason = s_field(&o, &["reason"]).to_string();
+                                        let at_raw = s_field(&o, &["at", "created_at"]);
+                                        let time_view = time_cell_view(at_raw);
                                         view! {
                                             <tr>
-                                                <td><SensitiveText text=s_field(&m, &["release_title", "title"]).to_string() /></td>
-                                                <td class="sensitive-text">{s_field(&m, &["tracker", "indexer"]).to_string()}</td>
-                                                <td><span class="badge">{s_field(&m, &["match_mode", "mode"]).to_string()}</span></td>
-                                                <td><span class="badge ok">{s_field(&m, &["status"]).to_string()}</span></td>
+                                                <td>
+                                                    <div class="stack" style="gap:3px;">
+                                                        <SensitiveText text=if name.is_empty() { "—".to_string() } else { name } />
+                                                        {(!trig.is_empty()).then(|| view! {
+                                                            <div><span class="badge">{format_token_label(&trig)}</span></div>
+                                                        })}
+                                                    </div>
+                                                </td>
+                                                <td class="sensitive-text">{if tracker.is_empty() { "—".to_string() } else { tracker }}</td>
+                                                <td><StatusBadge tone=tone label=lbl /></td>
+                                                <td class="field-hint">{if reason.is_empty() { "—".to_string() } else { reason }}</td>
+                                                <td>{time_view}</td>
+                                            </tr>
+                                        }
+                                    }).collect_view()}
+                                </tbody>
+                            </table>
+                        </div>
+                    }.into_any()
+                }}
+            </div>
+
+            <div class="card">
+                <div class="card-head">
+                    <div>
+                        <div class="card-title">"Cross-Seed Matches"</div>
+                        <div class="card-sub">"Verified and injected cross-seed records"</div>
+                    </div>
+                    {move || view! { <span class="badge mono">{format!("{} logged", matches.get().len())}</span> }}
+                </div>
+                {move || {
+                    let list = matches.get();
+                    if list.is_empty() {
+                        return view! {
+                            <EmptyState
+                                title="No cross-seed matches logged yet".to_string()
+                                detail="Verified matches and injected cross-seed torrents are recorded here.".to_string()
+                            />
+                        }.into_any();
+                    }
+                    view! {
+                        <div class="table-wrap">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>"Release"</th>
+                                        <th>"Tracker"</th>
+                                        <th>"Mode & Link"</th>
+                                        <th>"Status"</th>
+                                        <th>"Time"</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {list.into_iter().map(|m| {
+                                        let title = s_field(&m, &["candidate_name", "release_title", "title", "name"]).to_string();
+                                        let tracker = s_field(&m, &["tracker_domain", "tracker", "indexer"]).to_string();
+                                        let mode = s_field(&m, &["match_mode", "mode"]).to_string();
+                                        let link_t = s_field(&m, &["link_type"]).to_string();
+                                        let matched_bytes = i_field(&m, &["matched_bytes"]).max(0) as u64;
+                                        let mf = i_field(&m, &["matched_files"]).max(0);
+                                        let tf = i_field(&m, &["total_files"]).max(0);
+                                        let reason = s_field(&m, &["reason"]).to_string();
+                                        let explicit_st = s_field(&m, &["status"]);
+                                        let (st_tone, st_label) = if !explicit_st.is_empty() {
+                                            let lc = explicit_st.to_ascii_lowercase();
+                                            let t = if lc.contains("inj") || lc == "ok" {
+                                                "ok"
+                                            } else if lc.contains("ver") {
+                                                "accent"
+                                            } else if lc.contains("part") {
+                                                "warn"
+                                            } else {
+                                                "info"
+                                            };
+                                            (t, format_token_label(explicit_st))
+                                        } else if b_field(&m, &["injected"]) {
+                                            ("ok", "Injected".to_string())
+                                        } else if b_field(&m, &["verified"]) {
+                                            ("accent", "Verified".to_string())
+                                        } else if b_field(&m, &["partial_match"]) {
+                                            ("warn", "Partial".to_string())
+                                        } else {
+                                            ("info", "Matched".to_string())
+                                        };
+                                        let time_view = time_cell_view(s_field(&m, &["created_at", "at", "matched_at"]));
+                                        view! {
+                                            <tr>
+                                                <td>
+                                                    <div class="stack" style="gap:2px;">
+                                                        <SensitiveText text=if title.is_empty() { "—".to_string() } else { title } />
+                                                        {(tf > 0 || !reason.is_empty()).then(|| view! {
+                                                            <div class="field-hint">
+                                                                {if tf > 0 && !reason.is_empty() {
+                                                                    format!("{mf}/{tf} files · {reason}")
+                                                                } else if tf > 0 {
+                                                                    format!("{mf}/{tf} files")
+                                                                } else {
+                                                                    reason
+                                                                }}
+                                                            </div>
+                                                        })}
+                                                    </div>
+                                                </td>
+                                                <td class="sensitive-text">{if tracker.is_empty() { "—".to_string() } else { tracker }}</td>
+                                                <td>
+                                                    <div class="flex wrap" style="gap:4px;">
+                                                        {(!mode.is_empty()).then(|| view! { <span class="badge">{format_token_label(&mode)}</span> })}
+                                                        {(!link_t.is_empty()).then(|| view! { <span class="badge info">{format_token_label(&link_t)}</span> })}
+                                                        {(matched_bytes > 0).then(|| view! { <span class="badge mono">{fmt_bytes(matched_bytes)}</span> })}
+                                                    </div>
+                                                </td>
+                                                <td><StatusBadge tone=st_tone label=st_label /></td>
+                                                <td>{time_view}</td>
                                             </tr>
                                         }
                                     }).collect_view()}
@@ -3042,6 +4543,9 @@ fn HistoryWorkspace() -> impl IntoView {
     let history = RwSignal::new(Vec::<Value>::new());
     let blocklist = RwSignal::new(Vec::<Value>::new());
     let mode = RwSignal::new("history".to_string());
+    let search_q = RwSignal::new(String::new());
+    let indexer_filter = RwSignal::new("all".to_string());
+    let removing_ids = RwSignal::new(BTreeSet::<String>::new());
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
@@ -3056,39 +4560,220 @@ fn HistoryWorkspace() -> impl IntoView {
         });
     });
 
+    let active_list = Memo::new(move |_| {
+        if mode.get() == "blocklist" {
+            blocklist.get()
+        } else {
+            history.get()
+        }
+    });
+
+    let indexer_options = Memo::new(move |_| {
+        let mut set = BTreeSet::<String>::new();
+        for it in active_list.get() {
+            let (idx_name, _) = format_indexer_badge(
+                s_field(&it, &["indexer_id", "indexer"]),
+                s_field(&it, &["indexer_name"]),
+                s_field(&it, &["indexer_channel"]),
+            );
+            if !idx_name.is_empty() {
+                set.insert(idx_name);
+            }
+        }
+        set.into_iter().collect::<Vec<_>>()
+    });
+
     view! {
         <div class="page-wrap">
-            <div class="segmented">
-                <button class=move || if mode.get() == "history" { "seg-btn active" } else { "seg-btn" } type="button" on:click=move |_| mode.set("history".to_string())>"Grab & Import History"</button>
-                <button class=move || if mode.get() == "blocklist" { "seg-btn active" } else { "seg-btn" } type="button" on:click=move |_| mode.set("blocklist".to_string())>"Blocklist"</button>
+            <div class="toolbar">
+                <div class="segmented">
+                    <button
+                        class=move || if mode.get() == "history" { "seg-btn active" } else { "seg-btn" }
+                        type="button"
+                        on:click=move |_| {
+                            mode.set("history".to_string());
+                            indexer_filter.set("all".to_string());
+                        }
+                    >"Grab & Import History"</button>
+                    <button
+                        class=move || if mode.get() == "blocklist" { "seg-btn active" } else { "seg-btn" }
+                        type="button"
+                        on:click=move |_| {
+                            mode.set("blocklist".to_string());
+                            indexer_filter.set("all".to_string());
+                        }
+                    >"Blocklist"</button>
+                </div>
+                <div class="toolbar-group">
+                    <input
+                        type="search"
+                        class="input-sm"
+                        style="width:230px;"
+                        placeholder="Filter release, indexer, event, reason..."
+                        aria-label="Filter history or blocklist entries"
+                        prop:value=move || search_q.get()
+                        on:input=move |ev| search_q.set(event_target_value(&ev))
+                    />
+                    <select
+                        class="input-sm"
+                        aria-label="Filter by indexer"
+                        prop:value=move || indexer_filter.get()
+                        on:change=move |ev| indexer_filter.set(event_target_value(&ev))
+                    >
+                        <option value="all">"All Indexers"</option>
+                        {move || {
+                            indexer_options
+                                .get()
+                                .into_iter()
+                                .map(|name| view! { <option value=name.clone()>{name.clone()}</option> })
+                                .collect_view()
+                        }}
+                    </select>
+                    <Show when=move || !search_q.get().is_empty() || indexer_filter.get() != "all">
+                        <button
+                            class="btn xs"
+                            type="button"
+                            on:click=move |_| {
+                                search_q.set(String::new());
+                                indexer_filter.set("all".to_string());
+                            }
+                        >"Clear"</button>
+                    </Show>
+                    {move || {
+                        let total = active_list.get().len();
+                        view! { <span class="badge mono">{format!("{total} total")}</span> }
+                    }}
+                </div>
             </div>
+
             <div class="card">
                 {move || {
-                    let list = if mode.get() == "blocklist" { blocklist.get() } else { history.get() };
-                    if list.is_empty() {
+                    let is_blocklist = mode.get() == "blocklist";
+                    let raw = active_list.get();
+                    if raw.is_empty() {
                         return view! { <EmptyState title="No entries recorded".to_string() /> }.into_any();
                     }
+                    let q = search_q.get().trim().to_ascii_lowercase();
+                    let idx_sel = indexer_filter.get();
+                    let filtered: Vec<Value> = raw
+                        .into_iter()
+                        .filter(|it| {
+                            let title = s_field(it, &["release_title", "source_title", "title"]);
+                            let raw_id = s_field(it, &["indexer_id", "indexer"]);
+                            let raw_name = s_field(it, &["indexer_name"]);
+                            let raw_chan = s_field(it, &["indexer_channel"]);
+                            let (idx_name, idx_chan) = format_indexer_badge(raw_id, raw_name, raw_chan);
+                            if idx_sel != "all" && idx_name != idx_sel {
+                                return false;
+                            }
+                            if q.is_empty() {
+                                return true;
+                            }
+                            let outcome = s_field(it, &["outcome", "event_type", "status"]);
+                            let reason = s_field(it, &["reason", "message"]);
+                            title.to_ascii_lowercase().contains(&q)
+                                || idx_name.to_ascii_lowercase().contains(&q)
+                                || idx_chan.to_ascii_lowercase().contains(&q)
+                                || raw_id.to_ascii_lowercase().contains(&q)
+                                || outcome.to_ascii_lowercase().contains(&q)
+                                || reason.to_ascii_lowercase().contains(&q)
+                        })
+                        .collect();
+
+                    if filtered.is_empty() {
+                        return view! {
+                            <EmptyState
+                                title="No entries match current filters".to_string()
+                                detail="Try clearing the search query or indexer filter.".to_string()
+                            />
+                        }.into_any();
+                    }
+
                     view! {
                         <div class="table-wrap">
                             <table>
-                                <thead><tr><th>"Release"</th><th>"Indexer"</th><th>"Event / Reason"</th><th>"Time"</th></tr></thead>
+                                <thead>
+                                    <tr>
+                                        <th>"Release"</th>
+                                        <th>"Indexer"</th>
+                                        <th>"Event / Reason"</th>
+                                        <th>"Time"</th>
+                                        {is_blocklist.then(|| view! { <th>"Actions"</th> })}
+                                    </tr>
+                                </thead>
                                 <tbody>
-                                    {list.into_iter().map(|it| {
+                                    {filtered.into_iter().map(|it| {
+                                        let title = s_field(&it, &["release_title", "source_title", "title"]).to_string();
+                                        let (idx_name, idx_chan) = format_indexer_badge(
+                                            s_field(&it, &["indexer_id", "indexer"]),
+                                            s_field(&it, &["indexer_name"]),
+                                            s_field(&it, &["indexer_channel"]),
+                                        );
                                         let outcome = s_field(&it, &["outcome", "event_type", "status"]);
-                                        let reason = s_field(&it, &["reason"]);
-                                        let ev_txt = if !outcome.is_empty() && !reason.is_empty() {
-                                            format!("{outcome} · {reason}")
-                                        } else if !outcome.is_empty() {
-                                            outcome.to_string()
-                                        } else {
-                                            reason.to_string()
-                                        };
+                                        let reason = s_field(&it, &["reason", "message"]).to_string();
+                                        let (ev_tone, ev_label) = history_outcome_badge(outcome, is_blocklist);
+                                        let time_view = time_cell_view(s_field(&it, &["created_at", "grabbed_at", "date"]));
+                                        let row_id = s_field(&it, &["id"]).to_string();
                                         view! {
                                             <tr>
-                                                <td><SensitiveText text=s_field(&it, &["release_title", "title"]).to_string() /></td>
-                                                <td class="sensitive-text">{s_field(&it, &["indexer_id", "indexer", "indexer_name"]).to_string()}</td>
-                                                <td>{ev_txt}</td>
-                                                <td class="mono">{short_iso_time(s_field(&it, &["created_at", "grabbed_at", "date"]))}</td>
+                                                <td><SensitiveText text=if title.is_empty() { "—".to_string() } else { title } /></td>
+                                                <td>
+                                                    <div class="flex wrap" style="gap:6px;">
+                                                        <SensitiveText text=idx_name />
+                                                        {(!idx_chan.is_empty()).then(|| view! {
+                                                            <span class="badge">{idx_chan}</span>
+                                                        })}
+                                                    </div>
+                                                </td>
+                                                <td>
+                                                    <div class="stack" style="gap:3px;">
+                                                        <div><StatusBadge tone=ev_tone label=ev_label /></div>
+                                                        {(!reason.is_empty()).then(|| view! {
+                                                            <div class="field-hint">{reason}</div>
+                                                        })}
+                                                    </div>
+                                                </td>
+                                                <td>{time_view}</td>
+                                                {is_blocklist.then(|| {
+                                                    let id_dis = row_id.clone();
+                                                    let id_lbl = row_id.clone();
+                                                    let id_clk = row_id.clone();
+                                                    view! {
+                                                        <td>
+                                                            <button
+                                                                class="btn xs danger"
+                                                                type="button"
+                                                                disabled=move || id_dis.is_empty() || removing_ids.with(|s| s.contains(&id_dis))
+                                                                on:click=move |_| {
+                                                                    let id = id_clk.clone();
+                                                                    if id.is_empty() {
+                                                                        return;
+                                                                    }
+                                                                    removing_ids.update(|s| {
+                                                                        s.insert(id.clone());
+                                                                    });
+                                                                    spawn_local(async move {
+                                                                        let path = format!("/api/v1/activity/blocklist/{}", url_encode(&id));
+                                                                        match api_req("DELETE", &path, None).await {
+                                                                            Ok(_) => {
+                                                                                app.toast("ok", "Removed entry from blocklist");
+                                                                                app.trigger_refresh();
+                                                                            }
+                                                                            Err(e) => {
+                                                                                app.toast("danger", format!("Failed to remove blocklist entry: {e}"));
+                                                                            }
+                                                                        }
+                                                                        let _ = removing_ids.try_update(|s| {
+                                                                            s.remove(&id);
+                                                                        });
+                                                                    });
+                                                                }
+                                                            >
+                                                                {move || if removing_ids.with(|s| s.contains(&id_lbl)) { "Removing..." } else { "Remove" }}
+                                                            </button>
+                                                        </td>
+                                                    }
+                                                })}
                                             </tr>
                                         }
                                     }).collect_view()}

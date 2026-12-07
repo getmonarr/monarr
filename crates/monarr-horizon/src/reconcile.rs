@@ -159,6 +159,35 @@ pub struct ReconcileSummary {
 
 static TRAILING_YEAR_RE: OnceLock<Regex> = OnceLock::new();
 
+pub fn is_synthetic_overview(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    lower.contains("pogdesign countdown:")
+        || lower.contains("(via http")
+        || lower.contains("btn series (")
+        || lower.contains("font/bbrbr")
+        || lower.contains("/font/b")
+        || lower.contains("bfont color=")
+}
+
+fn clean_real_overview(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !is_synthetic_overview(s))
+}
+
+fn pick_preferred_artwork(existing: Option<String>, incoming: Option<String>) -> Option<String> {
+    let clean_ex = existing
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let clean_in = incoming
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match (clean_ex, clean_in) {
+        (None, inc) => inc,
+        (Some(ex), Some(inc)) if ex.contains("pogd.es") && !inc.contains("pogd.es") => Some(inc),
+        (Some(ex), _) => Some(ex),
+    }
+}
+
 pub fn source_authority_weight(source: &str, kind: &str, milestone: &str) -> f64 {
     match (kind, milestone, source) {
         ("tv", "episode_air", "tvmaze") => 0.90,
@@ -350,9 +379,13 @@ pub async fn reconcile_sightings_batch(
                     tvmaze_id: existing.tvmaze_id.or(s.tvmaze_id),
                     network: existing.network.or_else(|| s.network.clone()),
                     genre: existing.genre.or_else(|| s.genre.clone()),
-                    overview: existing.overview.or_else(|| s.excerpt.clone()),
-                    poster_url: existing.poster_url.or_else(|| s.poster_url.clone()),
-                    backdrop_url: existing.backdrop_url.or_else(|| s.backdrop_url.clone()),
+                    overview: clean_real_overview(existing.overview)
+                        .or_else(|| clean_real_overview(s.excerpt.clone())),
+                    poster_url: pick_preferred_artwork(existing.poster_url, s.poster_url.clone()),
+                    backdrop_url: pick_preferred_artwork(
+                        existing.backdrop_url,
+                        s.backdrop_url.clone(),
+                    ),
                     popularity_users: existing.popularity_users.max(s.popularity_users),
                     heat_score: existing.heat_score.max(computed_heat),
                     heat_signals: merged_signals,
@@ -389,7 +422,7 @@ pub async fn reconcile_sightings_batch(
                     tvmaze_id: s.tvmaze_id,
                     network: s.network.clone(),
                     genre: s.genre.clone(),
-                    overview: s.excerpt.clone(),
+                    overview: clean_real_overview(s.excerpt.clone()),
                     poster_url: s.poster_url.clone(),
                     backdrop_url: s.backdrop_url.clone(),
                     popularity_users: s.popularity_users,
@@ -503,7 +536,7 @@ pub async fn reconcile_sightings_batch(
                 popularity_users: s.popularity_users,
                 air_schedule: s.air_schedule.clone(),
                 source_url: s.source_url.clone(),
-                excerpt: s.excerpt.clone(),
+                excerpt: clean_real_overview(s.excerpt.clone()),
                 content_hash: s.content_hash(),
                 matched_title_id: Some(title_id.clone()),
                 matched_event_id: matched_event_id.clone(),
@@ -582,7 +615,9 @@ pub async fn reconcile_sightings_batch(
             let confidence = (base_w + consensus_bonus - conflict_penalty).clamp(0.1, 0.99);
 
             let ep_title = obs.iter().find_map(|o| o.episode_title.clone());
-            let overview = obs.iter().find_map(|o| o.excerpt.clone());
+            let overview = obs
+                .iter()
+                .find_map(|o| clean_real_overview(o.excerpt.clone()));
             let season = obs.iter().find_map(|o| o.season);
             let episode = obs.iter().find_map(|o| o.episode);
             let premiere_kind = obs

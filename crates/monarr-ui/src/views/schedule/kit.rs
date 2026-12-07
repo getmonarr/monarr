@@ -561,6 +561,7 @@ pub fn fire_post_silent(
     });
 }
 
+#[allow(dead_code)]
 pub fn fire_put_silent(app: AppState, ep: String, body: Value, refresh: bool) {
     spawn_local(async move {
         let _ = api_put(&ep, body).await;

@@ -3,16 +3,17 @@ pub mod model;
 mod views;
 
 use self::kit::{
-    btn_dyn, checkbox_row, chip_bar_static, empty, empty_state, input_sig, segmented_cb,
+    btn_dyn, checkbox_row, chip_bar_static, el, empty, empty_state, input_sig, segmented_cb, span_t,
 };
 use self::model::{
-    build_ics_feed, current_local_hm, filter_events, local_today, month_grid_days,
-    parse_calendar_event, parse_premieres_response, week_days, CalDate, CalViewMode, CalendarEvent,
-    EventStatus, FetchState, HorizonOverlay, KindFilter, PremieresGroups, StatusFilter, WeekStart,
+    build_ics_feed, current_local_hm, filter_events_with_premiere, local_today, month_grid_days,
+    normalize_card_size, parse_calendar_event, parse_premieres_response, week_days, CalDate,
+    CalViewMode, CalendarEvent, EventStatus, FetchState, HorizonOverlay, KindFilter,
+    PremiereFilter, PremieresGroups, StatusFilter, WeekStart,
 };
 use self::views::{
     render_agenda_view, render_day_inspector, render_month_grid, render_premieres_view,
-    render_radar_drawer, render_week_board,
+    render_radar_drawer, render_week_board, PremieresFilterOpts,
 };
 use crate::api::{
     api_get, api_post, arr_field, download_text_file, get_stored, set_stored, window,
@@ -97,11 +98,128 @@ fn any_global_overlay_open(app: AppState, radar_drawer_open: RwSignal<bool>) -> 
         || radar_drawer_open.get_untracked()
 }
 
+fn legend_filter_item(
+    st: EventStatus,
+    filter_val: &'static str,
+    text: &'static str,
+    status_filter: RwSignal<String>,
+    include_unmonitored: RwSignal<bool>,
+) -> AnyView {
+    let cls = move || {
+        if status_filter.get() == filter_val {
+            "cal-legend-item clickable active"
+        } else {
+            "cal-legend-item clickable"
+        }
+    };
+    let swatch_cls = format!("cal-legend-swatch {}", st.css_modifier());
+    view! {
+        <button
+            type="button"
+            class=cls
+            aria-pressed=move || if status_filter.get() == filter_val { "true" } else { "false" }
+            on:click=move |_| {
+                if status_filter.get_untracked() == filter_val {
+                    status_filter.set("All".to_string());
+                } else {
+                    if filter_val == "Unmonitored" {
+                        include_unmonitored.set(true);
+                    }
+                    status_filter.set(filter_val.to_string());
+                }
+            }
+        >
+            <span class=swatch_cls aria-hidden="true"></span>
+            <span class="cal-legend-sym" aria-hidden="true">{st.symbol()}</span>
+            <span>{text}</span>
+        </button>
+    }
+    .into_any()
+}
+
+fn legend_tag_item(tag: &'static str, desc: &'static str) -> AnyView {
+    el(
+        "cal-legend-item",
+        vec![
+            span_t("cal-pill-tag cal-legend-tag", tag.to_string()),
+            span_t("", desc.to_string()),
+        ],
+    )
+}
+
+fn render_legend_groups(
+    status_filter: RwSignal<String>,
+    include_unmonitored: RwSignal<bool>,
+) -> AnyView {
+    let lib_legend = el(
+        "cal-legend-group",
+        vec![
+            span_t("cal-legend-group-label", "Library:".to_string()),
+            legend_filter_item(
+                EventStatus::Missing,
+                "Missing",
+                "Missing — aired, no file",
+                status_filter,
+                include_unmonitored,
+            ),
+            legend_filter_item(
+                EventStatus::AiringToday,
+                "Today",
+                "Today — airs today",
+                status_filter,
+                include_unmonitored,
+            ),
+            legend_filter_item(
+                EventStatus::Scheduled,
+                "Scheduled",
+                "Scheduled — upcoming",
+                status_filter,
+                include_unmonitored,
+            ),
+            legend_filter_item(
+                EventStatus::Downloaded,
+                "Downloaded",
+                "Downloaded — on disk",
+                status_filter,
+                include_unmonitored,
+            ),
+            legend_filter_item(
+                EventStatus::Unmonitored,
+                "Unmonitored",
+                "Unmonitored",
+                status_filter,
+                include_unmonitored,
+            ),
+        ],
+    );
+    let disc_legend = el(
+        "cal-legend-group",
+        vec![
+            span_t("cal-legend-group-label", "Discovery & Tags:".to_string()),
+            legend_filter_item(
+                EventStatus::Radar,
+                "Radar",
+                "Radar — Horizon discovery, not in library",
+                status_filter,
+                include_unmonitored,
+            ),
+            legend_tag_item("NEW", "= Series Premiere"),
+            legend_tag_item("RET", "= Returning Season"),
+            legend_tag_item("FIN", "= Finale"),
+        ],
+    );
+    el("cal-legend-groups", vec![lib_legend, disc_legend])
+}
+
 #[component]
 pub fn ScheduleView() -> impl IntoView {
     let app = expect_context::<AppState>();
     let initial_today = local_today();
     let initial_ws = WeekStart::from_str(&get_stored("monarr_cal_week_start").unwrap_or_default());
+    let initial_card_size =
+        normalize_card_size(&get_stored("monarr_premieres_card_size").unwrap_or_default())
+            .to_string();
+    let initial_legend_open = get_stored("monarr_cal_legend_open").as_deref() != Some("0");
 
     let anchor = RwSignal::new(initial_today);
     let selected_day = RwSignal::new(initial_today);
@@ -110,6 +228,9 @@ pub fn ScheduleView() -> impl IntoView {
     let view_mode = RwSignal::new("month".to_string());
     let kind_filter = RwSignal::new("all".to_string());
     let status_filter = RwSignal::new("All".to_string());
+    let premiere_filter = RwSignal::new("all".to_string());
+    let premieres_card_size = RwSignal::new(initial_card_size);
+    let legend_open = RwSignal::new(initial_legend_open);
     let include_unmonitored = RwSignal::new(false);
     let horizon_mode = RwSignal::new("premieres".to_string());
     let search = RwSignal::new(String::new());
@@ -127,7 +248,9 @@ pub fn ScheduleView() -> impl IntoView {
     let curate_preview = RwSignal::new(Option::<Value>::None);
     let radar_drawer_open = RwSignal::new(false);
     let radar_tab = RwSignal::new("recent".to_string());
+    let radar_filter = RwSignal::new("all".to_string());
     let drawer_gen = RwSignal::new(0u64);
+    let recent_gen = RwSignal::new(0u64);
 
     let sync_busy = RwSignal::new(false);
     let action_busy = RwSignal::new(Option::<String>::None);
@@ -271,10 +394,27 @@ pub fn ScheduleView() -> impl IntoView {
                 Err(e) => app.toast("danger", e.to_string()),
             }
         });
+    });
 
+    Effect::new(move |_| {
+        let open = radar_drawer_open.get();
+        let rf = radar_filter.get();
+        let _tick = app.refresh_tick.get();
+        let _retry = retry_tick.get();
+        if !open || !app.module_active("horizon") {
+            return;
+        }
+        let gen = recent_gen.get_untracked().wrapping_add(1);
+        recent_gen.set(gen);
+        let ep = match rf.as_str() {
+            "series_premiere" | "season_premiere" | "movie" => {
+                format!("/api/v1/horizon/recent?limit=48&premiere_kind={rf}")
+            }
+            _ => "/api/v1/horizon/recent?limit=48".to_string(),
+        };
         spawn_local(async move {
-            let res = api_get("/api/v1/horizon/recent?limit=48").await;
-            if drawer_gen.get_untracked() != gen {
+            let res = api_get(&ep).await;
+            if recent_gen.get_untracked() != gen {
                 return;
             }
             match res {
@@ -401,8 +541,9 @@ pub fn ScheduleView() -> impl IntoView {
         let list = events.get();
         let kf = KindFilter::from_str(&kind_filter.get());
         let sf = StatusFilter::from_str(&status_filter.get());
+        let pf = PremiereFilter::from_str(&premiere_filter.get());
         let q = search.get();
-        filter_events(&list, kf, sf, &q)
+        filter_events_with_premiere(&list, kf, sf, pf, &q)
     });
 
     let export_ics = move || {
@@ -410,12 +551,13 @@ pub fn ScheduleView() -> impl IntoView {
         let list = if mode == CalViewMode::Premieres {
             let pg = premieres.get_untracked();
             let kf = KindFilter::from_str(&kind_filter.get_untracked());
+            let pf = PremiereFilter::from_str(&premiere_filter.get_untracked());
             let q = search.get_untracked();
             let mut combined = Vec::new();
             combined.extend(pg.new_tv);
             combined.extend(pg.returning_tv);
             combined.extend(pg.movies);
-            filter_events(&combined, kf, StatusFilter::All, &q)
+            filter_events_with_premiere(&combined, kf, StatusFilter::All, pf, &q)
         } else {
             filtered_events.get_untracked()
         };
@@ -454,28 +596,6 @@ pub fn ScheduleView() -> impl IntoView {
             CalViewMode::Agenda => format_date_range_title(cur.add_days(-7), cur.add_days(45)),
         }
     };
-
-    let legend_items: Vec<AnyView> = [
-        EventStatus::Missing,
-        EventStatus::AiringToday,
-        EventStatus::Scheduled,
-        EventStatus::Downloaded,
-        EventStatus::Radar,
-        EventStatus::Unmonitored,
-    ]
-    .into_iter()
-    .map(|st| {
-        let swatch_cls = format!("cal-legend-swatch {}", st.css_modifier());
-        view! {
-            <span class="cal-legend-item">
-                <span class=swatch_cls aria-hidden="true"></span>
-                <span class="cal-legend-sym" aria-hidden="true">{st.symbol()}</span>
-                <span>{st.label()}</span>
-            </span>
-        }
-        .into_any()
-    })
-    .collect();
 
     let toolbar = view! {
         <header class="cal-toolbar" aria-label="Schedule controls">
@@ -572,6 +692,18 @@ pub fn ScheduleView() -> impl IntoView {
                 )}
                 {checkbox_row("check-row", "Unmonitored", include_unmonitored)}
                 <div class="flex" style="gap:6px;">
+                    <span class="field-hint" style="font-weight:600;">"Premieres"</span>
+                    {segmented_cb(
+                        vec![
+                            ("all", "All"),
+                            ("series_premiere", "Series Premieres"),
+                            ("returning", "Returning"),
+                        ],
+                        premiere_filter,
+                        move |s| premiere_filter.set(s.to_string()),
+                    )}
+                </div>
+                <div class="flex" style="gap:6px;">
                     <span class="field-hint" style="font-weight:600;">"Horizon"</span>
                     {segmented_cb(
                         vec![("off", "Off"), ("premieres", "Premieres"), ("all", "All")],
@@ -626,8 +758,46 @@ pub fn ScheduleView() -> impl IntoView {
                 </div>
             </div>
 
-            <div class="cal-legend-bar" aria-label="Release status legend">
-                {legend_items}
+            <div class="cal-legend-bar" aria-label="Color Key and release status legend">
+                <div class="cal-legend-head">
+                    <button
+                        type="button"
+                        class="cal-legend-toggle"
+                        aria-expanded=move || if legend_open.get() { "true" } else { "false" }
+                        on:click=move |_| {
+                            let next = !legend_open.get_untracked();
+                            legend_open.set(next);
+                            set_stored("monarr_cal_legend_open", if next { "1" } else { "0" }, true);
+                        }
+                    >
+                        {move || if legend_open.get() { "Color Key ▾" } else { "Color Key ▸" }}
+                    </button>
+                    {move || {
+                        let cur = status_filter.get();
+                        if cur != "All" {
+                            view! {
+                                <button
+                                    type="button"
+                                    class="btn xs"
+                                    on:click=move |_| status_filter.set("All".to_string())
+                                >
+                                    {format!("Filter: {cur} ×")}
+                                </button>
+                            }.into_any()
+                        } else if legend_open.get() {
+                            span_t("field-hint", "Click a status to filter".to_string())
+                        } else {
+                            span_t("field-hint", "Missing · Today · Scheduled · Downloaded · Radar · NEW/RET/FIN".to_string())
+                        }
+                    }}
+                </div>
+                {move || {
+                    if legend_open.get() {
+                        render_legend_groups(status_filter, include_unmonitored)
+                    } else {
+                        empty()
+                    }
+                }}
             </div>
         </header>
     };
@@ -778,8 +948,20 @@ pub fn ScheduleView() -> impl IntoView {
                 }
                 let pg = premieres.get();
                 let kf = KindFilter::from_str(&kind_filter.get());
+                let pf = PremiereFilter::from_str(&premiere_filter.get());
                 let q = search.get();
-                render_premieres_view(app, cur_anchor, &pg, kf, &q, action_busy)
+                render_premieres_view(
+                    app,
+                    cur_anchor,
+                    &pg,
+                    PremieresFilterOpts {
+                        kind: kf,
+                        premiere_filter: pf,
+                        card_size: premieres_card_size,
+                        query: &q,
+                    },
+                    action_busy,
+                )
             }
         }
     };
@@ -788,6 +970,7 @@ pub fn ScheduleView() -> impl IntoView {
         app,
         radar_drawer_open,
         radar_tab,
+        radar_filter,
         horizon_conflicts,
         horizon_recent,
         curate_preview,

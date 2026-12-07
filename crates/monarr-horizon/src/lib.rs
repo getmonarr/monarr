@@ -12,12 +12,13 @@ use http::PoliteHttpClient;
 use monarr_core::config::{HorizonConfig, HorizonCuratorConfig};
 use monarr_core::{Module, ModuleId, MonarrConfig, MonarrError, Result};
 use monarr_db::horizon::{
-    HorizonAuditRow, HorizonCardView, HorizonConflictRow, HorizonMonthlyPremieresView,
-    HorizonNextEventView, HorizonNextQuery, HorizonPremieresQuery, HorizonRecentQuery,
-    HorizonSourceStateRow, HorizonTitleRow,
+    normalize_title_key, HorizonAuditRow, HorizonCardView, HorizonConflictRow,
+    HorizonMonthlyPremieresView, HorizonNextEventView, HorizonNextQuery, HorizonPremieresQuery,
+    HorizonRecentQuery, HorizonSourceStateRow, HorizonTitleRow, HorizonTmdbEnrichment,
 };
 use monarr_db::Database;
 use monarr_indexers::btn_rpc::BtnJsonRpcClient;
+use monarr_kernel::TokenBucket;
 #[cfg(test)]
 use reconcile::reconcile_sightings;
 use reconcile::{reconcile_sightings_batch, record_parser_drift_if_needed, ReconcileSummary};
@@ -26,6 +27,7 @@ use serde_json::{json, Value};
 #[cfg(test)]
 use sources::RawSighting;
 use sources::{EpguidesEntry, SourceBatchResult};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -75,6 +77,7 @@ pub struct HorizonEngine {
     http: PoliteHttpClient,
     btn_rpc: Arc<RwLock<Option<Arc<BtnJsonRpcClient>>>>,
     sync_lock: tokio::sync::Mutex<()>,
+    tmdb_enrich_bucket: TokenBucket,
 }
 
 impl HorizonEngine {
@@ -92,7 +95,12 @@ impl HorizonEngine {
             http,
             btn_rpc: Arc::new(RwLock::new(None)),
             sync_lock: tokio::sync::Mutex::new(()),
+            tmdb_enrich_bucket: TokenBucket::new(240, 5),
         })
+    }
+
+    pub async fn cleanup_legacy_overviews(&self) -> Result<(usize, usize)> {
+        self.db.horizon_cleanup_synthetic_overviews().await
     }
 
     pub async fn set_btn_rpc_client(&self, client: Option<Arc<BtnJsonRpcClient>>) {
@@ -219,7 +227,10 @@ impl HorizonEngine {
 
     pub async fn sync_all(&self, filter_sources: Option<Vec<String>>) -> Result<HorizonSyncReport> {
         let _guard = self.sync_lock.lock().await;
-        let (dcfg, tmdb_key, tvdb_key, lock_mutations) = {
+        if let Err(e) = self.cleanup_legacy_overviews().await {
+            warn!(error = %e, "horizon legacy overview cleanup failed");
+        }
+        let (dcfg, tmdb_key, tmdb_base, tvdb_key, lock_mutations) = {
             let cfg = self.config.read().await;
             let tmdb = cfg
                 .media
@@ -228,6 +239,15 @@ impl HorizonEngine {
                 .map(|s| s.expose_secret().to_string())
                 .or_else(|| std::env::var("TMDB_API_KEY").ok())
                 .filter(|s| !s.trim().is_empty());
+            let tmdb_base = cfg
+                .media
+                .tmdb_base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("https://api.themoviedb.org/3")
+                .trim_end_matches('/')
+                .to_string();
             let tvdb = cfg
                 .media
                 .tvdb_api_key
@@ -238,6 +258,7 @@ impl HorizonEngine {
             (
                 cfg.horizon.clone(),
                 tmdb,
+                tmdb_base,
                 tvdb,
                 cfg.general.lock_runtime_mutations,
             )
@@ -490,6 +511,10 @@ impl HorizonEngine {
             .db
             .horizon_link_catalog_items(write_catalog_meta)
             .await?;
+
+        if let Some(ref key) = tmdb_key {
+            self.enrich_missing_with_tmdb(key, &tmdb_base).await;
+        }
 
         let writeback_skipped = if lock_mutations && dcfg.enrich_library {
             Some("runtime mutations locked; skipped catalog_items.metadata_json writeback".into())
@@ -800,6 +825,9 @@ impl HorizonEngine {
                     "poster_url": it.poster_url,
                     "backdrop_url": it.backdrop_url,
                     "imdb_id": it.imdb_id,
+                    "tmdb_id": it.tmdb_id,
+                    "tvdb_id": it.tvdb_id,
+                    "tvmaze_id": it.tvmaze_id,
                     "popularity_users": it.popularity_users,
                     "heat_score": it.heat_score,
                     "heat_signals": it.heat_signals,
@@ -820,6 +848,427 @@ impl HorizonEngine {
             })
             .collect())
     }
+
+    pub async fn enrich_missing_with_tmdb(&self, api_key: &str, base_url: &str) -> usize {
+        const MAX_TITLES: usize = 40;
+        const CANDIDATE_FETCH: usize = 120;
+        const MAX_HTTP_CALLS: usize = 64;
+        const MISS_KV_KEY: &str = "horizon:tmdb_miss_cache";
+        const MISS_TTL_HOURS: i64 = 72;
+        const MISS_MAX_ENTRIES: usize = 1000;
+
+        let candidates = match self
+            .db
+            .horizon_list_titles_for_tmdb_enrichment(CANDIDATE_FETCH)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                warn!(error = %e, "horizon tmdb enrichment candidate query failed");
+                return 0;
+            }
+        };
+        if candidates.is_empty() {
+            return 0;
+        }
+
+        let now = Utc::now();
+        let mut miss_cache: HashMap<String, String> = self
+            .db
+            .get_kv(MISS_KV_KEY)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let prev_len = miss_cache.len();
+        miss_cache.retain(|_, ts| {
+            DateTime::parse_from_rfc3339(ts)
+                .ok()
+                .is_some_and(|dt| now - dt.with_timezone(&Utc) < Duration::hours(MISS_TTL_HOURS))
+        });
+        let mut cache_dirty = miss_cache.len() != prev_len;
+
+        let mut enriched = 0usize;
+        let mut processed = 0usize;
+        let mut calls = 0usize;
+
+        for row in candidates {
+            if processed >= MAX_TITLES || calls >= MAX_HTTP_CALLS {
+                break;
+            }
+            if miss_cache.contains_key(&row.id) {
+                continue;
+            }
+            processed += 1;
+            let media_kind = if row.kind == "movie" { "movie" } else { "tv" };
+
+            let lookup_res = if let Some(tid) = row.tmdb_id {
+                self.tmdb_get_json(
+                    base_url,
+                    &format!("{media_kind}/{tid}"),
+                    &[("append_to_response", "external_ids".to_string())],
+                    api_key,
+                    &mut calls,
+                )
+                .await
+                .map(|det| Some((tid, det, None)))
+            } else if let Some(imdb) = row.imdb_id.as_deref().filter(|s| s.starts_with("tt")) {
+                match self
+                    .tmdb_get_json(
+                        base_url,
+                        &format!("find/{imdb}"),
+                        &[("external_source", "imdb_id".to_string())],
+                        api_key,
+                        &mut calls,
+                    )
+                    .await
+                {
+                    Ok(found) => {
+                        let arr_key = if media_kind == "movie" {
+                            "movie_results"
+                        } else {
+                            "tv_results"
+                        };
+                        if let Some(hit) = found
+                            .get(arr_key)
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.first())
+                            .cloned()
+                        {
+                            if let Some(tid) = hit.get("id").and_then(Value::as_u64) {
+                                if calls < MAX_HTTP_CALLS {
+                                    if let Ok(det) = self
+                                        .tmdb_get_json(
+                                            base_url,
+                                            &format!("{media_kind}/{tid}"),
+                                            &[("append_to_response", "external_ids".to_string())],
+                                            api_key,
+                                            &mut calls,
+                                        )
+                                        .await
+                                    {
+                                        Ok(Some((tid, det, Some(hit))))
+                                    } else {
+                                        Ok(Some((tid, hit, None)))
+                                    }
+                                } else {
+                                    Ok(Some((tid, hit, None)))
+                                }
+                            } else {
+                                Ok(None)
+                            }
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                match self
+                    .tmdb_get_json(
+                        base_url,
+                        &format!("search/{media_kind}"),
+                        &[
+                            ("query", row.title.clone()),
+                            ("include_adult", "false".to_string()),
+                            ("language", "en-US".to_string()),
+                        ],
+                        api_key,
+                        &mut calls,
+                    )
+                    .await
+                {
+                    Ok(search_val) => {
+                        if let Some(hit) = pick_tmdb_search_hit(&search_val, &row) {
+                            if let Some(tid) = hit.get("id").and_then(Value::as_u64) {
+                                if calls < MAX_HTTP_CALLS {
+                                    if let Ok(det) = self
+                                        .tmdb_get_json(
+                                            base_url,
+                                            &format!("{media_kind}/{tid}"),
+                                            &[("append_to_response", "external_ids".to_string())],
+                                            api_key,
+                                            &mut calls,
+                                        )
+                                        .await
+                                    {
+                                        Ok(Some((tid, det, Some(hit))))
+                                    } else {
+                                        Ok(Some((tid, hit, None)))
+                                    }
+                                } else {
+                                    Ok(Some((tid, hit, None)))
+                                }
+                            } else {
+                                Ok(None)
+                            }
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+
+            match lookup_res {
+                Ok(Some((tid, primary, fallback))) => {
+                    let patch = extract_tmdb_patch(&row.id, tid, &primary, fallback.as_ref());
+                    if let Err(e) = self.db.horizon_apply_tmdb_enrichment(patch).await {
+                        warn!(title_id = %row.id, error = %e, "failed applying horizon tmdb enrichment");
+                    } else {
+                        enriched += 1;
+                    }
+                }
+                Ok(None) | Err(TmdbEnrichErr::NotFound) => {
+                    if row.tmdb_id.is_none() {
+                        miss_cache.insert(row.id.clone(), now.to_rfc3339());
+                        cache_dirty = true;
+                    }
+                }
+                Err(TmdbEnrichErr::Transient) => {}
+                Err(TmdbEnrichErr::Abort) => break,
+            }
+        }
+
+        if cache_dirty {
+            if miss_cache.len() > MISS_MAX_ENTRIES {
+                let mut entries: Vec<(String, String)> = miss_cache
+                    .iter()
+                    .map(|(k, v)| (v.clone(), k.clone()))
+                    .collect();
+                entries.sort();
+                let excess = miss_cache.len().saturating_sub(MISS_MAX_ENTRIES);
+                for (_, k) in entries.into_iter().take(excess) {
+                    miss_cache.remove(&k);
+                }
+            }
+            if let Ok(val) = serde_json::to_value(&miss_cache) {
+                let _ = self.db.set_kv(MISS_KV_KEY, &val).await;
+            }
+        }
+
+        enriched
+    }
+
+    async fn tmdb_get_json(
+        &self,
+        base_url: &str,
+        path: &str,
+        query: &[(&str, String)],
+        api_key: &str,
+        calls: &mut usize,
+    ) -> std::result::Result<Value, TmdbEnrichErr> {
+        let breaker = self.http.breaker_for("tmdb");
+        if breaker.check_ready().is_err() {
+            return Err(TmdbEnrichErr::Abort);
+        }
+        self.tmdb_enrich_bucket.acquire().await;
+        *calls += 1;
+
+        let raw_url = format!(
+            "{}/{}",
+            base_url.trim_end_matches('/'),
+            path.trim_start_matches('/')
+        );
+        let mut url = reqwest::Url::parse(&raw_url).map_err(|_| TmdbEnrichErr::Abort)?;
+        let secret = api_key.trim();
+        let is_bearer = secret.len() > 40 && secret.contains('.');
+        {
+            let mut pairs = url.query_pairs_mut();
+            if !is_bearer {
+                pairs.append_pair("api_key", secret);
+            }
+            for (k, v) in query {
+                pairs.append_pair(k, v);
+            }
+        }
+
+        let mut req = self
+            .http
+            .reqwest_client()
+            .get(url)
+            .timeout(std::time::Duration::from_secs(10));
+        if is_bearer {
+            req = req.bearer_auth(secret);
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                breaker.record_failure(e.to_string());
+                return Err(TmdbEnrichErr::Transient);
+            }
+        };
+
+        let status = resp.status();
+        if matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED
+                | reqwest::StatusCode::FORBIDDEN
+                | reqwest::StatusCode::TOO_MANY_REQUESTS
+        ) {
+            warn!(status = %status, path, "halting horizon tmdb enrichment pass");
+            return Err(TmdbEnrichErr::Abort);
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            breaker.record_success();
+            return Err(TmdbEnrichErr::NotFound);
+        }
+        if !status.is_success() {
+            breaker.record_failure(format!("tmdb HTTP {status}"));
+            return Err(TmdbEnrichErr::Transient);
+        }
+
+        breaker.record_success();
+        resp.json::<Value>()
+            .await
+            .map_err(|_| TmdbEnrichErr::Transient)
+    }
+}
+
+enum TmdbEnrichErr {
+    NotFound,
+    Transient,
+    Abort,
+}
+
+fn tmdb_year_from_val(v: &Value) -> Option<u16> {
+    v.get("release_date")
+        .or_else(|| v.get("first_air_date"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.get(0..4))
+        .and_then(|y| y.parse::<u16>().ok())
+}
+
+fn pick_tmdb_search_hit(search_val: &Value, row: &HorizonTitleRow) -> Option<Value> {
+    let results = search_val.get("results").and_then(Value::as_array)?;
+    let mut best: Option<(i32, Value)> = None;
+    for item in results.iter().take(12) {
+        let cand_titles: Vec<String> = ["title", "name", "original_title", "original_name"]
+            .iter()
+            .filter_map(|k| item.get(*k).and_then(Value::as_str))
+            .map(normalize_title_key)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cand_titles.is_empty() {
+            continue;
+        }
+        let exact = cand_titles.iter().any(|t| t == &row.normalized_title);
+        let partial = cand_titles
+            .iter()
+            .any(|t| t.starts_with(&row.normalized_title) || row.normalized_title.starts_with(t));
+        if !exact && !partial {
+            continue;
+        }
+
+        let cand_year = tmdb_year_from_val(item);
+        let year_bonus = match (row.year, cand_year) {
+            (Some(ry), Some(cy)) => {
+                let diff = (i32::from(ry) - i32::from(cy)).abs();
+                if diff > 2 {
+                    continue;
+                }
+                if diff == 0 {
+                    40
+                } else {
+                    20
+                }
+            }
+            _ => 0,
+        };
+        let poster_bonus = if item
+            .get("poster_path")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p.starts_with('/'))
+        {
+            15
+        } else {
+            0
+        };
+        let pop_bonus = item
+            .get("popularity")
+            .and_then(Value::as_f64)
+            .map(|p| (p.min(100.0) / 10.0) as i32)
+            .unwrap_or(0);
+        let score = if exact { 100 } else { 40 } + year_bonus + poster_bonus + pop_bonus;
+        if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+            best = Some((score, item.clone()));
+        }
+    }
+    best.map(|(_, v)| v)
+}
+
+fn extract_tmdb_patch(
+    title_id: &str,
+    tmdb_id: u64,
+    primary: &Value,
+    fallback: Option<&Value>,
+) -> HorizonTmdbEnrichment {
+    let pick_str = |key: &str| -> Option<String> {
+        primary
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                fallback
+                    .and_then(|f| f.get(key))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_string)
+    };
+    let poster_url = pick_str("poster_path")
+        .filter(|p| p.starts_with('/'))
+        .map(|p| format!("https://image.tmdb.org/t/p/w342{p}"));
+    let backdrop_url = pick_str("backdrop_path")
+        .filter(|p| p.starts_with('/'))
+        .map(|p| format!("https://image.tmdb.org/t/p/w780{p}"));
+    let overview = pick_str("overview")
+        .filter(|s| !reconcile::is_synthetic_overview(s))
+        .map(|s| s.chars().take(500).collect());
+    let imdb_id = primary
+        .pointer("/external_ids/imdb_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("tt"))
+        .map(str::to_string);
+    let genre = primary
+        .get("genres")
+        .and_then(Value::as_array)
+        .map(|gs| {
+            gs.iter()
+                .filter_map(|g| g.get("name").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|s| !s.is_empty());
+    let rating = primary
+        .get("vote_average")
+        .and_then(Value::as_f64)
+        .filter(|&r| r > 0.0)
+        .or_else(|| {
+            fallback
+                .and_then(|f| f.get("vote_average"))
+                .and_then(Value::as_f64)
+                .filter(|&r| r > 0.0)
+        });
+    let year = tmdb_year_from_val(primary).or_else(|| fallback.and_then(tmdb_year_from_val));
+
+    HorizonTmdbEnrichment {
+        title_id: title_id.to_string(),
+        tmdb_id: Some(tmdb_id),
+        imdb_id,
+        poster_url,
+        backdrop_url,
+        overview,
+        rating,
+        genre,
+        year,
+    }
 }
 
 #[async_trait]
@@ -837,6 +1286,9 @@ impl Module for HorizonEngine {
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
+        if let Err(e) = self.cleanup_legacy_overviews().await {
+            warn!(error = %e, "horizon startup overview cleanup failed");
+        }
         let (sync_secs, curate_secs) = {
             let cfg = self.config.read().await;
             (
@@ -1776,5 +2228,348 @@ mod tests {
         let before_details = detail_calls.load(Ordering::Relaxed);
         let _rep2 = engine.sync_all(Some(vec!["btn".into()])).await.unwrap();
         assert_eq!(detail_calls.load(Ordering::Relaxed), before_details + 1);
+    }
+
+    #[tokio::test]
+    async fn bug3_and_bug6_strip_attribution_decode_bluray_xml_and_enrich_tmdb() {
+        use axum::{routing::get, Json, Router};
+        use monarr_core::SecretString;
+        use monarr_db::horizon::{HorizonEventRow, HorizonTitleRow};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        // 1) PoGDesign next-airing, dvdsreleasedates, and BTN must not emit synthetic attribution excerpts.
+        let pog_html = r#"
+        <div class="showlist altrow">
+           <div class="shwdeets">
+              <div class="theshowname"><strong><a href="Test-Show-summary">Test Show</a></strong></div>
+              <div><em>s01e01</em> <a href="Test-Show/Season-1/Episode-1">Pilot</a></div>
+           </div>
+           <div class="datdeets ">
+              <div>10<sup>th</sup> Dec '26</div>
+              <div class="unt">5 days </div>
+           </div>
+        </div>"#;
+        let pog = parse_pogdesign_next_airing(pog_html, Utc::now()).unwrap();
+        assert_eq!(pog.len(), 1);
+        assert_eq!(pog[0].excerpt, None);
+
+        let dvd_html = r#"
+        <table class='fieldtable-inner'><tr><td colspan='5' class='reldate '>Tuesday December 8, 2026</td></tr>
+        <tr><td class='dvdcell'><a href='/movies/12534/clayface'><img class='movieimg' src='/posters/C.jpg'/></a><a href='/movies/12534/clayface'>Clayface</a><table class='celldiscs'><tr><td class='imdblink right'>R&nbsp;</td></tr></table></td></tr></table></td>"#;
+        let dvd = parse_dvdsreleasedates_page(
+            dvd_html,
+            "digital",
+            "https://www.dvdsreleasedates.com/digital-releases/",
+        );
+        assert_eq!(dvd.len(), 1);
+        assert_eq!(dvd[0].excerpt, None);
+
+        // 2) Blu-ray RSS decodes GeneralRef cleanly (no font/bbrbr or bfont leak) and extracts poster.
+        let rss = r##"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/"><channel>
+          <item>
+            <title>Sample Disc (Blu-ray)</title>
+            <link>https://www.blu-ray.com/movies/Sample-Disc/1/</link>
+            <guid>https://www.blu-ray.com/movies/Sample-Disc/1/</guid>
+            <media:thumbnail url="https://images.blu-ray.com/covers/sample.jpg" />
+            <description>&lt;b&gt;&lt;font color="#666666"&gt;Criterion | 2026 | 110 mins&lt;/font&gt;&lt;/b&gt;&lt;br&gt;&lt;br&gt;Restored edition.</description>
+            <pubDate>Tue, 08 Dec 2026 00:00:00 -0500</pubDate>
+          </item>
+        </channel></rss>"##;
+        let br = parse_bluray_rss(rss).unwrap();
+        assert_eq!(br.len(), 1);
+        assert_eq!(br[0].network.as_deref(), Some("Criterion"));
+        assert_eq!(
+            br[0].poster_url.as_deref(),
+            Some("https://images.blu-ray.com/covers/sample.jpg")
+        );
+        let ex = br[0].excerpt.as_deref().unwrap();
+        assert!(!ex.contains("font/bbrbr"), "excerpt={ex}");
+        assert!(!ex.contains("bfont"), "excerpt={ex}");
+
+        // 3) Reconcile rejects synthetic overviews, prefers non-pogd.es posters, and DB cleanup purges legacy rows.
+        assert!(reconcile::is_synthetic_overview(
+            "PoGDesign countdown: 3 days"
+        ));
+        assert!(reconcile::is_synthetic_overview(
+            "Rated R (via https://www.dvdsreleasedates.com/)"
+        ));
+        assert!(reconcile::is_synthetic_overview(
+            "BTN series (Continuing) — 10 torrents, 40 seeders"
+        ));
+        assert!(reconcile::is_synthetic_overview("font/bbrbr"));
+        assert!(!reconcile::is_synthetic_overview(
+            "A gripping sci-fi thriller."
+        ));
+
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        db.horizon_upsert_title(&HorizonTitleRow {
+            id: "tv:slug:legacy".into(),
+            kind: "tv".into(),
+            title: "Legacy Show".into(),
+            normalized_title: "legacy show".into(),
+            year: Some(2026),
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            tvmaze_id: None,
+            network: None,
+            genre: None,
+            overview: Some("PoGDesign countdown: 2 days".into()),
+            poster_url: Some("https://pogd.es/assets/new/thumb/Legacy.avif".into()),
+            backdrop_url: None,
+            popularity_users: 10,
+            heat_score: 50,
+            heat_signals: json!({}),
+            show_type: None,
+            language: None,
+            rating: None,
+            series_status: None,
+            is_streaming: false,
+            air_schedule: None,
+            is_new_series: true,
+            first_seen_at: now,
+            source_added_at: Some(now),
+            status: "upcoming".into(),
+            curation_state: "active".into(),
+            catalog_item_id: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.horizon_upsert_event(&HorizonEventRow {
+            id: "tv:slug:legacy:s01e01".into(),
+            title_id: "tv:slug:legacy".into(),
+            kind: "tv".into(),
+            milestone: "episode_air".into(),
+            premiere_kind: Some("new_series".into()),
+            season: Some(1),
+            episode: Some(1),
+            episode_title: None,
+            release_time_utc: now + Duration::days(2),
+            has_exact_time: false,
+            overview: Some("font/bbrbr".into()),
+            episode_flags: vec![],
+            primary_source: "pogdesign".into(),
+            source_count: 1,
+            confidence: 0.85,
+            pinned_observation_id: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let (t_clr, e_clr) = db.horizon_cleanup_synthetic_overviews().await.unwrap();
+        assert_eq!(t_clr, 1);
+        assert_eq!(e_clr, 1);
+        let cleaned_title = db
+            .horizon_get_title("tv:slug:legacy")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleaned_title.overview, None);
+
+        // Reconciling a TVMaze sighting replaces pogd.es poster and fills real overview.
+        reconcile_sightings(
+            &db,
+            vec![RawSighting {
+                source: "tvmaze".into(),
+                source_key: "tvmaze:9999".into(),
+                kind: "tv".into(),
+                title: "Legacy Show".into(),
+                year: Some(2026),
+                milestone: "episode_air".into(),
+                premiere_kind: Some("new_series".into()),
+                season: Some(1),
+                episode: Some(1),
+                observed_time_utc: Some(now + Duration::days(2)),
+                poster_url: Some("https://static.tvmaze.com/uploads/legacy.jpg".into()),
+                source_url: "https://tvmaze.com".into(),
+                excerpt: Some("Real synopsis arrives.".into()),
+                ..Default::default()
+            }],
+            &[],
+            12,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let updated = db
+            .horizon_get_title("tv:slug:legacy")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.overview.as_deref(), Some("Real synopsis arrives."));
+        assert_eq!(
+            updated.poster_url.as_deref(),
+            Some("https://static.tvmaze.com/uploads/legacy.jpg")
+        );
+
+        // 4) Post-reconcile TMDB enrichment hydrates movie posters/IDs and caches misses.
+        db.horizon_upsert_title(&HorizonTitleRow {
+            id: "movie:slug:clayface".into(),
+            kind: "movie".into(),
+            title: "Clayface".into(),
+            normalized_title: "clayface".into(),
+            year: Some(2026),
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            tvmaze_id: None,
+            network: None,
+            genre: None,
+            overview: None,
+            poster_url: None,
+            backdrop_url: None,
+            popularity_users: 0,
+            heat_score: 70,
+            heat_signals: json!({}),
+            show_type: None,
+            language: None,
+            rating: None,
+            series_status: None,
+            is_streaming: false,
+            air_schedule: None,
+            is_new_series: false,
+            first_seen_at: now,
+            source_added_at: Some(now),
+            status: "upcoming".into(),
+            curation_state: "active".into(),
+            catalog_item_id: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.horizon_upsert_title(&HorizonTitleRow {
+            id: "movie:slug:nomatch".into(),
+            kind: "movie".into(),
+            title: "Completely Missing Film XYZ".into(),
+            normalized_title: "completely missing film xyz".into(),
+            year: Some(2026),
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            tvmaze_id: None,
+            network: None,
+            genre: None,
+            overview: None,
+            poster_url: None,
+            backdrop_url: None,
+            popularity_users: 0,
+            heat_score: 10,
+            heat_signals: json!({}),
+            show_type: None,
+            language: None,
+            rating: None,
+            series_status: None,
+            is_streaming: false,
+            air_schedule: None,
+            is_new_series: false,
+            first_seen_at: now,
+            source_added_at: Some(now),
+            status: "upcoming".into(),
+            curation_state: "active".into(),
+            catalog_item_id: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let search_calls = Arc::new(AtomicUsize::new(0));
+        let sc = Arc::clone(&search_calls);
+        let tmdb_app = Router::new()
+            .route(
+                "/search/movie",
+                get(
+                    move |axum::extract::Query(p): axum::extract::Query<
+                        HashMap<String, String>,
+                    >| {
+                        let sc = Arc::clone(&sc);
+                        async move {
+                            sc.fetch_add(1, Ordering::Relaxed);
+                            if p.get("query").map(String::as_str) == Some("Clayface") {
+                                Json(json!({
+                                    "results": [{
+                                        "id": 98765,
+                                        "title": "Clayface",
+                                        "release_date": "2026-09-11",
+                                        "poster_path": "/clayface.jpg",
+                                        "backdrop_path": "/clayface_bg.jpg",
+                                        "overview": "A body-horror thriller.",
+                                        "vote_average": 7.6,
+                                        "popularity": 85.0
+                                    }]
+                                }))
+                            } else {
+                                Json(json!({ "results": [] }))
+                            }
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/movie/98765",
+                get(|| async {
+                    Json(json!({
+                        "id": 98765,
+                        "title": "Clayface",
+                        "release_date": "2026-09-11",
+                        "poster_path": "/clayface.jpg",
+                        "backdrop_path": "/clayface_bg.jpg",
+                        "overview": "A body-horror thriller.",
+                        "vote_average": 7.6,
+                        "genres": [{"name": "Horror"}, {"name": "Thriller"}],
+                        "external_ids": {"imdb_id": "tt31456607"}
+                    }))
+                }),
+            )
+            .route(
+                "/search/tv",
+                get(|| async { Json(json!({ "results": [] })) }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, tmdb_app).await.unwrap();
+        });
+
+        let mut cfg = MonarrConfig::default();
+        cfg.media.tmdb_api_key = Some(SecretString::new("tmdb_test_key"));
+        cfg.media.tmdb_base_url = Some(format!("http://{addr}"));
+        let engine = HorizonEngine::new(Arc::new(RwLock::new(cfg)), db.clone()).unwrap();
+
+        let count1 = engine
+            .enrich_missing_with_tmdb("tmdb_test_key", &format!("http://{addr}"))
+            .await;
+        assert_eq!(count1, 1);
+
+        let enriched = db
+            .horizon_get_title("movie:slug:clayface")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(enriched.tmdb_id, Some(98765));
+        assert_eq!(enriched.imdb_id.as_deref(), Some("tt31456607"));
+        assert_eq!(
+            enriched.poster_url.as_deref(),
+            Some("https://image.tmdb.org/t/p/w342/clayface.jpg")
+        );
+        assert_eq!(enriched.genre.as_deref(), Some("Horror, Thriller"));
+        assert_eq!(
+            enriched.overview.as_deref(),
+            Some("A body-horror thriller.")
+        );
+
+        // Second pass skips cached misses (nomatch + tv show already checked).
+        let calls_before = search_calls.load(Ordering::Relaxed);
+        let count2 = engine
+            .enrich_missing_with_tmdb("tmdb_test_key", &format!("http://{addr}"))
+            .await;
+        assert_eq!(count2, 0);
+        assert_eq!(search_calls.load(Ordering::Relaxed), calls_before);
     }
 }

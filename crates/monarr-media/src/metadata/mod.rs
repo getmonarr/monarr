@@ -38,6 +38,12 @@ pub struct AddItemMetadataHints {
     pub fanart_url: Option<String>,
     #[serde(default)]
     pub overview: Option<String>,
+    #[serde(default, alias = "network", alias = "studio")]
+    pub network_or_studio: Option<String>,
+    #[serde(default)]
+    pub feed_type: Option<String>,
+    #[serde(default)]
+    pub is_youtube: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -773,6 +779,8 @@ impl MediaManager {
 
         let mut item = self.add_item(req).await?;
         let mut changed = false;
+        let is_movie = item.kind == MediaKind::Movie;
+        let is_feed = item.kind == MediaKind::ChannelFeed;
         if let Some(obj) = item.metadata_json.as_object_mut() {
             changed |= merge_u64_if_missing(obj, "tmdb_id", hints.tmdb_id);
             changed |= merge_u64_if_missing(obj, "tvdb_id", hints.tvdb_id);
@@ -781,6 +789,24 @@ impl MediaManager {
             changed |= merge_str_if_empty(obj, "poster_url", hints.poster_url.as_deref());
             changed |= merge_str_if_empty(obj, "fanart_url", hints.fanart_url.as_deref());
             changed |= merge_str_if_empty(obj, "overview", hints.overview.as_deref());
+            let net_key = if is_movie { "studio" } else { "network" };
+            changed |= merge_str_if_empty(obj, net_key, hints.network_or_studio.as_deref());
+            changed |= merge_str_if_empty(obj, "feed_type", hints.feed_type.as_deref());
+            let feed_is_yt = is_feed
+                && obj
+                    .get("feed_type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("youtube"));
+            let net_is_yt = hints
+                .network_or_studio
+                .as_deref()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("youtube"));
+            if (hints.is_youtube == Some(true) || feed_is_yt || net_is_yt)
+                && obj.get("is_youtube").and_then(Value::as_bool) != Some(true)
+            {
+                obj.insert("is_youtube".to_string(), json!(true));
+                changed = true;
+            }
         }
         if changed {
             item.updated_at = Utc::now();
