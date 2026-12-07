@@ -1584,7 +1584,10 @@ impl PiecePicker {
         }
     }
 
-    pub fn commit_verified_piece(&mut self, index: u32) {
+    pub fn commit_verified_piece(&mut self, index: u32) -> bool {
+        if (index as usize) >= self.piece_count {
+            return false;
+        }
         let was_in_flight = self.in_flight.remove(&index).is_some();
         self.parole_pieces.remove(&index);
         if !self.have.has(index) {
@@ -1606,6 +1609,34 @@ impl PiecePicker {
                 }
             }
             self.have.set(index);
+            return true;
+        }
+        false
+    }
+
+    /// Clear verified state for pieces that are missing or un-materialized on disk
+    /// (for example when re-enabling previously skipped files), updating wanted accounting.
+    pub fn invalidate_pieces(&mut self, pieces: &[u32]) {
+        if pieces.is_empty() {
+            return;
+        }
+        self.ensure_expanded();
+        let mut changed = false;
+        for &index in pieces {
+            if (index as usize) >= self.piece_count {
+                continue;
+            }
+            if self.have.has(index) {
+                self.have.clear(index);
+                changed = true;
+            }
+            if let Some(piece) = self.in_flight.remove(&index) {
+                self.release_piece_buf(piece.data);
+            }
+            self.parole_pieces.remove(&index);
+        }
+        if changed {
+            self.recompute_wanted_accounting();
         }
     }
 
@@ -2773,5 +2804,23 @@ mod tests {
         picker.ensure_expanded();
         assert!(!picker.is_compacted());
         assert_eq!(picker.piece_availability().len(), piece_count);
+    }
+
+    #[test]
+    fn commit_verified_piece_is_idempotent_and_invalidate_pieces_clears_have() {
+        let map = dummy_map(3, 16_384, 49_152);
+        let mut picker = PiecePicker::new(Bitfield::new(3), &map);
+        assert!(picker.commit_verified_piece(0));
+        assert!(!picker.commit_verified_piece(0));
+        assert!(!picker.commit_verified_piece(99));
+        assert_eq!(picker.verified_bytes(), 16_384);
+        assert_eq!(picker.wanted_remaining_pieces(), 2);
+
+        picker.invalidate_pieces(&[0, 99]);
+        assert!(!picker.have().has(0));
+        assert_eq!(picker.verified_bytes(), 0);
+        assert_eq!(picker.wanted_remaining_pieces(), 3);
+        assert!(!picker.is_wanted_complete());
+        assert!(picker.commit_verified_piece(0));
     }
 }

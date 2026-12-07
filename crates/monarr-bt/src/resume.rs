@@ -209,7 +209,7 @@ fn checked_state_file_path(resume_dir: &Path, info_hash: &str) -> Result<PathBuf
     Ok(state_dir(resume_dir).join(format!("{hash}.json")))
 }
 
-fn checked_torrent_file_path(resume_dir: &Path, info_hash: &str) -> Result<PathBuf> {
+pub(crate) fn checked_torrent_file_path(resume_dir: &Path, info_hash: &str) -> Result<PathBuf> {
     let hash = validate_info_hash_hex(info_hash)?;
     Ok(resume_dir.join("torrents").join(format!("{hash}.torrent")))
 }
@@ -1053,5 +1053,21 @@ mod tests {
             std::slice::from_ref(&data_file),
             &fps
         ));
+    }
+
+    #[test]
+    fn checked_torrent_file_path_rejects_traversal_and_normalizes_hex() {
+        let dir = tempdir().unwrap();
+        for bad in ["../../etc/passwd", "../foo", "deadbeef", "012345/"] {
+            assert!(checked_torrent_file_path(dir.path(), bad).is_err());
+        }
+        let ok = checked_torrent_file_path(dir.path(), "0123456789ABCDEF0123456789ABCDEF01234567")
+            .unwrap();
+        assert_eq!(
+            ok,
+            dir.path()
+                .join("torrents")
+                .join("0123456789abcdef0123456789abcdef01234567.torrent")
+        );
     }
 }
