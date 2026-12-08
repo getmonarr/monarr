@@ -71,6 +71,7 @@ pub fn build_webseed_file_url(
 async fn read_webseed_body_capped(
     mut resp: reqwest::Response,
     max_bytes: usize,
+    dl_meter: Option<&crate::rate::RateMeter>,
 ) -> Result<Vec<u8>> {
     if let Some(cl) = resp.content_length() {
         if cl > max_bytes as u64 {
@@ -99,6 +100,9 @@ async fn read_webseed_body_capped(
             });
         }
         raw.extend_from_slice(&chunk);
+        if let Some(meter) = dl_meter {
+            meter.record(chunk.len() as u64);
+        }
     }
     Ok(raw)
 }
@@ -129,7 +133,7 @@ async fn fetch_range_bytes(
     len: usize,
     piece_len: usize,
 ) -> Result<Vec<u8>> {
-    fetch_range_bytes_classified(coord, url, start, len, piece_len)
+    fetch_range_bytes_classified(coord, url, start, len, piece_len, None)
         .await
         .map_err(WebSeedFetchErr::into_monarr)
 }
@@ -140,6 +144,7 @@ async fn fetch_range_bytes_classified(
     start: u64,
     len: usize,
     piece_len: usize,
+    dl_meter: Option<&crate::rate::RateMeter>,
 ) -> std::result::Result<Vec<u8>, WebSeedFetchErr> {
     if len == 0 {
         return Ok(Vec::new());
@@ -192,7 +197,7 @@ async fn fetch_range_bytes_classified(
             ),
         }));
     }
-    let bytes = read_webseed_body_capped(resp, max_response_bytes)
+    let bytes = read_webseed_body_capped(resp, max_response_bytes, dl_meter)
         .await
         .map_err(WebSeedFetchErr::Retryable)?;
     if status == reqwest::StatusCode::PARTIAL_CONTENT && bytes.len() == len {
@@ -312,6 +317,7 @@ pub async fn run_webseed_worker(
                     slice.file_offset,
                     slice.len,
                     piece_len,
+                    Some(entry.dl_meter.as_ref()),
                 )
                 .await?;
                 piece_buf.extend_from_slice(&chunk);
@@ -651,6 +657,7 @@ mod tests {
 
         // 1. All-404 WebSeeds cause worker to retire them and exit cleanly without spinning.
         let dead_only = build_ws_entry(vec![format!("http://{addr_404}/missing.iso")]);
+        let dead_only_c = Arc::clone(&dead_only);
         let dead_cancel = CancellationToken::new();
         tokio::time::timeout(
             Duration::from_secs(2),
@@ -659,6 +666,7 @@ mod tests {
         .await
         .expect("worker must exit promptly once all webseeds return 404");
         assert_eq!(hits_404.load(Ordering::SeqCst), 1);
+        assert_eq!(dead_only_c.dl_meter.rate_bps(), 0);
 
         // 2. Dead 404 mirror retires immediately while healthy mirror delivers the piece.
         let mixed = build_ws_entry(vec![
@@ -678,6 +686,10 @@ mod tests {
         })
         .await
         .expect("healthy mirror must complete piece after retiring 404 mirror");
+        assert!(
+            mixed_c.dl_meter.rate_bps() > 0,
+            "BEP-19 webseed delivery must update entry.dl_meter so rate/state do not show stalledDL"
+        );
         cancel.cancel();
         let _ = worker_task.await;
         assert_eq!(hits_404.load(Ordering::SeqCst), 2);
