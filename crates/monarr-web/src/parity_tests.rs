@@ -1763,8 +1763,16 @@ async fn parity_11_and_cleared_sonarr_radarr_compat_routes() {
     for (m, u, b) in [
         ("GET", "/qbit/api/v2/torrents/categories", None),
         ("GET", "/qbit/api/v2/torrents/tags", None),
-        ("GET", "/qbit/api/v2/torrents/export?hash=abc123", None),
-        ("GET", "/qbit/api/v2/torrents/pieceStates?hash=abc123", None),
+        (
+            "GET",
+            "/qbit/api/v2/torrents/export?hash=0123456789abcdef0123456789abcdef01234567",
+            None,
+        ),
+        (
+            "GET",
+            "/qbit/api/v2/torrents/pieceStates?hash=0123456789abcdef0123456789abcdef01234567",
+            None,
+        ),
         ("GET", "/api/v1/bt/categories", None),
         (
             "POST",

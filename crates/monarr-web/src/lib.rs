@@ -10674,7 +10674,7 @@ mod tests {
     async fn qbit_compat_is_404_when_disabled_and_works_when_enabled() {
         let tc = Arc::new(TestControl::with_cfg(MonarrConfig::default()));
         *tc.transfers.write().await = vec![make_transfer(
-            "abc123",
+            "0123456789abcdef0123456789abcdef01234567",
             "Compat.Film.2024",
             Some("radarr"),
             &["4k"],
@@ -10764,7 +10764,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(info_arr.as_array().unwrap().len(), 1);
-        assert_eq!(info_arr[0]["hash"], "abc123");
+        assert_eq!(
+            info_arr[0]["hash"],
+            "0123456789abcdef0123456789abcdef01234567"
+        );
 
         let boundary = "----monarrBoundary";
         let multipart_body = format!(
@@ -10798,7 +10801,9 @@ mod tests {
                     .uri("/qbit/api/v2/torrents/pause")
                     .header(header::COOKIE, &cookie)
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from("hashes=abc123"))
+                    .body(Body::from(
+                        "hashes=0123456789abcdef0123456789abcdef01234567",
+                    ))
                     .unwrap(),
             )
             .await
@@ -18870,7 +18875,7 @@ mod tests {
         cfg.bt_native.download_dir = dl_root.join("bt");
         let tc = Arc::new(TestControl::with_cfg(cfg));
         let mut t = make_transfer(
-            "deadbeef01",
+            "deadbeef0123456789abcdef0123456789abcdef",
             "Ubuntu.ISO",
             Some("linux"),
             &["iso"],
@@ -18902,9 +18907,9 @@ mod tests {
         );
 
         for uri in [
-            "/qbit/api/v2/torrents/files?hash=deadbeef01",
-            "/qbit/api/v2/torrents/trackers?hash=deadbeef01",
-            "/qbit/api/v2/torrents/properties?hash=deadbeef01",
+            "/qbit/api/v2/torrents/files?hash=deadbeef0123456789abcdef0123456789abcdef",
+            "/qbit/api/v2/torrents/trackers?hash=deadbeef0123456789abcdef0123456789abcdef",
+            "/qbit/api/v2/torrents/properties?hash=deadbeef0123456789abcdef0123456789abcdef",
             "/qbit/api/v2/sync/maindata?rid=0",
             "/qbit/api/v2/app/preferences",
         ] {
