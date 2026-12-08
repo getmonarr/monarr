@@ -20,7 +20,7 @@ Follow these non-negotiable rules on every session:
    Monarr enforces `read_only` and `toolsets` server-side before dispatching any tool. Start diagnostics with read-only tools (`monarr_status`, `monarr_transfers_list`, `monarr_guardian_audit`, `monarr_bt_telemetry`) before mutating state.
 5. **Preserve Private Tracker & Seed Compliance.**
    - **BEP-27**: Monarr hard-disables DHT, PEX, LSD, and WebSeeds on any private torrent. Never attempt to bridge private info-hashes onto public discovery.
-   - **Honest Identity (`-MN0100-`)**: Monarr never spoofs peer IDs. Keep trackers requiring client whitelisting routed to qBittorrent (`strict_private_trackers`) via `monarr_transfer_route` / backend rules.
+   - **Honest Identity (`Monarr/0.2.0` / `-MN0200-`)**: Monarr never spoofs peer IDs (wire identity is compile-time locked to `monarr-bt`'s `CARGO_PKG_VERSION`). Keep trackers requiring explicit staff approval routed to whitelisted external clients (`strict_private_trackers`) via `monarr_transfer_route` / backend rules until approved.
    - **Hit-and-Run (HnR) Safety**: Always run `monarr_guardian_audit` or `monarr_retention_evaluate` (`dry_run: true`) before removing, migrating, or purging active private seeds. Prefer hardlinks (`[storage].preserve_hardlinks_default = true`) so media library imports never break active seeding files.
 6. **Respect Local Security Guardrails.**
    Never attempt to bypass `save_root` symlink escape checks, SSRF/RFC1918 peer/tracker blocks, `Host` header allowlists, or auth rate-limit lockouts.
@@ -43,6 +43,12 @@ Enable `[web].enable_mcp_http = true` and `[mcp].enable_http = true` (paired wit
 - Valid `Host` header (loopback or `[web].allowed_hosts`; rejects DNS-rebinding `Host` spoofing with `403 Forbidden`).
 - Request body <= `2 MiB` (`413 Payload Too Large` otherwise).
 - JSON-RPC notifications return `202 Accepted`.
+
+### C. Standalone `monarr-bt v0.2.0` Scoped Capability Tokens & Remote HITL (Optional, Remote-Only)
+
+When operating standalone `monarr-bt` (`0.2.0` GA) on a remote host (`[daemon].deployment_mode = "remote"` and `[capmail].enabled = true`; strictly disabled on local installs), agents should authenticate with a scoped `Authorization: Bearer cap1.<b64url>` capability token minted via `monarr-bt capmail mint` (presets: `readonly`, `arr`, `cross-seed`, `operator`) and further narrowed with `monarr-bt capmail attenuate`:
+- Capability tokens restrict `allowed_tools`, `allow_destructive`, canonical `allowed_download_roots`, HTTP scopes, and TTL server-side before parsing request bodies.
+- When `require_remote_approval_for_destructive = true` (or `force_remote_hitl` is set on the token), destructive MCP calls return a `Pending` state with `approval_id` and canonical `args_sha256` until a pinned trusted approver submits a signed single-use `SemanticCard::A2aApprovalDecision` to `POST /api/v1/capmail/approvals/decision` (alongside the standard single-use `confirm_token` flow).
 
 ---
 

@@ -24,7 +24,8 @@ When working across multiple branches or git worktrees, set a shared `CARGO_TARG
 - **`#![forbid(unsafe_code)]`:** Enforced workspace-wide via `[workspace.lints.rust] unsafe_code = "forbid"` in [Cargo.toml](Cargo.toml) and [crates/monarr-ui/Cargo.toml](crates/monarr-ui/Cargo.toml).
 - **Pure-Rust TLS & Static Portability:** `openssl-sys` is banned in [deny.toml](deny.toml); all TLS/crypto uses `rustls` and `ring`.
 - **Feature Isolation & Quarantine:**
-  - `bt-public-discovery` (`bt-public-bench` in [bin/monarr/Cargo.toml](bin/monarr/Cargo.toml)) must **never** be enabled in default builds (`full`, `nas-mediacenter`, `monarr-bt-cli`).
+  - `bt-public-discovery` (`bt-public-bench` in [bin/monarr/Cargo.toml](bin/monarr/Cargo.toml) and [bin/monarr-bt/Cargo.toml](bin/monarr-bt/Cargo.toml)) must **never** be enabled in default builds (`full`, `nas-mediacenter`, `monarr-bt`).
+  - `[capmail]` (`crates/monarr-capmail`) must remain hard-disabled when `deployment_mode = "local"`.
   - `/api/v1/*` and `*arr` compatibility endpoints must remain strictly additive.
 - **UI & CSP Constraints:** Pure Rust/WASM (`Leptos CSR`), zero Node.js runtime, strict CSP (`'wasm-unsafe-eval'`, no inline scripts/HTML).
 
@@ -50,12 +51,13 @@ cargo check --locked -p monarr --no-default-features --features "bt-native,mcp"
 
 Additional targeted checks when modifying specific subsystems:
 
-- **BitTorrent engine (`crates/monarr-bt`, `crates/monarr-qbit-compat`, `bin/monarr-bt`):**
+- **BitTorrent engine & CAPMail (`crates/monarr-bt`, `crates/monarr-qbit-compat`, `crates/monarr-capmail`, `bin/monarr-bt`):**
   ```bash
-  cargo test --locked -p monarr-bt
+  cargo test --locked -p monarr-bt --lib --tests
   cargo test --locked -p monarr-bt --features bt-public-discovery --lib policy
   cargo test --locked -p monarr-qbit-compat
-  cargo test --locked -p monarr-bt-cli
+  cargo test --locked -p monarr-capmail
+  cargo test --locked -p monarr-bt-cli --bins --tests
   cargo deny --manifest-path bin/monarr-bt/Cargo.toml --locked check
   ```
   See [docs/monarr-bt/TRACKER_COMPLIANCE.md](docs/monarr-bt/TRACKER_COMPLIANCE.md) for BEP-27, wire-identity, and interop lab requirements.

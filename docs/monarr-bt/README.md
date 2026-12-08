@@ -1,6 +1,6 @@
-# `monarr-bt` Standalone Private-Tracker Daemon & MCP Server
+# `monarr-bt` (`v0.2.0` GA) Standalone Private-Tracker Daemon & MCP Server
 
-`monarr-bt` is a single-binary, pure-Rust BitTorrent daemon (`#![forbid(unsafe_code)]`, zero Node.js) built strictly for private trackers (`bt-public-discovery` compiled out by default; `PUBLIC_DISCOVERY_COMPILED == false`) with an embedded **Model Context Protocol (MCP)** server over `stdio` and authenticated HTTP (`POST /mcp`).
+`monarr-bt` (`0.2.0` GA, wire identity `Monarr/0.2.0` / `-MN0200-`) is a single-binary, pure-Rust BitTorrent daemon (`#![forbid(unsafe_code)]`, pure-Rust `rustls` + `ring`, zero Node.js) built strictly for private trackers (`bt-public-discovery` compiled out by default; `PUBLIC_DISCOVERY_COMPILED == false`) with an embedded **Model Context Protocol (MCP)** server over `stdio` and authenticated HTTP (`POST /mcp`), optional qBittorrent WebAPI v2 compatibility (`[qbit]`), and optional remote-only CAPMail v0.1 (`[capmail]`).
 
 For tracker-staff protocol verification details, see [TRACKER_COMPLIANCE.md](TRACKER_COMPLIANCE.md).
 
@@ -90,8 +90,10 @@ monarr-bt mcp --config ./monarr-bt-data/monarr-bt.toml
 
 | Control | Standalone Default | Guarantee |
 |---|---|---|
-| **Compile-time immutable wire identity** | `Monarr/M.m.p` / `-MN<M><m><pp>-` | Locked to `CARGO_PKG_VERSION` at compile time (`policy.rs`). Third-party spoofing fails closed; legacy `user_agent`/`peer_id_prefix` config values from older releases are logged and overridden to the running binary's compiled identity. |
-| **Compile-time discovery removal** | `PUBLIC_DISCOVERY_COMPILED == false` | DHT, PEX, LSD, `ut_metadata` (magnets), and HTTP WebSeeds are compiled out (`default-features = false`). Startup refuses to run if compiled with `bt-public-discovery`. |
+| **Compile-time immutable wire identity** | `Monarr/0.2.0` / `-MN0200-` (`Monarr/<M>.<m>.<p>`) | Locked to `CARGO_PKG_VERSION` at compile time (`policy.rs`). Third-party spoofing fails closed; legacy `user_agent`/`peer_id_prefix` config values from older releases are logged and overridden to the running binary's compiled identity. |
+| **Compile-time discovery removal** | `PUBLIC_DISCOVERY_COMPILED == false` | DHT, PEX, LSD, `ut_metadata` (magnets), and HTTP WebSeeds are compiled out (`default = []`, `--no-default-features`). Shipped runtime startup refuses to run if compiled with `bt-public-discovery`, and opt-in `bt-public-bench` (`monarr-bt/bt-public-discovery`) hard-quarantines all `private=1`, strict-whitelist, and passkey-bearing torrents for synthetic soak/benchmark testing. |
+| **Public switches default off** | `enable_*_public = false` | `enable_dht_public`, `enable_pex_public`, `enable_lsd_public`, and `enable_webseeds_public` all default to `false`; `[daemon].deployment_mode = "local"` and `[capmail].enabled = false` are fail-closed defaults. |
+| **Proxy & network isolation** | `ssrf_mitigation = true` | `net_guard` blocks loopback, RFC1918, link-local, CGNAT, NAT64, multicast, and ports `< 1024`; proxy URLs validate fail-closed (requiring valid schemes and rejecting malformed slashless forms); `bind_interface` enforces fail-closed socket binding. |
 | **Private-only torrent admission** | `[daemon].require_private_torrents = true` | Rejects `magnet:` links and any `.torrent` lacking `info.private == 1` (`MonarrError::Policy`) across CLI, MCP, and optional `[qbit]` endpoints. |
 | **Strict tracker mode** | `[bt].private_tracker_mode = "always_strict"` | Disables public discovery engine-wide and clears BEP-10 on all handshakes. |
 | **Strict-whitelist interlock** | `[bt].use_default_strict_whitelist = true` | Built-in fail-closed blocklist for `broadcasthe.net`, `landof.tv`, and `passthepopcorn.me` (exempted only via `[bt].approved_private_trackers` after staff whitelisting). |
@@ -213,12 +215,12 @@ Reference deployment manifests live under `deploy/monarr-bt/`:
 - `deploy/monarr-bt/Dockerfile` — Multi-stage static musl build (`rust:1.88-alpine` -> `alpine:3.21` non-root `USER 1000:1000`, `MONARR_BT_HTTP_PORT=8790` `/healthz` healthcheck, static linkage verified with `readelf -d`).
 - `deploy/monarr-bt/docker-compose.yml` — Hardened standalone stack (`mem_limit: 256m`, `read_only: true`, `cap_drop: [ALL]`, `stop_grace_period: 20s`, `127.0.0.1:${MONARR_BT_HTTP_PORT:-8790}:8790`).
 - `deploy/monarr-bt/monarr-bt.service` — Hardened `systemd` unit (`ProtectSystem=strict`, `NoNewPrivileges=yes`, `MemoryMax=256M`, `TimeoutStopSec=15`).
-- `deploy/monarr-bt/monarr-bt.example.toml` — Clean standalone TOML configuration reference matching `monarr-bt init` (`use_default_strict_whitelist = true`, compile-time wire identity comments, and commented `[qbit]` section).
+- `deploy/monarr-bt/monarr-bt.example.toml` — Clean standalone TOML configuration reference matching `monarr-bt init` (`deployment_mode = "local"`, `use_default_strict_whitelist = true`, compile-time wire identity comments, and commented `[qbit]` / fail-closed `[capmail]` sections).
 
-### Release Roadmap & Upgrading Without Ghost Peers
+### Release Roadmap & Upgrading Without Ghost Peers (`monarr-bt v0.2.0` GA)
 
-- **Tiered Release Schedule:** `0.1.x` releases ship as GitHub Pre-releases (`Monarr/0.1.x` / `-MN010x-`) for soak & interop validation -> `0.2.0` (`Monarr/0.2.0` / `-MN0200-`) targets UNIT3D & permissive Gazelle whitelisting -> `1.0.0` (`Monarr/1.0.0` / `-MN1000-`) targets strict-whitelist Gazelle/Ocelot trackers. See [TRACKER_COMPLIANCE.md](TRACKER_COMPLIANCE.md#7-tiered-release--whitelisting-roadmap).
-- **Zero-Ghost-Peer Upgrade:** Always stop `monarr-bt` gracefully (`systemctl stop monarr-bt` or `docker compose stop -t 20 monarr-bt`) so `event=stopped` (`numwant=0`) flushes before replacing the binary/image, verify `SHA256SUMS.txt` / `cosign` / `gh attestation verify`, run `monarr-bt verify-config`, restart, and confirm `monarr-bt doctor` reports `ok: true`.
+- **Tiered Release Status:** `0.1.x` (`Monarr/0.1.0` / `-MN0100-`, pre-release) completed initial interop and soak validation -> **`0.2.0` (`monarr-bt-v0.2.0`, `Monarr/0.2.0` / `-MN0200-`) is shipped as GA** with adaptive host-memory pressure scaling (`classify_memory_pressure`), Linux musl `mimalloc`, sparse peer bitfield byte-skipping, slashless proxy URL fail-closed checks, and optional remote-only CAPMail v0.1 -> `1.0.0` (`Monarr/1.0.0` / `-MN1000-`) targets strict-whitelist Gazelle/Ocelot trackers. See [TRACKER_COMPLIANCE.md](TRACKER_COMPLIANCE.md#7-tiered-release--whitelisting-roadmap).
+- **Zero-Ghost-Peer Upgrade (`monarr-bt-v0.2.0`):** Always stop `monarr-bt` gracefully (`systemctl stop monarr-bt` or `docker compose stop -t 20 monarr-bt`) so `event=stopped` (`numwant=0`) flushes before replacing the binary/image (`ghcr.io/getmonarr/monarr-bt:v0.2.0`), verify `SHA256SUMS.txt` / `cosign` / `gh attestation verify monarr-bt-v0.2.0-x86_64-unknown-linux-musl.tar.gz --owner getmonarr`, run `monarr-bt verify-config`, restart, and confirm `monarr-bt doctor` reports `ok: true`.
 
 ### Docker Compose Quickstart
 ```bash

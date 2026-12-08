@@ -1,8 +1,8 @@
 # `monarr-bt` Private-Tracker Staff Whitelisting & Compliance Dossier
 
-**Engine:** `monarr-bt` (Pure Rust, `#![forbid(unsafe_code)]`, `panic = "abort"`)
+**Engine:** `monarr-bt` `v0.2.0` GA (Pure Rust, `#![forbid(unsafe_code)]`, `panic = "abort"`)
 **Target Trackers:** Gazelle / Ocelot, UNIT3D, and strict BEP-27 private BitTorrent trackers
-**Compile-Time Posture:** `bt-public-discovery` disabled (`default = []`, `PUBLIC_DISCOVERY_COMPILED == false`)
+**Compile-Time Posture:** `bt-public-discovery` disabled (`default = []`, `PUBLIC_DISCOVERY_COMPILED == false`); all public toggles default `false`
 
 ---
 
@@ -11,10 +11,10 @@
 | Attribute | Value / Format | Enforcement Location |
 |---|---|---|
 | **Compile-Time Derivation** | Derived directly from `CARGO_PKG_VERSION` (`M.m.p` with `M <= 9`, `m <= 9`, `p <= 99`; prerelease/build suffixes rejected) | `crates/monarr-bt/src/policy.rs` (`ENGINE_WIRE_UA`, `compiled_wire_identity`, `derive_wire_identity_for_version`) |
-| **Peer-ID Prefix** | `-MN<M><m><pp>-` (e.g. `0.1.0` -> `-MN0100-`, `0.2.0` -> `-MN0200-`, `1.0.0` -> `-MN1000-`) | `crates/monarr-bt/src/policy.rs` (`compiled_peer_id_prefix`, `generate_honest_peer_id`) |
+| **Peer-ID Prefix** | `-MN<M><m><pp>-` (current `0.2.0` GA -> `-MN0200-`; `0.1.0` -> `-MN0100-`; `1.0.0` -> `-MN1000-`) | `crates/monarr-bt/src/policy.rs` (`compiled_peer_id_prefix`, `generate_honest_peer_id`) |
 | **Peer-ID Suffix** | 12 cryptographically random `[0-9A-Za-z]` bytes generated once per engine startup | `crates/monarr-bt/src/policy.rs` |
-| **HTTP `User-Agent`** | `Monarr/<M>.<m>.<p>` (e.g. `Monarr/0.1.0`; strictly matches `^Monarr/\d+\.\d+\.\d+$`) | `crates/monarr-bt/src/policy.rs` (`compiled_wire_user_agent`, `validate_honest_user_agent`) |
-| **Query Encoding** | RFC-3986 unreserved (`A-Z a-z 0-9 - . _ ~`) preserved unencoded (`peer_id=-MN0100-...`) | `crates/monarr-bt/src/tracker.rs` (`RFC3986_UNRESERVED`) |
+| **HTTP `User-Agent`** | `Monarr/<M>.<m>.<p>` (current `0.2.0` GA -> `Monarr/0.2.0`; strictly matches `^Monarr/\d+\.\d+\.\d+$`) | `crates/monarr-bt/src/policy.rs` (`compiled_wire_user_agent`, `validate_honest_user_agent`) |
+| **Query Encoding** | RFC-3986 unreserved (`A-Z a-z 0-9 - . _ ~`) preserved unencoded (`peer_id=-MN0200-...`) | `crates/monarr-bt/src/tracker.rs` (`RFC3986_UNRESERVED`) |
 | **Immutability & Anti-Spoofing** | **Compile-time locked.** Third-party prefixes (`-qB...`, `-TR...`, `-UT...`) and non-`Monarr/` user agents fail closed at startup (`MonarrError::Policy`). Legacy Monarr identity keys left in an upgraded `monarr-bt.toml` are logged and overridden to the running binary's compiled identity (`NativeBtEngine::wire_user_agent()`, `wire_peer_id_prefix()`). | `crates/monarr-bt/src/lib.rs` (`NativeBtEngine::new_with_admission_and_budget`) |
 | **Versioning Policy** | Every release tag (`monarr-bt-vM.m.p`) permanently freezes a unique `(Monarr/M.m.p, -MN<M><m><pp>-)` pair; pre-releases and GA never share a wire ID. | `.github/workflows/monarr-bt-release.yml`, `docs/WHITELIST_AUDIT.md` |
 
@@ -100,6 +100,7 @@ Implemented in `crates/monarr-bt/src/tracker.rs` (`TrackerSession`) and `crates/
 | **Accidental connection to strict-whitelist trackers** (`broadcasthe.net`, `landof.tv`, `passthepopcorn.me`) | Blocked fail-closed by `check_tracker_policy` / `check_strict_whitelist_interlock` (`use_default_strict_whitelist = true` by default in both full Monarr and standalone `monarr-bt`) unless explicitly listed in `approved_private_trackers` after staff whitelisting. |
 | **Accidental public torrent admission** | Standalone `monarr-bt` defaults `[daemon].require_private_torrents = true` (`check_private_only_admission`), rejecting magnets and `private=0` `.torrent` payloads with `MonarrError::Policy` across CLI, MCP, and optional `[qbit]` `/api/v2/torrents/add`. |
 | **Optional qBittorrent `/api/v2/*` API exposure** | Disabled by default (`[qbit].enabled = false`). When enabled for `*arr` / `cross-seed`, enforces fail-closed non-anonymous authentication, login throttling, `Origin`/`Referer` CSRF checks, SSRF + `check_tracker_url_policy` on URL adds (including 3xx redirects), `download_roots` containment, `setPreferences` refusal of `dht`/`pex`/`lsd = true`, and `DeletePolicy::SafeHardlink` on `deleteFiles=true`. |
+| **Optional Remote-Only CAPMail v0.1 (`[capmail]`)** | Control-plane-only capability auth (`cap1.`) and HITL approval (`crates/monarr-capmail`), hard-disabled on `deployment_mode = "local"` (`404` routes, zero `.capmail.key`). Never touches BitTorrent wire handshakes, peers, or tracker announces. |
 | **Passkey / secret leakage in logs, errors, telemetry, or MCP** | `redact_url_secrets()` (`crates/monarr-core/src/secret.rs`) and `redact_error_urls()` (`crates/monarr-bt/src/tracker.rs`) strip `?passkey=`, `?authkey=`, `?torrent_pass=`, `?pid=`, `?key=`, userinfo, and long hex/token path segments across HTTP/HTTPS/UDP/magnet URLs before logging, telemetry, or MCP responses. |
 | **SSRF / LAN port scanning via tracker or peer lists** | `net_guard` (`ssrf_mitigation = true`) blocks loopback, RFC1918, link-local, CGNAT, NAT64, 6to4, Teredo, unspecified, multicast, `.localhost`/`.local`, and ports `< 1024`. |
 | **VPN drop / IP leak** | `bind_interface` binds all TCP/UDP/tracker sockets (`SO_BINDTODEVICE`/`IP_BOUND_IF`) fail-closed and disables UPnP/NAT-PMP; `proxy_url` routes all TCP HTTP(S) announces and peer dials through SOCKS5/SOCKS5h while blocking UDP trackers, uTP, port mapping, and dual-stack hints. |
@@ -138,9 +139,9 @@ Every `monarr-bt-vM.m.p` release tag maps 1:1 to a frozen compile-time wire iden
 
 | Tier | Release Series | Wire Identity | Target Trackers & Gate Criteria |
 |---|---|---|---|
-| **Tier 1 (Pre-release)** | `0.1.x` (`monarr-bt-v0.1.0`, ...) | `Monarr/0.1.0` / `-MN0100-` (`0.1.1` -> `-MN0101-`, ...) | GitHub `--prerelease`. `use_default_strict_whitelist = true`, `require_private_torrents = true`. Self-hosted `tracker_oracle.py`, live Docker interop (`qBittorrent` + `Transmission` + PCAP audit), and 72h multi-seed soak (`0` leaks, `0` hardlink corruptions). |
-| **Tier 2 (UNIT3D & Permissive Gazelle)** | `0.2.0` (`monarr-bt-v0.2.0`) | `Monarr/0.2.0` / `-MN0200-` | First GA release. Submit staff whitelisting packet (`TRACKER_COMPLIANCE.md`, `SHA256SUMS.txt`, CycloneDX SBOM, `cargo-tree` lock record, interop PCAP + oracle `/verify` output, 72h soak verdict) to UNIT3D and permissive Gazelle trackers. |
-| **Tier 3 (Strict-Whitelist Gazelle/Ocelot)** | `1.0.0` (`monarr-bt-v1.0.0`) | `Monarr/1.0.0` / `-MN1000-` | GA release following sustained Tier 2 production track record. Formal staff review for `broadcasthe.net`, `landof.tv`, and `passthepopcorn.me`. Operators add approved domains to `[bt].approved_private_trackers` only after explicit staff whitelisting. |
+| **Tier 1 (Completed Pre-release)** | `0.1.x` (`monarr-bt-v0.1.0`) | `Monarr/0.1.0` / `-MN0100-` | GitHub `--prerelease`. `use_default_strict_whitelist = true`, `require_private_torrents = true`. Validated via self-hosted `tracker_oracle.py`, live Docker interop (`qBittorrent` + `Transmission` + PCAP audit), and release gates (`0` leaks, `0` hardlink corruptions). |
+| **Tier 2 (Current GA — UNIT3D & Permissive Gazelle)** | **`0.2.0` (`monarr-bt-v0.2.0`)** | **`Monarr/0.2.0` / `-MN0200-`** | **Shipped GA release (`prerelease = false`).** Includes adaptive host-memory pressure guard, musl `mimalloc`, sparse bitfield optimization, slashless proxy URL validation, and remote-only CAPMail v0.1. Whitelisting packet: `TRACKER_COMPLIANCE.md`, `SHA256SUMS.txt`, CycloneDX SBOM, `cargo-tree` lock record, and interop PCAP + oracle `/verify` output. |
+| **Tier 3 (Next Target — Strict-Whitelist Gazelle/Ocelot)** | `1.0.0` (`monarr-bt-v1.0.0`) | `Monarr/1.0.0` / `-MN1000-` | GA release following sustained Tier 2 production track record. Formal staff review for `broadcasthe.net`, `landof.tv`, and `passthepopcorn.me`. Operators add approved domains to `[bt].approved_private_trackers` only after explicit staff whitelisting. |
 
 ---
 

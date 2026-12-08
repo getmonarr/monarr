@@ -18,5 +18,5 @@ This directory contains all BitTorrent public-swarm discovery and non-tracker pe
 To strip all public-discovery code physically from your fork/build:
 
 1. Delete this directory: `rm -rf crates/monarr-bt/src/public_discovery`
-2. Remove `bt-public-discovery = []` from `crates/monarr-bt/Cargo.toml` (and `bt-public-bench` from `bin/monarr/Cargo.toml` if unused).
+2. Remove `bt-public-discovery = []` from `crates/monarr-bt/Cargo.toml` (and `bt-public-bench` from `bin/monarr/Cargo.toml` and `bin/monarr-bt/Cargo.toml` if unused).
 3. Remove the `#[cfg(feature = "bt-public-discovery")]` module declaration and re-export in `crates/monarr-bt/src/lib.rs` (plus any `#[cfg(feature = "bt-public-discovery")]` blocks in `swarm.rs` / `tests/swarm_conformance.rs`).

@@ -83,6 +83,7 @@ Initial Tier 1 pre-release of the standalone private-tracker **`monarr-bt`** dae
   - Reproducible Rust release-gate & swarm conformance suites plus isolated live Docker interop lab (`scripts/bt_interop_lab/run_interop.sh`) against qBittorrent and Transmission with PCAP verification.
   - Multi-arch release CI/CD (`.github/workflows/monarr-bt-ci.yml`, `.github/workflows/monarr-bt-release.yml`) publishing static `linux/amd64` + `linux/arm64` musl binaries, `aarch64-apple-darwin` archives, CycloneDX SBOMs, `cargo-tree` lock records, Cosign signatures, and SLSA build/SBOM provenance attestations.
 
-[Unreleased]: https://github.com/getmonarr/monarr/compare/monarr-bt-v0.1.0...HEAD
+[Unreleased]: https://github.com/getmonarr/monarr/compare/monarr-bt-v0.2.0...HEAD
 [0.1.0]: https://github.com/getmonarr/monarr/releases/tag/monarr-bt-v0.1.0
+[monarr-bt-v0.2.0]: https://github.com/getmonarr/monarr/releases/tag/monarr-bt-v0.2.0
 [monarr-bt-v0.1.0]: https://github.com/getmonarr/monarr/releases/tag/monarr-bt-v0.1.0

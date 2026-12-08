@@ -14,7 +14,7 @@ Closes #
 ## Component & Feature Scope
 
 - [ ] `monarr` core / daemon / CLI (`bin/monarr`, `crates/monarr-*`)
-- [ ] `monarr-bt` / `monarr-qbit-compat` (`crates/monarr-bt`, `bin/monarr-bt`)
+- [ ] `monarr-bt` / `monarr-qbit-compat` / `monarr-capmail` (`crates/monarr-bt`, `crates/monarr-capmail`, `bin/monarr-bt`)
 - [ ] `monarr-ui` / `monarr-web` (Leptos WASM UI, REST, `*arr` compat)
 - [ ] `monarr-mcp` (MCP tools, resources, prompts)
 - [ ] CI / Docker / Packaging / Documentation
@@ -31,7 +31,7 @@ List the exact commands executed after your final edit:
   - `cargo check --locked -p monarr --no-default-features --features nas-mediacenter`
   - `cargo check --locked -p monarr --no-default-features --features "bt-native,mcp"`
 - [ ] Targeted crate / script checks (if applicable):
-  - `cargo test --locked -p monarr-bt` / `cargo deny --manifest-path bin/monarr-bt/Cargo.toml --locked check`
+  - `cargo test --locked -p monarr-bt --lib --tests` / `cargo test --locked -p monarr-capmail` / `cargo deny --manifest-path bin/monarr-bt/Cargo.toml --locked check`
   - `./scripts/build_ui_wasm.sh` (combined gzipped bundle `<= 1 MiB`)
   - `python3 -m unittest docker/assistant/test_assistant_server.py scripts/test_monarr_pr_verifier.py`
 

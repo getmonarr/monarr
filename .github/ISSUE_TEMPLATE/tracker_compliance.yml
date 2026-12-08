@@ -11,7 +11,7 @@ body:
         > **Strict Redaction Warning:**
         > - **Never** upload private `.torrent` files or paste unredacted announce URLs, passkeys (`?passkey=`, `?authkey=`, `?torrent_pass=`), API tokens, peer IPs, or personal filesystem paths.
         > - Mask tracker URLs as `https://tracker.example/announce?passkey=<REDACTED>`.
-        > - Note: Default `monarr` and `monarr-bt` builds compile out `bt-public-discovery` (`PUBLIC_DISCOVERY_COMPILED == false`), lock wire identity at compile time (`Monarr/0.1.0` / `-MN0100-`), and enforce strict-whitelist interlocks by default.
+        > - Note: Default `monarr` and `monarr-bt` builds compile out `bt-public-discovery` (`PUBLIC_DISCOVERY_COMPILED == false`), lock wire identity at compile time (`Monarr/0.2.0` / `-MN0200-` in `monarr-bt v0.2.0`), and enforce strict-whitelist interlocks by default.
 
   - type: dropdown
     id: category
@@ -32,7 +32,7 @@ body:
     attributes:
       label: Engine Version & Wire Identity
       description: Exact `monarr-bt` / `monarr` version, commit SHA, and observed `User-Agent` / `peer_id` prefix.
-      placeholder: "e.g., monarr-bt v0.1.0 (Monarr/0.1.0, -MN0100-)"
+      placeholder: "e.g., monarr-bt 0.2.0 (wire: Monarr/0.2.0, peer_id: -MN0200-)"
     validations:
       required: true
 

@@ -19,7 +19,8 @@ body:
       description: Which part of Monarr is affected?
       options:
         - monarr (unified daemon / CLI)
-        - monarr-bt (standalone BitTorrent engine)
+        - monarr-bt (standalone BitTorrent daemon v0.2.x)
+        - monarr-capmail (remote-only CAPMail v0.1)
         - monarr-ui (Leptos WASM Web UI)
         - monarr-web (REST / *arr / qBit compat API)
         - monarr-mcp (MCP server)
@@ -32,7 +33,7 @@ body:
     attributes:
       label: Version or Commit SHA
       description: Output of `monarr --version` or `monarr-bt --version` (or git commit SHA).
-      placeholder: "e.g., 0.1.0 (monarr-bt-v0.1.0)"
+      placeholder: "e.g., monarr-bt 0.2.0 (monarr-bt-v0.2.0) / monarr 0.1.0"
     validations:
       required: true
 
