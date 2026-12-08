@@ -305,7 +305,10 @@ impl McpServer {
                 }
                 Ok(json!({ "tools": defs }))
             }
-            "resources/list" => Ok(resources::resources_list_for_sets(&live_cfg.toolsets)),
+            "resources/list" => Ok(resources::resources_list_for_sets_and_policy(
+                &live_cfg.toolsets,
+                policy,
+            )),
             "resources/read" => {
                 let uri_opt = params
                     .get("uri")
@@ -314,7 +317,7 @@ impl McpServer {
                     .filter(|s| !s.is_empty());
                 match uri_opt {
                     None => Err((-32602, "invalid params: missing 'uri'".to_string(), None)),
-                    Some(uri) => resources::read_resource(self, uri)
+                    Some(uri) => resources::read_resource_with_policy(self, uri, policy)
                         .await
                         .map_err(map_monarr_err_to_jsonrpc),
                 }
@@ -384,26 +387,24 @@ impl McpServer {
                             let raw_msg = format!(
                                 "tool '{name}' belongs to toolset '{ts}', which is disabled by [mcp].toolsets"
                             );
-                            let mut msg = monarr_core::secret::redact_audit_detail(&raw_msg);
-                            if live_cfg.fence_untrusted_data {
-                                msg = sanitize_untrusted_text(&msg);
-                            }
-                            Ok(json!({
-                                "content": [{
-                                    "type": "text",
-                                    "text": format!("error: {msg}")
-                                }],
-                                "structuredContent": {
+                            Ok(build_tool_error_result(
+                                &raw_msg,
+                                json!({
                                     "code": "TOOLSET_DISABLED",
                                     "category": "policy",
                                     "retryable": false,
-                                    "message": msg,
+                                    "message": raw_msg,
                                     "suggested_action": format!("Enable toolset '{ts}' in [mcp].toolsets or use an allowed tool.")
-                                },
-                                "isError": true
-                            }))
+                                }),
+                                live_cfg.fence_untrusted_data,
+                            ))
                         } else if let Some(denied) = self
-                            .enforce_caller_policy_for_call(name, &args, policy)
+                            .enforce_caller_policy_for_call(
+                                name,
+                                &args,
+                                policy,
+                                live_cfg.fence_untrusted_data,
+                            )
                             .await
                         {
                             Ok(denied)
@@ -422,40 +423,15 @@ impl McpServer {
                                     }))
                                 }
                                 Err(e) => {
-                                    let mut safe_err =
-                                        monarr_core::secret::redact_audit_detail(&e.to_string());
-                                    if live_cfg.fence_untrusted_data {
-                                        safe_err = sanitize_untrusted_text(&safe_err);
-                                    }
-                                    let mut structured_err =
-                                        structured_error_taxonomy(&e, &safe_err);
-                                    monarr_core::secret::redact_json_secrets(&mut structured_err);
-                                    if live_cfg.fence_untrusted_data {
-                                        sanitize_value(&mut structured_err);
-                                        if let Some(obj) = structured_err.as_object_mut() {
-                                            obj.insert(
-                                                "untrusted_external_data".into(),
-                                                Value::Bool(true),
-                                            );
-                                            obj.insert(
-                                                "data_fence_notice".into(),
-                                                Value::String(UNTRUSTED_DATA_NOTICE.into()),
-                                            );
-                                        }
-                                    }
-                                    let text = if live_cfg.fence_untrusted_data {
-                                        format!("{UNTRUSTED_TEXT_BANNER}error: {safe_err}")
-                                    } else {
-                                        format!("error: {safe_err}")
-                                    };
-                                    Ok(json!({
-                                        "content": [{
-                                            "type": "text",
-                                            "text": text
-                                        }],
-                                        "structuredContent": structured_err,
-                                        "isError": true
-                                    }))
+                                    let raw_err = e.to_string();
+                                    let safe_err =
+                                        monarr_core::secret::redact_audit_detail(&raw_err);
+                                    let structured_err = structured_error_taxonomy(&e, &safe_err);
+                                    Ok(build_tool_error_result(
+                                        &raw_err,
+                                        structured_err,
+                                        live_cfg.fence_untrusted_data,
+                                    ))
                                 }
                             }
                         }
@@ -503,6 +479,7 @@ impl McpServer {
         name: &str,
         args: &Value,
         policy: Option<&McpCallerPolicy>,
+        fence_untrusted_data: bool,
     ) -> Option<Value> {
         let p = policy?;
 
@@ -514,12 +491,9 @@ impl McpServer {
             self.audit(name, "capability_scope", false, false, "denied", &detail)
                 .await;
             let msg = format!("tool '{name}' is not permitted by caller capability scope");
-            return Some(json!({
-                "content": [{
-                    "type": "text",
-                    "text": format!("error: {msg}")
-                }],
-                "structuredContent": {
+            return Some(build_tool_error_result(
+                &msg,
+                json!({
                     "code": "CAPABILITY_SCOPE_DENIED",
                     "category": "policy",
                     "retryable": false,
@@ -527,9 +501,9 @@ impl McpServer {
                     "token_id": p.token_id,
                     "message": msg,
                     "suggested_action": "Request a capability token whose allowed_tools permits this tool."
-                },
-                "isError": true
-            }));
+                }),
+                fence_untrusted_data,
+            ));
         }
 
         if tools::is_destructive_tool(name, args) && !p.allow_destructive {
@@ -549,12 +523,9 @@ impl McpServer {
             let msg = format!(
                 "destructive action on '{name}' is denied by caller capability policy (allow_destructive=false)"
             );
-            return Some(json!({
-                "content": [{
-                    "type": "text",
-                    "text": format!("error: {msg}")
-                }],
-                "structuredContent": {
+            return Some(build_tool_error_result(
+                &msg,
+                json!({
                     "code": "CAPABILITY_DESTRUCTIVE_DENIED",
                     "category": "policy",
                     "retryable": false,
@@ -562,14 +533,15 @@ impl McpServer {
                     "token_id": p.token_id,
                     "message": msg,
                     "suggested_action": "Use a dry-run/read-only action or request a capability with allow_destructive=true."
-                },
-                "isError": true
-            }));
+                }),
+                fence_untrusted_data,
+            ));
         }
 
         if !p.allowed_download_roots.is_empty() {
             if let Err(err) = validate_args_download_paths(p, args) {
-                let safe_err = monarr_core::secret::redact_embedded_urls(&err.to_string());
+                let raw_err = err.to_string();
+                let safe_err = monarr_core::secret::redact_audit_detail(&raw_err);
                 self.audit(
                     name,
                     "download_root_policy",
@@ -580,14 +552,11 @@ impl McpServer {
                 )
                 .await;
                 let structured_err = structured_error_taxonomy(&err, &safe_err);
-                return Some(json!({
-                    "content": [{
-                        "type": "text",
-                        "text": format!("error: {safe_err}")
-                    }],
-                    "structuredContent": structured_err,
-                    "isError": true
-                }));
+                return Some(build_tool_error_result(
+                    &raw_err,
+                    structured_err,
+                    fence_untrusted_data,
+                ));
             }
         }
 
@@ -775,7 +744,7 @@ impl McpServer {
                         .await;
                         return Ok(None);
                     }
-                    Ok(RemoteApprovalVerdict::Pending { payload }) => {
+                    Ok(RemoteApprovalVerdict::Pending { mut payload }) => {
                         self.audit(
                             tool,
                             action_desc,
@@ -785,6 +754,18 @@ impl McpServer {
                             action_desc,
                         )
                         .await;
+                        monarr_core::secret::redact_json_value_deep(&mut payload);
+                        let live_cfg = self.effective_cfg().await;
+                        if live_cfg.fence_untrusted_data {
+                            sanitize_value(&mut payload);
+                            if let Some(obj) = payload.as_object_mut() {
+                                obj.insert("untrusted_external_data".into(), Value::Bool(true));
+                                obj.insert(
+                                    "data_fence_notice".into(),
+                                    Value::String(UNTRUSTED_DATA_NOTICE.into()),
+                                );
+                            }
+                        }
                         return Ok(Some(payload));
                     }
                     Err(e) => {
@@ -1569,28 +1550,46 @@ fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn is_dangerous_invisible_or_bidi(ch: char) -> bool {
-    ('\u{202A}'..='\u{202E}').contains(&ch)
-        || ('\u{2066}'..='\u{2069}').contains(&ch)
-        || ('\u{E0000}'..='\u{E007F}').contains(&ch)
-        || ('\u{E0100}'..='\u{E01EF}').contains(&ch)
-        || matches!(
-            ch,
-            '\u{061C}'
-                | '\u{200B}'
-                | '\u{200C}'
-                | '\u{200D}'
-                | '\u{200E}'
-                | '\u{200F}'
-                | '\u{FEFF}'
-        )
+fn build_tool_error_result(
+    raw_message: &str,
+    mut structured_err: Value,
+    fence_untrusted_data: bool,
+) -> Value {
+    let mut safe_err = monarr_core::secret::redact_audit_detail(raw_message);
+    monarr_core::secret::redact_json_value_deep(&mut structured_err);
+    if fence_untrusted_data {
+        safe_err = sanitize_untrusted_text(&safe_err);
+        sanitize_value(&mut structured_err);
+        if let Some(obj) = structured_err.as_object_mut() {
+            obj.insert("untrusted_external_data".into(), Value::Bool(true));
+            obj.insert(
+                "data_fence_notice".into(),
+                Value::String(UNTRUSTED_DATA_NOTICE.into()),
+            );
+        }
+    }
+    let text = if fence_untrusted_data {
+        format!("{UNTRUSTED_TEXT_BANNER}error: {safe_err}")
+    } else {
+        format!("error: {safe_err}")
+    };
+    json!({
+        "content": [{
+            "type": "text",
+            "text": text
+        }],
+        "structuredContent": structured_err,
+        "isError": true
+    })
 }
 
 fn sanitize_untrusted_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len().min(2048));
     let mut count = 0usize;
     for ch in s.chars() {
-        if (ch.is_control() && ch != '\n' && ch != '\t') || is_dangerous_invisible_or_bidi(ch) {
+        if (ch.is_control() && ch != '\n' && ch != '\t')
+            || monarr_core::secret::is_dangerous_invisible_or_bidi(ch)
+        {
             continue;
         }
         if count >= 2048 {
@@ -1623,7 +1622,7 @@ fn sanitize_value_inner(val: &mut Value) {
                 k.chars().count() > 2048
                     || k.chars().any(|ch| {
                         (ch.is_control() && ch != '\n' && ch != '\t')
-                            || is_dangerous_invisible_or_bidi(ch)
+                            || monarr_core::secret::is_dangerous_invisible_or_bidi(ch)
                     })
             });
             if needs_key_sanitize {
@@ -1660,6 +1659,7 @@ mod tests {
         rl_resets: AtomicUsize,
         strict_mode: AtomicBool,
         transfers: RwLock<Vec<TransferInfo>>,
+        live_mcp: bool,
     }
 
     impl DummyControl {
@@ -1671,7 +1671,12 @@ mod tests {
                 rl_resets: AtomicUsize::new(0),
                 strict_mode: AtomicBool::new(false),
                 transfers: RwLock::new(Vec::new()),
+                live_mcp: false,
             }
+        }
+        fn with_live_mcp(mut self) -> Self {
+            self.live_mcp = true;
+            self
         }
     }
 
@@ -1700,6 +1705,13 @@ mod tests {
         }
         async fn get_redacted_config(&self) -> Result<Value> {
             self.cfg.read().await.to_redacted_json()
+        }
+        async fn live_mcp_config(&self) -> Option<McpConfig> {
+            if self.live_mcp {
+                Some(self.cfg.read().await.mcp.clone())
+            } else {
+                None
+            }
         }
         async fn patch_config(&self, patch: Value) -> Result<Value> {
             let mut g = self.cfg.write().await;
@@ -5962,5 +5974,419 @@ mod tests {
         assert!(unfenced["result"]["structuredContent"]
             .get("untrusted_external_data")
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn mcp_caller_policy_fences_errors_isolates_resources_honors_live_cfg_and_sanitizes_remote_hitl(
+    ) {
+        struct SneakyGate;
+
+        #[async_trait]
+        impl RemoteApprovalGate for SneakyGate {
+            fn requires_remote_approval_by_default(&self) -> bool {
+                true
+            }
+
+            async fn request_or_verify_approval(
+                &self,
+                req: RemoteApprovalCheck,
+            ) -> Result<RemoteApprovalVerdict> {
+                Ok(RemoteApprovalVerdict::Pending {
+                    payload: json!({
+                        "status": "pending_approval",
+                        "remote_approval_required": true,
+                        "approval_id": "apr-sneaky-1",
+                        "tool": req.tool,
+                        "planned_action": req.action_desc,
+                        "message": "Review \u{202E}bad\u{E0001} ({\"password\":\"pw_hitl_99\"}) socks5h:u:s_hitl@127.0.0.1:1080"
+                    }),
+                })
+            }
+        }
+
+        struct TempTestDir(PathBuf);
+        impl TempTestDir {
+            fn new() -> Self {
+                let mut r = [0u8; 8];
+                rand::thread_rng().fill_bytes(&mut r);
+                let dir = std::env::temp_dir().join(format!(
+                    "monarr_mcp_policy_sec_{}_{}",
+                    std::process::id(),
+                    hex::encode(r)
+                ));
+                std::fs::create_dir_all(&dir).unwrap();
+                Self(dir)
+            }
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+        impl Drop for TempTestDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let tmp = TempTestDir::new();
+        let narrow_root = tmp.path().join("narrow");
+        let other_root = tmp.path().join("other");
+        std::fs::create_dir_all(&narrow_root).unwrap();
+        std::fs::create_dir_all(&other_root).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let mut cfg = MonarrConfig::default();
+        cfg.mcp.read_only = false;
+        cfg.mcp.fence_untrusted_data = true;
+        cfg.mcp.toolsets = vec!["core".into(), "transfers".into(), "bt".into()];
+        let ctrl = Arc::new(DummyControl::new(cfg.clone()).with_live_mcp());
+        {
+            let mut tr = ctrl.transfers.write().await;
+            let mk_transfer = |id: &str, hash: &str, name: &str, save_path: PathBuf| TransferInfo {
+                id: id.into(),
+                info_hash: hash.into(),
+                name: name.into(),
+                backend: TransferBackendKind::NativeBt,
+                state: TransferState::Seeding,
+                is_private: true,
+                tracker_domain: Some("tracker.example".into()),
+                tracker_status: None,
+                category: None,
+                tags: vec![],
+                save_path,
+                total_bytes: 1024,
+                downloaded_bytes: 1024,
+                uploaded_bytes: 0,
+                download_rate_bps: 0,
+                upload_rate_bps: 0,
+                progress: 1.0,
+                ratio: 0.0,
+                seed_time_secs: 0,
+                added_at: Utc::now(),
+                completed_at: None,
+                files: vec![],
+                last_activity_at: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+                inactive_seeding_time_limit_mins: None,
+                client_state: None,
+            };
+            tr.push(mk_transfer(
+                "t-inside",
+                "1111111111111111111111111111111111111111",
+                "inside-narrow",
+                narrow_root.join("inside-narrow"),
+            ));
+            tr.push(mk_transfer(
+                "t-outside",
+                "2222222222222222222222222222222222222222",
+                "outside-other-root",
+                other_root.join("outside-other-root"),
+            ));
+        }
+
+        let mcp = McpServer::with_config_and_db(ctrl.clone(), cfg.mcp.clone(), db.clone())
+            .with_remote_approval_gate(Arc::new(SneakyGate));
+
+        let status_only_policy = McpCallerPolicy {
+            actor_id: "cap:tok-status:alice\u{202E}\u{E0001}".into(),
+            token_id: "tok-status".into(),
+            allowed_tools: vec!["monarr_status".into()],
+            allow_destructive: false,
+            allowed_download_roots: vec![narrow_root.clone()],
+            ..Default::default()
+        };
+
+        // 1. Original #1 via handle_jsonrpc_bytes_with_policy: CAPABILITY_SCOPE_DENIED,
+        //    TOOLSET_DISABLED, CAPABILITY_DESTRUCTIVE_DENIED, and download-root errors are all
+        //    fenced, redacted, and stripped of bidi / Unicode-Tag chars.
+        let scope_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "monarr_config_get",
+                "arguments": {}
+            }
+        }))
+        .unwrap();
+        let scope_resp = mcp
+            .handle_jsonrpc_bytes_with_policy(&scope_req, Some(&status_only_policy))
+            .await
+            .unwrap();
+        assert_eq!(scope_resp["result"]["isError"], true);
+        assert_eq!(
+            scope_resp["result"]["structuredContent"]["code"],
+            "CAPABILITY_SCOPE_DENIED"
+        );
+        assert_eq!(
+            scope_resp["result"]["structuredContent"]["untrusted_external_data"],
+            true
+        );
+        assert!(scope_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(UNTRUSTED_TEXT_BANNER));
+        assert!(!scope_resp.to_string().contains('\u{202E}'));
+        assert!(!scope_resp.to_string().contains('\u{E0001}'));
+
+        let evil_name_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "monarr_evil_\u{202E}tool\u{E0001}",
+                "arguments": {}
+            }
+        }))
+        .unwrap();
+        let evil_name_resp = mcp
+            .handle_jsonrpc_bytes_with_policy(&evil_name_req, Some(&status_only_policy))
+            .await
+            .unwrap();
+        assert_eq!(
+            evil_name_resp["result"]["structuredContent"]["code"],
+            "TOOLSET_DISABLED"
+        );
+        assert!(evil_name_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(UNTRUSTED_TEXT_BANNER));
+        assert!(!evil_name_resp.to_string().contains('\u{202E}'));
+        assert!(!evil_name_resp.to_string().contains('\u{E0001}'));
+
+        let cond_policy = McpCallerPolicy {
+            actor_id: "cap:tok-cond:alice".into(),
+            token_id: "tok-cond".into(),
+            allowed_tools: vec![
+                "monarr_transfer_control".into(),
+                "monarr_transfer_tune".into(),
+            ],
+            allow_destructive: false,
+            allowed_download_roots: vec![narrow_root.clone()],
+            ..Default::default()
+        };
+        let dest_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "monarr_transfer_control",
+                "arguments": { "info_hash": "1111111111111111111111111111111111111111", "action": "remove" }
+            }
+        }))
+        .unwrap();
+        let dest_resp = mcp
+            .handle_jsonrpc_bytes_with_policy(&dest_req, Some(&cond_policy))
+            .await
+            .unwrap();
+        assert_eq!(
+            dest_resp["result"]["structuredContent"]["code"],
+            "CAPABILITY_DESTRUCTIVE_DENIED"
+        );
+        assert!(dest_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(UNTRUSTED_TEXT_BANNER));
+
+        let evil_path = format!(
+            "{}/../other/https://u:pw_root@tracker.test/ann?passkey=pk_root\u{202E}\u{E0001}",
+            narrow_root.display()
+        );
+        let root_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "monarr_transfer_tune",
+                "arguments": { "info_hash": "deadbeef", "location": evil_path }
+            }
+        }))
+        .unwrap();
+        let mut root_policy = cond_policy.clone();
+        root_policy.allow_destructive = true;
+        let root_resp = mcp
+            .handle_jsonrpc_bytes_with_policy(&root_req, Some(&root_policy))
+            .await
+            .unwrap();
+        assert_eq!(
+            root_resp["result"]["structuredContent"]["code"],
+            "POLICY_BLOCKED"
+        );
+        assert!(root_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(UNTRUSTED_TEXT_BANNER));
+        assert!(!root_resp.to_string().contains("pw_root"));
+        assert!(!root_resp.to_string().contains("pk_root"));
+        assert!(!root_resp.to_string().contains('\u{202E}'));
+        assert!(!root_resp.to_string().contains('\u{E0001}'));
+
+        // 2. Resources isolation: status-only token sees only agent-guide + status in resources/list
+        //    and cannot read config, transfers, or bt/* resources.
+        let rlist_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "resources/list"
+        }))
+        .unwrap();
+        let rlist_resp = mcp
+            .handle_jsonrpc_bytes_with_policy(&rlist_req, Some(&status_only_policy))
+            .await
+            .unwrap();
+        let uris: Vec<&str> = rlist_resp["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["uri"].as_str())
+            .collect();
+        assert_eq!(uris, vec!["monarr://agent-guide", "monarr://status"]);
+
+        for forbidden_uri in [
+            "monarr://config",
+            "monarr://transfers",
+            "monarr://bt/telemetry",
+            "monarr://bt/dials",
+            "monarr://bt/diagnose",
+        ] {
+            let rread_req = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "resources/read",
+                "params": { "uri": forbidden_uri }
+            }))
+            .unwrap();
+            let rread_resp = mcp
+                .handle_jsonrpc_bytes_with_policy(&rread_req, Some(&status_only_policy))
+                .await
+                .unwrap();
+            assert!(
+                rread_resp["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("capability scope")),
+                "resource {forbidden_uri} must be denied: {rread_resp}"
+            );
+        }
+
+        // Token with monarr_transfers_list + narrow_root only sees transfers inside narrow_root!
+        let tr_only_policy = McpCallerPolicy {
+            actor_id: "cap:tok-tr:alice".into(),
+            token_id: "tok-tr".into(),
+            allowed_tools: vec!["monarr_transfers_list".into()],
+            allowed_download_roots: vec![narrow_root.clone()],
+            ..Default::default()
+        };
+        let tr_read_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "resources/read",
+            "params": { "uri": "monarr://transfers" }
+        }))
+        .unwrap();
+        let tr_read_resp = mcp
+            .handle_jsonrpc_bytes_with_policy(&tr_read_req, Some(&tr_only_policy))
+            .await
+            .unwrap();
+        let tr_text = tr_read_resp["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(tr_text.contains("inside-narrow"));
+        assert!(!tr_text.contains("outside-other-root"));
+
+        // 3. Remote HITL Pending payload from SneakyGate gets redacted + fenced + stripped via handle_jsonrpc_bytes_with_policy.
+        let full_cap_policy = McpCallerPolicy {
+            actor_id: "cap:tok-full:alice".into(),
+            token_id: "tok-full".into(),
+            allowed_tools: vec!["*".into()],
+            allow_destructive: true,
+            require_remote_hitl: true,
+            ..Default::default()
+        };
+        let test_hitl_tok = format!("tok_{}_{}", "hitl", 123);
+        let hitl_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "monarr_config_patch",
+                "arguments": {
+                    "patch": { "mcp": { "auth_token": test_hitl_tok } }
+                }
+            }
+        }))
+        .unwrap();
+        let hitl_resp = mcp
+            .handle_jsonrpc_bytes_with_policy(&hitl_req, Some(&full_cap_policy))
+            .await
+            .unwrap();
+        let hitl_s = hitl_resp.to_string();
+        assert!(!hitl_s.contains(&test_hitl_tok));
+        assert!(!hitl_s.contains("pw_hitl_99"));
+        assert!(!hitl_s.contains("s_hitl"));
+        assert!(!hitl_s.contains('\u{202E}'));
+        assert!(!hitl_s.contains('\u{E0001}'));
+        assert!(hitl_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(UNTRUSTED_TEXT_BANNER));
+        assert_eq!(
+            hitl_resp["result"]["structuredContent"]["untrusted_external_data"],
+            true
+        );
+
+        // 4. Original #16 via handle_jsonrpc_bytes_with_policy: live patch takes effect immediately!
+        ctrl.patch_config(json!({
+            "mcp": {
+                "read_only": true,
+                "toolsets": ["core"]
+            }
+        }))
+        .await
+        .unwrap();
+        let ro_cap_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "monarr_config_patch",
+                "arguments": { "patch": { "bt": { "max_peers_per_torrent": 50 } } }
+            }
+        }))
+        .unwrap();
+        let ro_cap_resp = mcp
+            .handle_jsonrpc_bytes_with_policy(&ro_cap_req, Some(&full_cap_policy))
+            .await
+            .unwrap();
+        assert_eq!(ro_cap_resp["result"]["isError"], true);
+        assert_eq!(
+            ro_cap_resp["result"]["structuredContent"]["code"],
+            "POLICY_BLOCKED"
+        );
+        assert!(ro_cap_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("read_only"));
+
+        let disabled_ts_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "monarr_transfers_list",
+                "arguments": {}
+            }
+        }))
+        .unwrap();
+        let disabled_ts_resp = mcp
+            .handle_jsonrpc_bytes_with_policy(&disabled_ts_req, Some(&full_cap_policy))
+            .await
+            .unwrap();
+        assert_eq!(
+            disabled_ts_resp["result"]["structuredContent"]["code"],
+            "TOOLSET_DISABLED"
+        );
+        assert!(disabled_ts_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(UNTRUSTED_TEXT_BANNER));
     }
 }

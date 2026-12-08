@@ -119,6 +119,9 @@ fn redact_url_secrets_inner(raw_url: &str, depth: u8) -> String {
         return "[REDACTED_URL]".to_string();
     };
     let is_magnet = parsed.scheme().eq_ignore_ascii_case("magnet");
+    if !is_magnet && parsed.cannot_be_a_base() {
+        return format!("{}:[REDACTED_URL]", parsed.scheme());
+    }
     let is_socks = parsed.scheme().eq_ignore_ascii_case("socks5")
         || parsed.scheme().eq_ignore_ascii_case("socks5h");
 
@@ -311,6 +314,43 @@ fn find_url_start(text: &str) -> Option<(usize, bool)> {
         }
         if rem.len() >= 8 && rem[..8].eq_ignore_ascii_case(b"magnet:?") {
             return Some((i, true));
+        }
+        if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() {
+            let prefix_len = if rem.len() >= 8 && rem[..8].eq_ignore_ascii_case(b"socks5h:") {
+                Some(8)
+            } else if rem.len() >= 7 && rem[..7].eq_ignore_ascii_case(b"socks5:") {
+                Some(7)
+            } else if rem.len() >= 6 && rem[..6].eq_ignore_ascii_case(b"https:") {
+                Some(6)
+            } else if rem.len() >= 5 && rem[..5].eq_ignore_ascii_case(b"http:") {
+                Some(5)
+            } else if rem.len() >= 4 && rem[..4].eq_ignore_ascii_case(b"udp:") {
+                Some(4)
+            } else {
+                None
+            };
+            if let Some(plen) = prefix_len {
+                if let Some(&next) = rem.get(plen) {
+                    if !next.is_ascii_whitespace()
+                        && !matches!(next, b'\'' | b'"' | b')' | b']' | b'>' | b',')
+                    {
+                        let after = &text[i..];
+                        let end = find_embedded_url_end(after, false);
+                        let span = &after[..end];
+                        let span_lower = span.to_ascii_lowercase();
+                        if span.contains('@')
+                            || span_lower.contains("passkey=")
+                            || span_lower.contains("password=")
+                            || span_lower.contains("token=")
+                            || span_lower.contains("secret=")
+                            || span_lower.contains("authkey=")
+                            || span_lower.contains("apikey=")
+                        {
+                            return Some((i, false));
+                        }
+                    }
+                }
+            }
         }
     }
     None
@@ -540,8 +580,12 @@ pub fn redact_audit_detail(text: &str) -> String {
                 continue;
             }
             let prefix_trimmed = rest[..idx].trim_end();
-            let valid_boundary =
-                idx == 0 || prefix_trimmed.ends_with(':') || prefix_trimmed.ends_with('=');
+            let valid_boundary = idx == 0
+                || prefix_trimmed.ends_with(':')
+                || prefix_trimmed.ends_with('=')
+                || (ch == '{'
+                    && (prefix_trimmed.ends_with('(')
+                        || rest[..idx].ends_with(char::is_whitespace)));
             if !valid_boundary {
                 continue;
             }
@@ -576,6 +620,62 @@ pub fn redact_audit_detail(text: &str) -> String {
         }
     }
     out
+}
+
+/// Recursively redact both JSON secret fields/URLs and stringified JSON/URL details
+/// (such as `config_patch:{...}` or slashless `socks5h:user:pw@host`) embedded inside
+/// string values of a JSON `Value`.
+pub fn redact_json_value_deep(val: &mut serde_json::Value) {
+    redact_json_secrets(val);
+    redact_json_value_strings(val);
+}
+
+fn redact_json_value_strings(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::String(s) => {
+            *s = redact_audit_detail(s);
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                redact_json_value_strings(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                redact_json_value_strings(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Returns `true` if `ch` is a bidi override/isolate, Unicode Tag (`U+E0000..=U+E007F`),
+/// variation selector supplement, or zero-width invisible spoofing character.
+pub fn is_dangerous_invisible_or_bidi(ch: char) -> bool {
+    ('\u{202A}'..='\u{202E}').contains(&ch)
+        || ('\u{2066}'..='\u{2069}').contains(&ch)
+        || ('\u{E0000}'..='\u{E007F}').contains(&ch)
+        || ('\u{E0100}'..='\u{E01EF}').contains(&ch)
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200B}'
+                | '\u{200C}'
+                | '\u{200D}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Strip dangerous control (other than `\n`/`\t`), bidi, zero-width, and Unicode Tag
+/// characters from untrusted text while preserving arbitrary length (for audit/card text).
+pub fn strip_dangerous_invisible_and_control(text: &str) -> String {
+    text.chars()
+        .filter(|&ch| {
+            !((ch.is_control() && ch != '\n' && ch != '\t') || is_dangerous_invisible_or_bidi(ch))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -926,5 +1026,21 @@ mod tests {
             redact_embedded_urls("[http://alice:pw@[::1]:8080/api?passkey=pk1]"),
             "[http://[REDACTED]@[::1]:8080/api?passkey=REDACTED]"
         );
+
+        let slashless = "socks5h:alice:pw99@127.0.0.1:1080";
+        let slashless_url = redact_url_secrets(slashless);
+        assert!(!slashless_url.contains("alice") && !slashless_url.contains("pw99"));
+        assert_eq!(slashless_url, "socks5h:[REDACTED_URL]");
+        assert_eq!(redact_url_secrets(&slashless_url), slashless_url);
+
+        let slashless_prose = redact_audit_detail(
+            "invalid proxy_url 'socks5h:alice:pw99@127.0.0.1:1080': expected scheme://host[:port]",
+        );
+        assert!(!slashless_prose.contains("alice") && !slashless_prose.contains("pw99"));
+        assert!(slashless_prose.contains("socks5h:[REDACTED_URL]"));
+
+        let paren_json = redact_audit_detail(r#"Approval ({"password":"pw_hidden","ok":true})"#);
+        assert!(!paren_json.contains("pw_hidden"));
+        assert!(paren_json.contains("[REDACTED]"));
     }
 }

@@ -1,4 +1,4 @@
-use crate::McpServer;
+use crate::{McpCallerPolicy, McpServer};
 use monarr_core::{MonarrError, Result};
 use serde_json::{json, Value};
 
@@ -17,6 +17,19 @@ fn toolset_for_resource(uri: &str) -> Option<&'static str> {
         Some("transfers")
     } else {
         None
+    }
+}
+
+fn required_tool_for_resource(uri: &str) -> Option<&'static str> {
+    match uri {
+        "monarr://agent-guide" => None,
+        "monarr://status" => Some("monarr_status"),
+        "monarr://config" => Some("monarr_config_get"),
+        "monarr://bt/telemetry" => Some("monarr_bt_telemetry"),
+        "monarr://bt/dials" => Some("monarr_bt_dials_get"),
+        "monarr://bt/diagnose" => Some("monarr_bt_diagnose"),
+        "monarr://transfers" => Some("monarr_transfers_list"),
+        _ => None,
     }
 }
 
@@ -41,6 +54,13 @@ pub fn resources_list() -> Value {
 }
 
 pub(crate) fn resources_list_for_sets(toolsets: &[String]) -> Value {
+    resources_list_for_sets_and_policy(toolsets, None)
+}
+
+pub(crate) fn resources_list_for_sets_and_policy(
+    toolsets: &[String],
+    policy: Option<&McpCallerPolicy>,
+) -> Value {
     let all = [
         json!({
             "uri": "monarr://agent-guide",
@@ -89,7 +109,12 @@ pub(crate) fn resources_list_for_sets(toolsets: &[String]) -> Value {
         .into_iter()
         .filter(|entry| {
             let uri = entry.get("uri").and_then(Value::as_str).unwrap_or("");
-            toolset_for_resource(uri).is_none_or(|ts| is_toolset_enabled(ts, toolsets))
+            let toolset_ok =
+                toolset_for_resource(uri).is_none_or(|ts| is_toolset_enabled(ts, toolsets));
+            let policy_ok = policy.is_none_or(|p| {
+                required_tool_for_resource(uri).is_none_or(|tool| p.permits_tool(tool))
+            });
+            toolset_ok && policy_ok
         })
         .collect();
     json!({ "resources": filtered })
@@ -117,7 +142,16 @@ fn cap_bt_telemetry_preview(val: &mut Value) {
     }
 }
 
+#[allow(dead_code)]
 pub async fn read_resource(server: &McpServer, uri: &str) -> Result<Value> {
+    read_resource_with_policy(server, uri, None).await
+}
+
+pub async fn read_resource_with_policy(
+    server: &McpServer,
+    uri: &str,
+    policy: Option<&McpCallerPolicy>,
+) -> Result<Value> {
     if uri == "monarr://agent-guide" {
         return Ok(json!({
             "contents": [{
@@ -145,6 +179,26 @@ pub async fn read_resource(server: &McpServer, uri: &str) -> Result<Value> {
             )));
         }
     }
+    if let (Some(p), Some(req_tool)) = (policy, required_tool_for_resource(uri)) {
+        if !p.permits_tool(req_tool) {
+            server
+                .audit(
+                    uri,
+                    "capability_resource_scope",
+                    false,
+                    false,
+                    "denied",
+                    &format!(
+                        "actor '{}' denied resource '{uri}' (requires '{req_tool}')",
+                        p.actor_id
+                    ),
+                )
+                .await;
+            return Err(MonarrError::Policy(format!(
+                "resource '{uri}' is not permitted by caller capability scope (requires '{req_tool}')"
+            )));
+        }
+    }
     let control = &server.control;
     let mut content = match uri {
         "monarr://status" => control.status_json().await?,
@@ -157,7 +211,12 @@ pub async fn read_resource(server: &McpServer, uri: &str) -> Result<Value> {
         "monarr://bt/dials" => control.bt_native_dials_get().await?,
         "monarr://bt/diagnose" => control.bt_native_diagnose().await?,
         "monarr://transfers" => {
-            let transfers = control.list_transfers().await?;
+            let mut transfers = control.list_transfers().await?;
+            if let Some(p) = policy {
+                if !p.allowed_download_roots.is_empty() {
+                    transfers.retain(|t| p.is_download_path_allowed(&t.save_path));
+                }
+            }
             let total = transfers.len();
             let truncated = total > MAX_RESOURCE_TRANSFERS;
             let page: Vec<Value> = transfers

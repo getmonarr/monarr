@@ -3909,6 +3909,122 @@ resume_dir = "{}"
         let after_json: Value = after_revoke.json().await.unwrap();
         assert_eq!(after_json["error"], "capability_revoked");
 
+        // 11. Remote HITL Pending preview, PendingApprovalRecord in SQLite, and SemanticCard::A2aApprovalRequest
+        //     must all redact non-URL JSON secrets & slashless proxy credentials and strip bidi/Unicode-Tag chars.
+        let admin_claims = build_preset_claims(PresetClaimOptions {
+            preset: CapabilityPreset::Operator,
+            token_id: "tok-hitl-admin-1".into(),
+            parent_token_id: None,
+            issuer_domain: cfg.capmail.node_domain.clone(),
+            subject: "admin@muddle.example".into(),
+            ttl_secs: 600,
+            override_tools: None,
+            override_http_scopes: None,
+            override_download_roots: None,
+            override_allow_destructive: Some(true),
+            require_remote_hitl: true,
+        })
+        .unwrap();
+        let admin_tok = encode_cap_token(&mint_capability(&key, admin_claims).unwrap()).unwrap();
+        let patch_tok_val = format!("tok_{}_{}", "hitl", 999);
+        let patch_pending: Value = client
+            .post(format!("{base_url}/mcp"))
+            .bearer_auth(&admin_tok)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_config_patch",
+                    "arguments": {
+                        "patch": {
+                            "mcp": { "auth_token": patch_tok_val },
+                            "bt": { "proxy_url": "socks5h:alice:pw_hitl_999@127.0.0.1:1080" },
+                            "daemon": { "blocked_trackers": ["evil\u{202E}\u{E0001}.example"] }
+                        }
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(patch_pending["result"]["isError"], false);
+        assert_eq!(
+            patch_pending["result"]["structuredContent"]["remote_approval_required"],
+            true
+        );
+        assert_eq!(
+            patch_pending["result"]["structuredContent"]["untrusted_external_data"],
+            true
+        );
+        assert!(patch_pending["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[UNTRUSTED EXTERNAL DATA"));
+        let patch_pending_s = patch_pending.to_string();
+        for forbidden in [
+            patch_tok_val.as_str(),
+            "pw_hitl_999",
+            "alice",
+            "\u{202E}",
+            "\u{E0001}",
+        ] {
+            assert!(
+                !patch_pending_s.contains(forbidden),
+                "Pending HITL payload leaked {forbidden:?}: {patch_pending_s}"
+            );
+        }
+        let aid_patch = patch_pending["result"]["structuredContent"]["approval_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let rec_val = control
+            .db
+            .get_kv(&format!("capmail:approval:{aid_patch}"))
+            .await
+            .unwrap()
+            .expect("pending approval record stored in SQLite");
+        let rec_s = rec_val.to_string();
+        for forbidden in [
+            patch_tok_val.as_str(),
+            "pw_hitl_999",
+            "alice",
+            "\u{202E}",
+            "\u{E0001}",
+        ] {
+            assert!(
+                !rec_s.contains(forbidden),
+                "PendingApprovalRecord leaked {forbidden:?}: {rec_s}"
+            );
+        }
+        {
+            let cards = muddle_state.delivered_cards.lock().await;
+            let delivered_summary = cards
+                .iter()
+                .find_map(|(_, c)| match c {
+                    SemanticCard::A2aApprovalRequest {
+                        task_id, summary, ..
+                    } if task_id == &aid_patch => Some(summary.clone()),
+                    _ => None,
+                })
+                .expect("expected A2aApprovalRequest card for config_patch");
+            for forbidden in [
+                patch_tok_val.as_str(),
+                "pw_hitl_999",
+                "alice",
+                "\u{202E}",
+                "\u{E0001}",
+            ] {
+                assert!(
+                    !delivered_summary.contains(forbidden),
+                    "A2aApprovalRequest leaked {forbidden:?}: {delivered_summary}"
+                );
+            }
+        }
+
         server_task.abort();
         muddle_task.abort();
     }
@@ -5079,6 +5195,11 @@ allow_private_endpoints = true
             .find(|c| c["name"] == "network_kill_switch")
             .unwrap();
         assert_eq!(ks_err["status"], "error");
+        let doc_bad_proxy_s = doc_bad_proxy.to_string();
+        assert!(
+            !doc_bad_proxy_s.contains("pw99") && !doc_bad_proxy_s.contains("alice"),
+            "doctor network_kill_switch leaked slashless proxy credentials: {doc_bad_proxy_s}"
+        );
 
         server_task.abort();
     }

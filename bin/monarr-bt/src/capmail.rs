@@ -9,7 +9,11 @@ use monarr_capmail::{
     DiscoveredCapMailPeer, InMemoryRevocationChecker, PinnedCapMailPeer, SemanticCard,
     SignedCapabilityToken, MAX_OUTBOUND_POW_BITS,
 };
-use monarr_core::secret::redact_embedded_urls;
+use monarr_core::secret::{redact_audit_detail, strip_dangerous_invisible_and_control};
+
+fn redact_capmail_detail(raw: &str) -> String {
+    strip_dangerous_invisible_and_control(&redact_audit_detail(raw))
+}
 use monarr_core::{ModuleState, MonarrError, MonarrEvent, Result};
 use monarr_db::Database;
 use monarr_mcp::{McpCallerPolicy, RemoteApprovalCheck, RemoteApprovalGate, RemoteApprovalVerdict};
@@ -663,7 +667,7 @@ impl CapMailRuntime {
             token_id: effective_token_id.to_string(),
             actor_id: effective_actor_id.to_string(),
             tool: tool.to_string(),
-            action_desc: redact_embedded_urls(action_desc),
+            action_desc: redact_capmail_detail(action_desc),
             args_sha256: matching_digest.to_string(),
             created_at: now,
             expires_at: card_expires_at.unwrap_or_else(|| now + ChronoDuration::seconds(60)),
@@ -891,7 +895,7 @@ impl CapMailRuntime {
             Err(e) => {
                 return (
                     false,
-                    Some(redact_embedded_urls(&format!(
+                    Some(redact_capmail_detail(&format!(
                         "CAPMail client init failed: {e}"
                     ))),
                 );
@@ -928,7 +932,7 @@ impl CapMailRuntime {
                     Err(e) => {
                         return (
                             false,
-                            Some(redact_embedded_urls(&format!(
+                            Some(redact_capmail_detail(&format!(
                                 "CAPMail peer probe failed: {e}"
                             ))),
                         );
@@ -942,7 +946,7 @@ impl CapMailRuntime {
             Err(e) => {
                 return (
                     false,
-                    Some(redact_embedded_urls(&format!(
+                    Some(redact_capmail_detail(&format!(
                         "invalid muddle_capability_token_json: {e}"
                     ))),
                 );
@@ -977,7 +981,7 @@ impl CapMailRuntime {
             }
             Err(e) => (
                 false,
-                Some(redact_embedded_urls(&format!(
+                Some(redact_capmail_detail(&format!(
                     "CAPMail delivery failed: {e}"
                 ))),
             ),
@@ -1036,7 +1040,7 @@ impl CapMailRuntime {
                 .muddle_base_url
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .map(redact_embedded_urls),
+                .map(redact_capmail_detail),
             muddle_server_pubkey_b64: cfg
                 .muddle_server_pubkey_b64
                 .as_deref()
@@ -1118,8 +1122,8 @@ impl CapMailRuntime {
         }
 
         let card = SemanticCard::Markdown {
-            subject: Some(redact_embedded_urls(&raw_subject)),
-            text: redact_embedded_urls(&raw_body),
+            subject: Some(redact_capmail_detail(&raw_subject)),
+            text: redact_capmail_detail(&raw_body),
         };
         let (ok, err_opt) = self
             .deliver_card_to_peer(&cfg, rcpt, &card, "monarr-bt operational alert")
@@ -1130,7 +1134,7 @@ impl CapMailRuntime {
             let mut state = self.alert_state.write().unwrap_or_else(|e| e.into_inner());
             state.last_alert_at = Some(now_utc);
             state.last_alert_ok = Some(ok);
-            state.last_alert_error = err_opt.as_deref().map(redact_embedded_urls);
+            state.last_alert_error = err_opt.as_deref().map(redact_capmail_detail);
         }
         if ok {
             self.alerts_sent.fetch_add(1, Ordering::Relaxed);
@@ -1271,9 +1275,9 @@ impl RemoteApprovalGate for CapMailRuntime {
         let now = Utc::now();
         let expires_at = now + ChronoDuration::seconds(cfg.approval_ttl_secs as i64);
         let approval_id = format!("apr-{}", random_hex_16());
-        let redacted_action_desc = redact_embedded_urls(&req.action_desc);
-        let redacted_message = redact_embedded_urls(&req.message);
-        let summary = redact_embedded_urls(&format!(
+        let redacted_action_desc = redact_capmail_detail(&req.action_desc);
+        let redacted_message = redact_capmail_detail(&req.message);
+        let summary = redact_capmail_detail(&format!(
             "Approval requested for tool '{}' ({}) by '{}' [node={} args_sha256={}] — {}",
             req.tool,
             redacted_action_desc,
@@ -1564,7 +1568,7 @@ pub async fn probe_muddle_peer_with_config(
     client
         .probe_peer(&domain, base_url.as_deref(), pinned_pk.as_deref())
         .await
-        .map_err(|e| MonarrError::Network(redact_embedded_urls(&e.to_string())))
+        .map_err(|e| MonarrError::Network(redact_capmail_detail(&e.to_string())))
 }
 
 pub fn random_hex_16() -> String {
@@ -1603,7 +1607,7 @@ pub async fn persist_revocation_in_db(
         reason: reason
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(redact_embedded_urls),
+            .map(redact_capmail_detail),
         revoked_at: Utc::now(),
         revoked_by: revoked_by.trim().to_string(),
     };

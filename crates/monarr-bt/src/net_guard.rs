@@ -2126,6 +2126,11 @@ mod tests {
             .to_string();
         assert!(!secret_err.contains("SUPER_SECRET"));
 
+        let slashless_secret_err = validate_proxy_url("socks5h:alice:pw99@127.0.0.1:1080")
+            .unwrap_err()
+            .to_string();
+        assert!(!slashless_secret_err.contains("pw99") && !slashless_secret_err.contains("alice"));
+
         let cfg = BtNativeConfig {
             proxy_url: Some("socks5h:127.0.0.1:1080".into()),
             ..Default::default()
