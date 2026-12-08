@@ -120,7 +120,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 ab_glyph = "0.2"
 
 # Crypto, secrets & IDs
-argon2 = "0.5"
+argon2 = "0.6"
 zeroize = { version = "1", features = ["derive"] }
 ring = "0.17"
 blake3 = { version = "1", default-features = false, features = ["pure"] }
