@@ -290,8 +290,12 @@ impl Bitfield {
         self.count_ones() == self.piece_count
     }
 
+    pub fn byte_at(&self, byte_idx: usize) -> u8 {
+        self.bytes.get(byte_idx).copied().unwrap_or(0)
+    }
+
     pub fn is_byte_full(&self, byte_idx: usize) -> bool {
-        self.bytes.get(byte_idx).copied() == Some(0xFF)
+        self.byte_at(byte_idx) == 0xFF
     }
 
     pub fn as_bytes(&self) -> &[u8] {

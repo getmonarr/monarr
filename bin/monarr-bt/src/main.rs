@@ -491,6 +491,7 @@ fn cmd_init_with_topology(
     qbit_url_base: &str,
     remote_mode: bool,
 ) -> Result<()> {
+    #[cfg(not(feature = "bt-public-bench"))]
     if monarr_bt::PUBLIC_DISCOVERY_COMPILED {
         bail!("refusing init: binary was compiled with bt-public-discovery enabled");
     }
@@ -746,6 +747,10 @@ async fn cmd_serve(config_path: &Path, qbit_override: Option<bool>) -> Result<()
         qbit_enabled = bundle.cfg.qbit.enabled,
         qbit_url_base = %bundle.cfg.qbit.url_base,
         "monarr-bt standalone daemon started"
+    );
+    #[cfg(feature = "bt-public-bench")]
+    tracing::warn!(
+        "NON-PRODUCTION SOAK/BENCH BUILD ACTIVE: bt-public-bench compiled with bt-public-discovery (public DHT/PEX/WebSeed allowed; private=1 torrents hard-quarantined)"
     );
 
     let serve_res =
@@ -1696,10 +1701,9 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
     use monarr_capmail::SemanticCard;
-    use monarr_core::{
-        AddTransferRequest, DeletePolicy, ModuleId, MonarrError, SecretString, TransferAction,
-        TransferSource,
-    };
+    use monarr_core::{AddTransferRequest, MonarrError, SecretString, TransferSource};
+    #[cfg(not(feature = "bt-public-bench"))]
+    use monarr_core::{DeletePolicy, ModuleId, TransferAction};
     use monarr_kernel::ControlPlane;
     use monarr_metainfo::bencode::BencodeValue;
     use std::collections::BTreeMap;
@@ -1862,6 +1866,7 @@ mod tests {
         assert!(qbit_loaded.effective_qbit_password().is_some());
     }
 
+    #[cfg(not(feature = "bt-public-bench"))]
     #[tokio::test]
     async fn control_plane_enforces_private_only_blocked_trackers_and_path_containment() {
         let tmp = TempDirGuard::new("policy");
@@ -2088,6 +2093,7 @@ mod tests {
             .expect("remove torrent cleanly");
     }
 
+    #[cfg(not(feature = "bt-public-bench"))]
     #[tokio::test]
     async fn http_mcp_enforces_auth_headers_and_exposes_only_core_bt_transfers_tools() {
         let tmp = TempDirGuard::new("http");
@@ -2428,6 +2434,7 @@ mod tests {
         server_task.abort();
     }
 
+    #[cfg(not(feature = "bt-public-bench"))]
     fn sample_large_torrent_bytes(name: &str, announce: &str, piece_count: usize) -> Vec<u8> {
         let mut info = BTreeMap::new();
         info.insert(
@@ -2607,6 +2614,7 @@ mod tests {
         server_task.abort();
     }
 
+    #[cfg(not(feature = "bt-public-bench"))]
     #[tokio::test]
     async fn qbit_standalone_enforces_private_ssrf_savepath_large_torrent_hardlink_and_maindata() {
         let tmp = TempDirGuard::new("qbit-policy");
@@ -3084,6 +3092,7 @@ resume_dir = "{}"
         (control, mcp, capmail, cfg, router)
     }
 
+    #[cfg(not(feature = "bt-public-bench"))]
     #[tokio::test]
     async fn cap1_auth_before_parse_scopes_attenuation_download_roots_and_revocation() {
         let tmp = TempDirGuard::new("cap1-auth");
@@ -3397,6 +3406,7 @@ resume_dir = "{}"
         server_task.abort();
     }
 
+    #[cfg(not(feature = "bt-public-bench"))]
     #[tokio::test]
     async fn capmail_remote_hitl_approval_approve_deny_deny_and_revoke_replay_409_and_mismatch() {
         use monarr_capmail::{canonical_args_sha256, sign_approval_decision, DaemonEd25519Key};
@@ -4719,6 +4729,7 @@ allow_private_endpoints = true
         s2.abort();
     }
 
+    #[cfg(not(feature = "bt-public-bench"))]
     #[tokio::test]
     async fn control_plane_hardens_runtime_patch_live_mcp_peer_bans_and_auto_tmm_categories() {
         let tmp = TempDirGuard::new("ctrl-hardening");
@@ -4904,6 +4915,7 @@ allow_private_endpoints = true
         assert!(matches!(tune_err, MonarrError::Policy(_)));
     }
 
+    #[cfg(not(feature = "bt-public-bench"))]
     #[tokio::test]
     async fn qbit_live_password_rotation_and_guarded_remote_url_fetch_work_end_to_end() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -5282,6 +5294,7 @@ allow_private_endpoints = true
         shutdown_standalone_bundle(&bundle).await;
     }
 
+    #[cfg(not(feature = "bt-public-bench"))]
     #[tokio::test]
     async fn cli_http_helpers_report_non_json_errors_and_add_large_torrent_over_1_5_mib() {
         use axum::response::IntoResponse;
@@ -5377,5 +5390,159 @@ allow_private_endpoints = true
         .expect("adding >1.5 MiB .torrent over HTTP MCP must succeed with 24 MiB limit");
         assert_eq!(control.list_transfers().await.unwrap().len(), 1);
         srv.abort();
+    }
+
+    #[cfg(feature = "bt-public-bench")]
+    #[tokio::test]
+    async fn bt_public_bench_soak_mode_allows_public_and_quarantines_private_torrents() {
+        let tmp = TempDirGuard::new("pub-bench-soak");
+        let token = generate_hex_token_32();
+        let data_dir = tmp.path.join("data");
+        let dl_dir = tmp.path.join("downloads");
+        let resume_dir = tmp.path.join("resume");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        std::fs::create_dir_all(&resume_dir).unwrap();
+
+        let raw_cfg = format!(
+            "[daemon]\ndata_dir = \"{}\"\ndownload_roots = [\"{}\"]\ndeployment_mode = \"local\"\nrequire_private_torrents = false\n\n[bt]\nlisten_addr = \"127.0.0.1:0\"\ndownload_dir = \"{}\"\nresume_dir = \"{}\"\nprivate_tracker_mode = \"public_allowed\"\nrequire_private_torrents = false\nenable_dht_public = true\nenable_pex_public = true\nenable_lsd_public = false\nenable_webseeds_public = true\n\n[mcp]\nauth_token = \"{token}\"\n\n[capmail]\nenabled = false\n",
+            data_dir.display(),
+            dl_dir.display(),
+            dl_dir.display(),
+            resume_dir.display(),
+        );
+        let cfg = StandaloneBtConfig::from_toml_str(&raw_cfg)
+            .expect("bt-public-bench soak config loads and validates");
+        let cfg_path = tmp.path.join("monarr-bt.toml");
+        std::fs::write(&cfg_path, &raw_cfg).unwrap();
+
+        let db = Database::open(&cfg.db_path()).expect("open db");
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let cancel = CancellationToken::new();
+        let control =
+            StandaloneBtControlPlane::new(cfg.clone(), db.clone(), storage, events, cancel)
+                .await
+                .expect("build local soak control plane");
+        let capmail = CapMailRuntime::new(
+            Arc::clone(&control.capmail_cfg),
+            cfg.capmail_key_path(),
+            db.clone(),
+            cfg.capmail_active(),
+        )
+        .await
+        .expect("build inactive capmail runtime");
+        let mcp = Arc::new(McpServer::with_config_and_db(
+            control.clone(),
+            cfg.mcp.clone(),
+            db,
+        ));
+        let router = build_router(
+            HttpState::new(
+                Arc::clone(&control),
+                Arc::clone(&mcp),
+                Arc::clone(&capmail),
+                Some(cfg_path.clone()),
+            ),
+            &cfg,
+        );
+        assert!(
+            !data_dir.join(".capmail.key").exists(),
+            "local soak deploy must never create .capmail.key"
+        );
+        assert!(!cfg.capmail_active());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let cap_404 = client
+            .get(format!("{base_url}/api/v1/capmail/status"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cap_404.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let hz: Value = client
+            .get(format!("{base_url}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hz["status"], "ok");
+        assert_eq!(hz["public_discovery_compiled"], true);
+        assert_eq!(hz["engine_ok"], true);
+
+        let doc = get_authed_json(&format!("{base_url}/api/v1/doctor"), Some(&token))
+            .await
+            .unwrap();
+        let zero_disc = doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "compile_time_zero_discovery")
+            .expect("doctor must include compile_time_zero_discovery");
+        assert_eq!(zero_disc["status"], "warn");
+        assert!(zero_disc["detail"]
+            .as_str()
+            .unwrap()
+            .contains("public_bench_soak_mode=true"));
+
+        let priv_bytes =
+            sample_torrent_bytes("priv-quarantined", "https://good.tracker/announce", true);
+        let priv_err = control
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::TorrentBytes(priv_bytes),
+                save_path: None,
+                category: None,
+                tags: vec![],
+                paused: true,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            priv_err.to_string().contains("hard-blocked")
+                || matches!(priv_err, MonarrError::Policy(_))
+        );
+
+        let pub_bytes =
+            sample_torrent_bytes("pub-legal-iso", "https://public.example/announce", false);
+        let added = control
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::TorrentBytes(pub_bytes),
+                save_path: None,
+                category: None,
+                tags: vec![],
+                paused: true,
+                skip_hash_check: false,
+                preferred_backend: None,
+                tracker_hint: None,
+                auto_tmm: None,
+                content_layout: None,
+                preferred_backend_name: None,
+                initial_file_priorities: None,
+                ratio_limit: None,
+                seeding_time_limit_mins: None,
+            })
+            .await
+            .expect("public torrent adds cleanly under bt-public-bench");
+        assert!(!added.info_hash.is_empty());
+
+        server_task.abort();
     }
 }

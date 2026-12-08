@@ -988,7 +988,7 @@ impl CapMailRuntime {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "bt-public-bench")))]
     pub async fn probe_muddle_peer(
         &self,
         domain_override: Option<&str>,

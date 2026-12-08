@@ -303,6 +303,7 @@ impl StandaloneBtConfig {
 
     /// Validate security, network-bind, private-tracker, and path invariants fail-closed.
     pub fn validate(&mut self) -> Result<()> {
+        #[cfg(not(feature = "bt-public-bench"))]
         if monarr_bt::PUBLIC_DISCOVERY_COMPILED {
             return Err(MonarrError::Policy(
                 "refusing startup: binary was compiled with bt-public-discovery enabled; rebuild monarr-bt with default-features = false"
@@ -1034,7 +1035,10 @@ mod tests {
     #[test]
     fn default_config_is_private_only_and_validates() {
         let mut cfg = StandaloneBtConfig::default();
+        #[cfg(not(feature = "bt-public-bench"))]
         assert!(!std::hint::black_box(monarr_bt::PUBLIC_DISCOVERY_COMPILED));
+        #[cfg(feature = "bt-public-bench")]
+        assert!(std::hint::black_box(monarr_bt::PUBLIC_DISCOVERY_COMPILED));
         assert!(cfg.daemon.require_private_torrents);
         assert!(cfg.bt.require_private_torrents);
         assert!(cfg.bt.use_default_strict_whitelist);
@@ -1492,5 +1496,45 @@ peer_id_prefix = "-qB5040-"
         let mut bad = cfg.clone();
         bad.capmail.muddle_capability_token_json = Some(SecretString::new("{invalid json"));
         assert!(bad.validate().is_err());
+    }
+
+    #[cfg(feature = "bt-public-bench")]
+    #[test]
+    fn public_bench_soak_config_validates_with_local_mode() {
+        let raw = r#"
+[daemon]
+data_dir = "/tmp/monarr-bt-soak-unit"
+http_bind = "127.0.0.1:18790"
+deployment_mode = "local"
+require_private_torrents = false
+
+[bt]
+listen_addr = "0.0.0.0:16881"
+private_tracker_mode = "public_allowed"
+require_private_torrents = false
+enable_dht_public = true
+enable_pex_public = true
+enable_lsd_public = false
+enable_webseeds_public = true
+min_free_disk_gib = 100.0
+
+[capmail]
+enabled = false
+"#;
+        let cfg = StandaloneBtConfig::from_toml_str(raw)
+            .expect("bt-public-bench soak TOML should validate");
+        assert!(std::hint::black_box(monarr_bt::PUBLIC_DISCOVERY_COMPILED));
+        assert_eq!(cfg.daemon.deployment_mode, DeploymentMode::Local);
+        assert!(!cfg.capmail_active());
+        assert!(!cfg.daemon.require_private_torrents);
+        assert!(!cfg.bt.require_private_torrents);
+        assert_eq!(
+            cfg.bt.private_tracker_mode,
+            PrivateTrackerMode::PublicAllowed
+        );
+        assert!(cfg.bt.enable_dht_public);
+        assert!(cfg.bt.enable_pex_public);
+        assert!(!cfg.bt.enable_lsd_public);
+        assert!(cfg.bt.enable_webseeds_public);
     }
 }
