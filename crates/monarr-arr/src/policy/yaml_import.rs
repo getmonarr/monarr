@@ -706,10 +706,7 @@ sonarr:
         assert!(mv.delete_old_custom_formats);
         assert_eq!(mv.quality_definition_type.as_deref(), Some("movie"));
         assert_eq!(mv.naming_preset_json["preferred_ratio"], 0.75);
-        assert_eq!(
-            mv.quality_profiles_json[0]["name"],
-            "HD-720p First Movies"
-        );
+        assert_eq!(mv.quality_profiles_json[0]["name"], "HD-720p First Movies");
 
         let oversized = "x".repeat(MAX_RECYCLARR_YAML_BYTES + 1);
         assert!(parse_recyclarr_yaml(&oversized, "TRaSH-Guides/Guides", "master").is_err());

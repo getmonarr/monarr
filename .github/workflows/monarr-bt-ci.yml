@@ -15,6 +15,7 @@ on:
       - crates/monarr-kernel/**
       - crates/monarr-metainfo/**
       - crates/monarr-mcp/**
+      - crates/monarr-capmail/**
       - crates/monarr-scoring/**
       - crates/monarr-storage/**
       - bin/monarr-bt/**
@@ -36,6 +37,7 @@ on:
       - crates/monarr-kernel/**
       - crates/monarr-metainfo/**
       - crates/monarr-mcp/**
+      - crates/monarr-capmail/**
       - crates/monarr-scoring/**
       - crates/monarr-storage/**
       - bin/monarr-bt/**

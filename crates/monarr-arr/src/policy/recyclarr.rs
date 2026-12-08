@@ -2347,14 +2347,10 @@ radarr:
             .iter()
             .any(|c| c.trash_id.as_deref() == Some("496f355514737f7d83bf7aa4d24f8169")));
 
-        let qp = resolve_quality_profile_identifier(
-            &db,
-            MediaKind::Movie,
-            "HD-720p First Movies",
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let qp = resolve_quality_profile_identifier(&db, MediaKind::Movie, "HD-720p First Movies")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             qp.profile
                 .format_scores

@@ -4549,7 +4549,9 @@ mod tests {
 
         // vHost 396 arrives without INVITE/SAJOIN: client retries JOIN once after 1s settle.
         srv_w
-            .write_all(b":irc.test 396 testusr testusr.member.example :is now your displayed host\r\n")
+            .write_all(
+                b":irc.test 396 testusr testusr.member.example :is now your displayed host\r\n",
+            )
             .await
             .unwrap();
         srv_w.flush().await.unwrap();
