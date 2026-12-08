@@ -2258,6 +2258,20 @@ impl SwarmCoordinator {
                 None if policy.is_private && prepared.event == AnnounceEvent::Stopped => {
                     rotate_from_tier(&live_urls).into_iter().take(1).collect()
                 }
+                None if !policy.is_private && prepared.event == AnnounceEvent::Stopped => {
+                    if let Some(act) = prev_active_url.as_deref() {
+                        if let Some((idx, u)) = live_urls.iter().find(|(_, u)| u == act) {
+                            vec![(*idx, u.clone())]
+                        } else {
+                            if let Ok(mut tr) = entry.tracker.lock() {
+                                tr.abandon_session();
+                            }
+                            return None;
+                        }
+                    } else {
+                        rotate_from_tier(&live_urls).into_iter().take(1).collect()
+                    }
+                }
                 None => rotate_from_tier(&live_urls),
             };
 
@@ -10689,6 +10703,7 @@ mod tests {
         srv.abort();
     }
 
+    #[cfg(not(feature = "bt-public-discovery"))]
     #[tokio::test]
     async fn swarm_announce_respects_dynamic_blocked_trackers_and_strict_whitelist_toggle() {
         use monarr_metainfo::bencode::BencodeValue;
@@ -10904,5 +10919,141 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn public_stopped_announce_keeps_active_tier_affinity_without_secondary_clobber() {
+        use monarr_metainfo::bencode::BencodeValue;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let ln1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = ln1.local_addr().unwrap();
+        let hits1 = Arc::new(AtomicUsize::new(0));
+        let hits1_c = Arc::clone(&hits1);
+        let srv1 = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = ln1.accept().await else {
+                    break;
+                };
+                hits1_c.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let body = b"d8:intervali1800e8:completei10e5:peers0:e";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.write_all(body).await;
+            }
+        });
+
+        let ln2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = ln2.local_addr().unwrap();
+        let hits2 = Arc::new(AtomicUsize::new(0));
+        let hits2_c = Arc::clone(&hits2);
+        let srv2 = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = ln2.accept().await else {
+                    break;
+                };
+                hits2_c.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BtNativeConfig {
+            resume_dir: dir.path().join("res"),
+            download_dir: dir.path().join("dl"),
+            private_tracker_mode: PrivateTrackerMode::PublicAllowed,
+            require_private_torrents: false,
+            ssrf_mitigation: false,
+            ..Default::default()
+        };
+        let coord = SwarmCoordinator::new(
+            cfg.clone(),
+            *b"-MN0100-123456789044",
+            Client::builder().no_proxy().build().unwrap(),
+            DiskIoEngine::new(64 * 1024),
+            EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            Arc::new(BtTelemetryCounters::default()),
+            Arc::new(BtTuningDials::default()),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let url1 = format!("http://{addr1}/announce");
+        let url2 = format!("http://{addr2}/announce");
+        let mut info = BTreeMap::new();
+        info.insert(
+            b"name".to_vec(),
+            BencodeValue::Bytes(b"pub-ubuntu.iso".to_vec()),
+        );
+        info.insert(b"length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+        info.insert(b"pieces".to_vec(), BencodeValue::Bytes(vec![0xBB; 20]));
+        let mut root = BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(url1.as_bytes().to_vec()),
+        );
+        root.insert(
+            b"announce-list".to_vec(),
+            BencodeValue::List(vec![
+                BencodeValue::List(vec![BencodeValue::Bytes(url1.as_bytes().to_vec())]),
+                BencodeValue::List(vec![BencodeValue::Bytes(url2.as_bytes().to_vec())]),
+            ]),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        let meta = TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+        let policy = SwarmPolicy::derive(&meta, &cfg);
+        let entry = Arc::new(TorrentRuntimeEntry::new(
+            meta,
+            policy,
+            dir.path().join("dl"),
+            None,
+            vec![],
+            TransferState::Downloading,
+            Bitfield::new(1),
+            0,
+            0,
+            0,
+            None,
+            Utc::now(),
+            None,
+            0,
+            0,
+            false,
+        ));
+
+        let st_res = coord
+            .announce_event(&entry, AnnounceEvent::Started, true)
+            .await;
+        assert!(st_res.as_deref().is_some_and(|s| s.starts_with("ok ")));
+        assert_eq!(hits1.load(Ordering::SeqCst), 1);
+        assert_eq!(hits2.load(Ordering::SeqCst), 0);
+
+        let stop_res = coord
+            .announce_event(&entry, AnnounceEvent::Stopped, true)
+            .await;
+        assert!(
+            stop_res.as_deref().is_some_and(|s| s.starts_with("ok ")),
+            "Stopped should hit active tier 1 cleanly instead of tier 2, got {stop_res:?}"
+        );
+        assert_eq!(hits1.load(Ordering::SeqCst), 2);
+        assert_eq!(hits2.load(Ordering::SeqCst), 0);
+
+        srv1.abort();
+        srv2.abort();
     }
 }

@@ -103,6 +103,25 @@ async fn read_webseed_body_capped(
     Ok(raw)
 }
 
+enum WebSeedFetchErr {
+    PermanentHttp(reqwest::StatusCode),
+    Retryable(MonarrError),
+}
+
+impl WebSeedFetchErr {
+    #[cfg(test)]
+    fn into_monarr(self) -> MonarrError {
+        match self {
+            Self::PermanentHttp(status) => MonarrError::Transfer {
+                backend: "native_bt".into(),
+                message: format!("webseed HTTP {status}"),
+            },
+            Self::Retryable(err) => err,
+        }
+    }
+}
+
+#[cfg(test)]
 async fn fetch_range_bytes(
     coord: &SwarmCoordinator,
     url: &str,
@@ -110,15 +129,27 @@ async fn fetch_range_bytes(
     len: usize,
     piece_len: usize,
 ) -> Result<Vec<u8>> {
+    fetch_range_bytes_classified(coord, url, start, len, piece_len)
+        .await
+        .map_err(WebSeedFetchErr::into_monarr)
+}
+
+async fn fetch_range_bytes_classified(
+    coord: &SwarmCoordinator,
+    url: &str,
+    start: u64,
+    len: usize,
+    piece_len: usize,
+) -> std::result::Result<Vec<u8>, WebSeedFetchErr> {
     if len == 0 {
         return Ok(Vec::new());
     }
     if net_guard::non_empty_opt(coord.cfg.proxy_url.as_deref())
         .is_some_and(net_guard::is_socks5_proxy)
     {
-        return Err(MonarrError::Policy(
+        return Err(WebSeedFetchErr::Retryable(MonarrError::Policy(
             "BEP-19 WebSeed disabled under SOCKS5 proxy kill-switch".into(),
-        ));
+        )));
     }
     let end = start + (len as u64) - 1;
     let resp = coord
@@ -129,18 +160,21 @@ async fn fetch_range_bytes(
         .send()
         .await
         .map_err(|e| {
-            MonarrError::Network(format!(
+            WebSeedFetchErr::Retryable(MonarrError::Network(format!(
                 "webseed GET failed: {}",
                 crate::tracker::redact_error_urls(&e.without_url().to_string())
-            ))
+            )))
         })?;
 
     let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
+        return Err(WebSeedFetchErr::PermanentHttp(status));
+    }
     if status != reqwest::StatusCode::PARTIAL_CONTENT && !status.is_success() {
-        return Err(MonarrError::Transfer {
+        return Err(WebSeedFetchErr::Retryable(MonarrError::Transfer {
             backend: "native_bt".into(),
             message: format!("webseed HTTP {status}"),
-        });
+        }));
     }
     let max_response_bytes = if status == reqwest::StatusCode::PARTIAL_CONTENT {
         len
@@ -150,15 +184,17 @@ async fn fetch_range_bytes(
     if status == reqwest::StatusCode::OK
         && start.saturating_add(len as u64) > max_response_bytes as u64
     {
-        return Err(MonarrError::Transfer {
+        return Err(WebSeedFetchErr::Retryable(MonarrError::Transfer {
             backend: "native_bt".into(),
             message: format!(
                 "webseed 200 OK range {start}..{} exceeds cap {max_response_bytes}",
                 start.saturating_add(len as u64)
             ),
-        });
+        }));
     }
-    let bytes = read_webseed_body_capped(resp, max_response_bytes).await?;
+    let bytes = read_webseed_body_capped(resp, max_response_bytes)
+        .await
+        .map_err(WebSeedFetchErr::Retryable)?;
     if status == reqwest::StatusCode::PARTIAL_CONTENT && bytes.len() == len {
         return Ok(bytes);
     }
@@ -167,13 +203,13 @@ async fn fetch_range_bytes(
         let s = start as usize;
         return Ok(bytes[s..s + len].to_vec());
     }
-    Err(MonarrError::Transfer {
+    Err(WebSeedFetchErr::Retryable(MonarrError::Transfer {
         backend: "native_bt".into(),
         message: format!(
             "webseed unexpected response status {status} / len {} (wanted {len})",
             bytes.len()
         ),
-    })
+    }))
 }
 
 /// Public-only BEP-19 HTTP WebSeed downloader worker.
@@ -211,9 +247,10 @@ pub async fn run_webseed_worker(
 
     let mut url_idx = 0usize;
     let mut backoff_ms = 200u64;
+    let mut backoff_warned = false;
     let skip_set: HashSet<u32> = HashSet::new();
 
-    while !cancel.is_cancelled() {
+    while !cancel.is_cancelled() && !urls.is_empty() {
         let policy = entry.policy();
         if policy.is_private || coord.is_strict_private_mode() {
             break;
@@ -242,11 +279,14 @@ pub async fn run_webseed_worker(
             break;
         };
         let write_epoch = entry.lifecycle_epoch.load(Ordering::Acquire);
-        let base_url = urls[url_idx % urls.len()].clone();
+        let cur_idx = url_idx % urls.len();
+        let base_url = urls[cur_idx].clone();
 
-        let fetch_res: Result<Vec<u8>> = async {
+        let fetch_res: std::result::Result<Vec<u8>, WebSeedFetchErr> = async {
             let mut piece_buf = Vec::with_capacity(piece_len);
-            let slices = piece_map.map_piece_slice(piece_idx, 0, piece_len)?;
+            let slices = piece_map
+                .map_piece_slice(piece_idx, 0, piece_len)
+                .map_err(WebSeedFetchErr::Retryable)?;
             for slice in slices {
                 let file_meta = meta.files.get(slice.file_idx).or_else(|| {
                     meta.files
@@ -264,10 +304,16 @@ pub async fn run_webseed_worker(
                     rel_path,
                     meta.is_single_file,
                     coord.cfg.ssrf_mitigation,
-                )?;
-                let chunk =
-                    fetch_range_bytes(&coord, &file_url, slice.file_offset, slice.len, piece_len)
-                        .await?;
+                )
+                .map_err(WebSeedFetchErr::Retryable)?;
+                let chunk = fetch_range_bytes_classified(
+                    &coord,
+                    &file_url,
+                    slice.file_offset,
+                    slice.len,
+                    piece_len,
+                )
+                .await?;
                 piece_buf.extend_from_slice(&chunk);
             }
             Ok(piece_buf)
@@ -277,6 +323,7 @@ pub async fn run_webseed_worker(
         match fetch_res {
             Ok(data) => {
                 backoff_ms = 200;
+                backoff_warned = false;
                 coord.global_dl_limit.consume(data.len(), &cancel).await;
                 entry.dl_limit.consume(data.len(), &cancel).await;
                 coord
@@ -306,17 +353,32 @@ pub async fn run_webseed_worker(
                     )
                     .await;
             }
-            Err(e) => {
+            Err(WebSeedFetchErr::PermanentHttp(status)) => {
+                let removed = urls.remove(cur_idx);
+                warn!(
+                    status = %status,
+                    url = %monarr_core::redact_url_secrets(&removed),
+                    "retiring dead BEP-19 webseed URL"
+                );
+                if urls.is_empty() {
+                    warn!("all BEP-19 webseed URLs permanently retired");
+                    break;
+                }
+                url_idx = cur_idx % urls.len();
+            }
+            Err(WebSeedFetchErr::Retryable(e)) => {
                 debug!(piece = piece_idx, error = %e, "BEP-19 webseed piece fetch failed");
                 url_idx = url_idx.wrapping_add(1);
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                 }
-                backoff_ms = (backoff_ms.saturating_mul(2)).min(15_000);
-                if backoff_ms >= 15_000 {
+                backoff_ms = (backoff_ms.saturating_mul(2)).min(120_000);
+                if backoff_ms >= 30_000 && !backoff_warned {
+                    backoff_warned = true;
                     warn!(
                         url = %monarr_core::redact_url_secrets(&base_url),
+                        error = %e,
                         "BEP-19 webseed backing off repeatedly"
                     );
                 }
@@ -451,5 +513,177 @@ mod tests {
             "expected stream-cap error, got: {err_cap}"
         );
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn bep19_worker_retires_permanent_404_url_and_continues_on_healthy_mirror() {
+        use crate::TorrentMetainfo;
+        use chrono::Utc;
+        use monarr_core::config::{BtNativeConfig, PrivateTrackerMode};
+        use monarr_metainfo::bencode::BencodeValue;
+        use sha1::{Digest, Sha1};
+        use std::collections::BTreeMap;
+        use std::sync::atomic::AtomicBool;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let payload = vec![0x42u8; 16_384];
+        let payload_hash: Vec<u8> = Sha1::digest(&payload).to_vec();
+
+        // Mirror A: permanently returns HTTP 404.
+        let ln_404 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_404 = ln_404.local_addr().unwrap();
+        let hits_404 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_404_c = Arc::clone(&hits_404);
+        let srv_404 = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = ln_404.accept().await else {
+                    break;
+                };
+                hits_404_c.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        // Mirror B: serves valid 206 Partial Content.
+        let ln_ok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ok = ln_ok.local_addr().unwrap();
+        let hits_ok = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_ok_c = Arc::clone(&hits_ok);
+        let payload_c = payload.clone();
+        let srv_ok = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = ln_ok.accept().await else {
+                    break;
+                };
+                hits_ok_c.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 0-{}/{}\r\nConnection: close\r\n\r\n",
+                    payload_c.len(),
+                    payload_c.len() - 1,
+                    payload_c.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(&payload_c).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BtNativeConfig {
+            resume_dir: dir.path().join("res"),
+            download_dir: dir.path().join("dl"),
+            private_tracker_mode: PrivateTrackerMode::PublicAllowed,
+            require_private_torrents: false,
+            enable_webseeds_public: true,
+            ssrf_mitigation: false,
+            ..Default::default()
+        };
+        let tel = Arc::new(crate::telemetry::BtTelemetryCounters::default());
+        let coord = SwarmCoordinator::new(
+            cfg.clone(),
+            *b"-MN0100-123456789055",
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            crate::storage_io::DiskIoEngine::new(64 * 1024),
+            monarr_core::EventBus::default(),
+            Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            Arc::clone(&tel),
+            Arc::new(crate::dials::BtTuningDials::default()),
+            Arc::new(crate::swarm::BandwidthLimiter::new(0)),
+            Arc::new(crate::swarm::BandwidthLimiter::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let build_ws_entry = |ws_urls: Vec<String>| {
+            let mut info = BTreeMap::new();
+            info.insert(
+                b"name".to_vec(),
+                BencodeValue::Bytes(b"debian-test.iso".to_vec()),
+            );
+            info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+            info.insert(
+                b"piece length".to_vec(),
+                BencodeValue::Int(payload.len() as i64),
+            );
+            info.insert(
+                b"pieces".to_vec(),
+                BencodeValue::Bytes(payload_hash.clone()),
+            );
+            let mut root = BTreeMap::new();
+            root.insert(
+                b"url-list".to_vec(),
+                BencodeValue::List(
+                    ws_urls
+                        .into_iter()
+                        .map(|u| BencodeValue::Bytes(u.into_bytes()))
+                        .collect(),
+                ),
+            );
+            root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+            let meta = TorrentMetainfo::from_bytes(&BencodeValue::Dict(root).encode()).unwrap();
+            let policy = crate::policy::SwarmPolicy::derive(&meta, &cfg);
+            Arc::new(TorrentRuntimeEntry::new(
+                meta,
+                policy,
+                dir.path().join("dl"),
+                None,
+                vec![],
+                TransferState::Downloading,
+                crate::storage_io::Bitfield::new(1),
+                0,
+                0,
+                0,
+                None,
+                Utc::now(),
+                None,
+                0,
+                0,
+                false,
+            ))
+        };
+
+        // 1. All-404 WebSeeds cause worker to retire them and exit cleanly without spinning.
+        let dead_only = build_ws_entry(vec![format!("http://{addr_404}/missing.iso")]);
+        let dead_cancel = CancellationToken::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_webseed_worker(coord.clone(), dead_only, dead_cancel),
+        )
+        .await
+        .expect("worker must exit promptly once all webseeds return 404");
+        assert_eq!(hits_404.load(Ordering::SeqCst), 1);
+
+        // 2. Dead 404 mirror retires immediately while healthy mirror delivers the piece.
+        let mixed = build_ws_entry(vec![
+            format!("http://{addr_404}/missing.iso"),
+            format!("http://{addr_ok}/debian-test.iso"),
+        ]);
+        let mixed_c = Arc::clone(&mixed);
+        let cancel = CancellationToken::new();
+        let worker_task = tokio::spawn(run_webseed_worker(coord, mixed, cancel.clone()));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if mixed_c.picker.lock().unwrap().is_complete() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("healthy mirror must complete piece after retiring 404 mirror");
+        cancel.cancel();
+        let _ = worker_task.await;
+        assert_eq!(hits_404.load(Ordering::SeqCst), 2);
+        assert_eq!(hits_ok.load(Ordering::SeqCst), 1);
+
+        srv_404.abort();
+        srv_ok.abort();
     }
 }

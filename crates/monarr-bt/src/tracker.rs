@@ -4123,9 +4123,17 @@ mod tests {
             Some(&proxy_url),
             "Monarr/0.1.0",
         )
-        .await
-        .unwrap();
-        assert!(matches!(allowed_res, AnnounceOutcome::Ok(_)));
+        .await;
+        #[cfg(not(feature = "bt-public-discovery"))]
+        assert!(matches!(allowed_res.unwrap(), AnnounceOutcome::Ok(_)));
+        #[cfg(feature = "bt-public-discovery")]
+        assert!(
+            matches!(
+                allowed_res,
+                Err(MonarrError::Policy(ref msg)) if msg.contains("hard-blocked")
+            ),
+            "expected quarantine error under bt-public-discovery"
+        );
 
         // SOCKS5 429 and 503 honor Retry-After (clamped to >=60).
         for (path, expected_code, expected_secs) in [("/429", 429, 240), ("/503", 503, 60)] {

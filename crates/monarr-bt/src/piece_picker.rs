@@ -1045,7 +1045,7 @@ impl PiecePicker {
                 if offset + 8 <= n_pieces
                     && (idx & 7) == 0
                     && idx + 8 <= n_pieces
-                    && self.have.is_byte_full(idx / 8)
+                    && (peer_bf.byte_at(idx / 8) & !self.have.byte_at(idx / 8)) == 0
                 {
                     scan_iters_accum += 1;
                     offset += 8;
@@ -2822,5 +2822,33 @@ mod tests {
         assert_eq!(picker.wanted_remaining_pieces(), 3);
         assert!(!picker.is_wanted_complete());
         assert!(picker.commit_verified_piece(0));
+    }
+
+    #[test]
+    fn sparse_peer_bitfield_skips_empty_bytes_preserving_rarest_first() {
+        let n = 256usize;
+        let map = dummy_map(n, 16_384, n as u64 * 16_384);
+        let tel = Arc::new(crate::telemetry::BtTelemetryCounters::default());
+        let mut picker = PiecePicker::new(Bitfield::new(n), &map);
+        picker.set_runtime_hooks(
+            Arc::new(BtTuningDials::default()),
+            Arc::clone(&tel),
+            Arc::new(PieceBufferPool::default()),
+        );
+        let full = Bitfield::full(n);
+        picker.on_peer_bitfield(&full);
+        let mut sparse = Bitfield::new(n);
+        sparse.set(240);
+        picker.on_peer_bitfield(&sparse);
+
+        let before = tel.picker_scan_iters_total.load(Ordering::Relaxed);
+        let reqs = picker.next_requests(42, &sparse, 1, Instant::now());
+        let delta = tel.picker_scan_iters_total.load(Ordering::Relaxed) - before;
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].index, 240);
+        assert!(
+            delta < 64,
+            "expected byte-skip across 31 empty peer bytes, got {delta} scan iters"
+        );
     }
 }
