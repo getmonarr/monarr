@@ -173,8 +173,12 @@ impl Default for StandaloneBtConfig {
 
 pub fn default_standalone_bt_config() -> BtNativeConfig {
     let data_dir = PathBuf::from(DEFAULT_DATA_DIR);
-    let (wire_ua, wire_prefix) = compiled_wire_identity()
-        .unwrap_or_else(|_| ("Monarr/0.1.0".to_string(), "-MN0100-".to_string()));
+    let (wire_ua, wire_prefix) = compiled_wire_identity().unwrap_or_else(|_| {
+        (
+            monarr_bt::policy::ENGINE_WIRE_UA.to_string(),
+            "-MN0200-".to_string(),
+        )
+    });
     BtNativeConfig {
         listen_addr: "0.0.0.0:6881".to_string(),
         download_dir: data_dir.join("downloads"),

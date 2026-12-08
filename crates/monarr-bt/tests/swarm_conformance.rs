@@ -411,9 +411,10 @@ async fn end_to_end_private_multifile_swarm_transfers_verifies_and_complies_with
         .collect();
     assert!(l_keys.windows(2).all(|w| w[0] == w[1]));
 
+    let expected_prefix = monarr_bt::policy::compiled_peer_id_prefix().unwrap();
     for a in &leecher_announces {
         assert!(
-            a.raw_query.contains("peer_id=-MN0100-"),
+            a.raw_query.contains(&format!("peer_id={expected_prefix}")),
             "peer_id must preserve unencoded hyphens per RFC-3986: {}",
             a.raw_query
         );

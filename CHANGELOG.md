@@ -45,6 +45,23 @@ Initial public release of the **Monarr** unified modular Rust control plane.
 
 ---
 
+## [monarr-bt-v0.2.0] - 2026-12-08
+
+First GA release of the standalone private-tracker **`monarr-bt`** daemon and MCP server ([`docs/monarr-bt/README.md`](./docs/monarr-bt/README.md), [`docs/monarr-bt/TRACKER_COMPLIANCE.md`](./docs/monarr-bt/TRACKER_COMPLIANCE.md)).
+
+### Added & Hardened
+
+- **Compiled Immutable Wire Identity & Private-Only Posture (`Monarr/0.2.0` / `-MN0200-`):**
+  - `bt-public-discovery` remains compiled out (`default = []`, `PUBLIC_DISCOVERY_COMPILED == false`, zero DHT/PEX/LSD/`ut_metadata`/WebSeed in shipped builds), with opt-in `bt-public-bench` strictly isolated for synthetic benchmark/soak runs and private=1 quarantine checks.
+  - Defaults remain fail-closed (`deployment_mode = "local"`, `capmail.enabled = false`, `private_tracker_mode = "always_strict"`, `require_private_torrents = true`, `use_default_strict_whitelist = true`, `enable_{dht,pex,lsd,webseeds}_public = false`).
+- **Remote-Only CAPMail v0.1 (`crates/monarr-capmail`, `bin/monarr-bt`):**
+  - Attenuable `cap1.` capability tokens, Ed25519 key custody (`0600`), signed receipts, and HITL remote approval endpoints gated strictly behind `[daemon].deployment_mode = "remote"` and `[capmail].enabled = true` (completely disabled with zero `.capmail.key` and `404` status routes on local installs).
+- **Phase-2 Daemon, Security & Soak Remediations (`c2184e6`, `8d1dd13`):**
+  - Slashless proxy URL fail-closed validation, capability resource/error isolation, and HITL redaction/fencing (`06c98d2`).
+  - Public multi-tier `Stopped` announce active-tier affinity, permanent `404`/`410` BEP-19 WebSeed retirement, empty-byte skipping in sparse peer bitfield scans (`Bitfield::byte_at`), and BEP-19 WebSeed `RateMeter` download throughput accounting.
+
+---
+
 ## [monarr-bt-v0.1.0] - 2026-12-07
 
 Initial Tier 1 pre-release of the standalone private-tracker **`monarr-bt`** daemon and MCP server ([`docs/monarr-bt/README.md`](./docs/monarr-bt/README.md)).

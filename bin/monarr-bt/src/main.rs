@@ -51,7 +51,7 @@ fn cli_version_string() -> &'static str {
     let (ua, prefix) = monarr_bt::policy::compiled_wire_identity().unwrap_or_else(|_| {
         (
             monarr_bt::policy::ENGINE_WIRE_UA.to_string(),
-            "-MN0100-".to_string(),
+            "-MN0200-".to_string(),
         )
     });
     Box::leak(

@@ -808,7 +808,16 @@ pub async fn announce(
     params: &AnnounceParams,
     timeout: Duration,
 ) -> Result<AnnounceResponse> {
-    announce_with_guard(http, params, timeout, true, None, None, "Monarr/0.1.0").await
+    announce_with_guard(
+        http,
+        params,
+        timeout,
+        true,
+        None,
+        None,
+        crate::policy::ENGINE_WIRE_UA,
+    )
+    .await
 }
 
 pub async fn announce_with_guard(

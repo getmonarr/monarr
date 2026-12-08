@@ -926,9 +926,10 @@ async fn gate2_gazelle_ocelot_unit3d_announce_accounting_oracle() {
         full_announces[2].params.get("numwant").map(String::as_str),
         Some("0")
     );
+    let expected_prefix = monarr_bt::policy::compiled_peer_id_prefix().unwrap();
     for a in partial_announces.iter().chain(full_announces.iter()) {
         assert!(
-            a.raw_query.contains("peer_id=-MN0100-"),
+            a.raw_query.contains(&format!("peer_id={expected_prefix}")),
             "peer_id must remain literal per RFC-3986: {}",
             a.raw_query
         );
