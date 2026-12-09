@@ -126,10 +126,6 @@ fn parse_js_json(val: &wasm_bindgen::JsValue) -> Option<Value> {
     crate::json_lite::from_str(&s).ok()
 }
 
-fn is_safe_http_url(u: &str) -> bool {
-    u.starts_with("https://") || u.starts_with("http://")
-}
-
 fn time_cell_view(raw: &str) -> AnyView {
     let (rel, disp, tip) = format_local_time_parts(raw);
     if rel == "—" && disp.is_empty() {
@@ -1543,9 +1539,7 @@ fn youtube_video_status_tone(st: &str) -> &'static str {
 }
 
 struct YoutubeOAuthOrigin {
-    origin: String,
     redirect_uri: String,
-    is_loopback: bool,
     browser_oauth_supported: bool,
 }
 
@@ -1585,11 +1579,70 @@ fn classify_youtube_oauth_origin() -> YoutubeOAuthOrigin {
         crate::api::fmt_suf(&origin, "/api/v1/youtube/oauth/callback")
     };
     YoutubeOAuthOrigin {
-        origin,
         redirect_uri,
-        is_loopback,
         browser_oauth_supported,
     }
+}
+
+const YT_LINK_ENABLE_API: &str =
+    "https://console.cloud.google.com/apis/library/youtube.googleapis.com";
+const YT_LINK_CREATE_CLIENT: &str = "https://console.cloud.google.com/apis/credentials/oauthclient";
+const YT_LINK_TEST_USERS: &str = "https://console.cloud.google.com/auth/audience";
+const YT_LINK_TAKEOUT: &str = "https://takeout.google.com/settings/takeout/custom/youtube";
+
+fn is_safe_google_approval_url(u: &str) -> bool {
+    let Some(rest) = u.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    host.eq_ignore_ascii_case("www.google.com")
+        || host.eq_ignore_ascii_case("accounts.google.com")
+        || host.eq_ignore_ascii_case("google.com")
+}
+
+fn resolve_device_approval_url(d: &Value) -> Option<String> {
+    let complete = s_field(d, &["verification_url_complete"]);
+    if is_safe_google_approval_url(complete) {
+        return Some(complete.to_string());
+    }
+    let base = s_field(d, &["verification_url"]);
+    if !is_safe_google_approval_url(base) {
+        return None;
+    }
+    let code = s_field(d, &["user_code"]);
+    if code.is_empty() {
+        return Some(base.to_string());
+    }
+    let sep = if base.contains('?') { "&" } else { "?" };
+    Some(crate::api::sbuf!(base, sep, "user_code=", url_encode(code)))
+}
+
+fn resolve_setup_link(oa: &Value, key: &str, fallback: &'static str) -> String {
+    oa.get("setup_links")
+        .and_then(|m| m.get(key))
+        .and_then(Value::as_str)
+        .filter(|u| u.starts_with("https://"))
+        .map(ToString::to_string)
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn open_google_popup_sync() -> Option<web_sys::Window> {
+    window()
+        .open_with_url_and_target_and_features(
+            "about:blank",
+            "monarr_google_oauth",
+            "popup=yes,width=540,height=720",
+        )
+        .ok()
+        .flatten()
+}
+
+fn close_oauth_popup(slot: StoredValue<Option<web_sys::Window>, LocalStorage>) {
+    let _ = slot.try_update_value(|win_opt| {
+        if let Some(w) = win_opt.take() {
+            let _ = w.close();
+        }
+    });
 }
 
 fn render_qr_svg(qr_val: &Value) -> Option<AnyView> {
@@ -1614,12 +1667,12 @@ fn render_qr_svg(qr_val: &Value) -> Option<AnyView> {
     let total_s = total.to_string();
     Some(
         view! {
-            <div class="subbox" style="padding:6px;background:#fff;border-radius:8px;flex:0 0 auto;">
+            <div class="yt-qr-box">
                 <svg
                     xmlns="http://www.w3.org/2000/svg"
                     viewBox=vb
-                    width="124"
-                    height="124"
+                    width="132"
+                    height="132"
                     role="img"
                     aria-label="QR code for Google Device Sign-In"
                 >
@@ -1641,8 +1694,8 @@ fn youtube_workspace(app: AppState) -> AnyView {
     let rss_feeds = RwSignal::new(Vec::<Value>::new());
     let subtab = RwSignal::new("channels".to_string());
     let show_connect = RwSignal::new(false);
-    let connect_tab = RwSignal::new("takeout".to_string());
-    let connect_tab_inited = RwSignal::new(false);
+    let more_options_open = RwSignal::new(false);
+    let manual_creds_open = RwSignal::new(false);
 
     let grab_url = RwSignal::new(String::new());
     let grab_quality = RwSignal::new(String::new());
@@ -1675,8 +1728,6 @@ fn youtube_workspace(app: AppState) -> AnyView {
     let oauth_sec = RwSignal::new(String::new());
     let oauth_json_lbl = RwSignal::new(String::new());
     let oauth_cid_seeded = RwSignal::new(false);
-    let oauth_creds_open = RwSignal::new(true);
-    let creds_auto_inited = RwSignal::new(false);
     let oauth_save_busy = RwSignal::new(false);
     let oauth_sync_busy = RwSignal::new(false);
     let oauth_disconnect_busy = RwSignal::new(false);
@@ -1691,11 +1742,15 @@ fn youtube_workspace(app: AppState) -> AnyView {
     let device_start_busy = RwSignal::new(false);
     let device_remaining_secs = RwSignal::new(0i64);
     let device_poll_status = RwSignal::new(String::new());
+    let device_poll_err = RwSignal::new(Option::<(String, String)>::None);
     let device_poll_gen = RwSignal::new(0u64);
+    let device_popup = StoredValue::new_local(None::<web_sys::Window>);
 
     on_cleanup(move || {
         let _ = web_oauth_gen.try_update(|g| *g += 1);
         let _ = device_poll_gen.try_update(|g| *g += 1);
+        close_oauth_popup(device_popup);
+        device_popup.dispose();
         teardown_oauth_listeners(oauth_handles);
         oauth_handles.dispose();
     });
@@ -1705,18 +1760,6 @@ fn youtube_workspace(app: AppState) -> AnyView {
         spawn_local(async move {
             if let Ok(v) = api_get("/api/v1/youtube/status").await {
                 if let Some(oa) = v.get("oauth") {
-                    let cid_cfg = b_field(oa, &["client_id_configured"]);
-                    let has_accounts = !arr_field(oa, &["accounts"]).is_empty();
-                    if creds_auto_inited.try_get_untracked() == Some(false) {
-                        let _ = creds_auto_inited.try_set(true);
-                        let _ = oauth_creds_open.try_set(!cid_cfg);
-                    }
-                    if connect_tab_inited.try_get_untracked() == Some(false) {
-                        let _ = connect_tab_inited.try_set(true);
-                        if cid_cfg || has_accounts {
-                            let _ = connect_tab.try_set("oauth".to_string());
-                        }
-                    }
                     let cid_val = s_field(oa, &["client_id"]);
                     if !cid_val.is_empty()
                         && oauth_cid_seeded.try_get_untracked() == Some(false)
@@ -1954,7 +1997,13 @@ fn youtube_workspace(app: AppState) -> AnyView {
                             }
                         },
                         || false,
-                        || "Connect & OAuth".to_string(),
+                        move || {
+                            if show_connect.get() {
+                                "Hide Setup".to_string()
+                            } else {
+                                "Connect & Options".to_string()
+                            }
+                        },
                         move || show_connect.update(|v| *v = !*v),
                     ),
                     btn("btn sm", "Import ytdl-sub YAML", move || {
@@ -2080,56 +2129,1029 @@ fn youtube_workspace(app: AppState) -> AnyView {
         .into_any()
     });
 
+    let launch_device_flow = move |preopened_popup: Option<web_sys::Window>| {
+        if device_start_busy.get_untracked() {
+            if let Some(w) = preopened_popup {
+                let _ = w.close();
+            }
+            return;
+        }
+        let my_gen = device_poll_gen.get_untracked().wrapping_add(1);
+        device_poll_gen.set(my_gen);
+        close_oauth_popup(device_popup);
+        device_poll_err.set(None);
+        device_start_busy.set(true);
+        spawn_local(async move {
+            let res = api_post("/api/v1/youtube/oauth/device/start", json!({})).await;
+            let _ = device_start_busy.try_set(false);
+            if device_poll_gen.try_get_untracked() != Some(my_gen) {
+                if let Some(w) = preopened_popup {
+                    let _ = w.close();
+                }
+                return;
+            }
+            let v = match res {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(w) = preopened_popup {
+                        let _ = w.close();
+                    }
+                    let msg = e.to_string();
+                    app.toast("danger", msg.clone());
+                    let _ = yt_banner.try_set(Some(("danger".to_string(), msg.clone())));
+                    if msg.to_ascii_lowercase().contains("invalid_client")
+                        || msg.to_ascii_lowercase().contains("not configured")
+                    {
+                        let _ = show_connect.try_set(true);
+                    }
+                    return;
+                }
+            };
+            let Some(approval_url) = resolve_device_approval_url(&v) else {
+                if let Some(w) = preopened_popup {
+                    let _ = w.close();
+                }
+                app.toast("danger", "Server returned an invalid Google approval URL.");
+                return;
+            };
+            if let Some(win) = preopened_popup {
+                let _ = win.location().set_href(&approval_url);
+                let _ = win.focus();
+                let _ = device_popup.try_update_value(|slot| *slot = Some(win));
+            } else {
+                app.toast(
+                    "info",
+                    "Click 'Open Google Approval' below or scan the QR code to approve.",
+                );
+            }
+
+            let dc = s_field(&v, &["device_code"]).to_string();
+            let expires_in = i_field(&v, &["expires_in"]).max(30);
+            let mut interval_s = i_field(&v, &["interval"]).clamp(3, 30);
+            let _ = device_box.try_set(v);
+            let _ = device_remaining_secs.try_set(expires_in);
+            let _ =
+                device_poll_status.try_set("Waiting for your approval in Google...".to_string());
+            if dc.is_empty() {
+                return;
+            }
+
+            let deadline_ms = js_sys::Date::now() + (expires_in as f64) * 1000.0;
+            let mut wait_left = interval_s;
+            while device_poll_gen.try_get_untracked() == Some(my_gen) {
+                let rem = ((deadline_ms - js_sys::Date::now()) / 1000.0).ceil() as i64;
+                if rem <= 0 {
+                    close_oauth_popup(device_popup);
+                    let _ = device_remaining_secs.try_set(0);
+                    let msg =
+                        "Device code expired — click 'Start New Code' to try again.".to_string();
+                    let _ = device_poll_status.try_set(msg.clone());
+                    let _ = device_poll_err.try_set(Some(("expired".to_string(), msg)));
+                    app.toast("warn", "Google device code expired");
+                    break;
+                }
+                let _ = device_remaining_secs.try_set(rem);
+                if wait_left > 0 {
+                    sleep_ms(1000).await;
+                    wait_left -= 1;
+                    continue;
+                }
+                match api_post(
+                    "/api/v1/youtube/oauth/device/poll",
+                    json!({ "device_code": dc }),
+                )
+                .await
+                {
+                    Ok(pr) => {
+                        if device_poll_gen.try_get_untracked() != Some(my_gen) {
+                            break;
+                        }
+                        match s_field(&pr, &["status"]) {
+                            "connected" => {
+                                close_oauth_popup(device_popup);
+                                let _ = device_box.try_set(Value::Null);
+                                let _ = device_poll_status.try_set(String::new());
+                                let _ = device_poll_err.try_set(None);
+                                let _ = show_connect.try_set(false);
+                                let lbl = pr
+                                    .pointer("/account/account_label")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("YouTube Account");
+                                app.toast(
+                                    "ok",
+                                    crate::api::fmt_wrap(
+                                        "Connected ",
+                                        &(lbl),
+                                        " — syncing subscriptions...",
+                                    ),
+                                );
+                                app.trigger_refresh();
+                                sync_youtube_oauth_subs(app, oauth_sync_busy, yt_banner);
+                                break;
+                            }
+                            "pending" => {
+                                if b_field(&pr, &["slow_down"]) {
+                                    interval_s = (interval_s + 5).min(60);
+                                    let _ = device_poll_status.try_set(crate::api::fmt_wrap(
+                                        "Waiting for approval (polling every ",
+                                        &(interval_s),
+                                        "s)...",
+                                    ));
+                                } else {
+                                    let _ = device_poll_status.try_set(
+                                        "Waiting for your approval in Google...".to_string(),
+                                    );
+                                }
+                                wait_left = interval_s;
+                            }
+                            kind @ ("expired" | "denied") => {
+                                close_oauth_popup(device_popup);
+                                let err = s_field(&pr, &["error"]);
+                                let msg = if err.is_empty() {
+                                    if kind == "denied" {
+                                        "Access was denied in Google. If your OAuth app is in Testing mode, add your Google email as a Test User and try again."
+                                    } else {
+                                        "Device code expired — start a new sign-in."
+                                    }
+                                } else {
+                                    err
+                                };
+                                let _ = device_poll_status.try_set(msg.to_string());
+                                let _ = device_poll_err
+                                    .try_set(Some((kind.to_string(), msg.to_string())));
+                                app.toast("warn", msg);
+                                break;
+                            }
+                            _ => {
+                                wait_left = interval_s;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        close_oauth_popup(device_popup);
+                        let msg = crate::api::fmt_pre("Device poll failed: ", &(e));
+                        let _ = device_poll_status.try_set(msg.clone());
+                        let _ = device_poll_err.try_set(Some(("error".to_string(), msg.clone())));
+                        app.toast("danger", msg);
+                        break;
+                    }
+                }
+            }
+        });
+    };
+
+    let launch_web_flow = move |preopened_popup: Option<web_sys::Window>,
+                                ruri: String,
+                                prev_acct_count: usize| {
+        if web_oauth_busy.get_untracked() {
+            if let Some(w) = preopened_popup {
+                let _ = w.close();
+            }
+            return;
+        }
+        let expected_origin = window().location().origin().unwrap_or_default();
+        let my_gen = web_oauth_gen.get_untracked().wrapping_add(1);
+        web_oauth_gen.set(my_gen);
+        teardown_oauth_listeners(oauth_handles);
+        web_oauth_busy.set(true);
+
+        spawn_local(async move {
+            let res = api_post(
+                "/api/v1/youtube/oauth/start",
+                json!({ "redirect_uri": ruri }),
+            )
+            .await;
+            let _ = web_oauth_busy.try_set(false);
+            if web_oauth_gen.try_get_untracked() != Some(my_gen) {
+                if let Some(w) = preopened_popup {
+                    let _ = w.close();
+                }
+                return;
+            }
+            let Ok(v) = res else {
+                if let Some(w) = preopened_popup {
+                    let _ = w.close();
+                }
+                if let Err(e) = res {
+                    app.toast("danger", e.to_string());
+                }
+                return;
+            };
+            let auth_url = s_field(&v, &["auth_url"]).to_string();
+            if !is_safe_google_approval_url(&auth_url) {
+                if let Some(w) = preopened_popup {
+                    let _ = w.close();
+                }
+                app.toast("danger", "Server returned an invalid Google OAuth URL.");
+                return;
+            }
+            let _ = web_oauth_url.try_set(Some(auth_url.clone()));
+            let _ = web_oauth_waiting.try_set(true);
+
+            let done = Rc::new(Cell::new(false));
+            let handle_payload = {
+                let done = done.clone();
+                move |payload: Value| {
+                    if payload.get("type").and_then(Value::as_str) != Some("monarr-youtube-oauth") {
+                        return;
+                    }
+                    if web_oauth_gen.try_get_untracked() != Some(my_gen) {
+                        return;
+                    }
+                    if done.replace(true) {
+                        return;
+                    }
+                    spawn_local(async move {
+                        if web_oauth_gen.try_get_untracked() != Some(my_gen) {
+                            return;
+                        }
+                        let _ = web_oauth_gen.try_update(|g| *g += 1);
+                        let _ = web_oauth_waiting.try_set(false);
+                        let _ = web_oauth_url.try_set(None);
+                        let _ = show_connect.try_set(false);
+                        teardown_oauth_listeners(oauth_handles);
+
+                        if payload.get("ok").and_then(Value::as_bool) == Some(true) {
+                            let lbl = s_field(&payload, &["label"]);
+                            let msg = if lbl.is_empty() {
+                                "Google account connected — syncing subscriptions...".to_string()
+                            } else {
+                                crate::api::fmt_wrap(
+                                    "Connected ",
+                                    &(lbl),
+                                    " — syncing subscriptions...",
+                                )
+                            };
+                            app.toast("ok", msg);
+                            app.trigger_refresh();
+                            sync_youtube_oauth_subs(app, oauth_sync_busy, yt_banner);
+                        } else {
+                            let err = s_field(&payload, &["error"]);
+                            let msg = if err.is_empty() {
+                                "Google Sign-In failed or was cancelled.".to_string()
+                            } else {
+                                crate::api::fmt_pre("Google Sign-In failed: ", &(err))
+                            };
+                            app.toast("danger", msg.clone());
+                            let _ = yt_banner.try_set(Some(("danger".to_string(), msg)));
+                        }
+                    });
+                }
+            };
+
+            let bc_opt = web_sys::BroadcastChannel::new("monarr-youtube-oauth").ok();
+            let on_bc_opt = bc_opt.as_ref().map(|bc| {
+                let hp = handle_payload.clone();
+                let cb = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
+                    move |ev: web_sys::MessageEvent| {
+                        if let Some(val) = parse_js_json(&ev.data()) {
+                            hp(val);
+                        }
+                    },
+                );
+                bc.set_onmessage(Some(cb.as_ref().unchecked_ref()));
+                cb
+            });
+
+            let exp_origin = expected_origin.clone();
+            let hp_win = handle_payload.clone();
+            let on_win_msg = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
+                move |ev: web_sys::MessageEvent| {
+                    if exp_origin.is_empty() || ev.origin() != exp_origin {
+                        return;
+                    }
+                    if let Some(val) = parse_js_json(&ev.data()) {
+                        hp_win(val);
+                    }
+                },
+            );
+            let _ = window()
+                .add_event_listener_with_callback("message", on_win_msg.as_ref().unchecked_ref());
+
+            let _ = oauth_handles.try_update_value(|slot| {
+                *slot = Some(OAuthPopupHandles {
+                    channel: bc_opt,
+                    _on_bc: on_bc_opt,
+                    on_win_msg,
+                });
+            });
+
+            if let Some(win) = preopened_popup {
+                let _ = win.location().set_href(&auth_url);
+                let _ = win.focus();
+            } else {
+                app.toast(
+                    "warn",
+                    "Popup blocked by browser — click 'Open Google Sign-In' below.",
+                );
+            }
+
+            let hp_poll = handle_payload;
+            spawn_local(async move {
+                for _ in 0..120 {
+                    sleep_ms(2500).await;
+                    if web_oauth_gen.try_get_untracked() != Some(my_gen) {
+                        break;
+                    }
+                    if let Ok(st_v) = api_get("/api/v1/youtube/status").await {
+                        let accts = st_v
+                            .get("oauth")
+                            .map(|o| arr_field(o, &["accounts"]))
+                            .unwrap_or(&[]);
+                        if accts.len() > prev_acct_count {
+                            let lbl = accts
+                                .first()
+                                .map(|a| s_field(a, &["account_label"]))
+                                .unwrap_or("YouTube Account");
+                            hp_poll(json!({
+                                "type": "monarr-youtube-oauth",
+                                "ok": true,
+                                "label": lbl,
+                            }));
+                            break;
+                        }
+                    }
+                }
+            });
+        });
+    };
+
+    let trigger_one_click_signin = move || {
+        let st = yt_status.get_untracked();
+        let oa = st.get("oauth").cloned().unwrap_or(Value::Null);
+        let ready = b_field(&oa, &["ready_for_one_click"])
+            || b_field(&oa, &["client_id_configured"])
+            || b_field(&oa, &["broker_configured"]);
+        if !ready {
+            show_connect.set(true);
+            return;
+        }
+        let origin_info = classify_youtube_oauth_origin();
+        let client_type = s_field(&oa, &["client_type"]);
+        let broker_cfg = b_field(&oa, &["broker_configured"]);
+        let rec_flow = s_field(&oa, &["recommended_flow"]);
+        let use_web = origin_info.browser_oauth_supported
+            && !broker_cfg
+            && client_type == "web"
+            && rec_flow != "device";
+        let popup = open_google_popup_sync();
+        if use_web {
+            let prev_count = arr_field(&oa, &["accounts"]).len();
+            launch_web_flow(popup, origin_info.redirect_uri, prev_count);
+        } else {
+            launch_device_flow(popup);
+        }
+    };
+
+    let connect_hero = dyn_v(move || {
+        let st = yt_status.get();
+        let oa = st.get("oauth").cloned().unwrap_or(Value::Null);
+        let accounts = arr_field(&oa, &["accounts"]).to_vec();
+        let ready = b_field(&oa, &["ready_for_one_click"])
+            || b_field(&oa, &["client_id_configured"])
+            || b_field(&oa, &["broker_configured"]);
+        let flow_active = !device_box.get().is_null() || web_oauth_waiting.get();
+
+        if !accounts.is_empty() {
+            let cards: Vec<AnyView> = accounts
+                .into_iter()
+                .map(|acct| {
+                    let aid = s_field(&acct, &["id"]).to_string();
+                    let label = s_field(&acct, &["account_label", "id"]).to_string();
+                    let handle = s_field(&acct, &["youtube_handle"]).to_string();
+                    let status_str = s_field(&acct, &["status"]).to_string();
+                    let last_sync = s_field(&acct, &["last_synced_at"]).to_string();
+                    let last_err = s_field(&acct, &["last_error"]).to_string();
+                    let tone = match status_str.as_str() {
+                        "connected" => "ok",
+                        "needs_reauth" | "error" => "warn",
+                        _ => "info",
+                    };
+                    let mut meta_kids = vec![el(
+                        "flex wrap ai-c g-8",
+                        vec![
+                            icon(IconKind::Youtube, 16),
+                            strong_cls("sensitive-text", label),
+                            status_badge(tone, status_str),
+                            if handle.is_empty() {
+                                empty()
+                            } else {
+                                span_t("field-hint", handle)
+                            },
+                        ],
+                    )];
+                    if !last_sync.is_empty() {
+                        meta_kids.push(el(
+                            "flex g-6 ai-c",
+                            vec![
+                                span_t("field-hint", "Last synced:".to_string()),
+                                time_cell_view(&last_sync),
+                            ],
+                        ));
+                    }
+                    if !last_err.is_empty() {
+                        meta_kids.push(div_t("banner warn", last_err));
+                    }
+                    el(
+                        "card row",
+                        vec![
+                            el("mw-0 f-1 stack", meta_kids),
+                            el(
+                                "flex wrap g-8",
+                                vec![
+                                    btn_dyn(
+                                        || "btn sm primary",
+                                        move || oauth_sync_busy.get(),
+                                        move || {
+                                            if oauth_sync_busy.get() {
+                                                "Syncing...".to_string()
+                                            } else {
+                                                "Sync Subscriptions".to_string()
+                                            }
+                                        },
+                                        move || {
+                                            sync_youtube_oauth_subs(app, oauth_sync_busy, yt_banner)
+                                        },
+                                    ),
+                                    btn("btn sm", "More options", move || {
+                                        more_options_open.set(true);
+                                        show_connect.update(|v| *v = !*v);
+                                    }),
+                                    btn_dyn(
+                                        || "btn sm danger",
+                                        move || oauth_disconnect_busy.get(),
+                                        move || {
+                                            if oauth_disconnect_busy.get() {
+                                                "Disconnecting...".to_string()
+                                            } else {
+                                                "Disconnect".to_string()
+                                            }
+                                        },
+                                        move || {
+                                            if oauth_disconnect_busy.get_untracked() {
+                                                return;
+                                            }
+                                            let disc_id = aid.clone();
+                                            oauth_disconnect_busy.set(true);
+                                            spawn_local(async move {
+                                                let res = api_post(
+                                                    "/api/v1/youtube/oauth/disconnect",
+                                                    json!({ "account_id": disc_id }),
+                                                )
+                                                .await;
+                                                let _ = oauth_disconnect_busy.try_set(false);
+                                                match res {
+                                                    Ok(_) => {
+                                                        app.toast(
+                                                            "info",
+                                                            "Disconnected Google account",
+                                                        );
+                                                        app.trigger_refresh();
+                                                    }
+                                                    Err(e) => app.toast("danger", e.to_string()),
+                                                }
+                                            });
+                                        },
+                                    ),
+                                ],
+                            ),
+                        ],
+                    )
+                })
+                .collect();
+            return el("stack", cards);
+        }
+
+        if flow_active {
+            return empty();
+        }
+
+        let subtitle = if ready {
+            "1-click Google sign-in — opens Google's approval screen with your code pre-filled and auto-syncs your subscriptions."
+        } else {
+            "Sign in with Google to auto-sync your YouTube subscriptions straight into Monarr."
+        };
+        let busy_now = move || device_start_busy.get() || web_oauth_busy.get();
+
+        view! {
+            <div class="card yt-hero">
+                <div class="yt-hero-copy">
+                    <div class="card-title">"Connect YouTube Account"</div>
+                    <div class="field-hint">{subtitle}</div>
+                </div>
+                <div class="flex wrap ai-c g-8">
+                    <button
+                        type="button"
+                        class="btn primary yt-hero-cta"
+                        disabled=busy_now
+                        on:click=move |_| trigger_one_click_signin()
+                    >
+                        {icon(IconKind::Youtube, 16)}
+                        <span>
+                            {move || {
+                                if device_start_busy.get() || web_oauth_busy.get() {
+                                    "Opening Google Sign-In..."
+                                } else {
+                                    "Sign in with Google / YouTube"
+                                }
+                            }}
+                        </span>
+                    </button>
+                    {btn("btn sm ghost", "More options", move || {
+                        show_connect.set(true);
+                        more_options_open.set(true);
+                    })}
+                </div>
+            </div>
+        }
+        .into_any()
+    });
+
+    let active_approval_card = dyn_v(move || {
+        let d = device_box.get();
+        if !d.is_null() {
+            let st = yt_status.get();
+            let oa = st.get("oauth").cloned().unwrap_or(Value::Null);
+            let test_users_url = resolve_setup_link(&oa, "test_users", YT_LINK_TEST_USERS);
+            let code = s_field(&d, &["user_code"]).to_string();
+            let code_copy = code.clone();
+            let approval_url = resolve_device_approval_url(&d);
+            let qr_view = d.get("qr_matrix").and_then(render_qr_svg);
+            let rem = device_remaining_secs.get();
+            let st_msg = device_poll_status.get();
+            let err_opt = device_poll_err.get();
+
+            return view! {
+                <div class="card stack">
+                    <div class="row g-12">
+                        {qr_view}
+                        <div class="mw-0 f-1 stack">
+                            <div class="card-title">"Approve in Google"</div>
+                            <div class="field-hint">
+                                "Click below (code is already pre-filled) or scan the QR code on your phone, then click Allow."
+                            </div>
+                            <div class="flex wrap ai-c g-8">
+                                <span class="yt-code-pill">{code}</span>
+                                {btn("btn sm", "Copy Code", move || {
+                                    copy_to_clipboard(app, code_copy.clone(), "Device code copied");
+                                })}
+                            </div>
+                            <div class="field-hint" role="status">
+                                {if rem > 0 && err_opt.is_none() {
+                                    crate::api::sbuf!(st_msg, " · Expires in ", fmt_duration(rem))
+                                } else {
+                                    st_msg
+                                }}
+                            </div>
+                            {err_opt.map(|(kind, msg)| {
+                                let show_test_users = kind == "denied";
+                                let show_retry = kind == "expired" || kind == "denied" || kind == "error";
+                                view! {
+                                    <div class="banner warn row" role="alert">
+                                        <span class="mw-0 f-1">{msg}</span>
+                                        <div class="flex wrap g-8">
+                                            {show_test_users.then(|| view! {
+                                                <a
+                                                    class="btn xs"
+                                                    href=test_users_url.clone()
+                                                    target="_blank"
+                                                    rel="noopener noreferrer"
+                                                >
+                                                    "Add Test User ↗"
+                                                </a>
+                                            })}
+                                            {show_retry.then(|| btn("btn xs primary", "Start New Code", move || {
+                                                let popup = open_google_popup_sync();
+                                                launch_device_flow(popup);
+                                            }))}
+                                        </div>
+                                    </div>
+                                }
+                            })}
+                            <div class="flex wrap g-8">
+                                {approval_url.map(|u| view! {
+                                    <a
+                                        class="btn primary yt-hero-cta"
+                                        href=u
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                    >
+                                        "Open Google Approval →"
+                                    </a>
+                                })}
+                                {btn("btn sm ghost", "Cancel", move || {
+                                    device_poll_gen.update(|g| *g += 1);
+                                    close_oauth_popup(device_popup);
+                                    device_box.set(Value::Null);
+                                    device_poll_status.set(String::new());
+                                    device_poll_err.set(None);
+                                })}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            }
+            .into_any();
+        }
+
+        if web_oauth_waiting.get() {
+            let url_opt = web_oauth_url
+                .get()
+                .filter(|u| is_safe_google_approval_url(u));
+            return view! {
+                <div class="banner info row" role="status">
+                    <span>"Waiting for Google Sign-In in popup window..."</span>
+                    <div class="flex wrap g-8">
+                        {url_opt.map(|u| view! {
+                            <a
+                                class="btn sm primary"
+                                href=u
+                                target="_blank"
+                                rel="noopener noreferrer"
+                            >
+                                "Open Google Sign-In →"
+                            </a>
+                        })}
+                        {btn("btn sm ghost", "Cancel", move || {
+                            web_oauth_gen.update(|g| *g += 1);
+                            web_oauth_waiting.set(false);
+                            web_oauth_url.set(None);
+                            teardown_oauth_listeners(oauth_handles);
+                        })}
+                    </div>
+                </div>
+            }
+            .into_any();
+        }
+
+        empty()
+    });
+
     let connect_panel = show_if(
         move || show_connect.get(),
         move || {
             let origin_info = classify_youtube_oauth_origin();
-            let origin_str = origin_info.origin.clone();
             let redirect_uri = origin_info.redirect_uri.clone();
-            let redirect_copy = redirect_uri.clone();
-            let is_loopback = origin_info.is_loopback;
             let browser_oauth_ok = origin_info.browser_oauth_supported;
 
-            el(
-                "card",
-                vec![
-                    card_head(
-                        "YouTube Setup — Connect & Sync",
-                        "Import subscriptions with zero Google Cloud setup (Takeout CSV / Cookies.txt), or link Google OAuth for automatic sync",
-                        vec![btn("btn sm", "Hide", move || show_connect.set(false))],
-                    ),
-                    segmented(
-                        vec![
-                            ("takeout", "1. Takeout CSV (No Cloud)"),
-                            ("cookies", "2. Cookies.txt (No Cloud)"),
-                            ("oauth", "3. Google OAuth (Auto-Sync)"),
-                        ],
-                        connect_tab,
-                    ),
-                    dyn_v(move || match connect_tab.get().as_str() {
-                        "takeout" => el(
-                            "stack",
-                            vec![
-                                div_t(
-                                    "field-hint",
-                                    "Import your YouTube subscriptions from Google Takeout (subscriptions.csv or OPML) without Google Cloud credentials.".to_string(),
-                                ),
-                                file_upload_row(
+            dyn_v(move || {
+                let st = yt_status.get();
+                let oa = st.get("oauth").cloned().unwrap_or(Value::Null);
+                let cid_configured = b_field(&oa, &["client_id_configured"]);
+                let broker_configured = b_field(&oa, &["broker_configured"]);
+                let ready =
+                    b_field(&oa, &["ready_for_one_click"]) || cid_configured || broker_configured;
+                let sec_configured = b_field(&oa, &["client_secret_configured"]);
+                let sec_hint = s_field(&oa, &["client_secret_hint"]).to_string();
+                let cred_src = s_field(&oa, &["credential_source"]).to_string();
+                let client_type = s_field(&oa, &["client_type"]).to_string();
+                let cookies_configured = st
+                    .get("config")
+                    .map(|c| b_field(c, &["cookies_configured"]))
+                    .unwrap_or(false);
+
+                let enable_api_url =
+                    resolve_setup_link(&oa, "enable_youtube_api", YT_LINK_ENABLE_API);
+                let create_client_url =
+                    resolve_setup_link(&oa, "create_oauth_client", YT_LINK_CREATE_CLIENT);
+                let test_users_url = resolve_setup_link(&oa, "test_users", YT_LINK_TEST_USERS);
+                let takeout_url = resolve_setup_link(&oa, "takeout_youtube", YT_LINK_TAKEOUT);
+                let redir_copy = redirect_uri.clone();
+                let redir_disp = redirect_uri.clone();
+
+                let json_uploader = move |auto_launch: bool| {
+                    view! {
+                        <div class="file-drop-row subbox">
+                            <div class="row g-8">
+                                <input
+                                    type="file"
+                                    accept=".json,application/json"
+                                    on:change=move |ev| {
+                                        if let Some(input) = ev
+                                            .target()
+                                            .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+                                        {
+                                            if let Some(file) = input.files().and_then(|fl| fl.get(0)) {
+                                                let fname = file.name();
+                                                if file.size() > 262_144.0 {
+                                                    app.toast("warn", "OAuth JSON file is too large (max 256 KiB).");
+                                                } else {
+                                                    oauth_save_busy.set(true);
+                                                    spawn_local(async move {
+                                                        let text_res = JsFuture::from(file.text()).await;
+                                                        let Ok(js_txt) = text_res else {
+                                                            let _ = oauth_save_busy.try_set(false);
+                                                            app.toast("danger", "Failed to read OAuth JSON file.");
+                                                            return;
+                                                        };
+                                                        let raw = js_txt.as_string().unwrap_or_default();
+                                                        let res = api_post(
+                                                            "/api/v1/youtube/oauth/config",
+                                                            json!({ "client_json": raw }),
+                                                        )
+                                                        .await;
+                                                        let _ = oauth_save_busy.try_set(false);
+                                                        match res {
+                                                            Ok(_) => {
+                                                                let _ = oauth_json_lbl.try_set(fname);
+                                                                let _ = oauth_sec.try_set(String::new());
+                                                                app.toast(
+                                                                    "ok",
+                                                                    if auto_launch {
+                                                                        "Saved OAuth app in Vault — starting Google Sign-In..."
+                                                                    } else {
+                                                                        "Saved OAuth app in Vault"
+                                                                    },
+                                                                );
+                                                                app.trigger_refresh();
+                                                                if auto_launch {
+                                                                    launch_device_flow(None);
+                                                                }
+                                                            }
+                                                            Err(e) => app.toast("danger", e.to_string()),
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                            input.set_value("");
+                                        }
+                                    }
+                                />
+                                <span class="field-hint">
+                                    {move || {
+                                        let lbl = oauth_json_lbl.get();
+                                        if lbl.is_empty() {
+                                            "Drop or select client_secret_*.json".to_string()
+                                        } else {
+                                            crate::api::fmt_pre("Imported: ", &(lbl))
+                                        }
+                                    }}
+                                </span>
+                            </div>
+                        </div>
+                    }
+                    .into_any()
+                };
+
+                let manual_creds_form = move |auto_launch: bool| {
+                    let save_lbl = if auto_launch {
+                        "Save & Sign in with Google →"
+                    } else {
+                        "Save Credentials"
+                    };
+                    view! {
+                        <div class="stack mt-8">
+                            <div class="two-col">
+                                {input_sig("text", "", "Google OAuth Client ID", oauth_cid)}
+                                {input_sig(
+                                    "password",
+                                    "",
+                                    if sec_configured {
+                                        "Client Secret (leave blank to keep existing)"
+                                    } else {
+                                        "Google OAuth Client Secret"
+                                    },
+                                    oauth_sec,
+                                )}
+                            </div>
+                            <div class="flex wrap g-8">
+                                {btn_dyn(
+                                    || "btn sm primary",
+                                    move || oauth_save_busy.get(),
+                                    move || {
+                                        if oauth_save_busy.get() {
+                                            "Saving...".to_string()
+                                        } else {
+                                            save_lbl.to_string()
+                                        }
+                                    },
+                                    move || {
+                                        if oauth_save_busy.get_untracked() {
+                                            return;
+                                        }
+                                        let cid = oauth_cid.get_untracked().trim().to_string();
+                                        let sec = oauth_sec.get_untracked().trim().to_string();
+                                        if cid.is_empty() {
+                                            app.toast("warn", "Enter your Google OAuth Client ID.");
+                                            return;
+                                        }
+                                        let popup = if auto_launch {
+                                            open_google_popup_sync()
+                                        } else {
+                                            None
+                                        };
+                                        oauth_save_busy.set(true);
+                                        spawn_local(async move {
+                                            let mut payload = json!({ "client_id": cid });
+                                            if !sec.is_empty() {
+                                                payload["client_secret"] = json!(sec);
+                                            }
+                                            let res = api_post(
+                                                "/api/v1/youtube/oauth/config",
+                                                payload,
+                                            )
+                                            .await;
+                                            let _ = oauth_save_busy.try_set(false);
+                                            match res {
+                                                Ok(_) => {
+                                                    let _ = oauth_sec.try_set(String::new());
+                                                    app.toast("ok", "OAuth credentials sealed in Vault");
+                                                    app.trigger_refresh();
+                                                    if auto_launch {
+                                                        launch_device_flow(popup);
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    if let Some(w) = popup {
+                                                        let _ = w.close();
+                                                    }
+                                                    app.toast("danger", e.to_string());
+                                                }
+                                            }
+                                        });
+                                    },
+                                )}
+                            </div>
+                        </div>
+                    }
+                    .into_any()
+                };
+
+                let guided_setup = (!ready).then(|| {
+                    let client_hint = if !browser_oauth_ok {
+                        "Choose 'TVs and Limited Input devices' (no Redirect URI needed), then click Download JSON."
+                    } else {
+                        "Choose 'TVs and Limited Input devices' (recommended, no Redirect URI needed) or 'Web application', then Download JSON."
+                    };
+                    let r_cp = redir_copy.clone();
+                    let r_disp = redir_disp.clone();
+                    view! {
+                        <div class="stack">
+                            <div class="field-hint">
+                                "Self-hosted LAN servers need a free personal Google OAuth Client ID (1-time 60-second setup). Click each button below — no searching required."
+                            </div>
+                            <div class="yt-step-grid">
+                                <div class="yt-step">
+                                    <div class="yt-step-head">
+                                        <span class="yt-step-num">"1"</span>
+                                        <span>"Enable YouTube API"</span>
+                                    </div>
+                                    <div class="field-hint">
+                                        "Turn on YouTube Data API v3 in your Google Cloud project."
+                                    </div>
+                                    <a
+                                        class="btn sm"
+                                        href=enable_api_url.clone()
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                    >
+                                        "Open YouTube API ↗"
+                                    </a>
+                                </div>
+                                <div class="yt-step">
+                                    <div class="yt-step-head">
+                                        <span class="yt-step-num">"2"</span>
+                                        <span>"Create TV / Device Client"</span>
+                                    </div>
+                                    <div class="field-hint">{client_hint}</div>
+                                    <div class="flex wrap g-6">
+                                        <a
+                                            class="btn sm"
+                                            href=create_client_url.clone()
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                        >
+                                            "Create OAuth Client ↗"
+                                        </a>
+                                        <a
+                                            class="btn sm ghost"
+                                            href=test_users_url.clone()
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                        >
+                                            "Add Test User ↗"
+                                        </a>
+                                    </div>
+                                </div>
+                                <div class="yt-step">
+                                    <div class="yt-step-head">
+                                        <span class="yt-step-num">"3"</span>
+                                        <span>"Drop JSON to Sign In"</span>
+                                    </div>
+                                    <div class="field-hint">
+                                        "Saves securely in Monarr's AES-256-GCM Vault and immediately starts Google Sign-In."
+                                    </div>
+                                    {json_uploader(true)}
+                                </div>
+                            </div>
+                            {browser_oauth_ok.then(|| view! {
+                                <div class="subbox row">
+                                    <div class="mw-0 f-1">
+                                        <div class="field-label">"Authorized Redirect URI (Web Application client only)"</div>
+                                        <div class="mono trunc fs-12">{r_disp}</div>
+                                    </div>
+                                    {btn("btn xs", "Copy URI", move || {
+                                        copy_to_clipboard(app, r_cp.clone(), "Redirect URI copied");
+                                    })}
+                                </div>
+                            })}
+                            <details
+                                class="subbox"
+                                prop:open=move || manual_creds_open.get()
+                            >
+                                <summary
+                                    class="ptr fw-600 fs-12"
+                                    on:click=move |ev| {
+                                        ev.prevent_default();
+                                        manual_creds_open.update(|v| *v = !*v);
+                                    }
+                                >
+                                    "Or enter Client ID & Secret manually"
+                                </summary>
+                                {manual_creds_form(true)}
+                            </details>
+                        </div>
+                    }
+                    .into_any()
+                });
+
+                let custom_oauth_override = ready.then(|| {
+                    let client_type_badge = match client_type.as_str() {
+                        "web" => Some("Web App Client"),
+                        "device" => Some("TV / Device Client"),
+                        "installed" => Some("Desktop / Installed"),
+                        _ => None,
+                    };
+                    view! {
+                        <div class="subbox stack">
+                            <div class="row">
+                                <strong>"Use your own Google Cloud OAuth app"</strong>
+                                <span class="flex wrap g-6">
+                                    {status_badge("ok", if broker_configured { "Broker Ready" } else { "Client Ready" }.to_string())}
+                                    {client_type_badge.map(|t| status_badge("info", t.to_string()))}
+                                    {sec_configured.then(|| status_badge("info", crate::api::fmt_pre("Secret: ", &(sec_hint))))}
+                                    {(!cred_src.is_empty() && cred_src != "none").then(|| status_badge("", cred_src.clone()))}
+                                </span>
+                            </div>
+                            <div class="flex wrap g-6">
+                                <a class="btn xs ghost" href=enable_api_url.clone() target="_blank" rel="noopener noreferrer">"Enable YouTube API ↗"</a>
+                                <a class="btn xs ghost" href=create_client_url.clone() target="_blank" rel="noopener noreferrer">"Create OAuth Client ↗"</a>
+                                <a class="btn xs ghost" href=test_users_url.clone() target="_blank" rel="noopener noreferrer">"Test Users ↗"</a>
+                            </div>
+                            {json_uploader(false)}
+                            {manual_creds_form(false)}
+                        </div>
+                    }
+                    .into_any()
+                });
+
+                let more_options = view! {
+                    <details
+                        class="subbox stack"
+                        prop:open=move || more_options_open.get() || ready
+                    >
+                        <summary
+                            class="row ptr fw-600 fs-13"
+                            on:click=move |ev| {
+                                ev.prevent_default();
+                                more_options_open.update(|v| *v = !*v);
+                            }
+                        >
+                            <span>"More options / Advanced (Google Takeout, Cookies.txt, Custom OAuth App)"</span>
+                        </summary>
+                        <div class="stack mt-10">
+                            <div class="subbox stack">
+                                <div class="row">
+                                    <div>
+                                        <strong>"Import via Google Takeout (30s, zero Google Cloud)"</strong>
+                                        <div class="field-hint">
+                                            "Export your YouTube subscriptions CSV from Google Takeout and drop it here."
+                                        </div>
+                                    </div>
+                                    <a
+                                        class="btn sm"
+                                        href=takeout_url.clone()
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                    >
+                                        "Open Google Takeout ↗"
+                                    </a>
+                                </div>
+                                {file_upload_row(
                                     app,
                                     ".csv,.opml,.xml",
                                     "Upload subscriptions.csv / .opml (<= 2 MiB) or paste below",
                                     takeout_text,
                                     takeout_file_lbl,
-                                ),
-                                textarea_sig(
-                                    "4",
+                                )}
+                                {textarea_sig(
+                                    "3",
                                     "mono",
                                     "Paste Google Takeout subscriptions.csv or OPML...",
                                     takeout_text,
-                                ),
-                                el(
-                                    "flex wrap",
-                                    vec![btn_dyn(
+                                )}
+                                <div class="flex wrap">
+                                    {btn_dyn(
                                         || "btn primary sm",
                                         move || takeout_busy.get(),
                                         move || {
@@ -2172,929 +3194,165 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                                 }
                                             });
                                         },
-                                    )],
-                                ),
-                            ],
-                        ),
-                        "cookies" => {
-                            let st = yt_status.get();
-                            let cookies_configured = st
-                                .get("config")
-                                .map(|c| b_field(c, &["cookies_configured"]))
-                                .unwrap_or(false);
-                            el(
-                                "stack",
-                                vec![
-                                    div_t(
-                                        "banner info",
-                                        "Only needed for age-restricted or member-only downloads. Standard public channels and RSS feeds work without cookies.".to_string(),
-                                    ),
-                                    file_upload_row(
-                                        app,
-                                        ".txt",
-                                        "Upload Netscape cookies.txt (<= 2 MiB) or paste below",
-                                        cookies_text,
-                                        cookies_file_lbl,
-                                    ),
-                                    textarea_sig(
-                                        "4",
-                                        "mono",
-                                        "# Netscape HTTP Cookie File...",
-                                        cookies_text,
-                                    ),
-                                    el(
-                                        "flex wrap",
-                                        {
-                                            let mut btns = vec![
-                                                btn_dyn(
-                                                    || "btn sm",
-                                                    move || cookies_busy.get(),
-                                                    move || {
-                                                        if cookies_busy.get() {
-                                                            "Saving...".to_string()
-                                                        } else {
-                                                            "Seal Cookies in Vault".to_string()
-                                                        }
-                                                    },
-                                                    move || {
-                                                        if cookies_busy.get_untracked() {
-                                                            return;
-                                                        }
-                                                        let c = cookies_text.get_untracked();
-                                                        if c.trim().is_empty() {
-                                                            app.toast("warn", "Paste or upload cookies.txt content first.");
-                                                            return;
-                                                        }
-                                                        cookies_busy.set(true);
-                                                        spawn_local(async move {
-                                                            let res = api_post(
-                                                                "/api/v1/youtube/cookies",
-                                                                json!({ "cookies_txt": c }),
-                                                            )
-                                                            .await;
-                                                            let _ = cookies_busy.try_set(false);
-                                                            match res {
-                                                                Ok(_) => {
-                                                                    app.toast("ok", "Sealed cookies.txt in AES-256-GCM Vault");
-                                                                    app.trigger_refresh();
-                                                                }
-                                                                Err(e) => app.toast("danger", e.to_string()),
-                                                            }
-                                                        });
-                                                    },
-                                                ),
-                                                btn_dyn(
-                                                    || "btn primary sm",
-                                                    move || cookies_busy.get(),
-                                                    move || {
-                                                        if cookies_busy.get() {
-                                                            "Syncing...".to_string()
-                                                        } else {
-                                                            "Sync Subscriptions from Cookies".to_string()
-                                                        }
-                                                    },
-                                                    move || {
-                                                        if cookies_busy.get_untracked() {
-                                                            return;
-                                                        }
-                                                        let c = cookies_text.get_untracked();
-                                                        cookies_busy.set(true);
-                                                        spawn_local(async move {
-                                                            let payload = if c.trim().is_empty() {
-                                                                json!({})
-                                                            } else {
-                                                                json!({ "cookies_txt": c })
-                                                            };
-                                                            let res = api_post(
-                                                                "/api/v1/youtube/subscriptions/sync-cookies",
-                                                                payload,
-                                                            )
-                                                            .await;
-                                                            let _ = cookies_busy.try_set(false);
-                                                            match res {
-                                                                Ok(v) => {
-                                                                    let sum = v.get("summary").unwrap_or(&v);
-                                                                    let fetched = i_field(sum, &["total_fetched"]);
-                                                                    let added = i_field(sum, &["added"]);
-                                                                    app.toast(
-                                                                        "ok",
-                                                                        crate::api::sbuf!("Cookies sync: ", fetched, " found (", added, " new)"),
-                                                                    );
-                                                                    app.trigger_refresh();
-                                                                }
-                                                                Err(e) => app.toast("danger", e.to_string()),
-                                                            }
-                                                        });
-                                                    },
-                                                ),
-                                            ];
-                                            if cookies_configured {
-                                                btns.push(btn_dyn(
-                                                    || "btn sm danger",
-                                                    move || cookies_busy.get(),
-                                                    || "Clear Vault Cookies".to_string(),
-                                                    move || {
-                                                        if cookies_busy.get_untracked() {
-                                                            return;
-                                                        }
-                                                        cookies_busy.set(true);
-                                                        spawn_local(async move {
-                                                            let res = api_delete("/api/v1/youtube/cookies").await;
-                                                            let _ = cookies_busy.try_set(false);
-                                                            match res {
-                                                                Ok(_) => {
-                                                                    let _ = cookies_text.try_set(String::new());
-                                                                    let _ = cookies_file_lbl.try_set(String::new());
-                                                                    app.toast("info", "Cleared sealed YouTube cookies");
-                                                                    app.trigger_refresh();
-                                                                }
-                                                                Err(e) => app.toast("danger", e.to_string()),
-                                                            }
-                                                        });
-                                                    },
-                                                ));
-                                            }
-                                            btns
-                                        },
-                                    ),
-                                ],
-                            )
-                        }
-                        _ => {
-                            let st = yt_status.get();
-                            let oa = st.get("oauth").cloned().unwrap_or(Value::Null);
-                            let cid_configured = b_field(&oa, &["client_id_configured"]);
-                            let sec_configured = b_field(&oa, &["client_secret_configured"]);
-                            let sec_hint = s_field(&oa, &["client_secret_hint"]).to_string();
-                            let cred_src = s_field(&oa, &["credential_source"]).to_string();
-                            let client_type = s_field(&oa, &["client_type"]).to_string();
-                            let accounts = arr_field(&oa, &["accounts"]).to_vec();
-                            let prefer_device =
-                                !browser_oauth_ok || client_type == "device";
-                            let prev_acct_count = accounts.len();
+                                    )}
+                                </div>
+                            </div>
 
-                            let origin_banner = if !browser_oauth_ok {
-                                let disp_origin = if origin_str.is_empty() {
-                                    "this LAN address".to_string()
-                                } else {
-                                    origin_str.clone()
-                                };
-                                view! {
-                                    <div class="banner warn" role="status">
-                                        <span>
-                                            <strong>"LAN / NAS address detected ("{disp_origin}"): "</strong>
-                                            "Google blocks Browser OAuth redirects to raw LAN IPs. Use "
-                                            <strong>"Device Sign-In"</strong>
-                                            " with a Google Cloud "
-                                            <strong>"TVs and Limited Input devices"</strong>
-                                            " Client ID (no Redirect URI needed), or use Takeout CSV / Cookies.txt with zero Google Cloud setup."
-                                        </span>
-                                    </div>
-                                }
-                                .into_any()
-                            } else {
-                                let label_prefix = if is_loopback {
-                                    "Localhost origin detected: "
-                                } else {
-                                    "HTTPS origin detected: "
-                                };
-                                let copy_u = redirect_copy.clone();
-                                view! {
-                                    <div class="banner info row" role="status">
-                                        <span class="mw-0 f-1 trunc">
-                                            <strong>{label_prefix}</strong>
-                                            "Browser OAuth supported · Callback: "
-                                            <span class="mono">{redirect_uri.clone()}</span>
-                                        </span>
-                                        {btn("btn xs", "Copy URI", move || {
-                                            copy_to_clipboard(app, copy_u.clone(), "Redirect URI copied");
-                                        })}
-                                    </div>
-                                }
-                                .into_any()
-                            };
-
-                            let accounts_view = if accounts.is_empty() {
-                                div_t(
-                                    "field-hint",
-                                    if prefer_device {
-                                        "No Google account linked yet. Configure a TVs & Limited Input devices Client ID below, then use Device Sign-In (QR / code)."
-                                    } else {
-                                        "No Google account linked yet. Use Sign in with Google (Browser) or Device Sign-In below."
-                                    }
-                                    .to_string(),
-                                )
-                            } else {
-                                let cards: Vec<AnyView> = accounts
-                                    .into_iter()
-                                    .map(|acct| {
-                                        let aid = s_field(&acct, &["id"]).to_string();
-                                        let label = s_field(&acct, &["account_label", "id"]).to_string();
-                                        let handle = s_field(&acct, &["youtube_handle"]).to_string();
-                                        let status_str = s_field(&acct, &["status"]).to_string();
-                                        let scope = s_field(&acct, &["scope"]).to_string();
-                                        let last_sync = s_field(&acct, &["last_synced_at"]).to_string();
-                                        let last_err = s_field(&acct, &["last_error"]).to_string();
-                                        let tone = match status_str.as_str() {
-                                            "connected" => "ok",
-                                            "needs_reauth" | "error" => "warn",
-                                            _ => "info",
-                                        };
-                                        let sub_line = if handle.is_empty() {
-                                            crate::api::fmt_pre("Scope: ", &(scope))
-                                        } else {
-                                            crate::api::sbuf!(handle, " · Scope: ", scope)
-                                        };
-                                        let mut meta_kids = vec![
-                                            el(
-                                                "flex wrap",
-                                                vec![
-                                                    strong_cls("sensitive-text", label),
-                                                    status_badge(tone, status_str),
-                                                ],
-                                            ),
-                                            div_t("field-hint trunc", sub_line),
-                                        ];
-                                        if !last_sync.is_empty() {
-                                            meta_kids.push(el(
-                                                "flex",
-                                                vec![
-                                                    span_t("field-hint", "Last synced:".to_string()),
-                                                    time_cell_view(&last_sync),
-                                                ],
-                                            ));
-                                        }
-                                        if !last_err.is_empty() {
-                                            meta_kids.push(div_t("banner warn", last_err));
-                                        }
-                                        el(
-                                            "subbox row",
-                                            vec![
-                                                el("mw-0 f-1", meta_kids),
-                                                el(
-                                                    "flex wrap",
-                                                    vec![
-                                                        btn_dyn(
-                                                            || "btn sm primary",
-                                                            move || oauth_sync_busy.get(),
-                                                            move || {
-                                                                if oauth_sync_busy.get() {
-                                                                    "Syncing...".to_string()
-                                                                } else {
-                                                                    "Sync Subscriptions Now".to_string()
-                                                                }
-                                                            },
-                                                            move || sync_youtube_oauth_subs(app, oauth_sync_busy, yt_banner),
-                                                        ),
-                                                        btn_dyn(
-                                                            || "btn sm danger",
-                                                            move || oauth_disconnect_busy.get(),
-                                                            move || {
-                                                                if oauth_disconnect_busy.get() {
-                                                                    "Disconnecting...".to_string()
-                                                                } else {
-                                                                    "Disconnect".to_string()
-                                                                }
-                                                            },
-                                                            move || {
-                                                                if oauth_disconnect_busy.get_untracked() {
-                                                                    return;
-                                                                }
-                                                                let disc_id = aid.clone();
-                                                                oauth_disconnect_busy.set(true);
-                                                                spawn_local(async move {
-                                                                    let res = api_post(
-                                                                        "/api/v1/youtube/oauth/disconnect",
-                                                                        json!({ "account_id": disc_id }),
-                                                                    )
-                                                                    .await;
-                                                                    let _ = oauth_disconnect_busy.try_set(false);
-                                                                    match res {
-                                                                        Ok(_) => {
-                                                                            app.toast("info", "Disconnected Google account");
-                                                                            app.trigger_refresh();
-                                                                        }
-                                                                        Err(e) => app.toast("danger", e.to_string()),
-                                                                    }
-                                                                });
-                                                            },
-                                                        ),
-                                                    ],
-                                                ),
-                                            ],
-                                        )
-                                    })
-                                    .collect();
-                                el("stack", cards)
-                            };
-
-                            let redir_for_start = redirect_uri.clone();
-                            let redir_for_copy = redirect_copy.clone();
-                            let client_type_for_dev = client_type.clone();
-                            let browser_btn_cls: &'static str = if prefer_device {
-                                "btn sm"
-                            } else {
-                                "btn sm primary"
-                            };
-                            let device_btn_cls: &'static str = if prefer_device {
-                                "btn sm primary"
-                            } else {
-                                "btn sm"
-                            };
-
-                            let sign_in_row = el(
-                                "flex wrap",
-                                vec![
-                                    btn_dyn(
-                                        move || device_btn_cls,
-                                        move || !cid_configured || device_start_busy.get(),
+                            <div class="subbox stack">
+                                <strong>"Cookies.txt (age-restricted & members-only videos)"</strong>
+                                <div class="field-hint">
+                                    "Optional. Standard public channels and RSS feeds work without cookies."
+                                </div>
+                                {file_upload_row(
+                                    app,
+                                    ".txt",
+                                    "Upload Netscape cookies.txt (<= 2 MiB) or paste below",
+                                    cookies_text,
+                                    cookies_file_lbl,
+                                )}
+                                {textarea_sig(
+                                    "3",
+                                    "mono",
+                                    "# Netscape HTTP Cookie File...",
+                                    cookies_text,
+                                )}
+                                <div class="flex wrap g-8">
+                                    {btn_dyn(
+                                        || "btn sm",
+                                        move || cookies_busy.get(),
                                         move || {
-                                            if device_start_busy.get() {
-                                                "Starting Device Flow...".to_string()
+                                            if cookies_busy.get() {
+                                                "Saving...".to_string()
                                             } else {
-                                                "Device Sign-In (NAS / LAN / QR)".to_string()
+                                                "Seal Cookies in Vault".to_string()
                                             }
                                         },
                                         move || {
-                                            if device_start_busy.get_untracked() || !cid_configured {
+                                            if cookies_busy.get_untracked() {
                                                 return;
                                             }
-                                            if client_type_for_dev == "web" {
-                                                app.toast(
-                                                    "warn",
-                                                    "Saved client is a Web Application client; Device Sign-In requires a 'TVs and Limited Input devices' Client ID in Google Cloud Console.",
-                                                );
+                                            let c = cookies_text.get_untracked();
+                                            if c.trim().is_empty() {
+                                                app.toast("warn", "Paste or upload cookies.txt content first.");
+                                                return;
                                             }
-                                            let my_gen = device_poll_gen.get_untracked().wrapping_add(1);
-                                            device_poll_gen.set(my_gen);
-                                            device_start_busy.set(true);
+                                            cookies_busy.set(true);
                                             spawn_local(async move {
                                                 let res = api_post(
-                                                    "/api/v1/youtube/oauth/device/start",
-                                                    json!({}),
+                                                    "/api/v1/youtube/cookies",
+                                                    json!({ "cookies_txt": c }),
                                                 )
                                                 .await;
-                                                let _ = device_start_busy.try_set(false);
-                                                if device_poll_gen.try_get_untracked() != Some(my_gen) {
-                                                    return;
-                                                }
-                                                let v = match res {
-                                                    Ok(v) => v,
-                                                    Err(e) => {
-                                                        let msg = e.to_string();
-                                                        app.toast("danger", msg.clone());
-                                                        let _ = yt_banner.try_set(Some(("danger".to_string(), msg)));
-                                                        return;
+                                                let _ = cookies_busy.try_set(false);
+                                                match res {
+                                                    Ok(_) => {
+                                                        app.toast("ok", "Sealed cookies.txt in AES-256-GCM Vault");
+                                                        app.trigger_refresh();
                                                     }
-                                                };
-                                                let dc = s_field(&v, &["device_code"]).to_string();
-                                                let expires_in = i_field(&v, &["expires_in"]).max(30);
-                                                let mut interval_s = i_field(&v, &["interval"]).clamp(3, 30);
-                                                let _ = device_box.try_set(v);
-                                                let _ = device_remaining_secs.try_set(expires_in);
-                                                let _ = device_poll_status.try_set(
-                                                    "Waiting for approval in Google...".to_string(),
-                                                );
-                                                if dc.is_empty() {
-                                                    return;
+                                                    Err(e) => app.toast("danger", e.to_string()),
                                                 }
-
-                                                let deadline_ms =
-                                                    js_sys::Date::now() + (expires_in as f64) * 1000.0;
-                                                let mut wait_left = interval_s;
-                                                while device_poll_gen.try_get_untracked() == Some(my_gen) {
-                                                    let rem = ((deadline_ms - js_sys::Date::now()) / 1000.0)
-                                                        .ceil() as i64;
-                                                    if rem <= 0 {
-                                                        let _ = device_remaining_secs.try_set(0);
-                                                        let _ = device_poll_status.try_set(
-                                                            "Device code expired — start a new sign-in.".to_string(),
+                                            });
+                                        },
+                                    )}
+                                    {btn_dyn(
+                                        || "btn primary sm",
+                                        move || cookies_busy.get(),
+                                        move || {
+                                            if cookies_busy.get() {
+                                                "Syncing...".to_string()
+                                            } else {
+                                                "Sync Subscriptions from Cookies".to_string()
+                                            }
+                                        },
+                                        move || {
+                                            if cookies_busy.get_untracked() {
+                                                return;
+                                            }
+                                            let c = cookies_text.get_untracked();
+                                            cookies_busy.set(true);
+                                            spawn_local(async move {
+                                                let payload = if c.trim().is_empty() {
+                                                    json!({})
+                                                } else {
+                                                    json!({ "cookies_txt": c })
+                                                };
+                                                let res = api_post(
+                                                    "/api/v1/youtube/subscriptions/sync-cookies",
+                                                    payload,
+                                                )
+                                                .await;
+                                                let _ = cookies_busy.try_set(false);
+                                                match res {
+                                                    Ok(v) => {
+                                                        let sum = v.get("summary").unwrap_or(&v);
+                                                        let fetched = i_field(sum, &["total_fetched"]);
+                                                        let added = i_field(sum, &["added"]);
+                                                        app.toast(
+                                                            "ok",
+                                                            crate::api::sbuf!("Cookies sync: ", fetched, " found (", added, " new)"),
                                                         );
-                                                        app.toast("warn", "Google device code expired");
-                                                        break;
+                                                        app.trigger_refresh();
                                                     }
-                                                    let _ = device_remaining_secs.try_set(rem);
-                                                    if wait_left > 0 {
-                                                        sleep_ms(1000).await;
-                                                        wait_left -= 1;
-                                                        continue;
-                                                    }
-                                                    match api_post(
-                                                        "/api/v1/youtube/oauth/device/poll",
-                                                        json!({ "device_code": dc }),
-                                                    )
-                                                    .await
-                                                    {
-                                                        Ok(pr) => {
-                                                            if device_poll_gen.try_get_untracked() != Some(my_gen) {
-                                                                break;
-                                                            }
-                                                            match s_field(&pr, &["status"]) {
-                                                                "connected" => {
-                                                                    let _ = device_box.try_set(Value::Null);
-                                                                    let _ = device_poll_status.try_set(String::new());
-                                                                    let lbl = pr
-                                                                        .pointer("/account/account_label")
-                                                                        .and_then(Value::as_str)
-                                                                        .unwrap_or("YouTube Account");
-                                                                    app.toast(
-                                                                        "ok",
-                                                                        crate::api::fmt_wrap("Connected ", &(lbl), " — syncing subscriptions..."),
-                                                                    );
-                                                                    app.trigger_refresh();
-                                                                    sync_youtube_oauth_subs(app, oauth_sync_busy, yt_banner);
-                                                                    break;
-                                                                }
-                                                                "pending" => {
-                                                                    if b_field(&pr, &["slow_down"]) {
-                                                                        interval_s = (interval_s + 5).min(60);
-                                                                        let _ = device_poll_status.try_set(crate::api::fmt_wrap("Waiting for approval (polling every ", &(interval_s), "s)..."));
-                                                                    } else {
-                                                                        let _ = device_poll_status.try_set(
-                                                                            "Waiting for approval in Google...".to_string(),
-                                                                        );
-                                                                    }
-                                                                    wait_left = interval_s;
-                                                                }
-                                                                "expired" | "denied" => {
-                                                                    let err = s_field(&pr, &["error"]);
-                                                                    let msg = if err.is_empty() {
-                                                                        "Device sign-in ended."
-                                                                    } else {
-                                                                        err
-                                                                    };
-                                                                    let _ = device_poll_status.try_set(msg.to_string());
-                                                                    app.toast("warn", msg);
-                                                                    break;
-                                                                }
-                                                                _ => {
-                                                                    wait_left = interval_s;
-                                                                }
-                                                            }
-                                                        }
-                                                        Err(e) => {
-                                                            let msg = crate::api::fmt_pre("Device poll failed: ", &(e));
-                                                            let _ = device_poll_status.try_set(msg.clone());
-                                                            app.toast("danger", msg);
-                                                            break;
-                                                        }
-                                                    }
+                                                    Err(e) => app.toast("danger", e.to_string()),
                                                 }
                                             });
                                         },
-                                    ),
-                                    btn_dyn(
-                                        move || browser_btn_cls,
+                                    )}
+                                    {cookies_configured.then(|| btn_dyn(
+                                        || "btn sm danger",
+                                        move || cookies_busy.get(),
+                                        || "Clear Vault Cookies".to_string(),
                                         move || {
-                                            !cid_configured
-                                                || !browser_oauth_ok
-                                                || web_oauth_busy.get()
-                                        },
-                                        move || {
-                                            if web_oauth_busy.get() {
-                                                "Starting Google Sign-In...".to_string()
-                                            } else if !browser_oauth_ok {
-                                                "Browser Sign-In (HTTPS / localhost only)".to_string()
-                                            } else {
-                                                "Sign in with Google (Browser)".to_string()
-                                            }
-                                        },
-                                        move || {
-                                            if web_oauth_busy.get_untracked()
-                                                || !cid_configured
-                                                || !browser_oauth_ok
-                                            {
+                                            if cookies_busy.get_untracked() {
                                                 return;
                                             }
-                                            let ruri = redir_for_start.clone();
-                                            let expected_origin = window().location().origin().unwrap_or_default();
-                                            let my_gen = web_oauth_gen.get_untracked().wrapping_add(1);
-                                            web_oauth_gen.set(my_gen);
-                                            teardown_oauth_listeners(oauth_handles);
-                                            web_oauth_busy.set(true);
-
+                                            cookies_busy.set(true);
                                             spawn_local(async move {
-                                                let res = api_post(
-                                                    "/api/v1/youtube/oauth/start",
-                                                    json!({ "redirect_uri": ruri }),
-                                                )
-                                                .await;
-                                                let _ = web_oauth_busy.try_set(false);
-                                                if web_oauth_gen.try_get_untracked() != Some(my_gen) {
-                                                    return;
-                                                }
-                                                let Ok(v) = res else {
-                                                    if let Err(e) = res {
-                                                        app.toast("danger", e.to_string());
+                                                let res = api_delete("/api/v1/youtube/cookies").await;
+                                                let _ = cookies_busy.try_set(false);
+                                                match res {
+                                                    Ok(_) => {
+                                                        let _ = cookies_text.try_set(String::new());
+                                                        let _ = cookies_file_lbl.try_set(String::new());
+                                                        app.toast("info", "Cleared sealed YouTube cookies");
+                                                        app.trigger_refresh();
                                                     }
-                                                    return;
-                                                };
-                                                let auth_url = s_field(&v, &["auth_url"]).to_string();
-                                                if !is_safe_http_url(&auth_url) {
-                                                    app.toast("danger", "Server returned an invalid OAuth URL.");
-                                                    return;
+                                                    Err(e) => app.toast("danger", e.to_string()),
                                                 }
-                                                let _ = web_oauth_url.try_set(Some(auth_url.clone()));
-                                                let _ = web_oauth_waiting.try_set(true);
-
-                                                let done = Rc::new(Cell::new(false));
-                                                let handle_payload = {
-                                                    let done = done.clone();
-                                                    move |payload: Value| {
-                                                        if payload.get("type").and_then(Value::as_str)
-                                                            != Some("monarr-youtube-oauth")
-                                                        {
-                                                            return;
-                                                        }
-                                                        if web_oauth_gen.try_get_untracked() != Some(my_gen) {
-                                                            return;
-                                                        }
-                                                        if done.replace(true) {
-                                                            return;
-                                                        }
-                                                        // Defer teardown via spawn_local so the active wasm-bindgen
-                                                        // Closure is never dropped while executing on stack.
-                                                        spawn_local(async move {
-                                                            if web_oauth_gen.try_get_untracked() != Some(my_gen) {
-                                                                return;
-                                                            }
-                                                            let _ = web_oauth_gen.try_update(|g| *g += 1);
-                                                            let _ = web_oauth_waiting.try_set(false);
-                                                            let _ = web_oauth_url.try_set(None);
-                                                            teardown_oauth_listeners(oauth_handles);
-
-                                                            if payload.get("ok").and_then(Value::as_bool) == Some(true) {
-                                                                let lbl = s_field(&payload, &["label"]);
-                                                                let msg = if lbl.is_empty() {
-                                                                    "Google account connected — syncing subscriptions...".to_string()
-                                                                } else {
-                                                                    crate::api::fmt_wrap("Connected ", &(lbl), " — syncing subscriptions...")
-                                                                };
-                                                                app.toast("ok", msg);
-                                                                app.trigger_refresh();
-                                                                sync_youtube_oauth_subs(app, oauth_sync_busy, yt_banner);
-                                                            } else {
-                                                                let err = s_field(&payload, &["error"]);
-                                                                let msg = if err.is_empty() {
-                                                                    "Google Sign-In failed or was cancelled.".to_string()
-                                                                } else {
-                                                                    crate::api::fmt_pre("Google Sign-In failed: ", &(err))
-                                                                };
-                                                                app.toast("danger", msg.clone());
-                                                                let _ = yt_banner.try_set(Some(("danger".to_string(), msg)));
-                                                            }
-                                                        });
-                                                    }
-                                                };
-
-                                                let bc_opt = web_sys::BroadcastChannel::new("monarr-youtube-oauth").ok();
-                                                let on_bc_opt = bc_opt.as_ref().map(|bc| {
-                                                    let hp = handle_payload.clone();
-                                                    let cb = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
-                                                        move |ev: web_sys::MessageEvent| {
-                                                            if let Some(val) = parse_js_json(&ev.data()) {
-                                                                hp(val);
-                                                            }
-                                                        },
-                                                    );
-                                                    bc.set_onmessage(Some(cb.as_ref().unchecked_ref()));
-                                                    cb
-                                                });
-
-                                                let exp_origin = expected_origin.clone();
-                                                let hp_win = handle_payload.clone();
-                                                let on_win_msg = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(
-                                                    move |ev: web_sys::MessageEvent| {
-                                                        if exp_origin.is_empty() || ev.origin() != exp_origin {
-                                                            return;
-                                                        }
-                                                        if let Some(val) = parse_js_json(&ev.data()) {
-                                                            hp_win(val);
-                                                        }
-                                                    },
-                                                );
-                                                let _ = window().add_event_listener_with_callback(
-                                                    "message",
-                                                    on_win_msg.as_ref().unchecked_ref(),
-                                                );
-
-                                                let _ = oauth_handles.try_update_value(|slot| {
-                                                    *slot = Some(OAuthPopupHandles {
-                                                        channel: bc_opt,
-                                                        _on_bc: on_bc_opt,
-                                                        on_win_msg,
-                                                    });
-                                                });
-
-                                                let opened = window()
-                                                    .open_with_url_and_target_and_features(
-                                                        &auth_url,
-                                                        "monarr_google_oauth",
-                                                        "popup=yes,width=540,height=720",
-                                                    )
-                                                    .ok()
-                                                    .flatten()
-                                                    .is_some();
-                                                if !opened {
-                                                    app.toast(
-                                                        "warn",
-                                                        "Popup blocked by browser — use the Google Sign-In link below.",
-                                                    );
-                                                }
-
-                                                // Status-poll fallback in case popup messaging is blocked by browser privacy settings.
-                                                let hp_poll = handle_payload;
-                                                spawn_local(async move {
-                                                    for _ in 0..120 {
-                                                        sleep_ms(2500).await;
-                                                        if web_oauth_gen.try_get_untracked() != Some(my_gen) {
-                                                            break;
-                                                        }
-                                                        if let Ok(st_v) = api_get("/api/v1/youtube/status").await {
-                                                            let accts = st_v
-                                                                .get("oauth")
-                                                                .map(|o| arr_field(o, &["accounts"]))
-                                                                .unwrap_or(&[]);
-                                                            if accts.len() > prev_acct_count {
-                                                                let lbl = accts
-                                                                    .first()
-                                                                    .map(|a| s_field(a, &["account_label"]))
-                                                                    .unwrap_or("YouTube Account");
-                                                                hp_poll(json!({
-                                                                    "type": "monarr-youtube-oauth",
-                                                                    "ok": true,
-                                                                    "label": lbl,
-                                                                }));
-                                                                break;
-                                                            }
-                                                        }
-                                                    }
-                                                });
                                             });
                                         },
-                                    ),
-                                ],
-                            );
+                                    ))}
+                                </div>
+                            </div>
 
-                            let waiting_box = dyn_v(move || {
-                                if !web_oauth_waiting.get() {
-                                    return empty();
-                                }
-                                let url_opt = web_oauth_url.get().filter(|u| is_safe_http_url(u));
-                                view! {
-                                    <div class="banner info row" role="status">
-                                        <span>"Waiting for Google Sign-In in popup window..."</span>
-                                        <div class="flex wrap">
-                                            {url_opt.map(|u| view! {
-                                                <a class="btn xs primary" href=u target="_blank" rel="noopener noreferrer">
-                                                    "Open Google Sign-In"
-                                                </a>
-                                            })}
-                                            {btn("btn xs", "Cancel", move || {
-                                                web_oauth_gen.update(|g| *g += 1);
-                                                web_oauth_waiting.set(false);
-                                                web_oauth_url.set(None);
-                                                teardown_oauth_listeners(oauth_handles);
-                                            })}
-                                        </div>
-                                    </div>
-                                }
-                                .into_any()
-                            });
+                            {custom_oauth_override}
+                        </div>
+                    </details>
+                }
+                .into_any();
 
-                            let device_panel = dyn_v(move || {
-                                let d = device_box.get();
-                                if d.is_null() {
-                                    return empty();
-                                }
-                                let code = s_field(&d, &["user_code"]).to_string();
-                                let code_copy = code.clone();
-                                let raw_url = s_field(&d, &["verification_url"]).to_string();
-                                let safe_url = is_safe_http_url(&raw_url).then_some(raw_url);
-                                let qr_view = d.get("qr_matrix").and_then(render_qr_svg);
-                                let rem = device_remaining_secs.get();
-                                let st_msg = device_poll_status.get();
-                                view! {
-                                    <div class="subbox stack">
-                                        <div class="row g-12">
-                                            {qr_view}
-                                            <div class="mw-0 f-1">
-                                                <div class="field-label">"Google Device Code"</div>
-                                                <div class="mono fs-20 fw-700">{code}</div>
-                                                <div class="field-hint">
-                                                    {if rem > 0 {
-                                                        crate::api::sbuf!(st_msg, " · Expires in ", fmt_duration(rem))
-                                                    } else {
-                                                        st_msg
-                                                    }}
-                                                </div>
-                                                <div class="flex wrap mt-8">
-                                                    {btn("btn sm", "Copy Code", move || {
-                                                        copy_to_clipboard(app, code_copy.clone(), "Device code copied");
-                                                    })}
-                                                    {safe_url.map(|u| view! {
-                                                        <a class="btn sm primary" href=u target="_blank" rel="noopener noreferrer">
-                                                            "Open Google Activation"
-                                                        </a>
-                                                    })}
-                                                    {btn("btn sm ghost", "Cancel", move || {
-                                                        device_poll_gen.update(|g| *g += 1);
-                                                        device_box.set(Value::Null);
-                                                        device_poll_status.set(String::new());
-                                                    })}
-                                                </div>
-                                            </div>
-                                        </div>
-                                    </div>
-                                }
-                                .into_any()
-                            });
+                let title = if ready {
+                    "YouTube Connect & Advanced Options"
+                } else {
+                    "Quick 1-Time Google OAuth Setup"
+                };
+                let subtitle = if ready {
+                    "Import via Google Takeout, seal Cookies.txt, or configure a custom Google Cloud OAuth app."
+                } else {
+                    "Follow the 3 direct links below — as soon as you drop your JSON, Google Sign-In starts automatically."
+                };
 
-                            let client_type_badge = match client_type.as_str() {
-                                "web" => Some("Web App Client"),
-                                "device" => Some("TV / Device Client"),
-                                "installed" => Some("Desktop / Installed"),
-                                _ => None,
-                            };
-
-                            let setup_instructions = if !browser_oauth_ok {
-                                "1. In Google Cloud Console, enable YouTube Data API v3. 2. Create an OAuth Client ID of type 'TVs and Limited Input devices' (no Redirect URI needed). 3. Upload the downloaded client_secret_*.json below, or paste Client ID & Secret."
-                            } else {
-                                "1. In Google Cloud Console, enable YouTube Data API v3. 2. Create a 'Web application' OAuth Client ID (with the Redirect URI below) or 'TVs and Limited Input devices' for Device Sign-In. 3. Upload client_secret_*.json below, or paste Client ID & Secret."
-                            };
-
-                            let creds_section = view! {
-                                <details class="subbox stack" prop:open=move || oauth_creds_open.get()>
-                                    <summary
-                                        class="row ptr fw-600 fs-13"
-                                        on:click=move |ev| {
-                                            ev.prevent_default();
-                                            oauth_creds_open.update(|o| *o = !*o);
-                                        }
-                                    >
-                                        <span>"Google OAuth App Credentials"</span>
-                                        <span class="flex wrap">
-                                            {status_badge(
-                                                if cid_configured { "ok" } else { "warn" },
-                                                if cid_configured { "Client ID Ready" } else { "Setup Needed" }.to_string(),
-                                            )}
-                                            {client_type_badge.map(|t| status_badge("info", t.to_string()))}
-                                            {sec_configured.then(|| status_badge("info", crate::api::fmt_pre("Secret: ", &(sec_hint))))}
-                                            {(!cred_src.is_empty() && cred_src != "none").then(|| status_badge("", cred_src.clone()))}
-                                        </span>
-                                    </summary>
-                                    <div class="stack mt-10">
-                                        <div class="field-hint">{setup_instructions}</div>
-                                        <div class="file-drop-row subbox">
-                                            <div class="row g-8">
-                                                <input
-                                                    type="file"
-                                                    accept=".json,application/json"
-                                                    on:change=move |ev| {
-                                                        if let Some(input) = ev
-                                                            .target()
-                                                            .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
-                                                        {
-                                                            if let Some(file) = input.files().and_then(|fl| fl.get(0)) {
-                                                                let fname = file.name();
-                                                                if file.size() > 262_144.0 {
-                                                                    app.toast("warn", "OAuth JSON file is too large (max 256 KiB).");
-                                                                } else {
-                                                                    oauth_save_busy.set(true);
-                                                                    spawn_local(async move {
-                                                                        let text_res = JsFuture::from(file.text()).await;
-                                                                        let Ok(js_txt) = text_res else {
-                                                                            let _ = oauth_save_busy.try_set(false);
-                                                                            app.toast("danger", "Failed to read OAuth JSON file.");
-                                                                            return;
-                                                                        };
-                                                                        let raw = js_txt.as_string().unwrap_or_default();
-                                                                        let res = api_post(
-                                                                            "/api/v1/youtube/oauth/config",
-                                                                            json!({ "client_json": raw }),
-                                                                        )
-                                                                        .await;
-                                                                        let _ = oauth_save_busy.try_set(false);
-                                                                        match res {
-                                                                            Ok(v) => {
-                                                                                let _ = oauth_json_lbl.try_set(fname);
-                                                                                let _ = oauth_sec.try_set(String::new());
-                                                                                let _ = oauth_creds_open.try_set(false);
-                                                                                let ctype = s_field(&v, &["client_type"]);
-                                                                                let msg = match ctype {
-                                                                                    "device" => "Saved TV / Device OAuth client in Vault — click Device Sign-In above!",
-                                                                                    "web" => "Saved Web App OAuth client in Vault",
-                                                                                    _ => "OAuth client_secret JSON sealed in Vault",
-                                                                                };
-                                                                                app.toast("ok", msg);
-                                                                                app.trigger_refresh();
-                                                                            }
-                                                                            Err(e) => app.toast("danger", e.to_string()),
-                                                                        }
-                                                                    });
-                                                                }
-                                                            }
-                                                            input.set_value("");
-                                                        }
-                                                    }
-                                                />
-                                                <span class="field-hint">
-                                                    {move || {
-                                                        let lbl = oauth_json_lbl.get();
-                                                        if lbl.is_empty() {
-                                                            "Upload Google Cloud client_secret_*.json (auto-detects Client ID, Secret & type)".to_string()
-                                                        } else {
-                                                            crate::api::fmt_pre("Imported: ", &(lbl))
-                                                        }
-                                                    }}
-                                                </span>
-                                            </div>
-                                        </div>
-                                        {browser_oauth_ok.then(|| {
-                                            let r_disp = redirect_uri.clone();
-                                            let r_cp = redir_for_copy.clone();
-                                            view! {
-                                                <div class="subbox row">
-                                                    <div class="mw-0 f-1">
-                                                        <div class="field-label">"Authorized Redirect URI (Web Application client only)"</div>
-                                                        <div class="mono trunc fs-12">{r_disp}</div>
-                                                    </div>
-                                                    {btn("btn xs", "Copy URI", move || {
-                                                        copy_to_clipboard(app, r_cp.clone(), "Redirect URI copied");
-                                                    })}
-                                                </div>
-                                            }
-                                        })}
-                                        <div class="two-col">
-                                            {input_sig("text", "", "Google OAuth Client ID", oauth_cid)}
-                                            {input_sig(
-                                                "password",
-                                                "",
-                                                if sec_configured { "Client Secret (leave blank to keep existing)" } else { "Google OAuth Client Secret" },
-                                                oauth_sec,
-                                            )}
-                                        </div>
-                                        <div class="flex wrap">
-                                            {btn_dyn(
-                                                || "btn sm primary",
-                                                move || oauth_save_busy.get(),
-                                                move || {
-                                                    if oauth_save_busy.get() {
-                                                        "Saving...".to_string()
-                                                    } else {
-                                                        "Save Credentials".to_string()
-                                                    }
-                                                },
-                                                move || {
-                                                    if oauth_save_busy.get_untracked() {
-                                                        return;
-                                                    }
-                                                    let cid = oauth_cid.get_untracked().trim().to_string();
-                                                    let sec = oauth_sec.get_untracked().trim().to_string();
-                                                    if cid.is_empty() {
-                                                        app.toast("warn", "Enter your Google OAuth Client ID.");
-                                                        return;
-                                                    }
-                                                    oauth_save_busy.set(true);
-                                                    spawn_local(async move {
-                                                        let mut payload = json!({ "client_id": cid });
-                                                        if !sec.is_empty() {
-                                                            payload["client_secret"] = json!(sec);
-                                                        }
-                                                        let res = api_post("/api/v1/youtube/oauth/config", payload).await;
-                                                        let _ = oauth_save_busy.try_set(false);
-                                                        match res {
-                                                            Ok(_) => {
-                                                                let _ = oauth_sec.try_set(String::new());
-                                                                let _ = oauth_creds_open.try_set(false);
-                                                                app.toast("ok", "OAuth credentials sealed in Vault");
-                                                                app.trigger_refresh();
-                                                            }
-                                                            Err(e) => app.toast("danger", e.to_string()),
-                                                        }
-                                                    });
-                                                },
-                                            )}
-                                        </div>
-                                    </div>
-                                </details>
-                            }.into_any();
-
-                            let mut kids = vec![origin_banner, accounts_view, sign_in_row];
-                            if !cid_configured {
-                                kids.push(div_t(
-                                    "field-hint",
-                                    "Upload client_secret_*.json (or enter your Client ID) below to enable sign-in, or use Tab 1 (Takeout CSV) / Tab 2 (Cookies.txt) with zero Google Cloud setup.".to_string(),
-                                ));
-                            }
-                            kids.push(waiting_box);
-                            kids.push(device_panel);
-                            kids.push(creds_section);
-                            el("stack", kids)
-                        }
-                    }),
-                ],
-            )
+                let mut kids = vec![card_head(
+                    title,
+                    subtitle,
+                    vec![btn("btn sm", "Hide", move || show_connect.set(false))],
+                )];
+                if let Some(g) = guided_setup {
+                    kids.push(g);
+                }
+                kids.push(more_options);
+                el("card stack", kids)
+            })
         },
     );
 
@@ -3716,6 +3974,8 @@ Plex TV Show by Date:
             toolbar,
             kpis,
             action_banner,
+            connect_hero,
+            active_approval_card,
             connect_panel,
             subtab_bar,
             tab_body,

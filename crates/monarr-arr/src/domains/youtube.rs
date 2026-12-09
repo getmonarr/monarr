@@ -43,10 +43,21 @@ use uuid::Uuid;
 
 const YOUTUBE_READONLY_SCOPE: &str = "https://www.googleapis.com/auth/youtube.readonly";
 const GOOGLE_DEVICE_CODE_URL: &str = "https://oauth2.googleapis.com/device/code";
+const GOOGLE_DEVICE_VERIFICATION_URL: &str = "https://www.google.com/device";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const YOUTUBE_CHANNELS_API: &str = "https://www.googleapis.com/youtube/v3/channels";
 const YOUTUBE_SUBSCRIPTIONS_API: &str = "https://www.googleapis.com/youtube/v3/subscriptions";
+const ENV_OAUTH_BROKER_URL: &str = "MONARR_YOUTUBE_OAUTH_BROKER_URL";
+const SETUP_LINK_ENABLE_YOUTUBE_API: &str =
+    "https://console.cloud.google.com/apis/library/youtube.googleapis.com";
+const SETUP_LINK_CREATE_OAUTH_CLIENT: &str =
+    "https://console.cloud.google.com/apis/credentials/oauthclient";
+const SETUP_LINK_TEST_USERS: &str = "https://console.cloud.google.com/auth/audience";
+const SETUP_LINK_TAKEOUT_YOUTUBE: &str =
+    "https://takeout.google.com/settings/takeout/custom/youtube";
+const USER_CODE_ENCODE_SET: &percent_encoding::AsciiSet =
+    &NON_ALPHANUMERIC.remove(b'-').remove(b'_');
 const KV_OAUTH_CFG_KEY: &str = "youtube.oauth.config";
 const VAULT_OAUTH_SECRET_KEY: &str = "youtube.oauth.client_secret";
 const VAULT_COOKIES_SECRET_KEY: &str = "youtube.cookies_txt";
@@ -130,6 +141,7 @@ struct ResolvedOAuthCreds {
     redirect_uri: Option<String>,
     client_type: Option<String>,
     credential_source: String,
+    broker_url: Option<String>,
     default_download_enabled: bool,
     auto_poll_enabled: bool,
 }
@@ -531,6 +543,21 @@ impl YouTubeEngine {
             }
         }
 
+        let broker_url = match std::env::var(ENV_OAUTH_BROKER_URL) {
+            Ok(raw) if !raw.trim().is_empty() => match validate_oauth_broker_url(&raw) {
+                Ok(validated) => Some(validated),
+                Err(e) => {
+                    warn!(
+                        env = ENV_OAUTH_BROKER_URL,
+                        error = %e,
+                        "ignoring invalid YouTube OAuth broker URL"
+                    );
+                    None
+                }
+            },
+            _ => None,
+        };
+
         let cfg_id = cfg.client_id.trim();
         let (client_id, credential_source) = if !cfg_id.is_empty() {
             (cfg_id.to_string(), "config".to_string())
@@ -538,6 +565,8 @@ impl YouTubeEngine {
             (id, "vault".to_string())
         } else if let Some(id) = env_id {
             (id, "env".to_string())
+        } else if broker_url.is_some() {
+            (String::new(), "broker".to_string())
         } else {
             (String::new(), "none".to_string())
         };
@@ -580,6 +609,7 @@ impl YouTubeEngine {
             redirect_uri,
             client_type,
             credential_source,
+            broker_url,
             default_download_enabled,
             auto_poll_enabled,
         }
@@ -712,6 +742,14 @@ impl YouTubeEngine {
         } else {
             json!(mask_secret_hint(&creds.client_secret))
         };
+        let broker_configured = creds.broker_url.is_some();
+        let ready_for_one_click = !creds.client_id.is_empty() || broker_configured;
+        let recommended_flow =
+            if !creds.client_id.is_empty() && creds.client_type.as_deref() == Some("web") {
+                "web"
+            } else {
+                "device"
+            };
 
         Ok(json!({
             "engine": engine,
@@ -726,6 +764,16 @@ impl YouTubeEngine {
                 "client_secret_hint": client_secret_hint,
                 "client_type": creds.client_type,
                 "credential_source": creds.credential_source,
+                "broker_configured": broker_configured,
+                "ready_for_one_click": ready_for_one_click,
+                "recommended_flow": recommended_flow,
+                "setup_links": {
+                    "enable_youtube_api": SETUP_LINK_ENABLE_YOUTUBE_API,
+                    "create_oauth_client": SETUP_LINK_CREATE_OAUTH_CLIENT,
+                    "test_users": SETUP_LINK_TEST_USERS,
+                    "takeout_youtube": SETUP_LINK_TAKEOUT_YOUTUBE,
+                    "device_verification": GOOGLE_DEVICE_VERIFICATION_URL,
+                },
                 "redirect_uri": creds.redirect_uri,
                 "default_download_enabled": creds.default_download_enabled,
                 "auto_poll_enabled": creds.auto_poll_enabled,
@@ -928,19 +976,32 @@ impl YouTubeEngine {
 
     pub async fn start_device_auth(&self) -> Result<Value> {
         let creds = self.resolve_oauth_creds().await;
-        if creds.client_id.is_empty() {
-            return Err(MonarrError::Config(
-                "YouTube OAuth client_id is not configured yet".into(),
-            ));
-        }
+        let (target_url, form, using_broker): (String, Vec<(&str, &str)>, bool) =
+            if !creds.client_id.is_empty() {
+                (
+                    GOOGLE_DEVICE_CODE_URL.to_string(),
+                    vec![
+                        ("client_id", creds.client_id.as_str()),
+                        ("scope", YOUTUBE_READONLY_SCOPE),
+                    ],
+                    false,
+                )
+            } else if let Some(ref broker) = creds.broker_url {
+                (
+                    format!("{broker}/device/start"),
+                    vec![("scope", YOUTUBE_READONLY_SCOPE)],
+                    true,
+                )
+            } else {
+                return Err(MonarrError::Config(
+                    "YouTube OAuth client_id is not configured yet".into(),
+                ));
+            };
 
         let resp = self
             .http
-            .post(GOOGLE_DEVICE_CODE_URL)
-            .form(&[
-                ("client_id", creds.client_id.as_str()),
-                ("scope", YOUTUBE_READONLY_SCOPE),
-            ])
+            .post(&target_url)
+            .form(&form)
             .send()
             .await
             .map_err(|e| {
@@ -961,22 +1022,10 @@ impl YouTubeEngine {
                 "device",
                 err_code,
                 desc,
-                !creds.client_secret.is_empty(),
+                using_broker || !creds.client_secret.is_empty(),
             )));
         }
-        if let Some(obj) = body.as_object_mut() {
-            if let Some(verify_url) = obj
-                .get("verification_url")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-            {
-                if let Some(qr) = youtube_qr::encode_qr_matrix(&verify_url) {
-                    if let Ok(val) = serde_json::to_value(qr) {
-                        obj.insert("qr_matrix".to_string(), val);
-                    }
-                }
-            }
-        }
+        enrich_device_auth_response(&mut body);
         Ok(body)
     }
 
@@ -986,24 +1035,39 @@ impl YouTubeEngine {
             return Err(MonarrError::Config("device_code is required".into()));
         }
         let creds = self.resolve_oauth_creds().await;
-        if creds.client_id.is_empty() {
-            return Err(MonarrError::Config(
-                "YouTube OAuth client_id is not configured".into(),
-            ));
-        }
-
-        let mut form: Vec<(&str, &str)> = vec![
-            ("client_id", creds.client_id.as_str()),
-            ("device_code", device_code),
-            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-        ];
-        if !creds.client_secret.is_empty() {
-            form.push(("client_secret", creds.client_secret.as_str()));
-        }
+        let (target_url, form, has_secret): (String, Vec<(&str, &str)>, bool) =
+            if !creds.client_id.is_empty() {
+                let mut f: Vec<(&str, &str)> = vec![
+                    ("client_id", creds.client_id.as_str()),
+                    ("device_code", device_code),
+                    ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ];
+                if !creds.client_secret.is_empty() {
+                    f.push(("client_secret", creds.client_secret.as_str()));
+                }
+                (
+                    GOOGLE_TOKEN_URL.to_string(),
+                    f,
+                    !creds.client_secret.is_empty(),
+                )
+            } else if let Some(ref broker) = creds.broker_url {
+                (
+                    format!("{broker}/device/poll"),
+                    vec![
+                        ("device_code", device_code),
+                        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                    ],
+                    true,
+                )
+            } else {
+                return Err(MonarrError::Config(
+                    "YouTube OAuth client_id is not configured".into(),
+                ));
+            };
 
         let resp = self
             .http
-            .post(GOOGLE_TOKEN_URL)
+            .post(&target_url)
             .form(&form)
             .send()
             .await
@@ -1044,10 +1108,7 @@ impl YouTubeEngine {
                         .and_then(Value::as_str)
                         .unwrap_or(err_code);
                     Err(MonarrError::Network(diagnose_google_oauth_error(
-                        "device",
-                        err_code,
-                        desc,
-                        !creds.client_secret.is_empty(),
+                        "device", err_code, desc, has_secret,
                     )))
                 }
             };
@@ -1497,24 +1558,33 @@ impl YouTubeEngine {
         }
 
         let creds = self.resolve_oauth_creds().await;
-        if creds.client_id.is_empty() {
+        let (target_url, form): (String, Vec<(&str, &str)>) = if !creds.client_id.is_empty() {
+            let mut f: Vec<(&str, &str)> = vec![
+                ("client_id", creds.client_id.as_str()),
+                ("refresh_token", acct.refresh_token.as_str()),
+                ("grant_type", "refresh_token"),
+            ];
+            if !creds.client_secret.is_empty() {
+                f.push(("client_secret", creds.client_secret.as_str()));
+            }
+            (GOOGLE_TOKEN_URL.to_string(), f)
+        } else if let Some(ref broker) = creds.broker_url {
+            (
+                format!("{broker}/token/refresh"),
+                vec![
+                    ("refresh_token", acct.refresh_token.as_str()),
+                    ("grant_type", "refresh_token"),
+                ],
+            )
+        } else {
             return Err(MonarrError::Config(
                 "YouTube OAuth client_id is not configured".into(),
             ));
-        }
-
-        let mut form: Vec<(&str, &str)> = vec![
-            ("client_id", creds.client_id.as_str()),
-            ("refresh_token", acct.refresh_token.as_str()),
-            ("grant_type", "refresh_token"),
-        ];
-        if !creds.client_secret.is_empty() {
-            form.push(("client_secret", creds.client_secret.as_str()));
-        }
+        };
 
         let resp = self
             .http
-            .post(GOOGLE_TOKEN_URL)
+            .post(&target_url)
             .form(&form)
             .send()
             .await
@@ -4428,6 +4498,175 @@ fn build_google_auth_url(
         enc(state),
         enc(code_challenge),
     )
+}
+
+/// Fail-closed check ensuring a Google device verification URL is HTTPS on `google.com` or `*.google.com`.
+pub fn is_trusted_google_verification_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => {
+            let d = domain.to_ascii_lowercase();
+            d == "google.com" || d.ends_with(".google.com")
+        }
+        _ => false,
+    }
+}
+
+/// Synthesize `(verification_url, verification_url_complete)` from a Google device code response.
+/// Both returned URLs are guaranteed to pass `is_trusted_google_verification_url`.
+pub fn build_device_verification_urls(body: &Value) -> (String, String) {
+    let verification_url = body
+        .get("verification_url")
+        .or_else(|| body.get("verification_uri"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| !u.is_empty() && is_trusted_google_verification_url(u))
+        .unwrap_or(GOOGLE_DEVICE_VERIFICATION_URL)
+        .to_string();
+
+    let provided_complete = body
+        .get("verification_url_complete")
+        .or_else(|| body.get("verification_uri_complete"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| !u.is_empty() && is_trusted_google_verification_url(u))
+        .map(str::to_string);
+
+    let verification_url_complete = if let Some(complete) = provided_complete {
+        complete
+    } else if let Some(user_code) = body
+        .get("user_code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        let encoded = utf8_percent_encode(user_code, USER_CODE_ENCODE_SET).to_string();
+        let sep = if verification_url.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        format!("{verification_url}{sep}user_code={encoded}")
+    } else {
+        verification_url.clone()
+    };
+
+    (verification_url, verification_url_complete)
+}
+
+/// Normalize `verification_url` / `verification_url_complete` and encode `qr_matrix` from
+/// `verification_url_complete` (so scanning the QR pre-fills the user code on mobile).
+pub fn enrich_device_auth_response(body: &mut Value) {
+    let (verification_url, verification_url_complete) = build_device_verification_urls(body);
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("verification_url".to_string(), json!(verification_url));
+        obj.insert(
+            "verification_url_complete".to_string(),
+            json!(verification_url_complete),
+        );
+        let qr = youtube_qr::encode_qr_matrix(&verification_url_complete)
+            .or_else(|| youtube_qr::encode_qr_matrix(&verification_url));
+        if let Some(qr) = qr {
+            if let Ok(val) = serde_json::to_value(qr) {
+                obj.insert("qr_matrix".to_string(), val);
+            }
+        }
+    }
+}
+
+fn is_non_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_cgnat
+}
+
+fn is_non_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    let seg0 = ip.segments()[0];
+    let is_ula = (seg0 & 0xfe00) == 0xfc00;
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+    let mapped_non_public = ip.to_ipv4_mapped().is_some_and(is_non_public_ipv4);
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_ula
+        || is_link_local
+        || mapped_non_public
+}
+
+/// Strictly validate an optional stateless YouTube OAuth broker base URL.
+/// Enforces HTTPS-only, public host (rejects private/loopback/link-local IPs & local domains),
+/// and rejects embedded credentials, query strings, and fragments.
+pub fn validate_oauth_broker_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(MonarrError::Config("OAuth broker URL is empty".into()));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| MonarrError::Config(format!("invalid OAuth broker URL: {e}")))?;
+    if parsed.scheme() != "https" {
+        return Err(MonarrError::Config(
+            "OAuth broker URL must use https://".into(),
+        ));
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(MonarrError::Config(
+            "OAuth broker URL must not contain credentials, query, or fragment".into(),
+        ));
+    }
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            if is_non_public_ipv4(ip) {
+                return Err(MonarrError::Config(
+                    "OAuth broker URL cannot target a private or loopback IP".into(),
+                ));
+            }
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            if is_non_public_ipv6(ip) {
+                return Err(MonarrError::Config(
+                    "OAuth broker URL cannot target a private or loopback IPv6 address".into(),
+                ));
+            }
+        }
+        Some(url::Host::Domain(domain)) => {
+            let d = domain.to_ascii_lowercase();
+            if d.is_empty()
+                || !d.contains('.')
+                || d == "localhost"
+                || d.ends_with(".localhost")
+                || d.ends_with(".local")
+                || d.ends_with(".internal")
+                || d.ends_with(".lan")
+                || d.ends_with(".home.arpa")
+            {
+                return Err(MonarrError::Config(
+                    "OAuth broker URL must use a public HTTPS domain".into(),
+                ));
+            }
+        }
+        None => {
+            return Err(MonarrError::Config(
+                "OAuth broker URL is missing a valid host".into(),
+            ));
+        }
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 fn extract_best_thumbnail(snippet: Option<&Value>) -> Option<String> {
@@ -9073,5 +9312,163 @@ echo 'MONARR_META|{"title":"Mock Episode","id":"dQw4w9WgXcQ","duration":125.0,"v
             nodes_after.iter().find(|n| n.id == "ep-1").unwrap().status,
             NodeStatus::Available
         );
+    }
+
+    #[test]
+    fn device_verification_url_complete_synthesis_and_qr() {
+        // 1. Standard Google response without verification_url_complete synthesizes pre-filled URL + QR.
+        let mut body = json!({
+            "device_code": "dev-123",
+            "user_code": "ABCD-EFGH",
+            "verification_url": "https://www.google.com/device",
+            "expires_in": 1800,
+            "interval": 5,
+        });
+        enrich_device_auth_response(&mut body);
+        assert_eq!(body["verification_url"], "https://www.google.com/device");
+        assert_eq!(
+            body["verification_url_complete"],
+            "https://www.google.com/device?user_code=ABCD-EFGH"
+        );
+        assert!(body["qr_matrix"]["size"].as_u64().unwrap_or(0) >= 21);
+
+        // 2. Existing query parameters are preserved with '&' and unsafe chars are percent-encoded.
+        let mut body_with_query = json!({
+            "user_code": "AB&C= D",
+            "verification_uri": "https://www.google.com/device?hl=en",
+        });
+        enrich_device_auth_response(&mut body_with_query);
+        assert_eq!(
+            body_with_query["verification_url_complete"],
+            "https://www.google.com/device?hl=en&user_code=AB%26C%3D%20D"
+        );
+
+        // 3. Trusted Google verification_url_complete is preserved as-is.
+        let mut body_google_complete = json!({
+            "user_code": "WXYZ-1234",
+            "verification_url": "https://www.google.com/device",
+            "verification_url_complete": "https://accounts.google.com/o/oauth2/device/usercode?user_code=WXYZ-1234",
+        });
+        enrich_device_auth_response(&mut body_google_complete);
+        assert_eq!(
+            body_google_complete["verification_url_complete"],
+            "https://accounts.google.com/o/oauth2/device/usercode?user_code=WXYZ-1234"
+        );
+
+        // 4. Fail-closed: untrusted/phishing verification_url_complete or http:// is rejected and replaced.
+        let mut body_phishing = json!({
+            "user_code": "SAFE-9999",
+            "verification_url": "https://evil-google.com/phish",
+            "verification_url_complete": "http://www.google.com/device?user_code=SAFE-9999",
+        });
+        enrich_device_auth_response(&mut body_phishing);
+        assert_eq!(
+            body_phishing["verification_url"],
+            "https://www.google.com/device"
+        );
+        assert_eq!(
+            body_phishing["verification_url_complete"],
+            "https://www.google.com/device?user_code=SAFE-9999"
+        );
+    }
+
+    #[test]
+    fn oauth_broker_url_validation_fail_closed() {
+        assert_eq!(
+            validate_oauth_broker_url("https://oauth.getmonarr.com/").unwrap(),
+            "https://oauth.getmonarr.com"
+        );
+        assert_eq!(
+            validate_oauth_broker_url("https://getmonarr.com/api/yt-oauth/").unwrap(),
+            "https://getmonarr.com/api/yt-oauth"
+        );
+
+        for bad in [
+            "",
+            "http://oauth.getmonarr.com",
+            "https://127.0.0.1:8787",
+            "https://192.168.1.50:8787",
+            "https://10.0.0.1",
+            "https://172.16.0.5",
+            "https://169.254.169.254/latest",
+            "https://100.64.0.1",
+            "https://[::1]/broker",
+            "https://[fe80::1]/broker",
+            "https://[fc00::1]/broker",
+            "https://localhost/broker",
+            "https://nas.local/broker",
+            "https://broker.internal",
+            "https://intranet",
+            "https://user:pass@oauth.getmonarr.com",
+            "https://oauth.getmonarr.com?foo=bar",
+            "https://oauth.getmonarr.com#frag",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_oauth_broker_url(bad).is_err(),
+                "expected broker URL to be rejected: {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn youtube_status_exposes_one_click_fields_and_setup_links() {
+        let db = Database::open_in_memory().unwrap();
+        let engine = YouTubeEngine::new(
+            FeedsDomainConfig::default(),
+            db.clone(),
+            EventBus::default(),
+        );
+
+        let st_unconfigured = engine.status().await.unwrap();
+        let oauth_u = &st_unconfigured["oauth"];
+        assert_eq!(oauth_u["ready_for_one_click"], false);
+        assert_eq!(oauth_u["broker_configured"], false);
+        assert_eq!(oauth_u["recommended_flow"], "device");
+        assert_eq!(
+            oauth_u["setup_links"]["enable_youtube_api"],
+            SETUP_LINK_ENABLE_YOUTUBE_API
+        );
+        assert_eq!(
+            oauth_u["setup_links"]["create_oauth_client"],
+            SETUP_LINK_CREATE_OAUTH_CLIENT
+        );
+        assert_eq!(oauth_u["setup_links"]["test_users"], SETUP_LINK_TEST_USERS);
+        assert_eq!(
+            oauth_u["setup_links"]["takeout_youtube"],
+            SETUP_LINK_TAKEOUT_YOUTUBE
+        );
+
+        // Saving a TV/Device client_secret JSON makes ready_for_one_click=true with recommended_flow="device".
+        engine
+            .save_oauth_config(OAuthConfigSaveReq {
+                client_json: Some(
+                    r#"{"installed":{"client_id":"123-tv.apps.googleusercontent.com","client_secret":"GOCSPX-test-secret"}}"#
+                        .to_string(),
+                ),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let st_device = engine.status().await.unwrap();
+        assert_eq!(st_device["oauth"]["ready_for_one_click"], true);
+        assert_eq!(st_device["oauth"]["recommended_flow"], "device");
+        assert_eq!(st_device["oauth"]["client_type"], "device");
+
+        // Saving a Web client_secret JSON sets recommended_flow="web".
+        engine
+            .save_oauth_config(OAuthConfigSaveReq {
+                client_json: Some(
+                    r#"{"web":{"client_id":"456-web.apps.googleusercontent.com","client_secret":"GOCSPX-web-secret","redirect_uris":["https://monarr.example.com/api/v1/youtube/oauth/callback"]}}"#
+                        .to_string(),
+                ),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let st_web = engine.status().await.unwrap();
+        assert_eq!(st_web["oauth"]["ready_for_one_click"], true);
+        assert_eq!(st_web["oauth"]["recommended_flow"], "web");
+        assert_eq!(st_web["oauth"]["client_type"], "web");
     }
 }
