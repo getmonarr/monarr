@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="Monarr email badge">
+  <defs>
+    <linearGradient id="mn-email-grad" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#0284c7" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#mn-email-grad)" />
+  <rect x="3" y="3" width="58" height="58" rx="15" fill="none" stroke="#ffffff" stroke-opacity="0.24" stroke-width="1.5" />
+  <path d="M 17 46 V 18 H 22.8 L 32 30.6 L 41.2 18 H 47 V 46 H 41.2 V 27.5 L 32 40 L 22.8 27.5 V 46 Z" fill="#ffffff" />
+</svg>

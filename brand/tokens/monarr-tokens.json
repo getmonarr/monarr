@@ -1,0 +1,3951 @@
+{
+  "$schema": "https://tr.designtokens.org/format/",
+  "$description": "Monarr W3C Design Tokens (DTCG) \u2014 synchronized with crates/monarr-ui/styles/00-tokens.css and site/css/tokens.css",
+  "$extensions": {
+    "org.getmonarr": {
+      "version": "0.1.0",
+      "sourceOfTruth": "crates/monarr-ui/styles/00-tokens.css",
+      "gamutMapping": "CSS Color Level 4 OKLCH chroma reduction into sRGB (clampedHex also recorded where out-of-sRGB-gamut)",
+      "canonicalIdentityAnchors": {
+        "obsidianDarkCanvasHex": "#080c14",
+        "obsidianHeaderHex": "#0b1120",
+        "signalCyanDarkHex": "#32c5f4",
+        "signalCyanLightHex": "#0070a8"
+      }
+    }
+  },
+  "color": {
+    "dark": {
+      "surface": {
+        "bg-canvas": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.145,
+              0.012,
+              252.0
+            ],
+            "hex": "#070a0f"
+          },
+          "$description": "Primary page background canvas",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.145 0.012 252)",
+              "srgbHex": "#070a0f",
+              "srgbCss": "#070a0f",
+              "inSrgbGamut": true,
+              "role": "canvas"
+            }
+          }
+        },
+        "bg-rail": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.165,
+              0.014,
+              252.0
+            ],
+            "hex": "#0a0f14"
+          },
+          "$description": "Navigation landmark rail and footer surface",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.165 0.014 252)",
+              "srgbHex": "#0a0f14",
+              "srgbCss": "#0a0f14",
+              "inSrgbGamut": true,
+              "role": "chrome"
+            }
+          }
+        },
+        "bg-topbar": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.165,
+              0.014,
+              252.0
+            ],
+            "alpha": 0.88,
+            "hex": "#0a0f14"
+          },
+          "$description": "Translucent sticky header/topbar backdrop",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.165 0.014 252 / 0.88)",
+              "srgbHex": "#0a0f14",
+              "srgbCss": "rgba(10, 15, 20, 0.88)",
+              "inSrgbGamut": true,
+              "role": "chrome"
+            }
+          }
+        },
+        "bg-surface": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.195,
+              0.014,
+              252.0
+            ],
+            "hex": "#10151b"
+          },
+          "$description": "Primary card and panel elevation surface",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.195 0.014 252)",
+              "srgbHex": "#10151b",
+              "srgbCss": "#10151b",
+              "inSrgbGamut": true,
+              "role": "surface"
+            }
+          }
+        },
+        "bg-elevated": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.228,
+              0.015,
+              252.0
+            ],
+            "hex": "#171d23"
+          },
+          "$description": "Raised controls, secondary buttons, popovers",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.228 0.015 252)",
+              "srgbHex": "#171d23",
+              "srgbCss": "#171d23",
+              "inSrgbGamut": true,
+              "role": "elevated"
+            }
+          }
+        },
+        "bg-inset": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.125,
+              0.011,
+              252.0
+            ],
+            "hex": "#04070a"
+          },
+          "$description": "Recessed inputs, code blocks, terminal wells",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.125 0.011 252)",
+              "srgbHex": "#04070a",
+              "srgbCss": "#04070a",
+              "inSrgbGamut": true,
+              "role": "inset"
+            }
+          }
+        },
+        "bg-hover": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.255,
+              0.016,
+              252.0
+            ],
+            "hex": "#1d232a"
+          },
+          "$description": "Interactive pointer hover state surface",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.255 0.016 252)",
+              "srgbHex": "#1d232a",
+              "srgbCss": "#1d232a",
+              "inSrgbGamut": true,
+              "role": "interactive"
+            }
+          }
+        },
+        "bg-active": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.275,
+              0.025,
+              225.0
+            ],
+            "hex": "#1a2a31"
+          },
+          "$description": "Selected navigation and active row tint",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.275 0.025 225)",
+              "srgbHex": "#1a2a31",
+              "srgbCss": "#1a2a31",
+              "inSrgbGamut": true,
+              "role": "interactive"
+            }
+          }
+        },
+        "bg-backdrop": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.08,
+              0.012,
+              252.0
+            ],
+            "alpha": 0.72,
+            "hex": "#010204"
+          },
+          "$description": "Modal/drawer scrim overlay",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.08 0.012 252 / 0.72)",
+              "srgbHex": "#010204",
+              "srgbCss": "rgba(1, 2, 4, 0.72)",
+              "inSrgbGamut": true,
+              "role": "overlay"
+            }
+          }
+        },
+        "bg-glass": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.16,
+              0.016,
+              252.0
+            ],
+            "alpha": 0.78,
+            "hex": "#080e14"
+          },
+          "$description": "Glassmorphic HUD and globe control surface",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.16 0.016 252 / 0.78)",
+              "srgbHex": "#080e14",
+              "srgbCss": "rgba(8, 14, 20, 0.78)",
+              "inSrgbGamut": true,
+              "role": "glass"
+            }
+          }
+        },
+        "table-stripe": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.18,
+              0.013,
+              252.0
+            ],
+            "hex": "#0d1217"
+          },
+          "$description": "Alternating table row surface",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.18 0.013 252)",
+              "srgbHex": "#0d1217",
+              "srgbCss": "#0d1217",
+              "inSrgbGamut": true,
+              "role": "table"
+            }
+          }
+        },
+        "table-hover": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.24,
+              0.02,
+              238.0
+            ],
+            "hex": "#162128"
+          },
+          "$description": "Hovered table row surface",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.24 0.02 238)",
+              "srgbHex": "#162128",
+              "srgbCss": "#162128",
+              "inSrgbGamut": true,
+              "role": "table"
+            }
+          }
+        }
+      },
+      "border": {
+        "border-subtle": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.265,
+              0.014,
+              252.0
+            ],
+            "hex": "#20262c"
+          },
+          "$description": "Hairline card and section dividers",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.265 0.014 252)",
+              "srgbHex": "#20262c",
+              "srgbCss": "#20262c",
+              "inSrgbGamut": true,
+              "role": "divider"
+            }
+          }
+        },
+        "border": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.315,
+              0.015,
+              252.0
+            ],
+            "hex": "#2c3239"
+          },
+          "$description": "Standard control and input border",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.315 0.015 252)",
+              "srgbHex": "#2c3239",
+              "srgbCss": "#2c3239",
+              "inSrgbGamut": true,
+              "role": "stroke"
+            }
+          }
+        },
+        "border-strong": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.41,
+              0.018,
+              252.0
+            ],
+            "hex": "#434b54"
+          },
+          "$description": "Emphasized border and hover stroke",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.41 0.018 252)",
+              "srgbHex": "#434b54",
+              "srgbCss": "#434b54",
+              "inSrgbGamut": true,
+              "role": "stroke-strong"
+            }
+          }
+        }
+      },
+      "ink": {
+        "ink-1": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.955,
+              0.006,
+              250.0
+            ],
+            "hex": "#edf0f4"
+          },
+          "$description": "Primary headings and body ink",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.955 0.006 250)",
+              "srgbHex": "#edf0f4",
+              "srgbCss": "#edf0f4",
+              "inSrgbGamut": true,
+              "role": "primary-ink",
+              "contrastAgainst": {
+                "bg-canvas": 17.34,
+                "bg-surface": 16.04,
+                "bg-elevated": 14.86,
+                "bg-inset": 17.67
+              }
+            }
+          }
+        },
+        "ink-2": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.815,
+              0.012,
+              250.0
+            ],
+            "hex": "#bdc3ca"
+          },
+          "$description": "Secondary labels and descriptive prose",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.815 0.012 250)",
+              "srgbHex": "#bdc3ca",
+              "srgbCss": "#bdc3ca",
+              "inSrgbGamut": true,
+              "role": "secondary-ink",
+              "contrastAgainst": {
+                "bg-canvas": 11.16,
+                "bg-surface": 10.32,
+                "bg-elevated": 9.56,
+                "bg-inset": 11.37
+              }
+            }
+          }
+        },
+        "ink-3": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.655,
+              0.014,
+              250.0
+            ],
+            "hex": "#8a9299"
+          },
+          "$description": "Tertiary metadata, timestamps, muted captions",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.655 0.014 250)",
+              "srgbHex": "#8a9299",
+              "srgbCss": "#8a9299",
+              "inSrgbGamut": true,
+              "role": "muted-ink",
+              "contrastAgainst": {
+                "bg-canvas": 6.28,
+                "bg-surface": 5.81,
+                "bg-elevated": 5.38,
+                "bg-inset": 6.4
+              }
+            }
+          }
+        },
+        "ink-on-accent": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.14,
+              0.02,
+              230.0
+            ],
+            "hex": "#020b10"
+          },
+          "$description": "Foreground ink on primary --accent fill",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.14 0.02 230)",
+              "srgbHex": "#020b10",
+              "srgbCss": "#020b10",
+              "inSrgbGamut": true,
+              "role": "on-accent",
+              "contrastAgainst": {
+                "accent": 9.32
+              }
+            }
+          }
+        }
+      },
+      "semantic": {
+        "cyan-accent": {
+          "accent": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.75,
+                0.145,
+                218.0
+              ],
+              "hex": "#00c2e6"
+            },
+            "$description": "Signal Cyan primary brand accent & CTA fill",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.75 0.145 218)",
+                "srgbHex": "#00c2e6",
+                "srgbCss": "#00c2e6",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#00c3ea",
+                "role": "brand-accent",
+                "contrastAgainst": {
+                  "bg-surface": 8.61,
+                  "bg-canvas": 9.31
+                }
+              }
+            }
+          },
+          "accent-hover": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.81,
+                0.145,
+                218.0
+              ],
+              "hex": "#06d6ff"
+            },
+            "$description": "Signal Cyan pointer hover fill",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.81 0.145 218)",
+                "srgbHex": "#06d6ff",
+                "srgbCss": "#06d6ff",
+                "inSrgbGamut": true,
+                "role": "brand-accent-hover"
+              }
+            }
+          },
+          "accent-bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.75,
+                0.145,
+                218.0
+              ],
+              "alpha": 0.14,
+              "hex": "#00c2e6"
+            },
+            "$description": "Signal Cyan translucent badge/pill fill",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.75 0.145 218 / 0.14)",
+                "srgbHex": "#00c2e6",
+                "srgbCss": "rgba(0, 194, 230, 0.14)",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#00c3ea",
+                "role": "brand-accent-bg"
+              }
+            }
+          },
+          "accent-border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.75,
+                0.145,
+                218.0
+              ],
+              "alpha": 0.42,
+              "hex": "#00c2e6"
+            },
+            "$description": "Signal Cyan badge/pill border",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.75 0.145 218 / 0.42)",
+                "srgbHex": "#00c2e6",
+                "srgbCss": "rgba(0, 194, 230, 0.42)",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#00c3ea",
+                "role": "brand-accent-border"
+              }
+            }
+          },
+          "accent-fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.84,
+                0.12,
+                218.0
+              ],
+              "hex": "#5eddfe"
+            },
+            "$description": "Signal Cyan high-contrast foreground text & links",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.84 0.12 218)",
+                "srgbHex": "#5eddfe",
+                "srgbCss": "#5eddfe",
+                "inSrgbGamut": true,
+                "role": "brand-accent-fg",
+                "contrastAgainst": {
+                  "bg-surface": 11.57,
+                  "bg-canvas": 12.51,
+                  "accent-bg-over-surface": 9.14
+                }
+              }
+            }
+          }
+        },
+        "emerald-ok": {
+          "ok": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.72,
+                0.17,
+                148.0
+              ],
+              "hex": "#48c063"
+            },
+            "$description": "Emerald OK status dot, bar, and healthy signal",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.72 0.17 148)",
+                "srgbHex": "#48c063",
+                "srgbCss": "#48c063",
+                "inSrgbGamut": true,
+                "role": "status-ok",
+                "contrastAgainst": {
+                  "bg-surface": 7.86,
+                  "bg-canvas": 8.49
+                }
+              }
+            }
+          },
+          "ok-bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.72,
+                0.17,
+                148.0
+              ],
+              "alpha": 0.14,
+              "hex": "#48c063"
+            },
+            "$description": "Emerald OK translucent badge background",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.72 0.17 148 / 0.14)",
+                "srgbHex": "#48c063",
+                "srgbCss": "rgba(72, 192, 99, 0.14)",
+                "inSrgbGamut": true,
+                "role": "status-ok-bg"
+              }
+            }
+          },
+          "ok-border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.72,
+                0.17,
+                148.0
+              ],
+              "alpha": 0.4,
+              "hex": "#48c063"
+            },
+            "$description": "Emerald OK badge border",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.72 0.17 148 / 0.4)",
+                "srgbHex": "#48c063",
+                "srgbCss": "rgba(72, 192, 99, 0.4)",
+                "inSrgbGamut": true,
+                "role": "status-ok-border"
+              }
+            }
+          },
+          "ok-fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.82,
+                0.14,
+                148.0
+              ],
+              "hex": "#80dd8f"
+            },
+            "$description": "Emerald OK high-contrast foreground text",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.82 0.14 148)",
+                "srgbHex": "#80dd8f",
+                "srgbCss": "#80dd8f",
+                "inSrgbGamut": true,
+                "role": "status-ok-fg",
+                "contrastAgainst": {
+                  "bg-surface": 11.05,
+                  "bg-canvas": 11.95,
+                  "ok-bg-over-surface": 8.78
+                }
+              }
+            }
+          }
+        },
+        "sky-info": {
+          "info": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.71,
+                0.145,
+                250.0
+              ],
+              "hex": "#52a6f8"
+            },
+            "$description": "Sky Info telemetry and neutral active signal",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.71 0.145 250)",
+                "srgbHex": "#52a6f8",
+                "srgbCss": "#52a6f8",
+                "inSrgbGamut": true,
+                "role": "status-info",
+                "contrastAgainst": {
+                  "bg-surface": 7.13,
+                  "bg-canvas": 7.71
+                }
+              }
+            }
+          },
+          "info-bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.71,
+                0.145,
+                250.0
+              ],
+              "alpha": 0.15,
+              "hex": "#52a6f8"
+            },
+            "$description": "Sky Info translucent badge background",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.71 0.145 250 / 0.15)",
+                "srgbHex": "#52a6f8",
+                "srgbCss": "rgba(82, 166, 248, 0.15)",
+                "inSrgbGamut": true,
+                "role": "status-info-bg"
+              }
+            }
+          },
+          "info-border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.71,
+                0.145,
+                250.0
+              ],
+              "alpha": 0.4,
+              "hex": "#52a6f8"
+            },
+            "$description": "Sky Info badge border",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.71 0.145 250 / 0.4)",
+                "srgbHex": "#52a6f8",
+                "srgbCss": "rgba(82, 166, 248, 0.4)",
+                "inSrgbGamut": true,
+                "role": "status-info-border"
+              }
+            }
+          },
+          "info-fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.82,
+                0.12,
+                250.0
+              ],
+              "hex": "#95c9ff"
+            },
+            "$description": "Sky Info high-contrast foreground text",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.82 0.12 250)",
+                "srgbHex": "#95c9ff",
+                "srgbCss": "#95c9ff",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#86caff",
+                "role": "status-info-fg",
+                "contrastAgainst": {
+                  "bg-surface": 10.55,
+                  "bg-canvas": 11.4,
+                  "info-bg-over-surface": 8.3
+                }
+              }
+            }
+          }
+        },
+        "amber-warn": {
+          "warn": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.78,
+                0.165,
+                75.0
+              ],
+              "hex": "#f4a500"
+            },
+            "$description": "Amber Warn indicator & non-text UI warning accent",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.78 0.165 75)",
+                "srgbHex": "#f4a500",
+                "srgbCss": "#f4a500",
+                "inSrgbGamut": false,
+                "role": "status-warn",
+                "contrastAgainst": {
+                  "bg-surface": 8.93,
+                  "bg-canvas": 9.66
+                }
+              }
+            }
+          },
+          "warn-bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.78,
+                0.165,
+                75.0
+              ],
+              "alpha": 0.15,
+              "hex": "#f4a500"
+            },
+            "$description": "Amber Warn translucent badge background",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.78 0.165 75 / 0.15)",
+                "srgbHex": "#f4a500",
+                "srgbCss": "rgba(244, 165, 0, 0.15)",
+                "inSrgbGamut": false,
+                "role": "status-warn-bg"
+              }
+            }
+          },
+          "warn-border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.78,
+                0.165,
+                75.0
+              ],
+              "alpha": 0.45,
+              "hex": "#f4a500"
+            },
+            "$description": "Amber Warn badge border",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.78 0.165 75 / 0.45)",
+                "srgbHex": "#f4a500",
+                "srgbCss": "rgba(244, 165, 0, 0.45)",
+                "inSrgbGamut": false,
+                "role": "status-warn-border"
+              }
+            }
+          },
+          "warn-fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.86,
+                0.14,
+                78.0
+              ],
+              "hex": "#ffc669"
+            },
+            "$description": "Amber Warn high-contrast foreground text (use for all warning copy)",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.86 0.14 78)",
+                "srgbHex": "#ffc669",
+                "srgbCss": "#ffc669",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#ffc55c",
+                "role": "status-warn-fg",
+                "contrastAgainst": {
+                  "bg-surface": 11.82,
+                  "bg-canvas": 12.78,
+                  "warn-bg-over-surface": 9.06
+                }
+              }
+            }
+          }
+        },
+        "crimson-danger": {
+          "danger": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.66,
+                0.21,
+                24.0
+              ],
+              "hex": "#f84b4e"
+            },
+            "$description": "Crimson Danger error & destructive state accent",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.66 0.21 24)",
+                "srgbHex": "#f84b4e",
+                "srgbCss": "#f84b4e",
+                "inSrgbGamut": true,
+                "role": "status-danger",
+                "contrastAgainst": {
+                  "bg-surface": 5.33,
+                  "bg-canvas": 5.77
+                }
+              }
+            }
+          },
+          "danger-bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.66,
+                0.21,
+                24.0
+              ],
+              "alpha": 0.16,
+              "hex": "#f84b4e"
+            },
+            "$description": "Crimson Danger translucent badge background",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.66 0.21 24 / 0.16)",
+                "srgbHex": "#f84b4e",
+                "srgbCss": "rgba(248, 75, 78, 0.16)",
+                "inSrgbGamut": true,
+                "role": "status-danger-bg"
+              }
+            }
+          },
+          "danger-border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.66,
+                0.21,
+                24.0
+              ],
+              "alpha": 0.46,
+              "hex": "#f84b4e"
+            },
+            "$description": "Crimson Danger badge border",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.66 0.21 24 / 0.46)",
+                "srgbHex": "#f84b4e",
+                "srgbCss": "rgba(248, 75, 78, 0.46)",
+                "inSrgbGamut": true,
+                "role": "status-danger-border"
+              }
+            }
+          },
+          "danger-fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.81,
+                0.15,
+                24.0
+              ],
+              "hex": "#ffa59f"
+            },
+            "$description": "Crimson Danger high-contrast foreground text",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.81 0.15 24)",
+                "srgbHex": "#ffa59f",
+                "srgbCss": "#ffa59f",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#ff9791",
+                "role": "status-danger-fg",
+                "contrastAgainst": {
+                  "bg-surface": 9.72,
+                  "bg-canvas": 10.51,
+                  "danger-bg-over-surface": 8.18
+                }
+              }
+            }
+          },
+          "danger-solid-bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.5,
+                0.2,
+                24.0
+              ],
+              "hex": "#bb0522"
+            },
+            "$description": "Solid destructive confirmation button background",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.5 0.2 24)",
+                "srgbHex": "#bb0522",
+                "srgbCss": "#bb0522",
+                "inSrgbGamut": true,
+                "role": "status-danger-solid"
+              }
+            }
+          },
+          "danger-solid-ink": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.985,
+                0.004,
+                250.0
+              ],
+              "hex": "#f8fafd"
+            },
+            "$description": "Ink on solid destructive button",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.985 0.004 250)",
+                "srgbHex": "#f8fafd",
+                "srgbCss": "#f8fafd",
+                "inSrgbGamut": true,
+                "role": "status-danger-solid-ink",
+                "contrastAgainst": {
+                  "danger-solid-bg": 6.36
+                }
+              }
+            }
+          }
+        },
+        "ultraviolet-mcp": {
+          "violet": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.69,
+                0.17,
+                292.0
+              ],
+              "hex": "#9f84fa"
+            },
+            "$description": "Ultraviolet MCP agentic/protocol accent",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.69 0.17 292)",
+                "srgbHex": "#9f84fa",
+                "srgbCss": "#9f84fa",
+                "inSrgbGamut": true,
+                "role": "mcp-violet",
+                "contrastAgainst": {
+                  "bg-surface": 6.25,
+                  "bg-canvas": 6.75
+                }
+              }
+            }
+          },
+          "violet-bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.69,
+                0.17,
+                292.0
+              ],
+              "alpha": 0.16,
+              "hex": "#9f84fa"
+            },
+            "$description": "Ultraviolet MCP translucent badge background",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.69 0.17 292 / 0.16)",
+                "srgbHex": "#9f84fa",
+                "srgbCss": "rgba(159, 132, 250, 0.16)",
+                "inSrgbGamut": true,
+                "role": "mcp-violet-bg"
+              }
+            }
+          },
+          "violet-border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.69,
+                0.17,
+                292.0
+              ],
+              "alpha": 0.45,
+              "hex": "#9f84fa"
+            },
+            "$description": "Ultraviolet MCP badge border",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.69 0.17 292 / 0.45)",
+                "srgbHex": "#9f84fa",
+                "srgbCss": "rgba(159, 132, 250, 0.45)",
+                "inSrgbGamut": true,
+                "role": "mcp-violet-border"
+              }
+            }
+          },
+          "violet-fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.83,
+                0.13,
+                292.0
+              ],
+              "hex": "#c8bdff"
+            },
+            "$description": "Ultraviolet MCP high-contrast foreground text",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.83 0.13 292)",
+                "srgbHex": "#c8bdff",
+                "srgbCss": "#c8bdff",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#c9b7ff",
+                "role": "mcp-violet-fg",
+                "contrastAgainst": {
+                  "bg-surface": 10.64,
+                  "bg-canvas": 11.5,
+                  "violet-bg-over-surface": 8.41
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "light": {
+      "surface": {
+        "bg-canvas": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.968,
+              0.005,
+              248.0
+            ],
+            "hex": "#f2f5f8"
+          },
+          "$description": "Primary page background canvas",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.968 0.005 248)",
+              "srgbHex": "#f2f5f8",
+              "srgbCss": "#f2f5f8",
+              "inSrgbGamut": true,
+              "role": "canvas"
+            }
+          }
+        },
+        "bg-rail": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.985,
+              0.004,
+              248.0
+            ],
+            "hex": "#f8fafd"
+          },
+          "$description": "Navigation landmark rail and footer surface",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.985 0.004 248)",
+              "srgbHex": "#f8fafd",
+              "srgbCss": "#f8fafd",
+              "inSrgbGamut": true,
+              "role": "chrome"
+            }
+          }
+        },
+        "bg-topbar": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.988,
+              0.004,
+              248.0
+            ],
+            "alpha": 0.9,
+            "hex": "#f9fbfe"
+          },
+          "$description": "Translucent sticky header/topbar backdrop",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.988 0.004 248 / 0.9)",
+              "srgbHex": "#f9fbfe",
+              "srgbCss": "rgba(249, 251, 254, 0.9)",
+              "inSrgbGamut": true,
+              "role": "chrome"
+            }
+          }
+        },
+        "bg-surface": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "hex": "#ffffff"
+          },
+          "$description": "Primary card and panel elevation surface",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(1 0 0)",
+              "srgbHex": "#ffffff",
+              "srgbCss": "#ffffff",
+              "inSrgbGamut": true,
+              "role": "surface"
+            }
+          }
+        },
+        "bg-elevated": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.955,
+              0.006,
+              248.0
+            ],
+            "hex": "#edf1f4"
+          },
+          "$description": "Raised controls, secondary buttons, popovers",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.955 0.006 248)",
+              "srgbHex": "#edf1f4",
+              "srgbCss": "#edf1f4",
+              "inSrgbGamut": true,
+              "role": "elevated"
+            }
+          }
+        },
+        "bg-inset": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.938,
+              0.008,
+              248.0
+            ],
+            "hex": "#e6ebf0"
+          },
+          "$description": "Recessed inputs, code blocks, terminal wells",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.938 0.008 248)",
+              "srgbHex": "#e6ebf0",
+              "srgbCss": "#e6ebf0",
+              "inSrgbGamut": true,
+              "role": "inset"
+            }
+          }
+        },
+        "bg-hover": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.945,
+              0.01,
+              238.0
+            ],
+            "hex": "#e7eef3"
+          },
+          "$description": "Interactive pointer hover state surface",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.945 0.01 238)",
+              "srgbHex": "#e7eef3",
+              "srgbCss": "#e7eef3",
+              "inSrgbGamut": true,
+              "role": "interactive"
+            }
+          }
+        },
+        "bg-active": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.925,
+              0.028,
+              220.0
+            ],
+            "hex": "#d3ebf3"
+          },
+          "$description": "Selected navigation and active row tint",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.925 0.028 220)",
+              "srgbHex": "#d3ebf3",
+              "srgbCss": "#d3ebf3",
+              "inSrgbGamut": true,
+              "role": "interactive"
+            }
+          }
+        },
+        "bg-backdrop": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.2,
+              0.02,
+              252.0
+            ],
+            "alpha": 0.45,
+            "hex": "#0f171f"
+          },
+          "$description": "Modal/drawer scrim overlay",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.2 0.02 252 / 0.45)",
+              "srgbHex": "#0f171f",
+              "srgbCss": "rgba(15, 23, 31, 0.45)",
+              "inSrgbGamut": true,
+              "role": "overlay"
+            }
+          }
+        },
+        "bg-glass": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.985,
+              0.005,
+              248.0
+            ],
+            "alpha": 0.85,
+            "hex": "#f8fafd"
+          },
+          "$description": "Glassmorphic HUD and globe control surface",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.985 0.005 248 / 0.85)",
+              "srgbHex": "#f8fafd",
+              "srgbCss": "rgba(248, 250, 253, 0.85)",
+              "inSrgbGamut": true,
+              "role": "glass"
+            }
+          }
+        },
+        "table-stripe": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.98,
+              0.003,
+              248.0
+            ],
+            "hex": "#f7f9fa"
+          },
+          "$description": "Alternating table row surface",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.98 0.003 248)",
+              "srgbHex": "#f7f9fa",
+              "srgbCss": "#f7f9fa",
+              "inSrgbGamut": true,
+              "role": "table"
+            }
+          }
+        },
+        "table-hover": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.945,
+              0.02,
+              225.0
+            ],
+            "hex": "#dff0f7"
+          },
+          "$description": "Hovered table row surface",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.945 0.02 225)",
+              "srgbHex": "#dff0f7",
+              "srgbCss": "#dff0f7",
+              "inSrgbGamut": true,
+              "role": "table"
+            }
+          }
+        }
+      },
+      "border": {
+        "border-subtle": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.91,
+              0.007,
+              248.0
+            ],
+            "hex": "#dee2e6"
+          },
+          "$description": "Hairline card and section dividers",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.91 0.007 248)",
+              "srgbHex": "#dee2e6",
+              "srgbCss": "#dee2e6",
+              "inSrgbGamut": true,
+              "role": "divider"
+            }
+          }
+        },
+        "border": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.855,
+              0.01,
+              248.0
+            ],
+            "hex": "#cad0d6"
+          },
+          "$description": "Standard control and input border",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.855 0.01 248)",
+              "srgbHex": "#cad0d6",
+              "srgbCss": "#cad0d6",
+              "inSrgbGamut": true,
+              "role": "stroke"
+            }
+          }
+        },
+        "border-strong": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.74,
+              0.014,
+              248.0
+            ],
+            "hex": "#a4acb3"
+          },
+          "$description": "Emphasized border and hover stroke",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.74 0.014 248)",
+              "srgbHex": "#a4acb3",
+              "srgbCss": "#a4acb3",
+              "inSrgbGamut": true,
+              "role": "stroke-strong"
+            }
+          }
+        }
+      },
+      "ink": {
+        "ink-1": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.205,
+              0.018,
+              252.0
+            ],
+            "hex": "#11181f"
+          },
+          "$description": "Primary headings and body ink",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.205 0.018 252)",
+              "srgbHex": "#11181f",
+              "srgbCss": "#11181f",
+              "inSrgbGamut": true,
+              "role": "primary-ink",
+              "contrastAgainst": {
+                "bg-canvas": 16.34,
+                "bg-surface": 17.88,
+                "bg-elevated": 15.75,
+                "bg-inset": 14.91
+              }
+            }
+          }
+        },
+        "ink-2": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.36,
+              0.018,
+              252.0
+            ],
+            "hex": "#363e47"
+          },
+          "$description": "Secondary labels and descriptive prose",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.36 0.018 252)",
+              "srgbHex": "#363e47",
+              "srgbCss": "#363e47",
+              "inSrgbGamut": true,
+              "role": "secondary-ink",
+              "contrastAgainst": {
+                "bg-canvas": 9.91,
+                "bg-surface": 10.84,
+                "bg-elevated": 9.55,
+                "bg-inset": 9.04
+              }
+            }
+          }
+        },
+        "ink-3": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.51,
+              0.016,
+              252.0
+            ],
+            "hex": "#60676f"
+          },
+          "$description": "Tertiary metadata, timestamps, muted captions",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.51 0.016 252)",
+              "srgbHex": "#60676f",
+              "srgbCss": "#60676f",
+              "inSrgbGamut": true,
+              "role": "muted-ink",
+              "contrastAgainst": {
+                "bg-canvas": 5.23,
+                "bg-surface": 5.73,
+                "bg-elevated": 5.04,
+                "bg-inset": 4.77
+              }
+            }
+          }
+        },
+        "ink-on-accent": {
+          "$type": "color",
+          "$value": {
+            "colorSpace": "oklch",
+            "components": [
+              0.99,
+              0.004,
+              220.0
+            ],
+            "hex": "#f9fcfe"
+          },
+          "$description": "Foreground ink on primary --accent fill",
+          "$extensions": {
+            "org.getmonarr": {
+              "oklch": "oklch(0.99 0.004 220)",
+              "srgbHex": "#f9fcfe",
+              "srgbCss": "#f9fcfe",
+              "inSrgbGamut": true,
+              "role": "on-accent",
+              "contrastAgainst": {
+                "accent": 5.41
+              }
+            }
+          }
+        }
+      },
+      "semantic": {
+        "cyan-accent": {
+          "accent": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.51,
+                0.16,
+                226.0
+              ],
+              "hex": "#007190"
+            },
+            "$description": "Signal Cyan primary brand accent & CTA fill",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.51 0.16 226)",
+                "srgbHex": "#007190",
+                "srgbCss": "#007190",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#0074ab",
+                "role": "brand-accent",
+                "contrastAgainst": {
+                  "bg-surface": 5.58,
+                  "bg-canvas": 5.1
+                }
+              }
+            }
+          },
+          "accent-hover": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.45,
+                0.165,
+                226.0
+              ],
+              "hex": "#005e7a"
+            },
+            "$description": "Signal Cyan pointer hover fill",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.45 0.165 226)",
+                "srgbHex": "#005e7a",
+                "srgbCss": "#005e7a",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#00629a",
+                "role": "brand-accent-hover"
+              }
+            }
+          },
+          "accent-bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.51,
+                0.16,
+                226.0
+              ],
+              "alpha": 0.1,
+              "hex": "#007190"
+            },
+            "$description": "Signal Cyan translucent badge/pill fill",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.51 0.16 226 / 0.1)",
+                "srgbHex": "#007190",
+                "srgbCss": "rgba(0, 113, 144, 0.1)",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#0074ab",
+                "role": "brand-accent-bg"
+              }
+            }
+          },
+          "accent-border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.51,
+                0.16,
+                226.0
+              ],
+              "alpha": 0.36,
+              "hex": "#007190"
+            },
+            "$description": "Signal Cyan badge/pill border",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.51 0.16 226 / 0.36)",
+                "srgbHex": "#007190",
+                "srgbCss": "rgba(0, 113, 144, 0.36)",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#0074ab",
+                "role": "brand-accent-border"
+              }
+            }
+          },
+          "accent-fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.42,
+                0.15,
+                226.0
+              ],
+              "hex": "#00556e"
+            },
+            "$description": "Signal Cyan high-contrast foreground text & links",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.42 0.15 226)",
+                "srgbHex": "#00556e",
+                "srgbCss": "#00556e",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#00598a",
+                "role": "brand-accent-fg",
+                "contrastAgainst": {
+                  "bg-surface": 8.32,
+                  "bg-canvas": 7.6,
+                  "accent-bg-over-surface": 7.23
+                }
+              }
+            }
+          }
+        },
+        "emerald-ok": {
+          "ok": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.52,
+                0.155,
+                148.0
+              ],
+              "hex": "#007f30"
+            },
+            "$description": "Emerald OK status dot, bar, and healthy signal",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.52 0.155 148)",
+                "srgbHex": "#007f30",
+                "srgbCss": "#007f30",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#007f2e",
+                "role": "status-ok",
+                "contrastAgainst": {
+                  "bg-surface": 5.15,
+                  "bg-canvas": 4.71
+                }
+              }
+            }
+          },
+          "ok-bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.52,
+                0.155,
+                148.0
+              ],
+              "alpha": 0.11,
+              "hex": "#007f30"
+            },
+            "$description": "Emerald OK translucent badge background",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.52 0.155 148 / 0.11)",
+                "srgbHex": "#007f30",
+                "srgbCss": "rgba(0, 127, 48, 0.11)",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#007f2e",
+                "role": "status-ok-bg"
+              }
+            }
+          },
+          "ok-border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.52,
+                0.155,
+                148.0
+              ],
+              "alpha": 0.35,
+              "hex": "#007f30"
+            },
+            "$description": "Emerald OK badge border",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.52 0.155 148 / 0.35)",
+                "srgbHex": "#007f30",
+                "srgbCss": "rgba(0, 127, 48, 0.35)",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#007f2e",
+                "role": "status-ok-border"
+              }
+            }
+          },
+          "ok-fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.39,
+                0.14,
+                148.0
+              ],
+              "hex": "#00541e"
+            },
+            "$description": "Emerald OK high-contrast foreground text",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.39 0.14 148)",
+                "srgbHex": "#00541e",
+                "srgbCss": "#00541e",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#00570d",
+                "role": "status-ok-fg",
+                "contrastAgainst": {
+                  "bg-surface": 9.18,
+                  "bg-canvas": 8.39,
+                  "ok-bg-over-surface": 7.88
+                }
+              }
+            }
+          }
+        },
+        "sky-info": {
+          "info": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.52,
+                0.165,
+                252.0
+              ],
+              "hex": "#006abe"
+            },
+            "$description": "Sky Info telemetry and neutral active signal",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.52 0.165 252)",
+                "srgbHex": "#006abe",
+                "srgbCss": "#006abe",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#0069c3",
+                "role": "status-info",
+                "contrastAgainst": {
+                  "bg-surface": 5.52,
+                  "bg-canvas": 5.04
+                }
+              }
+            }
+          },
+          "info-bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.52,
+                0.165,
+                252.0
+              ],
+              "alpha": 0.11,
+              "hex": "#006abe"
+            },
+            "$description": "Sky Info translucent badge background",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.52 0.165 252 / 0.11)",
+                "srgbHex": "#006abe",
+                "srgbCss": "rgba(0, 106, 190, 0.11)",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#0069c3",
+                "role": "status-info-bg"
+              }
+            }
+          },
+          "info-border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.52,
+                0.165,
+                252.0
+              ],
+              "alpha": 0.36,
+              "hex": "#006abe"
+            },
+            "$description": "Sky Info badge border",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.52 0.165 252 / 0.36)",
+                "srgbHex": "#006abe",
+                "srgbCss": "rgba(0, 106, 190, 0.36)",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#0069c3",
+                "role": "status-info-border"
+              }
+            }
+          },
+          "info-fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.41,
+                0.15,
+                252.0
+              ],
+              "hex": "#004b8a"
+            },
+            "$description": "Sky Info high-contrast foreground text",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.41 0.15 252)",
+                "srgbHex": "#004b8a",
+                "srgbCss": "#004b8a",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#004998",
+                "role": "status-info-fg",
+                "contrastAgainst": {
+                  "bg-surface": 8.85,
+                  "bg-canvas": 8.09,
+                  "info-bg-over-surface": 7.57
+                }
+              }
+            }
+          }
+        },
+        "amber-warn": {
+          "warn": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.62,
+                0.165,
+                68.0
+              ],
+              "hex": "#bb7400"
+            },
+            "$description": "Amber Warn indicator & non-text UI warning accent",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.62 0.165 68)",
+                "srgbHex": "#bb7400",
+                "srgbCss": "#bb7400",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#c56e00",
+                "role": "status-warn",
+                "contrastAgainst": {
+                  "bg-surface": 3.74,
+                  "bg-canvas": 3.42
+                }
+              }
+            }
+          },
+          "warn-bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.68,
+                0.17,
+                72.0
+              ],
+              "alpha": 0.14,
+              "hex": "#ce8700"
+            },
+            "$description": "Amber Warn translucent badge background",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.68 0.17 72 / 0.14)",
+                "srgbHex": "#ce8700",
+                "srgbCss": "rgba(206, 135, 0, 0.14)",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#d78200",
+                "role": "status-warn-bg"
+              }
+            }
+          },
+          "warn-border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.62,
+                0.165,
+                68.0
+              ],
+              "alpha": 0.42,
+              "hex": "#bb7400"
+            },
+            "$description": "Amber Warn badge border",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.62 0.165 68 / 0.42)",
+                "srgbHex": "#bb7400",
+                "srgbCss": "rgba(187, 116, 0, 0.42)",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#c56e00",
+                "role": "status-warn-border"
+              }
+            }
+          },
+          "warn-fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.45,
+                0.14,
+                62.0
+              ],
+              "hex": "#7d4600"
+            },
+            "$description": "Amber Warn high-contrast foreground text (use for all warning copy)",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.45 0.14 62)",
+                "srgbHex": "#7d4600",
+                "srgbCss": "#7d4600",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#893d00",
+                "role": "status-warn-fg",
+                "contrastAgainst": {
+                  "bg-surface": 7.64,
+                  "bg-canvas": 6.98,
+                  "warn-bg-over-surface": 6.64
+                }
+              }
+            }
+          }
+        },
+        "crimson-danger": {
+          "danger": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.53,
+                0.21,
+                25.0
+              ],
+              "hex": "#c90d23"
+            },
+            "$description": "Crimson Danger error & destructive state accent",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.53 0.21 25)",
+                "srgbHex": "#c90d23",
+                "srgbCss": "#c90d23",
+                "inSrgbGamut": true,
+                "role": "status-danger",
+                "contrastAgainst": {
+                  "bg-surface": 5.89,
+                  "bg-canvas": 5.38
+                }
+              }
+            }
+          },
+          "danger-bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.53,
+                0.21,
+                25.0
+              ],
+              "alpha": 0.11,
+              "hex": "#c90d23"
+            },
+            "$description": "Crimson Danger translucent badge background",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.53 0.21 25 / 0.11)",
+                "srgbHex": "#c90d23",
+                "srgbCss": "rgba(201, 13, 35, 0.11)",
+                "inSrgbGamut": true,
+                "role": "status-danger-bg"
+              }
+            }
+          },
+          "danger-border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.53,
+                0.21,
+                25.0
+              ],
+              "alpha": 0.38,
+              "hex": "#c90d23"
+            },
+            "$description": "Crimson Danger badge border",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.53 0.21 25 / 0.38)",
+                "srgbHex": "#c90d23",
+                "srgbCss": "rgba(201, 13, 35, 0.38)",
+                "inSrgbGamut": true,
+                "role": "status-danger-border"
+              }
+            }
+          },
+          "danger-fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.45,
+                0.19,
+                25.0
+              ],
+              "hex": "#a30018"
+            },
+            "$description": "Crimson Danger high-contrast foreground text",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.45 0.19 25)",
+                "srgbHex": "#a30018",
+                "srgbCss": "#a30018",
+                "inSrgbGamut": false,
+                "srgbClampedHex": "#a50013",
+                "role": "status-danger-fg",
+                "contrastAgainst": {
+                  "bg-surface": 8.17,
+                  "bg-canvas": 7.47,
+                  "danger-bg-over-surface": 6.72
+                }
+              }
+            }
+          },
+          "danger-solid-bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.5,
+                0.2,
+                24.0
+              ],
+              "hex": "#bb0522"
+            },
+            "$description": "Solid destructive confirmation button background",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.5 0.2 24)",
+                "srgbHex": "#bb0522",
+                "srgbCss": "#bb0522",
+                "inSrgbGamut": true,
+                "role": "status-danger-solid"
+              }
+            }
+          },
+          "danger-solid-ink": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.985,
+                0.004,
+                250.0
+              ],
+              "hex": "#f8fafd"
+            },
+            "$description": "Ink on solid destructive button",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.985 0.004 250)",
+                "srgbHex": "#f8fafd",
+                "srgbCss": "#f8fafd",
+                "inSrgbGamut": true,
+                "role": "status-danger-solid-ink",
+                "contrastAgainst": {
+                  "danger-solid-bg": 6.36
+                }
+              }
+            }
+          }
+        },
+        "ultraviolet-mcp": {
+          "violet": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.52,
+                0.19,
+                292.0
+              ],
+              "hex": "#6f49ca"
+            },
+            "$description": "Ultraviolet MCP agentic/protocol accent",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.52 0.19 292)",
+                "srgbHex": "#6f49ca",
+                "srgbCss": "#6f49ca",
+                "inSrgbGamut": true,
+                "role": "mcp-violet",
+                "contrastAgainst": {
+                  "bg-surface": 6.03,
+                  "bg-canvas": 5.51
+                }
+              }
+            }
+          },
+          "violet-bg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.52,
+                0.19,
+                292.0
+              ],
+              "alpha": 0.11,
+              "hex": "#6f49ca"
+            },
+            "$description": "Ultraviolet MCP translucent badge background",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.52 0.19 292 / 0.11)",
+                "srgbHex": "#6f49ca",
+                "srgbCss": "rgba(111, 73, 202, 0.11)",
+                "inSrgbGamut": true,
+                "role": "mcp-violet-bg"
+              }
+            }
+          },
+          "violet-border": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.52,
+                0.19,
+                292.0
+              ],
+              "alpha": 0.38,
+              "hex": "#6f49ca"
+            },
+            "$description": "Ultraviolet MCP badge border",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.52 0.19 292 / 0.38)",
+                "srgbHex": "#6f49ca",
+                "srgbCss": "rgba(111, 73, 202, 0.38)",
+                "inSrgbGamut": true,
+                "role": "mcp-violet-border"
+              }
+            }
+          },
+          "violet-fg": {
+            "$type": "color",
+            "$value": {
+              "colorSpace": "oklch",
+              "components": [
+                0.43,
+                0.18,
+                292.0
+              ],
+              "hex": "#572fa7"
+            },
+            "$description": "Ultraviolet MCP high-contrast foreground text",
+            "$extensions": {
+              "org.getmonarr": {
+                "oklch": "oklch(0.43 0.18 292)",
+                "srgbHex": "#572fa7",
+                "srgbCss": "#572fa7",
+                "inSrgbGamut": true,
+                "role": "mcp-violet-fg",
+                "contrastAgainst": {
+                  "bg-surface": 8.86,
+                  "bg-canvas": 8.1,
+                  "violet-bg-over-surface": 7.56
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "typography": {
+    "fontFamily": {
+      "sans": {
+        "$type": "fontFamily",
+        "$value": [
+          "ui-sans-serif",
+          "-apple-system",
+          "BlinkMacSystemFont",
+          "Segoe UI",
+          "Inter",
+          "system-ui",
+          "sans-serif"
+        ],
+        "$description": "System-native sans stack; zero external font CDN requests"
+      },
+      "mono": {
+        "$type": "fontFamily",
+        "$value": [
+          "ui-monospace",
+          "SFMono-Regular",
+          "SF Mono",
+          "Menlo",
+          "Monaco",
+          "Consolas",
+          "monospace"
+        ],
+        "$description": "Tabular monospace stack for hashes, metrics, commands, and ports"
+      }
+    },
+    "fontSize": {
+      "xs": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.75,
+          "unit": "rem"
+        },
+        "$description": "12px minimum readable metadata"
+      },
+      "sm": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.8125,
+          "unit": "rem"
+        },
+        "$description": "13px compact table and control label"
+      },
+      "base": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.875,
+          "unit": "rem"
+        },
+        "$description": "14px console body copy"
+      },
+      "md": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.9375,
+          "unit": "rem"
+        },
+        "$description": "15px card title"
+      },
+      "lg": {
+        "$type": "dimension",
+        "$value": {
+          "value": 1.125,
+          "unit": "rem"
+        },
+        "$description": "18px section heading"
+      },
+      "xl": {
+        "$type": "dimension",
+        "$value": {
+          "value": 1.375,
+          "unit": "rem"
+        },
+        "$description": "22px page/KPI metric"
+      },
+      "2xl": {
+        "$type": "dimension",
+        "$value": {
+          "value": 1.75,
+          "unit": "rem"
+        },
+        "$description": "28px console hero heading"
+      },
+      "editorial-h3": {
+        "$type": "dimension",
+        "$value": {
+          "value": 1.1875,
+          "unit": "rem"
+        },
+        "$description": "19px marketing card heading"
+      },
+      "editorial-h2": {
+        "$type": "dimension",
+        "$value": {
+          "value": 2.25,
+          "unit": "rem"
+        },
+        "$description": "Fluid clamp(1.5rem, 2.8vw, 2.25rem) section title"
+      },
+      "editorial-h1": {
+        "$type": "dimension",
+        "$value": {
+          "value": 3.25,
+          "unit": "rem"
+        },
+        "$description": "Fluid clamp(2rem, 4vw, 3.25rem) page title"
+      },
+      "editorial-hero": {
+        "$type": "dimension",
+        "$value": {
+          "value": 4.5,
+          "unit": "rem"
+        },
+        "$description": "Fluid clamp(2.5rem, 5.5vw, 4.5rem) display hero"
+      }
+    }
+  },
+  "spacing": {
+    "comfortable": {
+      "pad-page": {
+        "$type": "dimension",
+        "$value": {
+          "value": 1.25,
+          "unit": "rem"
+        }
+      },
+      "pad-card": {
+        "$type": "dimension",
+        "$value": {
+          "value": 1,
+          "unit": "rem"
+        }
+      },
+      "gap-section": {
+        "$type": "dimension",
+        "$value": {
+          "value": 1,
+          "unit": "rem"
+        }
+      },
+      "gap-grid": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.875,
+          "unit": "rem"
+        }
+      },
+      "row-py": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.625,
+          "unit": "rem"
+        }
+      },
+      "row-px": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.75,
+          "unit": "rem"
+        }
+      },
+      "ctrl-h": {
+        "$type": "dimension",
+        "$value": {
+          "value": 2.25,
+          "unit": "rem"
+        }
+      },
+      "ctrl-h-sm": {
+        "$type": "dimension",
+        "$value": {
+          "value": 1.875,
+          "unit": "rem"
+        }
+      }
+    },
+    "compact": {
+      "pad-page": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.875,
+          "unit": "rem"
+        }
+      },
+      "pad-card": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.75,
+          "unit": "rem"
+        }
+      },
+      "gap-section": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.75,
+          "unit": "rem"
+        }
+      },
+      "gap-grid": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.625,
+          "unit": "rem"
+        }
+      },
+      "row-py": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.375,
+          "unit": "rem"
+        }
+      },
+      "row-px": {
+        "$type": "dimension",
+        "$value": {
+          "value": 0.625,
+          "unit": "rem"
+        }
+      },
+      "ctrl-h": {
+        "$type": "dimension",
+        "$value": {
+          "value": 2,
+          "unit": "rem"
+        }
+      },
+      "ctrl-h-sm": {
+        "$type": "dimension",
+        "$value": {
+          "value": 1.625,
+          "unit": "rem"
+        }
+      }
+    },
+    "layout": {
+      "rail-w": {
+        "$type": "dimension",
+        "$value": {
+          "value": 14,
+          "unit": "rem"
+        }
+      },
+      "rail-collapsed-w": {
+        "$type": "dimension",
+        "$value": {
+          "value": 4,
+          "unit": "rem"
+        }
+      },
+      "topbar-h": {
+        "$type": "dimension",
+        "$value": {
+          "value": 3.25,
+          "unit": "rem"
+        }
+      },
+      "container-max": {
+        "$type": "dimension",
+        "$value": {
+          "value": 1200,
+          "unit": "px"
+        }
+      },
+      "space-section-min": {
+        "$type": "dimension",
+        "$value": {
+          "value": 4,
+          "unit": "rem"
+        }
+      },
+      "space-section-max": {
+        "$type": "dimension",
+        "$value": {
+          "value": 6.5,
+          "unit": "rem"
+        }
+      },
+      "mobile-touch-min": {
+        "$type": "dimension",
+        "$value": {
+          "value": 44,
+          "unit": "px"
+        },
+        "$description": "WCAG 2.5.5 / mobile ergonomics floor"
+      }
+    }
+  },
+  "radius": {
+    "sm": {
+      "$type": "dimension",
+      "$value": {
+        "value": 6,
+        "unit": "px"
+      }
+    },
+    "md": {
+      "$type": "dimension",
+      "$value": {
+        "value": 9,
+        "unit": "px"
+      }
+    },
+    "lg": {
+      "$type": "dimension",
+      "$value": {
+        "value": 13,
+        "unit": "px"
+      }
+    },
+    "pill": {
+      "$type": "dimension",
+      "$value": {
+        "value": 999,
+        "unit": "px"
+      }
+    }
+  },
+  "shadow": {
+    "dark": {
+      "shadow-sm": {
+        "$type": "shadow",
+        "$value": {
+          "color": "#00000059",
+          "offsetX": {
+            "value": 0,
+            "unit": "px"
+          },
+          "offsetY": {
+            "value": 1,
+            "unit": "px"
+          },
+          "blur": {
+            "value": 3,
+            "unit": "px"
+          },
+          "spread": {
+            "value": 0,
+            "unit": "px"
+          }
+        },
+        "$extensions": {
+          "org.getmonarr": {
+            "css": "0 1px 3px oklch(0.05 0.01 252 / 0.35)"
+          }
+        }
+      },
+      "shadow-md": {
+        "$type": "shadow",
+        "$value": {
+          "color": "#0000007a",
+          "offsetX": {
+            "value": 0,
+            "unit": "px"
+          },
+          "offsetY": {
+            "value": 8,
+            "unit": "px"
+          },
+          "blur": {
+            "value": 24,
+            "unit": "px"
+          },
+          "spread": {
+            "value": 0,
+            "unit": "px"
+          }
+        },
+        "$extensions": {
+          "org.getmonarr": {
+            "css": "0 8px 24px oklch(0.04 0.01 252 / 0.48)"
+          }
+        }
+      },
+      "shadow-lg": {
+        "$type": "shadow",
+        "$value": {
+          "color": "#000000a6",
+          "offsetX": {
+            "value": 0,
+            "unit": "px"
+          },
+          "offsetY": {
+            "value": 20,
+            "unit": "px"
+          },
+          "blur": {
+            "value": 54,
+            "unit": "px"
+          },
+          "spread": {
+            "value": 0,
+            "unit": "px"
+          }
+        },
+        "$extensions": {
+          "org.getmonarr": {
+            "css": "0 20px 54px oklch(0.03 0.01 252 / 0.65)"
+          }
+        }
+      }
+    },
+    "light": {
+      "shadow-sm": {
+        "$type": "shadow",
+        "$value": {
+          "color": "#0f171f14",
+          "offsetX": {
+            "value": 0,
+            "unit": "px"
+          },
+          "offsetY": {
+            "value": 1,
+            "unit": "px"
+          },
+          "blur": {
+            "value": 3,
+            "unit": "px"
+          },
+          "spread": {
+            "value": 0,
+            "unit": "px"
+          }
+        },
+        "$extensions": {
+          "org.getmonarr": {
+            "css": "0 1px 3px oklch(0.2 0.02 252 / 0.08)"
+          }
+        }
+      },
+      "shadow-md": {
+        "$type": "shadow",
+        "$value": {
+          "color": "#0f171f1f",
+          "offsetX": {
+            "value": 0,
+            "unit": "px"
+          },
+          "offsetY": {
+            "value": 8,
+            "unit": "px"
+          },
+          "blur": {
+            "value": 24,
+            "unit": "px"
+          },
+          "spread": {
+            "value": 0,
+            "unit": "px"
+          }
+        },
+        "$extensions": {
+          "org.getmonarr": {
+            "css": "0 8px 24px oklch(0.2 0.02 252 / 0.12)"
+          }
+        }
+      },
+      "shadow-lg": {
+        "$type": "shadow",
+        "$value": {
+          "color": "#0f171f2e",
+          "offsetX": {
+            "value": 0,
+            "unit": "px"
+          },
+          "offsetY": {
+            "value": 20,
+            "unit": "px"
+          },
+          "blur": {
+            "value": 54,
+            "unit": "px"
+          },
+          "spread": {
+            "value": 0,
+            "unit": "px"
+          }
+        },
+        "$extensions": {
+          "org.getmonarr": {
+            "css": "0 20px 54px oklch(0.2 0.02 252 / 0.18)"
+          }
+        }
+      }
+    },
+    "focusRing": {
+      "$type": "shadow",
+      "$value": [
+        {
+          "color": "{color.dark.surface.bg-canvas}",
+          "offsetX": {
+            "value": 0,
+            "unit": "px"
+          },
+          "offsetY": {
+            "value": 0,
+            "unit": "px"
+          },
+          "blur": {
+            "value": 0,
+            "unit": "px"
+          },
+          "spread": {
+            "value": 2,
+            "unit": "px"
+          }
+        },
+        {
+          "color": "{color.dark.semantic.cyan-accent.accent}",
+          "offsetX": {
+            "value": 0,
+            "unit": "px"
+          },
+          "offsetY": {
+            "value": 0,
+            "unit": "px"
+          },
+          "blur": {
+            "value": 0,
+            "unit": "px"
+          },
+          "spread": {
+            "value": 4,
+            "unit": "px"
+          }
+        }
+      ],
+      "$extensions": {
+        "org.getmonarr": {
+          "css": "0 0 0 2px var(--bg-canvas), 0 0 0 4px var(--accent)"
+        }
+      }
+    }
+  },
+  "zIndex": {
+    "rail": {
+      "$type": "number",
+      "$value": 20
+    },
+    "topbar": {
+      "$type": "number",
+      "$value": 30
+    },
+    "popover": {
+      "$type": "number",
+      "$value": 40
+    },
+    "drawer": {
+      "$type": "number",
+      "$value": 50
+    },
+    "modal": {
+      "$type": "number",
+      "$value": 60
+    },
+    "confirm": {
+      "$type": "number",
+      "$value": 70
+    },
+    "toast": {
+      "$type": "number",
+      "$value": 80
+    },
+    "gate": {
+      "$type": "number",
+      "$value": 90
+    }
+  },
+  "wcagContrastMatrix": {
+    "$description": "Verified sRGB relative luminance contrast ratios across Dark and Light themes",
+    "dark": [
+      {
+        "pair": "ink-1 on bg-canvas",
+        "foreground": "oklch(0.955 0.006 250)",
+        "foregroundHex": "#edf0f4",
+        "background": "oklch(0.145 0.012 252)",
+        "backgroundHex": "#070a0f",
+        "contrastRatio": 17.34,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "ink-1 on bg-surface",
+        "foreground": "oklch(0.955 0.006 250)",
+        "foregroundHex": "#edf0f4",
+        "background": "oklch(0.195 0.014 252)",
+        "backgroundHex": "#10151b",
+        "contrastRatio": 16.04,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "ink-1 on bg-elevated",
+        "foreground": "oklch(0.955 0.006 250)",
+        "foregroundHex": "#edf0f4",
+        "background": "oklch(0.228 0.015 252)",
+        "backgroundHex": "#171d23",
+        "contrastRatio": 14.86,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "ink-1 on bg-inset",
+        "foreground": "oklch(0.955 0.006 250)",
+        "foregroundHex": "#edf0f4",
+        "background": "oklch(0.125 0.011 252)",
+        "backgroundHex": "#04070a",
+        "contrastRatio": 17.67,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "ink-2 on bg-canvas",
+        "foreground": "oklch(0.815 0.012 250)",
+        "foregroundHex": "#bdc3ca",
+        "background": "oklch(0.145 0.012 252)",
+        "backgroundHex": "#070a0f",
+        "contrastRatio": 11.16,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "ink-2 on bg-surface",
+        "foreground": "oklch(0.815 0.012 250)",
+        "foregroundHex": "#bdc3ca",
+        "background": "oklch(0.195 0.014 252)",
+        "backgroundHex": "#10151b",
+        "contrastRatio": 10.32,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "ink-2 on bg-elevated",
+        "foreground": "oklch(0.815 0.012 250)",
+        "foregroundHex": "#bdc3ca",
+        "background": "oklch(0.228 0.015 252)",
+        "backgroundHex": "#171d23",
+        "contrastRatio": 9.56,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "ink-2 on bg-inset",
+        "foreground": "oklch(0.815 0.012 250)",
+        "foregroundHex": "#bdc3ca",
+        "background": "oklch(0.125 0.011 252)",
+        "backgroundHex": "#04070a",
+        "contrastRatio": 11.37,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "ink-3 on bg-canvas",
+        "foreground": "oklch(0.655 0.014 250)",
+        "foregroundHex": "#8a9299",
+        "background": "oklch(0.145 0.012 252)",
+        "backgroundHex": "#070a0f",
+        "contrastRatio": 6.28,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false
+      },
+      {
+        "pair": "ink-3 on bg-surface",
+        "foreground": "oklch(0.655 0.014 250)",
+        "foregroundHex": "#8a9299",
+        "background": "oklch(0.195 0.014 252)",
+        "backgroundHex": "#10151b",
+        "contrastRatio": 5.81,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false
+      },
+      {
+        "pair": "ink-3 on bg-elevated",
+        "foreground": "oklch(0.655 0.014 250)",
+        "foregroundHex": "#8a9299",
+        "background": "oklch(0.228 0.015 252)",
+        "backgroundHex": "#171d23",
+        "contrastRatio": 5.38,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false
+      },
+      {
+        "pair": "ink-3 on bg-inset",
+        "foreground": "oklch(0.655 0.014 250)",
+        "foregroundHex": "#8a9299",
+        "background": "oklch(0.125 0.011 252)",
+        "backgroundHex": "#04070a",
+        "contrastRatio": 6.4,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false
+      },
+      {
+        "pair": "ink-on-accent on accent",
+        "foreground": "oklch(0.14 0.02 230)",
+        "foregroundHex": "#020b10",
+        "background": "oklch(0.75 0.145 218)",
+        "backgroundHex": "#00c2e6",
+        "contrastRatio": 9.32,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "danger-solid-ink on danger-solid-bg",
+        "foreground": "oklch(0.985 0.004 250)",
+        "foregroundHex": "#f8fafd",
+        "background": "oklch(0.5 0.2 24)",
+        "backgroundHex": "#bb0522",
+        "contrastRatio": 6.36,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false
+      },
+      {
+        "pair": "accent on bg-surface",
+        "family": "Signal Cyan",
+        "foreground": "oklch(0.75 0.145 218)",
+        "foregroundHex": "#00c2e6",
+        "background": "oklch(0.195 0.014 252)",
+        "backgroundHex": "#10151b",
+        "contrastRatio": 8.61,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "accent on bg-canvas",
+        "family": "Signal Cyan",
+        "foreground": "oklch(0.75 0.145 218)",
+        "foregroundHex": "#00c2e6",
+        "background": "oklch(0.145 0.012 252)",
+        "backgroundHex": "#070a0f",
+        "contrastRatio": 9.31,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "accent-fg on bg-surface",
+        "family": "Signal Cyan",
+        "foreground": "oklch(0.84 0.12 218)",
+        "foregroundHex": "#5eddfe",
+        "background": "oklch(0.195 0.014 252)",
+        "backgroundHex": "#10151b",
+        "contrastRatio": 11.57,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "accent-fg on bg-canvas",
+        "family": "Signal Cyan",
+        "foreground": "oklch(0.84 0.12 218)",
+        "foregroundHex": "#5eddfe",
+        "background": "oklch(0.145 0.012 252)",
+        "backgroundHex": "#070a0f",
+        "contrastRatio": 12.51,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "accent-fg on accent-bg (composited over bg-surface)",
+        "family": "Signal Cyan",
+        "foreground": "oklch(0.84 0.12 218)",
+        "foregroundHex": "#5eddfe",
+        "background": "oklch(0.75 0.145 218 / 0.14)",
+        "backgroundHex": "#0e2d37",
+        "contrastRatio": 9.14,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "ok on bg-surface",
+        "family": "Emerald OK",
+        "foreground": "oklch(0.72 0.17 148)",
+        "foregroundHex": "#48c063",
+        "background": "oklch(0.195 0.014 252)",
+        "backgroundHex": "#10151b",
+        "contrastRatio": 7.86,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "ok on bg-canvas",
+        "family": "Emerald OK",
+        "foreground": "oklch(0.72 0.17 148)",
+        "foregroundHex": "#48c063",
+        "background": "oklch(0.145 0.012 252)",
+        "backgroundHex": "#070a0f",
+        "contrastRatio": 8.49,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "ok-fg on bg-surface",
+        "family": "Emerald OK",
+        "foreground": "oklch(0.82 0.14 148)",
+        "foregroundHex": "#80dd8f",
+        "background": "oklch(0.195 0.014 252)",
+        "backgroundHex": "#10151b",
+        "contrastRatio": 11.05,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "ok-fg on bg-canvas",
+        "family": "Emerald OK",
+        "foreground": "oklch(0.82 0.14 148)",
+        "foregroundHex": "#80dd8f",
+        "background": "oklch(0.145 0.012 252)",
+        "backgroundHex": "#070a0f",
+        "contrastRatio": 11.95,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "ok-fg on ok-bg (composited over bg-surface)",
+        "family": "Emerald OK",
+        "foreground": "oklch(0.82 0.14 148)",
+        "foregroundHex": "#80dd8f",
+        "background": "oklch(0.72 0.17 148 / 0.14)",
+        "backgroundHex": "#182d25",
+        "contrastRatio": 8.78,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "info on bg-surface",
+        "family": "Sky Info",
+        "foreground": "oklch(0.71 0.145 250)",
+        "foregroundHex": "#52a6f8",
+        "background": "oklch(0.195 0.014 252)",
+        "backgroundHex": "#10151b",
+        "contrastRatio": 7.13,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "info on bg-canvas",
+        "family": "Sky Info",
+        "foreground": "oklch(0.71 0.145 250)",
+        "foregroundHex": "#52a6f8",
+        "background": "oklch(0.145 0.012 252)",
+        "backgroundHex": "#070a0f",
+        "contrastRatio": 7.71,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "info-fg on bg-surface",
+        "family": "Sky Info",
+        "foreground": "oklch(0.82 0.12 250)",
+        "foregroundHex": "#95c9ff",
+        "background": "oklch(0.195 0.014 252)",
+        "backgroundHex": "#10151b",
+        "contrastRatio": 10.55,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "info-fg on bg-canvas",
+        "family": "Sky Info",
+        "foreground": "oklch(0.82 0.12 250)",
+        "foregroundHex": "#95c9ff",
+        "background": "oklch(0.145 0.012 252)",
+        "backgroundHex": "#070a0f",
+        "contrastRatio": 11.4,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "info-fg on info-bg (composited over bg-surface)",
+        "family": "Sky Info",
+        "foreground": "oklch(0.82 0.12 250)",
+        "foregroundHex": "#95c9ff",
+        "background": "oklch(0.71 0.145 250 / 0.15)",
+        "backgroundHex": "#1a2b3c",
+        "contrastRatio": 8.3,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "warn on bg-surface",
+        "family": "Amber Warn",
+        "foreground": "oklch(0.78 0.165 75)",
+        "foregroundHex": "#f4a500",
+        "background": "oklch(0.195 0.014 252)",
+        "backgroundHex": "#10151b",
+        "contrastRatio": 8.93,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "warn on bg-canvas",
+        "family": "Amber Warn",
+        "foreground": "oklch(0.78 0.165 75)",
+        "foregroundHex": "#f4a500",
+        "background": "oklch(0.145 0.012 252)",
+        "backgroundHex": "#070a0f",
+        "contrastRatio": 9.66,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "warn-fg on bg-surface",
+        "family": "Amber Warn",
+        "foreground": "oklch(0.86 0.14 78)",
+        "foregroundHex": "#ffc669",
+        "background": "oklch(0.195 0.014 252)",
+        "backgroundHex": "#10151b",
+        "contrastRatio": 11.82,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "warn-fg on bg-canvas",
+        "family": "Amber Warn",
+        "foreground": "oklch(0.86 0.14 78)",
+        "foregroundHex": "#ffc669",
+        "background": "oklch(0.145 0.012 252)",
+        "backgroundHex": "#070a0f",
+        "contrastRatio": 12.78,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "warn-fg on warn-bg (composited over bg-surface)",
+        "family": "Amber Warn",
+        "foreground": "oklch(0.86 0.14 78)",
+        "foregroundHex": "#ffc669",
+        "background": "oklch(0.78 0.165 75 / 0.15)",
+        "backgroundHex": "#322b17",
+        "contrastRatio": 9.06,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "danger on bg-surface",
+        "family": "Crimson Danger",
+        "foreground": "oklch(0.66 0.21 24)",
+        "foregroundHex": "#f84b4e",
+        "background": "oklch(0.195 0.014 252)",
+        "backgroundHex": "#10151b",
+        "contrastRatio": 5.33,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "danger on bg-canvas",
+        "family": "Crimson Danger",
+        "foreground": "oklch(0.66 0.21 24)",
+        "foregroundHex": "#f84b4e",
+        "background": "oklch(0.145 0.012 252)",
+        "backgroundHex": "#070a0f",
+        "contrastRatio": 5.77,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "danger-fg on bg-surface",
+        "family": "Crimson Danger",
+        "foreground": "oklch(0.81 0.15 24)",
+        "foregroundHex": "#ffa59f",
+        "background": "oklch(0.195 0.014 252)",
+        "backgroundHex": "#10151b",
+        "contrastRatio": 9.72,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "danger-fg on bg-canvas",
+        "family": "Crimson Danger",
+        "foreground": "oklch(0.81 0.15 24)",
+        "foregroundHex": "#ffa59f",
+        "background": "oklch(0.145 0.012 252)",
+        "backgroundHex": "#070a0f",
+        "contrastRatio": 10.51,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "danger-fg on danger-bg (composited over bg-surface)",
+        "family": "Crimson Danger",
+        "foreground": "oklch(0.81 0.15 24)",
+        "foregroundHex": "#ffa59f",
+        "background": "oklch(0.66 0.21 24 / 0.16)",
+        "backgroundHex": "#351e23",
+        "contrastRatio": 8.18,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "violet on bg-surface",
+        "family": "Ultraviolet MCP",
+        "foreground": "oklch(0.69 0.17 292)",
+        "foregroundHex": "#9f84fa",
+        "background": "oklch(0.195 0.014 252)",
+        "backgroundHex": "#10151b",
+        "contrastRatio": 6.25,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "violet on bg-canvas",
+        "family": "Ultraviolet MCP",
+        "foreground": "oklch(0.69 0.17 292)",
+        "foregroundHex": "#9f84fa",
+        "background": "oklch(0.145 0.012 252)",
+        "backgroundHex": "#070a0f",
+        "contrastRatio": 6.75,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "violet-fg on bg-surface",
+        "family": "Ultraviolet MCP",
+        "foreground": "oklch(0.83 0.13 292)",
+        "foregroundHex": "#c8bdff",
+        "background": "oklch(0.195 0.014 252)",
+        "backgroundHex": "#10151b",
+        "contrastRatio": 10.64,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "violet-fg on bg-canvas",
+        "family": "Ultraviolet MCP",
+        "foreground": "oklch(0.83 0.13 292)",
+        "foregroundHex": "#c8bdff",
+        "background": "oklch(0.145 0.012 252)",
+        "backgroundHex": "#070a0f",
+        "contrastRatio": 11.5,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "violet-fg on violet-bg (composited over bg-surface)",
+        "family": "Ultraviolet MCP",
+        "foreground": "oklch(0.83 0.13 292)",
+        "foregroundHex": "#c8bdff",
+        "background": "oklch(0.69 0.17 292 / 0.16)",
+        "backgroundHex": "#27273f",
+        "contrastRatio": 8.41,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      }
+    ],
+    "light": [
+      {
+        "pair": "ink-1 on bg-canvas",
+        "foreground": "oklch(0.205 0.018 252)",
+        "foregroundHex": "#11181f",
+        "background": "oklch(0.968 0.005 248)",
+        "backgroundHex": "#f2f5f8",
+        "contrastRatio": 16.34,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "ink-1 on bg-surface",
+        "foreground": "oklch(0.205 0.018 252)",
+        "foregroundHex": "#11181f",
+        "background": "oklch(1 0 0)",
+        "backgroundHex": "#ffffff",
+        "contrastRatio": 17.88,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "ink-1 on bg-elevated",
+        "foreground": "oklch(0.205 0.018 252)",
+        "foregroundHex": "#11181f",
+        "background": "oklch(0.955 0.006 248)",
+        "backgroundHex": "#edf1f4",
+        "contrastRatio": 15.75,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "ink-1 on bg-inset",
+        "foreground": "oklch(0.205 0.018 252)",
+        "foregroundHex": "#11181f",
+        "background": "oklch(0.938 0.008 248)",
+        "backgroundHex": "#e6ebf0",
+        "contrastRatio": 14.91,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "ink-2 on bg-canvas",
+        "foreground": "oklch(0.36 0.018 252)",
+        "foregroundHex": "#363e47",
+        "background": "oklch(0.968 0.005 248)",
+        "backgroundHex": "#f2f5f8",
+        "contrastRatio": 9.91,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "ink-2 on bg-surface",
+        "foreground": "oklch(0.36 0.018 252)",
+        "foregroundHex": "#363e47",
+        "background": "oklch(1 0 0)",
+        "backgroundHex": "#ffffff",
+        "contrastRatio": 10.84,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "ink-2 on bg-elevated",
+        "foreground": "oklch(0.36 0.018 252)",
+        "foregroundHex": "#363e47",
+        "background": "oklch(0.955 0.006 248)",
+        "backgroundHex": "#edf1f4",
+        "contrastRatio": 9.55,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "ink-2 on bg-inset",
+        "foreground": "oklch(0.36 0.018 252)",
+        "foregroundHex": "#363e47",
+        "background": "oklch(0.938 0.008 248)",
+        "backgroundHex": "#e6ebf0",
+        "contrastRatio": 9.04,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "ink-3 on bg-canvas",
+        "foreground": "oklch(0.51 0.016 252)",
+        "foregroundHex": "#60676f",
+        "background": "oklch(0.968 0.005 248)",
+        "backgroundHex": "#f2f5f8",
+        "contrastRatio": 5.23,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false
+      },
+      {
+        "pair": "ink-3 on bg-surface",
+        "foreground": "oklch(0.51 0.016 252)",
+        "foregroundHex": "#60676f",
+        "background": "oklch(1 0 0)",
+        "backgroundHex": "#ffffff",
+        "contrastRatio": 5.73,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false
+      },
+      {
+        "pair": "ink-3 on bg-elevated",
+        "foreground": "oklch(0.51 0.016 252)",
+        "foregroundHex": "#60676f",
+        "background": "oklch(0.955 0.006 248)",
+        "backgroundHex": "#edf1f4",
+        "contrastRatio": 5.04,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false
+      },
+      {
+        "pair": "ink-3 on bg-inset",
+        "foreground": "oklch(0.51 0.016 252)",
+        "foregroundHex": "#60676f",
+        "background": "oklch(0.938 0.008 248)",
+        "backgroundHex": "#e6ebf0",
+        "contrastRatio": 4.77,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false
+      },
+      {
+        "pair": "ink-on-accent on accent",
+        "foreground": "oklch(0.99 0.004 220)",
+        "foregroundHex": "#f9fcfe",
+        "background": "oklch(0.51 0.16 226)",
+        "backgroundHex": "#007190",
+        "contrastRatio": 5.41,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false
+      },
+      {
+        "pair": "danger-solid-ink on danger-solid-bg",
+        "foreground": "oklch(0.985 0.004 250)",
+        "foregroundHex": "#f8fafd",
+        "background": "oklch(0.5 0.2 24)",
+        "backgroundHex": "#bb0522",
+        "contrastRatio": 6.36,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false
+      },
+      {
+        "pair": "accent on bg-surface",
+        "family": "Signal Cyan",
+        "foreground": "oklch(0.51 0.16 226)",
+        "foregroundHex": "#007190",
+        "background": "oklch(1 0 0)",
+        "backgroundHex": "#ffffff",
+        "contrastRatio": 5.58,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "accent on bg-canvas",
+        "family": "Signal Cyan",
+        "foreground": "oklch(0.51 0.16 226)",
+        "foregroundHex": "#007190",
+        "background": "oklch(0.968 0.005 248)",
+        "backgroundHex": "#f2f5f8",
+        "contrastRatio": 5.1,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "accent-fg on bg-surface",
+        "family": "Signal Cyan",
+        "foreground": "oklch(0.42 0.15 226)",
+        "foregroundHex": "#00556e",
+        "background": "oklch(1 0 0)",
+        "backgroundHex": "#ffffff",
+        "contrastRatio": 8.32,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "accent-fg on bg-canvas",
+        "family": "Signal Cyan",
+        "foreground": "oklch(0.42 0.15 226)",
+        "foregroundHex": "#00556e",
+        "background": "oklch(0.968 0.005 248)",
+        "backgroundHex": "#f2f5f8",
+        "contrastRatio": 7.6,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "accent-fg on accent-bg (composited over bg-surface)",
+        "family": "Signal Cyan",
+        "foreground": "oklch(0.42 0.15 226)",
+        "foregroundHex": "#00556e",
+        "background": "oklch(0.51 0.16 226 / 0.1)",
+        "backgroundHex": "#e6f1f4",
+        "contrastRatio": 7.23,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "ok on bg-surface",
+        "family": "Emerald OK",
+        "foreground": "oklch(0.52 0.155 148)",
+        "foregroundHex": "#007f30",
+        "background": "oklch(1 0 0)",
+        "backgroundHex": "#ffffff",
+        "contrastRatio": 5.15,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "ok on bg-canvas",
+        "family": "Emerald OK",
+        "foreground": "oklch(0.52 0.155 148)",
+        "foregroundHex": "#007f30",
+        "background": "oklch(0.968 0.005 248)",
+        "backgroundHex": "#f2f5f8",
+        "contrastRatio": 4.71,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "ok-fg on bg-surface",
+        "family": "Emerald OK",
+        "foreground": "oklch(0.39 0.14 148)",
+        "foregroundHex": "#00541e",
+        "background": "oklch(1 0 0)",
+        "backgroundHex": "#ffffff",
+        "contrastRatio": 9.18,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "ok-fg on bg-canvas",
+        "family": "Emerald OK",
+        "foreground": "oklch(0.39 0.14 148)",
+        "foregroundHex": "#00541e",
+        "background": "oklch(0.968 0.005 248)",
+        "backgroundHex": "#f2f5f8",
+        "contrastRatio": 8.39,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "ok-fg on ok-bg (composited over bg-surface)",
+        "family": "Emerald OK",
+        "foreground": "oklch(0.39 0.14 148)",
+        "foregroundHex": "#00541e",
+        "background": "oklch(0.52 0.155 148 / 0.11)",
+        "backgroundHex": "#e3f1e8",
+        "contrastRatio": 7.88,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "info on bg-surface",
+        "family": "Sky Info",
+        "foreground": "oklch(0.52 0.165 252)",
+        "foregroundHex": "#006abe",
+        "background": "oklch(1 0 0)",
+        "backgroundHex": "#ffffff",
+        "contrastRatio": 5.52,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "info on bg-canvas",
+        "family": "Sky Info",
+        "foreground": "oklch(0.52 0.165 252)",
+        "foregroundHex": "#006abe",
+        "background": "oklch(0.968 0.005 248)",
+        "backgroundHex": "#f2f5f8",
+        "contrastRatio": 5.04,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "info-fg on bg-surface",
+        "family": "Sky Info",
+        "foreground": "oklch(0.41 0.15 252)",
+        "foregroundHex": "#004b8a",
+        "background": "oklch(1 0 0)",
+        "backgroundHex": "#ffffff",
+        "contrastRatio": 8.85,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "info-fg on bg-canvas",
+        "family": "Sky Info",
+        "foreground": "oklch(0.41 0.15 252)",
+        "foregroundHex": "#004b8a",
+        "background": "oklch(0.968 0.005 248)",
+        "backgroundHex": "#f2f5f8",
+        "contrastRatio": 8.09,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "info-fg on info-bg (composited over bg-surface)",
+        "family": "Sky Info",
+        "foreground": "oklch(0.41 0.15 252)",
+        "foregroundHex": "#004b8a",
+        "background": "oklch(0.52 0.165 252 / 0.11)",
+        "backgroundHex": "#e3eff8",
+        "contrastRatio": 7.57,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      },
+      {
+        "pair": "warn on bg-surface",
+        "family": "Amber Warn",
+        "foreground": "oklch(0.62 0.165 68)",
+        "foregroundHex": "#bb7400",
+        "background": "oklch(1 0 0)",
+        "backgroundHex": "#ffffff",
+        "contrastRatio": 3.74,
+        "wcagLevel": "AA-Large / UI-NonText",
+        "passesAA": false,
+        "passesAAA": false,
+        "usageNote": "Use *-fg for small text/labels on surface; base token passes >=3:1 UI/indicator contrast."
+      },
+      {
+        "pair": "warn on bg-canvas",
+        "family": "Amber Warn",
+        "foreground": "oklch(0.62 0.165 68)",
+        "foregroundHex": "#bb7400",
+        "background": "oklch(0.968 0.005 248)",
+        "backgroundHex": "#f2f5f8",
+        "contrastRatio": 3.42,
+        "wcagLevel": "AA-Large / UI-NonText",
+        "passesAA": false,
+        "passesAAA": false,
+        "usageNote": "Use *-fg for small text/labels on surface; base token passes >=3:1 UI/indicator contrast."
+      },
+      {
+        "pair": "warn-fg on bg-surface",
+        "family": "Amber Warn",
+        "foreground": "oklch(0.45 0.14 62)",
+        "foregroundHex": "#7d4600",
+        "background": "oklch(1 0 0)",
+        "backgroundHex": "#ffffff",
+        "contrastRatio": 7.64,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "warn-fg on bg-canvas",
+        "family": "Amber Warn",
+        "foreground": "oklch(0.45 0.14 62)",
+        "foregroundHex": "#7d4600",
+        "background": "oklch(0.968 0.005 248)",
+        "backgroundHex": "#f2f5f8",
+        "contrastRatio": 6.98,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "warn-fg on warn-bg (composited over bg-surface)",
+        "family": "Amber Warn",
+        "foreground": "oklch(0.45 0.14 62)",
+        "foregroundHex": "#7d4600",
+        "background": "oklch(0.68 0.17 72 / 0.14)",
+        "backgroundHex": "#f8eedb",
+        "contrastRatio": 6.64,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false
+      },
+      {
+        "pair": "danger on bg-surface",
+        "family": "Crimson Danger",
+        "foreground": "oklch(0.53 0.21 25)",
+        "foregroundHex": "#c90d23",
+        "background": "oklch(1 0 0)",
+        "backgroundHex": "#ffffff",
+        "contrastRatio": 5.89,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "danger on bg-canvas",
+        "family": "Crimson Danger",
+        "foreground": "oklch(0.53 0.21 25)",
+        "foregroundHex": "#c90d23",
+        "background": "oklch(0.968 0.005 248)",
+        "backgroundHex": "#f2f5f8",
+        "contrastRatio": 5.38,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "danger-fg on bg-surface",
+        "family": "Crimson Danger",
+        "foreground": "oklch(0.45 0.19 25)",
+        "foregroundHex": "#a30018",
+        "background": "oklch(1 0 0)",
+        "backgroundHex": "#ffffff",
+        "contrastRatio": 8.17,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "danger-fg on bg-canvas",
+        "family": "Crimson Danger",
+        "foreground": "oklch(0.45 0.19 25)",
+        "foregroundHex": "#a30018",
+        "background": "oklch(0.968 0.005 248)",
+        "backgroundHex": "#f2f5f8",
+        "contrastRatio": 7.47,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "danger-fg on danger-bg (composited over bg-surface)",
+        "family": "Crimson Danger",
+        "foreground": "oklch(0.45 0.19 25)",
+        "foregroundHex": "#a30018",
+        "background": "oklch(0.53 0.21 25 / 0.11)",
+        "backgroundHex": "#f9e4e7",
+        "contrastRatio": 6.72,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false
+      },
+      {
+        "pair": "violet on bg-surface",
+        "family": "Ultraviolet MCP",
+        "foreground": "oklch(0.52 0.19 292)",
+        "foregroundHex": "#6f49ca",
+        "background": "oklch(1 0 0)",
+        "backgroundHex": "#ffffff",
+        "contrastRatio": 6.03,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "violet on bg-canvas",
+        "family": "Ultraviolet MCP",
+        "foreground": "oklch(0.52 0.19 292)",
+        "foregroundHex": "#6f49ca",
+        "background": "oklch(0.968 0.005 248)",
+        "backgroundHex": "#f2f5f8",
+        "contrastRatio": 5.51,
+        "wcagLevel": "AA",
+        "passesAA": true,
+        "passesAAA": false,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "violet-fg on bg-surface",
+        "family": "Ultraviolet MCP",
+        "foreground": "oklch(0.43 0.18 292)",
+        "foregroundHex": "#572fa7",
+        "background": "oklch(1 0 0)",
+        "backgroundHex": "#ffffff",
+        "contrastRatio": 8.86,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "violet-fg on bg-canvas",
+        "family": "Ultraviolet MCP",
+        "foreground": "oklch(0.43 0.18 292)",
+        "foregroundHex": "#572fa7",
+        "background": "oklch(0.968 0.005 248)",
+        "backgroundHex": "#f2f5f8",
+        "contrastRatio": 8.1,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true,
+        "usageNote": "Meets normal-text WCAG AA (>=4.5:1)."
+      },
+      {
+        "pair": "violet-fg on violet-bg (composited over bg-surface)",
+        "family": "Ultraviolet MCP",
+        "foreground": "oklch(0.43 0.18 292)",
+        "foregroundHex": "#572fa7",
+        "background": "oklch(0.52 0.19 292 / 0.11)",
+        "backgroundHex": "#efebf9",
+        "contrastRatio": 7.56,
+        "wcagLevel": "AAA",
+        "passesAA": true,
+        "passesAAA": true
+      }
+    ]
+  }
+}

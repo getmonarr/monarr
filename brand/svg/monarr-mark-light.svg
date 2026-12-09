@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="Monarr mark light">
+  <defs>
+    <linearGradient id="mn-mark-lt-bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f8fbff" />
+      <stop offset="100%" stop-color="#eaf3fa" />
+    </linearGradient>
+    <linearGradient id="mn-mark-lt-orbit" x1="12" y1="52" x2="52" y2="10" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#005582" />
+      <stop offset="60%" stop-color="#0070a8" />
+      <stop offset="100%" stop-color="#0284c7" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#mn-mark-lt-bg)" />
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="14.25" fill="none" stroke="#c3d7e8" stroke-width="1.5" />
+  <circle cx="32" cy="32" r="23.5" fill="none" stroke="#0070a8" stroke-opacity="0.16" stroke-width="1" stroke-dasharray="2.5 3.5" />
+  <path d="M 53.94 23.58 A 23.5 23.5 0 1 1 40.42 10.06" fill="none" stroke="url(#mn-mark-lt-orbit)" stroke-width="2.2" stroke-linecap="round" />
+  <circle cx="48.62" cy="15.38" r="4.6" fill="#0070a8" fill-opacity="0.16" />
+  <circle cx="48.62" cy="15.38" r="2.5" fill="#0070a8" />
+  <path d="M 17 45.5 V 18.5 H 22.6 L 32 30.8 L 41.4 18.5 H 47 V 45.5 H 41.4 V 27.7 L 32 40 L 22.6 27.7 V 45.5 Z" fill="#0b1120" />
+</svg>

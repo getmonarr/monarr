@@ -1,0 +1,24 @@
+{
+  "name": "Monarr — Single-Binary Rust *arr & qBittorrent Control Plane",
+  "short_name": "Monarr",
+  "description": "Single static Rust binary consolidating the *arr media stack, deep qBittorrent 4.x/5.x fleet integration, cross-seeding, HnR guardian, embedded Web UI, and MCP control plane.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#070a0f",
+  "theme_color": "#070a0f",
+  "icons": [
+    {
+      "src": "assets/brand/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "assets/brand/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

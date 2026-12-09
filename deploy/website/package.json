@@ -1,0 +1,10 @@
+{
+  "name": "getmonarr-website",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "deploy:dry-run": "node build.mjs && cf deploy ./dist --dry-run",
+    "deploy": "node build.mjs && cf deploy ./dist"
+  }
+}

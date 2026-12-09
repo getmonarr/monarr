@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="Monarr mark">
+  <defs>
+    <linearGradient id="mn-mark-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#111a2e" />
+      <stop offset="55%" stop-color="#0b1120" />
+      <stop offset="100%" stop-color="#070b14" />
+    </linearGradient>
+    <linearGradient id="mn-mark-rim" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#32c5f4" stop-opacity="0.52" />
+      <stop offset="45%" stop-color="#223552" stop-opacity="0.85" />
+      <stop offset="100%" stop-color="#17243a" stop-opacity="0.95" />
+    </linearGradient>
+    <linearGradient id="mn-mark-orbit" x1="12" y1="50" x2="54" y2="10" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284c7" stop-opacity="0.45" />
+      <stop offset="55%" stop-color="#32c5f4" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#7ee2ff" stop-opacity="1" />
+    </linearGradient>
+    <linearGradient id="mn-mark-m" x1="32" y1="18.5" x2="32" y2="45.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f8fafc" />
+      <stop offset="100%" stop-color="#cbd8e8" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#mn-mark-bg)" />
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="14.25" fill="none" stroke="url(#mn-mark-rim)" stroke-width="1.5" />
+  <circle cx="32" cy="32" r="23.5" fill="none" stroke="#32c5f4" stroke-opacity="0.16" stroke-width="1" stroke-dasharray="2.5 3.5" />
+  <path d="M 53.94 23.58 A 23.5 23.5 0 1 1 40.42 10.06" fill="none" stroke="url(#mn-mark-orbit)" stroke-width="2" stroke-linecap="round" />
+  <circle cx="48.62" cy="15.38" r="4.6" fill="#32c5f4" fill-opacity="0.22" />
+  <circle cx="48.62" cy="15.38" r="2.4" fill="#32c5f4" />
+  <path d="M 17 45.5 V 18.5 H 22.6 L 32 30.8 L 41.4 18.5 H 47 V 45.5 H 41.4 V 27.7 L 32 40 L 22.6 27.7 V 45.5 Z" fill="url(#mn-mark-m)" />
+</svg>

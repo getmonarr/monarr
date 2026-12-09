@@ -1,0 +1,1098 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Brand Portal &amp; Design System — Monarr</title>
+  <meta name="description" content="Official Monarr Brand Portal: adaptive SVG marks and lockups, 23 downloadable vector and raster assets, OKLCH Dark/Light color tokens with WCAG contrast ratios, typography, clearspace rules, and README boilerplate.">
+  <meta name="theme-color" content="#080c14">
+  <link rel="canonical" href="https://getmonarr.com/brand.html">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Monarr">
+  <meta property="og:title" content="Monarr Brand Portal &amp; OKLCH Asset Kit">
+  <meta property="og:description" content="Download official Monarr marks, lockups, icons, social banners, and calibrated OKLCH design tokens.">
+  <meta property="og:url" content="https://getmonarr.com/brand.html">
+  <meta property="og:image" content="https://getmonarr.com/assets/brand/og-image.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Monarr Brand Portal &amp; OKLCH Asset Kit">
+  <meta name="twitter:description" content="15 SVGs, 8 raster exports, Dark/Light OKLCH color tokens, typography specimen, clearspace grid, and press kit.">
+  <meta name="twitter:image" content="https://getmonarr.com/assets/brand/og-image.png">
+  <link rel="icon" href="assets/brand/favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="assets/brand/favicon-32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="assets/brand/favicon-16.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="assets/brand/apple-touch-icon.png">
+  <link rel="manifest" href="site.webmanifest">
+  <link rel="stylesheet" href="css/tokens.css">
+  <link rel="stylesheet" href="css/base.css">
+  <link rel="stylesheet" href="css/pages.css">
+  <script src="js/main.js" defer></script>
+  <script src="js/brand-portal.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div id="live-status" class="sr-live-region sr-only" aria-live="polite"></div>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="index.html" aria-label="Monarr Home">
+        <img class="theme-img-dark" src="assets/brand/monarr-lockup-horizontal-dark.svg" alt="Monarr" width="140" height="32">
+        <img class="theme-img-light" src="assets/brand/monarr-lockup-horizontal-light.svg" alt="Monarr" width="140" height="32">
+      </a>
+
+      <nav class="site-nav" aria-label="Primary">
+        <a class="nav-link" href="index.html">Overview</a>
+        <a class="nav-link" href="architecture.html">Architecture</a>
+        <a class="nav-link active" href="brand.html" aria-current="page">Brand Kit</a>
+        <a class="nav-link" href="https://github.com/getmonarr/monarr" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+
+      <div class="header-actions">
+        <button type="button" class="theme-toggle" data-theme-toggle aria-pressed="false" aria-label="Switch to light theme" title="Switch to light theme">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2"></path>
+            <path d="M12 20v2"></path>
+            <path d="m4.93 4.93 1.41 1.41"></path>
+            <path d="m17.66 17.66 1.41 1.41"></path>
+            <path d="M2 12h2"></path>
+            <path d="M20 12h2"></path>
+            <path d="m6.34 17.66-1.41 1.41"></path>
+            <path d="m19.07 4.93-1.41 1.41"></path>
+          </svg>
+          <span data-theme-label>Light</span>
+        </button>
+        <a class="btn btn-primary" href="index.html#quickstart">Deploy Monarr</a>
+        <button type="button" class="mobile-menu-btn" data-mobile-nav-toggle aria-expanded="false" aria-controls="mobile-drawer" aria-label="Open navigation menu">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="3" y1="6" x2="21" y2="6"></line>
+            <line x1="3" y1="12" x2="21" y2="12"></line>
+            <line x1="3" y1="18" x2="21" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div id="mobile-drawer" class="mobile-drawer" aria-label="Mobile navigation" aria-hidden="true">
+      <a class="nav-link" href="index.html">Overview</a>
+      <a class="nav-link" href="architecture.html">Architecture</a>
+      <a class="nav-link active" href="brand.html" aria-current="page">Brand Kit</a>
+      <a class="nav-link" href="https://github.com/getmonarr/monarr" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a class="btn btn-primary" href="index.html#quickstart">Deploy Monarr</a>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section class="page-hero">
+      <div class="container page-hero-inner">
+        <div>
+          <p class="section-eyebrow">Brand Portal // Identity &amp; Design Tokens</p>
+          <h1 class="page-hero-title">Precision Telemetry Identity. Calibrated for Obsidian &amp; Paper.</h1>
+        </div>
+        <p class="page-hero-lead">
+          Monarr’s visual language pairs the monolithic M-in-frame geometry from the embedded Leptos console with WCAG-verified OKLCH color tokens. Test logo polarities live, download all 23 vector and raster assets, and copy exact OKLCH, Hex, or CSS custom properties.
+        </p>
+
+        <nav class="jump-nav" aria-label="Brand kit sections">
+          <a class="jump-pill" href="#logo-showcase">Logo &amp; Lockups</a>
+          <a class="jump-pill" href="#asset-kit">All 23 Downloads</a>
+          <a class="jump-pill" href="#oklch-colors">OKLCH Color System</a>
+          <a class="jump-pill" href="#typography">Typography</a>
+          <a class="jump-pill" href="#clearspace">Clearspace &amp; Misuse</a>
+          <a class="jump-pill" href="#voice-press">Voice &amp; README Kit</a>
+        </nav>
+      </div>
+    </section>
+
+    <section id="logo-showcase" class="page-section">
+      <div class="container">
+        <div class="section-header-stack">
+          <span class="section-eyebrow">01 // Adaptive Polarity Showcase</span>
+          <h2 class="section-title">Interactive Logo &amp; Lockup Stage</h2>
+          <p class="section-lead">
+            Switch background surfaces between Dark Obsidian, Light Paper, and Blueprint Grid to verify mark contrast and lockup legibility across contexts. Switching to Light Paper automatically activates the dark-ink calibrated SVG variants.
+          </p>
+        </div>
+
+        <div class="stage-toolbar">
+          <div class="stage-toggle-group" role="group" aria-label="Stage surface polarity">
+            <button type="button" class="stage-toggle-btn active" data-surface-mode="obsidian" aria-pressed="true">Dark Obsidian</button>
+            <button type="button" class="stage-toggle-btn" data-surface-mode="paper" aria-pressed="false">Light Paper</button>
+            <button type="button" class="stage-toggle-btn" data-surface-mode="blueprint" aria-pressed="false">Blueprint Grid</button>
+          </div>
+          <span id="brand-stage-label" class="badge badge-accent">Dark Obsidian (#070a0f)</span>
+        </div>
+
+        <div id="brand-stage-grid" class="brand-stage-grid is-obsidian" data-surface="obsidian">
+          <article class="brand-stage-card">
+            <div class="stage-canvas">
+              <img class="stage-asset-dark" src="assets/brand/monarr-mark.svg" alt="Monarr primary monolith mark on dark surface" width="88" height="88">
+              <img class="stage-asset-light" src="assets/brand/monarr-mark-light.svg" alt="Monarr primary monolith mark on light surface" width="88" height="88">
+            </div>
+            <div class="stage-meta">
+              <div>
+                <div class="stage-title">Primary Monolith Mark</div>
+                <div class="stage-spec">64x64 viewBox · Dual-calibrated Signal Cyan</div>
+              </div>
+              <div class="download-actions">
+                <a class="download-link" href="assets/brand/monarr-mark.svg" download="monarr-mark.svg">Dark SVG</a>
+                <a class="download-link" href="assets/brand/monarr-mark-light.svg" download="monarr-mark-light.svg">Light SVG</a>
+              </div>
+            </div>
+          </article>
+
+          <article class="brand-stage-card">
+            <div class="stage-canvas">
+              <img class="stage-asset-dark" src="assets/brand/monarr-lockup-horizontal-dark.svg" alt="Monarr horizontal lockup on dark surface" width="280" height="64">
+              <img class="stage-asset-light" src="assets/brand/monarr-lockup-horizontal-light.svg" alt="Monarr horizontal lockup on light surface" width="280" height="64">
+            </div>
+            <div class="stage-meta">
+              <div>
+                <div class="stage-title">Horizontal Header Lockup</div>
+                <div class="stage-spec">280x64 viewBox · Mark + geometric logotype</div>
+              </div>
+              <div class="download-actions">
+                <a class="download-link" href="assets/brand/monarr-lockup-horizontal-dark.svg" download="monarr-lockup-horizontal-dark.svg">Dark SVG</a>
+                <a class="download-link" href="assets/brand/monarr-lockup-horizontal-light.svg" download="monarr-lockup-horizontal-light.svg">Light SVG</a>
+              </div>
+            </div>
+          </article>
+
+          <article class="brand-stage-card">
+            <div class="stage-canvas">
+              <img class="stage-asset-dark" src="assets/brand/monarr-lockup-stacked-dark.svg" alt="Monarr stacked lockup on dark surface" width="200" height="140">
+              <img class="stage-asset-light" src="assets/brand/monarr-lockup-stacked-light.svg" alt="Monarr stacked lockup on light surface" width="200" height="140">
+            </div>
+            <div class="stage-meta">
+              <div>
+                <div class="stage-title">Stacked Emblem Lockup</div>
+                <div class="stage-spec">200x140 viewBox · Mark + MONARR + GETMONARR.COM</div>
+              </div>
+              <div class="download-actions">
+                <a class="download-link" href="assets/brand/monarr-lockup-stacked-dark.svg" download="monarr-lockup-stacked-dark.svg">Dark SVG</a>
+                <a class="download-link" href="assets/brand/monarr-lockup-stacked-light.svg" download="monarr-lockup-stacked-light.svg">Light SVG</a>
+              </div>
+            </div>
+          </article>
+
+          <article class="brand-stage-card">
+            <div class="stage-canvas">
+              <img class="stage-asset-dark" src="assets/brand/monarr-wordmark-dark.svg" alt="Monarr geometric wordmark on dark surface" width="220" height="40">
+              <img class="stage-asset-light" src="assets/brand/monarr-wordmark-light.svg" alt="Monarr geometric wordmark on light surface" width="220" height="40">
+            </div>
+            <div class="stage-meta">
+              <div>
+                <div class="stage-title">Geometric Wordmark</div>
+                <div class="stage-spec">220x40 viewBox · Path-outlined zero-font-drift</div>
+              </div>
+              <div class="download-actions">
+                <a class="download-link" href="assets/brand/monarr-wordmark-dark.svg" download="monarr-wordmark-dark.svg">Dark SVG</a>
+                <a class="download-link" href="assets/brand/monarr-wordmark-light.svg" download="monarr-wordmark-light.svg">Light SVG</a>
+              </div>
+            </div>
+          </article>
+
+          <article class="brand-stage-card">
+            <div class="stage-canvas">
+              <img class="stage-asset-dark" src="assets/brand/monarr-mark-mono-light.svg" alt="Monarr white monochrome mark" width="80" height="80">
+              <img class="stage-asset-light" src="assets/brand/monarr-mark-mono-dark.svg" alt="Monarr obsidian monochrome mark" width="80" height="80">
+            </div>
+            <div class="stage-meta">
+              <div>
+                <div class="stage-title">1-Color Monochrome Marks</div>
+                <div class="stage-spec">64x64 viewBox · #ffffff / #0b1120</div>
+              </div>
+              <div class="download-actions">
+                <a class="download-link" href="assets/brand/monarr-mark-mono-light.svg" download="monarr-mark-mono-light.svg">White SVG</a>
+                <a class="download-link" href="assets/brand/monarr-mark-mono-dark.svg" download="monarr-mark-mono-dark.svg">Dark SVG</a>
+              </div>
+            </div>
+          </article>
+
+          <article class="brand-stage-card">
+            <div class="stage-canvas">
+              <img src="assets/brand/monarr-app-icon.svg" alt="Monarr 512x512 squircle application icon" width="108" height="108">
+            </div>
+            <div class="stage-meta">
+              <div>
+                <div class="stage-title">Obsidian Squircle App Icon</div>
+                <div class="stage-spec">512x512 viewBox · PWA &amp; macOS/Linux icon</div>
+              </div>
+              <div class="download-actions">
+                <a class="download-link" href="assets/brand/monarr-app-icon.svg" download="monarr-app-icon.svg">App Icon SVG</a>
+                <a class="download-link" href="assets/brand/monarr-email-badge.svg" download="monarr-email-badge.svg">Email Badge SVG</a>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="asset-kit" class="page-section">
+      <div class="container">
+        <div class="section-header-stack">
+          <span class="section-eyebrow">02 // Complete Downloadable Asset Matrix</span>
+          <h2 class="section-title">All 15 Vector SVGs &amp; 8 Raster Exports</h2>
+          <p class="section-lead">
+            Every asset in <code class="mono-inline">assets/brand/</code> is self-contained, zero-script XML or anti-aliased PNG/ICO output ready for documentation, packaging, social unfurls, and OS launchers.
+          </p>
+        </div>
+
+        <div class="asset-download-grid">
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb is-dark-pad"><img src="assets/brand/monarr-mark.svg" alt="monarr-mark.svg" width="48" height="48"></div>
+            <div><div class="asset-file-name">monarr-mark.svg</div><div class="asset-file-meta">SVG · 64×64 · Dark surface primary mark</div></div>
+            <a class="download-link" href="assets/brand/monarr-mark.svg" download="monarr-mark.svg">Download SVG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb is-light-pad"><img src="assets/brand/monarr-mark-light.svg" alt="monarr-mark-light.svg" width="48" height="48"></div>
+            <div><div class="asset-file-name">monarr-mark-light.svg</div><div class="asset-file-meta">SVG · 64×64 · Light surface primary mark</div></div>
+            <a class="download-link" href="assets/brand/monarr-mark-light.svg" download="monarr-mark-light.svg">Download SVG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb is-dark-pad"><img src="assets/brand/monarr-mark-mono-light.svg" alt="monarr-mark-mono-light.svg" width="48" height="48"></div>
+            <div><div class="asset-file-name">monarr-mark-mono-light.svg</div><div class="asset-file-meta">SVG · 64×64 · Monochrome #ffffff mark</div></div>
+            <a class="download-link" href="assets/brand/monarr-mark-mono-light.svg" download="monarr-mark-mono-light.svg">Download SVG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb is-light-pad"><img src="assets/brand/monarr-mark-mono-dark.svg" alt="monarr-mark-mono-dark.svg" width="48" height="48"></div>
+            <div><div class="asset-file-name">monarr-mark-mono-dark.svg</div><div class="asset-file-meta">SVG · 64×64 · Monochrome #0b1120 mark</div></div>
+            <a class="download-link" href="assets/brand/monarr-mark-mono-dark.svg" download="monarr-mark-mono-dark.svg">Download SVG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb is-dark-pad"><img src="assets/brand/monarr-wordmark-dark.svg" alt="monarr-wordmark-dark.svg" width="180" height="33"></div>
+            <div><div class="asset-file-name">monarr-wordmark-dark.svg</div><div class="asset-file-meta">SVG · 220×40 · Dark surface wordmark</div></div>
+            <a class="download-link" href="assets/brand/monarr-wordmark-dark.svg" download="monarr-wordmark-dark.svg">Download SVG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb is-light-pad"><img src="assets/brand/monarr-wordmark-light.svg" alt="monarr-wordmark-light.svg" width="180" height="33"></div>
+            <div><div class="asset-file-name">monarr-wordmark-light.svg</div><div class="asset-file-meta">SVG · 220×40 · Light surface wordmark</div></div>
+            <a class="download-link" href="assets/brand/monarr-wordmark-light.svg" download="monarr-wordmark-light.svg">Download SVG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb is-dark-pad"><img src="assets/brand/monarr-lockup-horizontal-dark.svg" alt="monarr-lockup-horizontal-dark.svg" width="210" height="48"></div>
+            <div><div class="asset-file-name">monarr-lockup-horizontal-dark.svg</div><div class="asset-file-meta">SVG · 280×64 · Dark horizontal lockup</div></div>
+            <a class="download-link" href="assets/brand/monarr-lockup-horizontal-dark.svg" download="monarr-lockup-horizontal-dark.svg">Download SVG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb is-light-pad"><img src="assets/brand/monarr-lockup-horizontal-light.svg" alt="monarr-lockup-horizontal-light.svg" width="210" height="48"></div>
+            <div><div class="asset-file-name">monarr-lockup-horizontal-light.svg</div><div class="asset-file-meta">SVG · 280×64 · Light horizontal lockup</div></div>
+            <a class="download-link" href="assets/brand/monarr-lockup-horizontal-light.svg" download="monarr-lockup-horizontal-light.svg">Download SVG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb is-dark-pad"><img src="assets/brand/monarr-lockup-stacked-dark.svg" alt="monarr-lockup-stacked-dark.svg" width="76" height="53"></div>
+            <div><div class="asset-file-name">monarr-lockup-stacked-dark.svg</div><div class="asset-file-meta">SVG · 200×140 · Dark stacked emblem</div></div>
+            <a class="download-link" href="assets/brand/monarr-lockup-stacked-dark.svg" download="monarr-lockup-stacked-dark.svg">Download SVG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb is-light-pad"><img src="assets/brand/monarr-lockup-stacked-light.svg" alt="monarr-lockup-stacked-light.svg" width="76" height="53"></div>
+            <div><div class="asset-file-name">monarr-lockup-stacked-light.svg</div><div class="asset-file-meta">SVG · 200×140 · Light stacked emblem</div></div>
+            <a class="download-link" href="assets/brand/monarr-lockup-stacked-light.svg" download="monarr-lockup-stacked-light.svg">Download SVG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb"><img src="assets/brand/monarr-app-icon.svg" alt="monarr-app-icon.svg" width="52" height="52"></div>
+            <div><div class="asset-file-name">monarr-app-icon.svg</div><div class="asset-file-meta">SVG · 512×512 · Squircle icon vector</div></div>
+            <a class="download-link" href="assets/brand/monarr-app-icon.svg" download="monarr-app-icon.svg">Download SVG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb"><img src="assets/brand/monarr-email-badge.svg" alt="monarr-email-badge.svg" width="48" height="48"></div>
+            <div><div class="asset-file-name">monarr-email-badge.svg</div><div class="asset-file-meta">SVG · 64×64 · Email-client-safe badge</div></div>
+            <a class="download-link" href="assets/brand/monarr-email-badge.svg" download="monarr-email-badge.svg">Download SVG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb"><img src="assets/brand/monarr-og-card.svg" alt="monarr-og-card.svg" width="102" height="54"></div>
+            <div><div class="asset-file-name">monarr-og-card.svg</div><div class="asset-file-meta">SVG · 1200×630 · Open Graph vector source</div></div>
+            <a class="download-link" href="assets/brand/monarr-og-card.svg" download="monarr-og-card.svg">Download SVG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb"><img src="assets/brand/monarr-github-banner.svg" alt="monarr-github-banner.svg" width="108" height="54"></div>
+            <div><div class="asset-file-name">monarr-github-banner.svg</div><div class="asset-file-meta">SVG · 1280×640 · GitHub repo social source</div></div>
+            <a class="download-link" href="assets/brand/monarr-github-banner.svg" download="monarr-github-banner.svg">Download SVG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb"><img src="assets/brand/monarr-architecture-diagram.svg" alt="monarr-architecture-diagram.svg" width="108" height="54"></div>
+            <div><div class="asset-file-name">monarr-architecture-diagram.svg</div><div class="asset-file-meta">SVG · 1120×560 · 6-Archetype schematic</div></div>
+            <a class="download-link" href="assets/brand/monarr-architecture-diagram.svg" download="monarr-architecture-diagram.svg">Download SVG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb"><img src="assets/brand/favicon.ico" alt="favicon.ico" width="32" height="32"></div>
+            <div><div class="asset-file-name">favicon.ico</div><div class="asset-file-meta">ICO · 16×16 + 32×32 · Multi-size favicon</div></div>
+            <a class="download-link" href="assets/brand/favicon.ico" download="favicon.ico">Download ICO</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb"><img src="assets/brand/favicon-16.png" alt="favicon-16.png" width="16" height="16"></div>
+            <div><div class="asset-file-name">favicon-16.png</div><div class="asset-file-meta">PNG · 16×16 · Browser tab raster</div></div>
+            <a class="download-link" href="assets/brand/favicon-16.png" download="favicon-16.png">Download PNG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb"><img src="assets/brand/favicon-32.png" alt="favicon-32.png" width="32" height="32"></div>
+            <div><div class="asset-file-name">favicon-32.png</div><div class="asset-file-meta">PNG · 32×32 · High-DPI tab icon</div></div>
+            <a class="download-link" href="assets/brand/favicon-32.png" download="favicon-32.png">Download PNG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb"><img src="assets/brand/apple-touch-icon.png" alt="apple-touch-icon.png" width="54" height="54"></div>
+            <div><div class="asset-file-name">apple-touch-icon.png</div><div class="asset-file-meta">PNG · 180×180 · iOS / iPadOS home icon</div></div>
+            <a class="download-link" href="assets/brand/apple-touch-icon.png" download="apple-touch-icon.png">Download PNG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb"><img src="assets/brand/icon-192.png" alt="icon-192.png" width="54" height="54"></div>
+            <div><div class="asset-file-name">icon-192.png</div><div class="asset-file-meta">PNG · 192×192 · Web App Manifest icon</div></div>
+            <a class="download-link" href="assets/brand/icon-192.png" download="icon-192.png">Download PNG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb"><img src="assets/brand/icon-512.png" alt="icon-512.png" width="54" height="54"></div>
+            <div><div class="asset-file-name">icon-512.png</div><div class="asset-file-meta">PNG · 512×512 · Maskable PWA &amp; launcher</div></div>
+            <a class="download-link" href="assets/brand/icon-512.png" download="icon-512.png">Download PNG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb"><img src="assets/brand/og-image.png" alt="og-image.png" width="102" height="54"></div>
+            <div><div class="asset-file-name">og-image.png</div><div class="asset-file-meta">PNG · 1200×630 · Open Graph social card</div></div>
+            <a class="download-link" href="assets/brand/og-image.png" download="og-image.png">Download PNG</a>
+          </article>
+
+          <article class="asset-download-card">
+            <div class="asset-preview-thumb"><img src="assets/brand/github-social-preview.png" alt="github-social-preview.png" width="108" height="54"></div>
+            <div><div class="asset-file-name">github-social-preview.png</div><div class="asset-file-meta">PNG · 1280×640 · GitHub repository card</div></div>
+            <a class="download-link" href="assets/brand/github-social-preview.png" download="github-social-preview.png">Download PNG</a>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="oklch-colors" class="page-section">
+      <div class="container">
+        <div class="section-header-stack">
+          <span class="section-eyebrow">03 // OKLCH Perceptual Color System</span>
+          <h2 class="section-title">Dark Obsidian &amp; Light Paper Token Matrix</h2>
+          <p class="section-lead">
+            Every token is synchronized 1:1 with <code class="mono-inline">crates/monarr-ui/styles/00-tokens.css</code> and <code class="mono-inline">brand/tokens/monarr-tokens.json</code>. Contrast ratios are computed against the calibrated <code class="mono-inline">--bg-surface</code> and <code class="mono-inline">--bg-canvas</code> surfaces.
+          </p>
+        </div>
+
+        <div class="stage-toolbar">
+          <div class="stage-toggle-group" role="group" aria-label="Color palette polarity filter">
+            <button type="button" class="stage-toggle-btn active" data-palette-polarity="all" aria-pressed="true">Both Polarities</button>
+            <button type="button" class="stage-toggle-btn" data-palette-polarity="dark" aria-pressed="false">Dark Obsidian</button>
+            <button type="button" class="stage-toggle-btn" data-palette-polarity="light" aria-pressed="false">Light Paper</button>
+          </div>
+          <span class="badge badge-ok">WCAG AA / AAA Verified</span>
+        </div>
+
+        <div id="swatch-grid" class="swatch-grid polarity-all">
+          <!-- Signal Cyan Accent -->
+          <article class="swatch-card">
+            <div class="swatch-pair">
+              <div class="swatch-half swatch-half-dark swatch-dark-accent"><span>Dark</span><span>#00c2e6</span></div>
+              <div class="swatch-half swatch-half-light swatch-light-accent"><span>Light</span><span>#007190</span></div>
+            </div>
+            <div class="swatch-body">
+              <div class="swatch-header">
+                <span class="swatch-name">Signal Cyan (Primary)</span>
+                <code class="swatch-token">--accent</code>
+              </div>
+              <div class="swatch-readouts">
+                <div class="swatch-readout-row swatch-readout-dark">
+                  <div class="swatch-readout-top"><span>Dark · vs surface</span><span class="badge badge-ok">8.61:1 AAA</span></div>
+                  <div class="swatch-values-mono">oklch(0.75 0.145 218) · #00c2e6</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.75 0.145 218)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#00c2e6">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--accent)">Copy var</button>
+                  </div>
+                </div>
+                <div class="swatch-readout-row swatch-readout-light">
+                  <div class="swatch-readout-top"><span>Light · vs surface</span><span class="badge badge-ok">5.58:1 AA</span></div>
+                  <div class="swatch-values-mono">oklch(0.51 0.16 226) · #007190</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.51 0.16 226)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#007190">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--accent-fg)">Copy -fg</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Emerald OK -->
+          <article class="swatch-card">
+            <div class="swatch-pair">
+              <div class="swatch-half swatch-half-dark swatch-dark-ok"><span>Dark</span><span>#48c063</span></div>
+              <div class="swatch-half swatch-half-light swatch-light-ok"><span>Light</span><span>#007f30</span></div>
+            </div>
+            <div class="swatch-body">
+              <div class="swatch-header">
+                <span class="swatch-name">Emerald (Seeding / OK)</span>
+                <code class="swatch-token">--ok</code>
+              </div>
+              <div class="swatch-readouts">
+                <div class="swatch-readout-row swatch-readout-dark">
+                  <div class="swatch-readout-top"><span>Dark · vs surface</span><span class="badge badge-ok">7.86:1 AAA</span></div>
+                  <div class="swatch-values-mono">oklch(0.72 0.17 148) · #48c063</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.72 0.17 148)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#48c063">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--ok)">Copy var</button>
+                  </div>
+                </div>
+                <div class="swatch-readout-row swatch-readout-light">
+                  <div class="swatch-readout-top"><span>Light · vs surface</span><span class="badge badge-ok">5.15:1 AA</span></div>
+                  <div class="swatch-values-mono">oklch(0.52 0.155 148) · #007f30</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.52 0.155 148)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#007f30">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--ok-fg)">Copy -fg</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Sky Info -->
+          <article class="swatch-card">
+            <div class="swatch-pair">
+              <div class="swatch-half swatch-half-dark swatch-dark-info"><span>Dark</span><span>#52a6f8</span></div>
+              <div class="swatch-half swatch-half-light swatch-light-info"><span>Light</span><span>#006abe</span></div>
+            </div>
+            <div class="swatch-body">
+              <div class="swatch-header">
+                <span class="swatch-name">Sky Telemetry (Info)</span>
+                <code class="swatch-token">--info</code>
+              </div>
+              <div class="swatch-readouts">
+                <div class="swatch-readout-row swatch-readout-dark">
+                  <div class="swatch-readout-top"><span>Dark · vs surface</span><span class="badge badge-ok">7.13:1 AAA</span></div>
+                  <div class="swatch-values-mono">oklch(0.71 0.145 250) · #52a6f8</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.71 0.145 250)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#52a6f8">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--info)">Copy var</button>
+                  </div>
+                </div>
+                <div class="swatch-readout-row swatch-readout-light">
+                  <div class="swatch-readout-top"><span>Light · vs surface</span><span class="badge badge-ok">5.52:1 AA</span></div>
+                  <div class="swatch-values-mono">oklch(0.52 0.165 252) · #006abe</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.52 0.165 252)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#006abe">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--info-fg)">Copy -fg</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Amber Warn -->
+          <article class="swatch-card">
+            <div class="swatch-pair">
+              <div class="swatch-half swatch-half-dark swatch-dark-warn"><span>Dark</span><span>#f4a500</span></div>
+              <div class="swatch-half swatch-half-light swatch-light-warn"><span>Light</span><span>#bb7400</span></div>
+            </div>
+            <div class="swatch-body">
+              <div class="swatch-header">
+                <span class="swatch-name">Amber (HnR / Dry-Run)</span>
+                <code class="swatch-token">--warn</code>
+              </div>
+              <div class="swatch-readouts">
+                <div class="swatch-readout-row swatch-readout-dark">
+                  <div class="swatch-readout-top"><span>Dark · vs surface</span><span class="badge badge-ok">8.93:1 AAA</span></div>
+                  <div class="swatch-values-mono">oklch(0.78 0.165 75) · #f4a500</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.78 0.165 75)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#f4a500">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--warn)">Copy var</button>
+                  </div>
+                </div>
+                <div class="swatch-readout-row swatch-readout-light">
+                  <div class="swatch-readout-top"><span>Light · --warn-fg text</span><span class="badge badge-ok">7.64:1 AAA</span></div>
+                  <div class="swatch-values-mono">UI #bb7400 · Text #7d4600</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.45 0.14 62)">Copy -fg OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#7d4600">Copy -fg Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--warn-fg)">Copy -fg</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Crimson Danger -->
+          <article class="swatch-card">
+            <div class="swatch-pair">
+              <div class="swatch-half swatch-half-dark swatch-dark-danger"><span>Dark</span><span>#f84b4e</span></div>
+              <div class="swatch-half swatch-half-light swatch-light-danger"><span>Light</span><span>#c90d23</span></div>
+            </div>
+            <div class="swatch-body">
+              <div class="swatch-header">
+                <span class="swatch-name">Crimson (Block / Danger)</span>
+                <code class="swatch-token">--danger</code>
+              </div>
+              <div class="swatch-readouts">
+                <div class="swatch-readout-row swatch-readout-dark">
+                  <div class="swatch-readout-top"><span>Dark · vs surface</span><span class="badge badge-ok">5.33:1 AA</span></div>
+                  <div class="swatch-values-mono">oklch(0.66 0.21 24) · #f84b4e</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.66 0.21 24)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#f84b4e">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--danger)">Copy var</button>
+                  </div>
+                </div>
+                <div class="swatch-readout-row swatch-readout-light">
+                  <div class="swatch-readout-top"><span>Light · vs surface</span><span class="badge badge-ok">5.89:1 AA</span></div>
+                  <div class="swatch-values-mono">oklch(0.53 0.21 25) · #c90d23</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.53 0.21 25)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#c90d23">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--danger-fg)">Copy -fg</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Ultraviolet MCP -->
+          <article class="swatch-card">
+            <div class="swatch-pair">
+              <div class="swatch-half swatch-half-dark swatch-dark-violet"><span>Dark</span><span>#9f84fa</span></div>
+              <div class="swatch-half swatch-half-light swatch-light-violet"><span>Light</span><span>#6f49ca</span></div>
+            </div>
+            <div class="swatch-body">
+              <div class="swatch-header">
+                <span class="swatch-name">Ultraviolet (MCP Gate)</span>
+                <code class="swatch-token">--violet</code>
+              </div>
+              <div class="swatch-readouts">
+                <div class="swatch-readout-row swatch-readout-dark">
+                  <div class="swatch-readout-top"><span>Dark · vs surface</span><span class="badge badge-ok">6.25:1 AA</span></div>
+                  <div class="swatch-values-mono">oklch(0.69 0.17 292) · #9f84fa</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.69 0.17 292)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#9f84fa">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--violet)">Copy var</button>
+                  </div>
+                </div>
+                <div class="swatch-readout-row swatch-readout-light">
+                  <div class="swatch-readout-top"><span>Light · vs surface</span><span class="badge badge-ok">6.03:1 AA</span></div>
+                  <div class="swatch-values-mono">oklch(0.52 0.19 292) · #6f49ca</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.52 0.19 292)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#6f49ca">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--violet-fg)">Copy -fg</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Canvas & Surface -->
+          <article class="swatch-card">
+            <div class="swatch-pair">
+              <div class="swatch-half swatch-half-dark swatch-dark-bg-canvas"><span>Dark</span><span>#070a0f</span></div>
+              <div class="swatch-half swatch-half-light swatch-light-bg-canvas"><span>Light</span><span>#f2f5f8</span></div>
+            </div>
+            <div class="swatch-body">
+              <div class="swatch-header">
+                <span class="swatch-name">Root Canvas</span>
+                <code class="swatch-token">--bg-canvas</code>
+              </div>
+              <div class="swatch-readouts">
+                <div class="swatch-readout-row swatch-readout-dark">
+                  <div class="swatch-readout-top"><span>Dark Obsidian Canvas</span><span class="badge badge-accent">Base Layer</span></div>
+                  <div class="swatch-values-mono">oklch(0.145 0.012 252) · #070a0f</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.145 0.012 252)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#070a0f">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--bg-canvas)">Copy var</button>
+                  </div>
+                </div>
+                <div class="swatch-readout-row swatch-readout-light">
+                  <div class="swatch-readout-top"><span>Light Paper Canvas</span><span class="badge badge-accent">Base Layer</span></div>
+                  <div class="swatch-values-mono">oklch(0.968 0.005 248) · #f2f5f8</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.968 0.005 248)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#f2f5f8">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--bg-canvas)">Copy var</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Elevated Surface -->
+          <article class="swatch-card">
+            <div class="swatch-pair">
+              <div class="swatch-half swatch-half-dark swatch-dark-bg-surface"><span>Dark</span><span>#10151b</span></div>
+              <div class="swatch-half swatch-half-light swatch-light-bg-surface"><span>Light</span><span>#ffffff</span></div>
+            </div>
+            <div class="swatch-body">
+              <div class="swatch-header">
+                <span class="swatch-name">Card Surface</span>
+                <code class="swatch-token">--bg-surface</code>
+              </div>
+              <div class="swatch-readouts">
+                <div class="swatch-readout-row swatch-readout-dark">
+                  <div class="swatch-readout-top"><span>Dark Card Surface</span><span class="badge badge-accent">Elevation 1</span></div>
+                  <div class="swatch-values-mono">oklch(0.195 0.014 252) · #10151b</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.195 0.014 252)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#10151b">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--bg-surface)">Copy var</button>
+                  </div>
+                </div>
+                <div class="swatch-readout-row swatch-readout-light">
+                  <div class="swatch-readout-top"><span>Light Card Surface</span><span class="badge badge-accent">Elevation 1</span></div>
+                  <div class="swatch-values-mono">oklch(1 0 0) · #ffffff</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(1 0 0)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#ffffff">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--bg-surface)">Copy var</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Primary Ink -->
+          <article class="swatch-card">
+            <div class="swatch-pair">
+              <div class="swatch-half swatch-half-dark swatch-dark-ink-1"><span>Dark</span><span>#edf0f4</span></div>
+              <div class="swatch-half swatch-half-light swatch-light-ink-1"><span>Light</span><span>#11181f</span></div>
+            </div>
+            <div class="swatch-body">
+              <div class="swatch-header">
+                <span class="swatch-name">Primary Ink</span>
+                <code class="swatch-token">--ink-1</code>
+              </div>
+              <div class="swatch-readouts">
+                <div class="swatch-readout-row swatch-readout-dark">
+                  <div class="swatch-readout-top"><span>Dark · vs surface</span><span class="badge badge-ok">16.04:1 AAA</span></div>
+                  <div class="swatch-values-mono">oklch(0.955 0.006 250) · #edf0f4</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.955 0.006 250)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#edf0f4">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--ink-1)">Copy var</button>
+                  </div>
+                </div>
+                <div class="swatch-readout-row swatch-readout-light">
+                  <div class="swatch-readout-top"><span>Light · vs surface</span><span class="badge badge-ok">17.88:1 AAA</span></div>
+                  <div class="swatch-values-mono">oklch(0.205 0.018 252) · #11181f</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.205 0.018 252)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#11181f">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--ink-1)">Copy var</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Secondary Ink -->
+          <article class="swatch-card">
+            <div class="swatch-pair">
+              <div class="swatch-half swatch-half-dark swatch-dark-ink-2"><span>Dark</span><span>#bdc3ca</span></div>
+              <div class="swatch-half swatch-half-light swatch-light-ink-2"><span>Light</span><span>#363e47</span></div>
+            </div>
+            <div class="swatch-body">
+              <div class="swatch-header">
+                <span class="swatch-name">Secondary Ink</span>
+                <code class="swatch-token">--ink-2</code>
+              </div>
+              <div class="swatch-readouts">
+                <div class="swatch-readout-row swatch-readout-dark">
+                  <div class="swatch-readout-top"><span>Dark · vs surface</span><span class="badge badge-ok">10.32:1 AAA</span></div>
+                  <div class="swatch-values-mono">oklch(0.815 0.012 250) · #bdc3ca</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.815 0.012 250)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#bdc3ca">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--ink-2)">Copy var</button>
+                  </div>
+                </div>
+                <div class="swatch-readout-row swatch-readout-light">
+                  <div class="swatch-readout-top"><span>Light · vs surface</span><span class="badge badge-ok">10.84:1 AAA</span></div>
+                  <div class="swatch-values-mono">oklch(0.36 0.018 252) · #363e47</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.36 0.018 252)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#363e47">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--ink-2)">Copy var</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Muted Metadata Ink -->
+          <article class="swatch-card">
+            <div class="swatch-pair">
+              <div class="swatch-half swatch-half-dark swatch-dark-ink-3"><span>Dark</span><span>#8a9299</span></div>
+              <div class="swatch-half swatch-half-light swatch-light-ink-3"><span>Light</span><span>#60676f</span></div>
+            </div>
+            <div class="swatch-body">
+              <div class="swatch-header">
+                <span class="swatch-name">Muted Metadata Ink</span>
+                <code class="swatch-token">--ink-3</code>
+              </div>
+              <div class="swatch-readouts">
+                <div class="swatch-readout-row swatch-readout-dark">
+                  <div class="swatch-readout-top"><span>Dark · vs surface</span><span class="badge badge-ok">5.81:1 AA</span></div>
+                  <div class="swatch-values-mono">oklch(0.655 0.014 250) · #8a9299</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.655 0.014 250)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#8a9299">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--ink-3)">Copy var</button>
+                  </div>
+                </div>
+                <div class="swatch-readout-row swatch-readout-light">
+                  <div class="swatch-readout-top"><span>Light · vs surface</span><span class="badge badge-ok">5.73:1 AA</span></div>
+                  <div class="swatch-values-mono">oklch(0.51 0.016 252) · #60676f</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.51 0.016 252)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#60676f">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--ink-3)">Copy var</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Elevated Chrome Rail -->
+          <article class="swatch-card">
+            <div class="swatch-pair">
+              <div class="swatch-half swatch-half-dark swatch-dark-bg-elevated"><span>Dark</span><span>#171d23</span></div>
+              <div class="swatch-half swatch-half-light swatch-light-bg-elevated"><span>Light</span><span>#edf1f4</span></div>
+            </div>
+            <div class="swatch-body">
+              <div class="swatch-header">
+                <span class="swatch-name">Elevated Surface</span>
+                <code class="swatch-token">--bg-elevated</code>
+              </div>
+              <div class="swatch-readouts">
+                <div class="swatch-readout-row swatch-readout-dark">
+                  <div class="swatch-readout-top"><span>Dark Popover / Header</span><span class="badge badge-accent">Elevation 2</span></div>
+                  <div class="swatch-values-mono">oklch(0.228 0.015 252) · #171d23</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.228 0.015 252)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#171d23">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--bg-elevated)">Copy var</button>
+                  </div>
+                </div>
+                <div class="swatch-readout-row swatch-readout-light">
+                  <div class="swatch-readout-top"><span>Light Popover / Header</span><span class="badge badge-accent">Elevation 2</span></div>
+                  <div class="swatch-values-mono">oklch(0.955 0.006 248) · #edf1f4</div>
+                  <div class="copy-chip-row">
+                    <button type="button" class="copy-chip" data-copy-text="oklch(0.955 0.006 248)">Copy OKLCH</button>
+                    <button type="button" class="copy-chip" data-copy-text="#edf1f4">Copy Hex</button>
+                    <button type="button" class="copy-chip" data-copy-text="var(--bg-elevated)">Copy var</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="typography" class="page-section">
+      <div class="container">
+        <div class="section-header-stack">
+          <span class="section-eyebrow">04 // Zero-Network System Typography</span>
+          <h2 class="section-title">Editorial Sans &amp; Tabular Telemetry Mono</h2>
+          <p class="section-lead">
+            Zero Google Fonts or third-party font fetches (<code class="mono-inline">font-src 'self'</code>). Native OS system sans pairs with <code class="mono-inline">tabular-nums</code> monospace for hashes, PRAGMAs, and Cargo build flags.
+          </p>
+        </div>
+
+        <div class="specimen-list">
+          <div class="specimen-row">
+            <div class="specimen-meta">
+              --font-sans · Display / H1<br>
+              clamp(2rem, 4vw, 3.25rem) · -0.025em
+            </div>
+            <div class="specimen-hero-sample">Consolidate the entire *arr stack into one binary.</div>
+          </div>
+
+          <div class="specimen-row">
+            <div class="specimen-meta">
+              --font-sans · Section H2<br>
+              clamp(1.5rem, 2.8vw, 2.25rem) · -0.02em
+            </div>
+            <div class="specimen-h2-sample">Zero Node.js runtime. Zero SQLite -shm sidecars.</div>
+          </div>
+
+          <div class="specimen-row">
+            <div class="specimen-meta">
+              --font-sans · Body Copy<br>
+              0.875rem–1.0625rem · line-height 1.65
+            </div>
+            <div class="specimen-body-sample">
+              Monarr bridges CatalogItem provenance, physical POSIX hardlink (dev, ino, nlink) verification, and deep qBittorrent 4.x/5.x delta sync behind one unified Rust control plane.
+            </div>
+          </div>
+
+          <div class="specimen-row">
+            <div class="specimen-meta">
+              --font-mono · Telemetry &amp; CLI<br>
+              tabular-nums · monospace stack
+            </div>
+            <div class="specimen-mono-sample">
+              qbit="5.1.2 (rid=412)" | PRAGMA locking_mode=EXCLUSIVE; synchronous=FULL | nlink=2 hnr_locked=true | confirm_token=300s
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="clearspace" class="page-section">
+      <div class="container">
+        <div class="section-header-stack">
+          <span class="section-eyebrow">05 // Geometry, Clearspace &amp; Misuse Guardrails</span>
+          <h2 class="section-title">Clearspace Grid, Size Ladder &amp; Do/Don’t Rules</h2>
+          <p class="section-lead">
+            Preserve unobstructed breathing room around the monolithic M frame and always choose the contrast-matched polarity SVG for the target surface.
+          </p>
+        </div>
+
+        <div class="split-grid-2">
+          <div class="clearspace-frame">
+            <div class="clearspace-box">
+              <div class="clearspace-inner">
+                <img src="assets/brand/monarr-mark.svg" alt="Monarr mark clearspace guide" width="64" height="64">
+              </div>
+            </div>
+            <div class="clearspace-note">
+              Minimum clearspace = 0.25x mark width (16px around a 64px mark) on all four sides.
+            </div>
+          </div>
+
+          <article class="panel-card">
+            <h3 class="panel-card-title">Minimum Digital Rendering Sizes</h3>
+            <p class="panel-card-copy">
+              The vector mark remains crisp down to <code class="mono-inline">16×16px</code> favicons. Use <code class="mono-inline">28–34px</code> height for horizontal header lockups and <code class="mono-inline">192px / 512px</code> rasters for PWA manifests.
+            </p>
+            <div class="size-ladder" aria-label="Mark minimum size scale">
+              <div class="size-step">
+                <img src="assets/brand/monarr-mark.svg" alt="64px mark" width="64" height="64">
+                <span>64px</span>
+              </div>
+              <div class="size-step">
+                <img src="assets/brand/monarr-mark.svg" alt="32px mark" width="32" height="32">
+                <span>32px</span>
+              </div>
+              <div class="size-step">
+                <img src="assets/brand/monarr-mark.svg" alt="24px mark" width="24" height="24">
+                <span>24px</span>
+              </div>
+              <div class="size-step">
+                <img src="assets/brand/monarr-mark.svg" alt="16px minimum mark" width="16" height="16">
+                <span>16px min</span>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <div class="dodont-grid">
+          <article class="dodont-card is-do">
+            <div class="panel-card-header">
+              <h3 class="panel-card-title">Do: Match Surface Polarity</h3>
+              <span class="badge badge-ok">Approved</span>
+            </div>
+            <div class="misuse-stage">
+              <img src="assets/brand/monarr-lockup-horizontal-dark.svg" alt="Approved dark-surface horizontal lockup" width="210" height="48">
+            </div>
+            <p class="panel-card-copy">
+              Pair <code class="mono-inline">*-dark.svg</code> on Obsidian backgrounds (<code class="mono-inline">#070a0f</code>–<code class="mono-inline">#10151b</code>) and <code class="mono-inline">*-light.svg</code> on Light Paper (<code class="mono-inline">#f2f5f8</code>–<code class="mono-inline">#ffffff</code>).
+            </p>
+          </article>
+
+          <article class="dodont-card is-dont">
+            <div class="panel-card-header">
+              <h3 class="panel-card-title">Don’t: Invert Surface Polarity</h3>
+              <span class="badge badge-danger">Avoid</span>
+            </div>
+            <div class="misuse-stage is-low-contrast">
+              <img src="assets/brand/monarr-lockup-horizontal-dark.svg" alt="Incorrect dark-surface lockup placed on white background" width="210" height="48">
+            </div>
+            <p class="panel-card-copy">
+              Never place white-ink dark-calibrated SVGs onto light surfaces; wordmark contrast drops below legibility thresholds.
+            </p>
+          </article>
+
+          <article class="dodont-card is-dont">
+            <div class="panel-card-header">
+              <h3 class="panel-card-title">Don’t: Stretch or Distort Lockups</h3>
+              <span class="badge badge-danger">Avoid</span>
+            </div>
+            <div class="misuse-stage">
+              <img class="misuse-bad-stretch" src="assets/brand/monarr-wordmark-dark.svg" alt="Distorted wordmark example" width="160" height="29">
+            </div>
+            <p class="panel-card-copy">
+              Never stretch, compress, or override the <code class="mono-inline">viewBox</code> aspect ratio of the mark or path-outlined wordmark.
+            </p>
+          </article>
+
+          <article class="dodont-card is-dont">
+            <div class="panel-card-header">
+              <h3 class="panel-card-title">Don’t: Recolor or Add Neon Glows</h3>
+              <span class="badge badge-danger">Avoid</span>
+            </div>
+            <div class="misuse-stage">
+              <img class="misuse-bad-glow" src="assets/brand/monarr-mark.svg" alt="Recolored glowing mark example" width="64" height="64">
+            </div>
+            <p class="panel-card-copy">
+              Never apply hue-shifts, rainbow gradients, heavy drop shadows, or clip the orbital frame corners inside tight circles.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="voice-press" class="page-section">
+      <div class="container">
+        <div class="section-header-stack">
+          <span class="section-eyebrow">06 // Voice, Naming &amp; Ready-to-Copy Boilerplate</span>
+          <h2 class="section-title">Operator Voice, README Badge &amp; Press Kit</h2>
+          <p class="section-lead">
+            Monarr communicates operator-to-operator: exact flags, falsifiable guarantees, and zero synthetic hype. Official brand spelling is <strong>Monarr</strong> (namespace <code class="mono-inline">getmonarr</code>, licensed <code class="mono-inline">MIT OR Apache-2.0</code>).
+          </p>
+        </div>
+
+        <div class="split-grid-2">
+          <article class="panel-card">
+            <div class="panel-card-header">
+              <h3 class="panel-card-title">Voice &amp; Terminology Guardrails</h3>
+              <span class="badge badge-accent">Operator Tone</span>
+            </div>
+            <ul class="schema-list">
+              <li class="schema-row">
+                <span class="schema-table-name">Lead with invariants</span>
+                <span class="schema-table-desc">Cite concrete primitives (<code class="mono-inline">#![forbid(unsafe_code)]</code>, <code class="mono-inline">locking_mode=EXCLUSIVE</code>, <code class="mono-inline">nlink &gt; 1</code>, <code class="mono-inline">sync/maindata</code>) instead of vague adjectives.</span>
+              </li>
+              <li class="schema-row">
+                <span class="schema-table-name">Forbidden hype</span>
+                <span class="schema-table-desc">Avoid “revolutionary”, “AI-powered magic”, “10x faster”, or “set-and-forget autopilot” when describing dry-run/confirmation workflows.</span>
+              </li>
+              <li class="schema-row">
+                <span class="schema-table-name">Naming &amp; license</span>
+                <span class="schema-table-desc">Always capitalize <strong>Monarr</strong> in prose, use <code class="mono-inline">monarr</code> for CLI/Cargo crates, <code class="mono-inline">getmonarr.com</code> for docs, and dual-license <code class="mono-inline">MIT OR Apache-2.0</code>.</span>
+              </li>
+            </ul>
+          </article>
+
+          <article class="panel-card">
+            <div class="panel-card-header">
+              <h3 class="panel-card-title">GitHub README Markdown &amp; Badge</h3>
+              <button type="button" class="copy-btn" data-copy-target="readme-markdown-snippet">Copy Markdown</button>
+            </div>
+            <div class="code-block">
+              <div class="code-header">
+                <span>README.md // Self-Hosted SVG Header</span>
+              </div>
+              <pre id="readme-markdown-snippet">&lt;p align="center"&gt;
+  &lt;a href="https://getmonarr.com"&gt;
+    &lt;picture&gt;
+      &lt;source media="(prefers-color-scheme: dark)" srcset="https://getmonarr.com/assets/brand/monarr-lockup-horizontal-dark.svg"&gt;
+      &lt;source media="(prefers-color-scheme: light)" srcset="https://getmonarr.com/assets/brand/monarr-lockup-horizontal-light.svg"&gt;
+      &lt;img src="https://getmonarr.com/assets/brand/monarr-lockup-horizontal-dark.svg" alt="Monarr" width="280"&gt;
+    &lt;/picture&gt;
+  &lt;/a&gt;
+&lt;/p&gt;
+
+[![Monarr Architecture](https://getmonarr.com/assets/brand/monarr-mark.svg)](https://getmonarr.com/architecture.html) **Monarr** — Single static Rust binary (`#![forbid(unsafe_code)]`) · SQLite WAL (`EXCLUSIVE`/`FULL`) · `MIT OR Apache-2.0`</pre>
+            </div>
+          </article>
+        </div>
+
+        <div class="split-grid-2">
+          <article class="panel-card">
+            <div class="panel-card-header">
+              <h3 class="panel-card-title">Short Boilerplate (~50 Words)</h3>
+              <button type="button" class="copy-btn" data-copy-target="press-short">Copy Text</button>
+            </div>
+            <p id="press-short" class="panel-card-copy">
+              Monarr unifies TV, movie, feed, subtitle, indexer, racing, cross-seed, retention, request, and media server workflows into a single #![forbid(unsafe_code)] Rust binary backed by SQLite WAL (EXCLUSIVE/FULL), an AES-256-GCM vault, a &lt;= 1 MiB gzipped Leptos WASM console, and a guarded MCP server.
+            </p>
+          </article>
+
+          <article class="panel-card">
+            <div class="panel-card-header">
+              <h3 class="panel-card-title">Standard Press Description (~120 Words)</h3>
+              <button type="button" class="copy-btn" data-copy-target="press-standard">Copy Text</button>
+            </div>
+            <p id="press-standard" class="panel-card-copy">
+              Monarr (getmonarr.com) replaces fragmented multi-runtime *arr container stacks with one modular Rust monorepo licensed under MIT OR Apache-2.0. Across 6 architectural archetypes and 24 compile-time Cargo feature flags, all modules share one monarr.db SQLite WAL database (PRAGMA locking_mode=EXCLUSIVE, PRAGMA synchronous=FULL), one in-process EventBus, and physical POSIX (dev, ino, nlink) file provenance. Designed for strict private tracker compliance and headless AI automation alike, Monarr pairs deep qBittorrent 4.x/5.x incremental sync/maindata fleet control with fail-closed tracker whitelist verification, priority indexer quota lanes, an embedded zero-Node.js Web UI (&lt;= 1 MiB gz), and a native MCP server protected by untrusted data fencing and 2-phase single-use confirmation tokens.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <img class="theme-img-dark" src="assets/brand/monarr-lockup-horizontal-dark.svg" alt="Monarr" width="124" height="28">
+          <img class="theme-img-light" src="assets/brand/monarr-lockup-horizontal-light.svg" alt="Monarr" width="124" height="28">
+          <p class="footer-tagline">
+            Single-binary modular Rust platform consolidating the *arr stack, deep qBittorrent fleet orchestration, media serving, and MCP governance.
+          </p>
+          <span class="badge badge-ok">MIT OR Apache-2.0</span>
+        </div>
+
+        <div>
+          <h3 class="footer-col-title">Platform</h3>
+          <ul class="footer-links">
+            <li><a href="index.html">Overview</a></li>
+            <li><a href="architecture.html">Architecture &amp; Invariants</a></li>
+            <li><a href="brand.html">Brand Kit &amp; Tokens</a></li>
+            <li><a href="index.html#quickstart">Deploy Quickstart</a></li>
+          </ul>
+        </div>
+
+        <div>
+          <h3 class="footer-col-title">Capabilities</h3>
+          <ul class="footer-links">
+            <li><a href="#logo-showcase">Adaptive Lockups</a></li>
+            <li><a href="#asset-kit">23 Brand Downloads</a></li>
+            <li><a href="#oklch-colors">OKLCH Color Tokens</a></li>
+            <li><a href="#voice-press">Voice &amp; Press Kit</a></li>
+          </ul>
+        </div>
+
+        <div>
+          <h3 class="footer-col-title">Project</h3>
+          <ul class="footer-links">
+            <li><a href="https://github.com/getmonarr/monarr" target="_blank" rel="noopener noreferrer">GitHub Repository</a></li>
+            <li><a href="https://github.com/getmonarr/monarr/releases" target="_blank" rel="noopener noreferrer">Signed Releases</a></li>
+            <li><a href="sitemap.xml">Sitemap</a></li>
+            <li><a href="robots.txt">Robots Policy</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <span>Monarr Contributors · Dual-licensed MIT OR Apache-2.0</span>
+        <span class="mono">#![forbid(unsafe_code)] · Zero Node.js · Strict CSP</span>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

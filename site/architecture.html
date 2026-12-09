@@ -1,0 +1,724 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Architecture &amp; Invariants — Monarr</title>
+  <meta name="description" content="Technical architecture of Monarr: 6-archetype capability consolidation across 24 Cargo features, SQLite WAL EXCLUSIVE/FULL substrate, priority quota lanes, deep qBittorrent 4.x/5.x delta sync, POSIX inode provenance, and fail-closed security.">
+  <meta name="theme-color" content="#080c14">
+  <link rel="canonical" href="https://getmonarr.com/architecture.html">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Monarr">
+  <meta property="og:title" content="Monarr Architecture &amp; Systems Invariants">
+  <meta property="og:description" content="One static #![forbid(unsafe_code)] Rust binary consolidating the *arr ecosystem onto one SQLite WAL core, EventBus, and POSIX inode safety graph.">
+  <meta property="og:url" content="https://getmonarr.com/architecture.html">
+  <meta property="og:image" content="https://getmonarr.com/assets/brand/og-image.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Monarr Architecture &amp; Systems Invariants">
+  <meta name="twitter:description" content="6 archetypes, 25 Cargo features, SQLite WAL EXCLUSIVE/FULL, BEP-27 private-tracker isolation, and MCP two-phase confirm_token security.">
+  <meta name="twitter:image" content="https://getmonarr.com/assets/brand/og-image.png">
+  <link rel="icon" href="assets/brand/favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="assets/brand/favicon-32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="assets/brand/favicon-16.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="assets/brand/apple-touch-icon.png">
+  <link rel="manifest" href="site.webmanifest">
+  <link rel="stylesheet" href="css/tokens.css">
+  <link rel="stylesheet" href="css/base.css">
+  <link rel="stylesheet" href="css/pages.css">
+  <script src="js/main.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div id="live-status" class="sr-live-region sr-only" aria-live="polite"></div>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="index.html" aria-label="Monarr Home">
+        <img class="theme-img-dark" src="assets/brand/monarr-lockup-horizontal-dark.svg" alt="Monarr" width="140" height="32">
+        <img class="theme-img-light" src="assets/brand/monarr-lockup-horizontal-light.svg" alt="Monarr" width="140" height="32">
+      </a>
+
+      <nav class="site-nav" aria-label="Primary">
+        <a class="nav-link" href="index.html">Overview</a>
+        <a class="nav-link active" href="architecture.html" aria-current="page">Architecture</a>
+        <a class="nav-link" href="brand.html">Brand Kit</a>
+        <a class="nav-link" href="https://github.com/getmonarr/monarr" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+
+      <div class="header-actions">
+        <button type="button" class="theme-toggle" data-theme-toggle aria-pressed="false" aria-label="Switch to light theme" title="Switch to light theme">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2"></path>
+            <path d="M12 20v2"></path>
+            <path d="m4.93 4.93 1.41 1.41"></path>
+            <path d="m17.66 17.66 1.41 1.41"></path>
+            <path d="M2 12h2"></path>
+            <path d="M20 12h2"></path>
+            <path d="m6.34 17.66-1.41 1.41"></path>
+            <path d="m19.07 4.93-1.41 1.41"></path>
+          </svg>
+          <span data-theme-label>Light</span>
+        </button>
+        <a class="btn btn-primary" href="index.html#quickstart">Deploy Monarr</a>
+        <button type="button" class="mobile-menu-btn" data-mobile-nav-toggle aria-expanded="false" aria-controls="mobile-drawer" aria-label="Open navigation menu">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="3" y1="6" x2="21" y2="6"></line>
+            <line x1="3" y1="12" x2="21" y2="12"></line>
+            <line x1="3" y1="18" x2="21" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+    </div>
+
+    <div id="mobile-drawer" class="mobile-drawer" aria-label="Mobile navigation" aria-hidden="true">
+      <a class="nav-link" href="index.html">Overview</a>
+      <a class="nav-link active" href="architecture.html" aria-current="page">Architecture</a>
+      <a class="nav-link" href="brand.html">Brand Kit</a>
+      <a class="nav-link" href="https://github.com/getmonarr/monarr" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a class="btn btn-primary" href="index.html#quickstart">Deploy Monarr</a>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section class="page-hero">
+      <div class="container page-hero-inner">
+        <div>
+          <p class="section-eyebrow">Systems Architecture // Invariants &amp; Boundaries</p>
+          <h1 class="page-hero-title">One Static Rust Binary. One SQLite WAL Core. Zero Duplicated Daemons.</h1>
+        </div>
+        <p class="page-hero-lead">
+          Instead of running 15 separate .NET, Python, and Go databases with duplicated HTTP pollers and drift-prone webhooks, Monarr consolidates the entire <code class="mono-inline">*arr</code> lifecycle onto a single <code class="mono-inline">#![forbid(unsafe_code)]</code> Rust workspace sharing one SQLite WAL database, one typed <code class="mono-inline">EventBus</code>, and one physical POSIX inode graph.
+        </p>
+
+        <div class="kpi-strip" aria-label="Architecture metrics">
+          <div class="kpi-card">
+            <div class="kpi-value">6</div>
+            <div class="kpi-label">Structural Archetypes (A–F)</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value">25</div>
+            <div class="kpi-label">Compile-Time Cargo Features</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value">0 -shm</div>
+            <div class="kpi-label">PRAGMA locking_mode = EXCLUSIVE</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-value">&lt;= 1 MiB</div>
+            <div class="kpi-label">Leptos CSR WASM Bundle (gzip)</div>
+          </div>
+        </div>
+
+        <nav class="jump-nav" aria-label="Architecture sections">
+          <a class="jump-pill" href="#diagram">System Diagram</a>
+          <a class="jump-pill" href="#archetypes">6-Archetype Matrix</a>
+          <a class="jump-pill" href="#sqlite-substrate">SQLite WAL Substrate</a>
+          <a class="jump-pill" href="#quota-lanes">Priority Quota Lanes</a>
+          <a class="jump-pill" href="#bt-storage">Dual-Mode BT &amp; Storage</a>
+          <a class="jump-pill" href="#security-model">Security &amp; Threat Model</a>
+          <a class="jump-pill" href="#traits">Trait Contracts</a>
+        </nav>
+      </div>
+    </section>
+
+    <section id="diagram" class="page-section">
+      <div class="container">
+        <div class="section-header-stack">
+          <span class="section-eyebrow">01 // Architectural Topology</span>
+          <h2 class="section-title">End-to-End 6-Archetype Data &amp; Control Plane</h2>
+          <p class="section-lead">
+            All six capability archetypes communicate through in-process Rust traits, the shared <code class="mono-inline">monarr.db</code> SQLite WAL database, and physical <code class="mono-inline">(dev, ino, nlink)</code> provenance before reaching transport engines, the embedded Web UI, or the headless MCP control plane.
+          </p>
+        </div>
+
+        <figure class="arch-figure">
+          <div class="arch-diagram-wrap">
+            <img class="arch-diagram-img" src="assets/brand/monarr-architecture-diagram.svg" alt="Monarr 6-Archetype Architecture Diagram" width="1120" height="560">
+          </div>
+          <figcaption class="arch-figcaption">
+            <strong>Monarr Unified Pipeline:</strong> Six consolidated capability archetypes feed a single <code class="mono-inline">PRAGMA locking_mode = EXCLUSIVE</code> / <code class="mono-inline">synchronous = FULL</code> SQLite WAL store and <code class="mono-inline">EventBus</code>, enforcing BEP-27 tracker isolation, POSIX hardlink provenance, AES-256-GCM secret sealing, and two-phase MCP confirmation gates.
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="archetypes" class="page-section">
+      <div class="container">
+        <div class="section-header-stack">
+          <span class="section-eyebrow">02 // First-Principles Consolidation</span>
+          <h2 class="section-title">6 Archetypes Mapping All 25 Cargo Features</h2>
+          <p class="section-lead">
+            Every feature flag declared in <code class="mono-inline">bin/monarr/Cargo.toml</code> belongs to an explicit architectural archetype. Compile everything via <code class="mono-inline">default = ["full"]</code> or ship lean binaries such as <code class="mono-inline">nas-mediacenter</code> with runtime hot-toggling per module.
+          </p>
+        </div>
+
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">Archetype</th>
+                <th scope="col">Shared Foundation</th>
+                <th scope="col">Cargo Features (25 Total)</th>
+                <th scope="col">Upstream *arr Equivalents</th>
+                <th scope="col">Isolated Dissimilar Domain Axes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="archetype-cell">
+                  <span class="archetype-code">Archetype A</span><br>
+                  Catalog Acquisition
+                </td>
+                <td>
+                  <code class="mono-inline">CatalogItem</code> + <code class="mono-inline">ExternalIdRef</code> (20+ schemes) + <code class="mono-inline">CatalogNode</code> + <code class="mono-inline">SearchQuery</code> + <code class="mono-inline">QualityProfile</code> + <code class="mono-inline">TransferBinding</code> + atomic hardlink import
+                </td>
+                <td>
+                  <div class="feature-tags">
+                    <code class="feature-tag feature-tag-accent">media-tv</code>
+                    <code class="feature-tag feature-tag-accent">media-movies</code>
+                    <code class="feature-tag feature-tag-accent">media-feeds</code>
+                  </div>
+                </td>
+                <td>
+                  Sonarr, Radarr, Pinchflat, Podgrab (with extensible catalog abstractions for Lidarr, Chaptarr, Kapowarr, Kaizoku, Whisparr)
+                </td>
+                <td>
+                  3-tier Series/Season/Episode trees, anime absolute/XEM numbering, movie availability gates (Announced/InCinemas/Digital/Physical), edition parsing, non-tracker HTTP/RSS/yt-dlp ingestion
+                </td>
+              </tr>
+              <tr>
+                <td class="archetype-cell">
+                  <span class="archetype-code">Archetype B</span><br>
+                  Discovery &amp; Signal
+                </td>
+                <td>
+                  <code class="mono-inline">IndexerClient</code> + <code class="mono-inline">TokenBucket</code> + <code class="mono-inline">CircuitBreaker</code> + <code class="mono-inline">HourlyQuotaBudget</code> + <code class="mono-inline">grab_history</code> + <code class="mono-inline">EventBus</code>
+                </td>
+                <td>
+                  <div class="feature-tags">
+                    <code class="feature-tag feature-tag-accent">indexers</code>
+                    <code class="feature-tag feature-tag-accent">racer</code>
+                    <code class="feature-tag feature-tag-accent">horizon</code>
+                  </div>
+                </td>
+                <td>
+                  Prowlarr, autobrr, Huntarr &amp; Horizon queue intelligence
+                </td>
+                <td>
+                  Priority-ordered quota lanes with <code class="mono-inline">interactive_reserve</code>, sub-second TLS/SASL IRC announce filtering, per-item hunt cooldowns, upcoming heat tracking
+                </td>
+              </tr>
+              <tr>
+                <td class="archetype-cell">
+                  <span class="archetype-code">Archetype C</span><br>
+                  Transport &amp; Seed Lifecycle
+                </td>
+                <td>
+                  <code class="mono-inline">TransferBackend</code> + <code class="mono-inline">TransferBinding</code> + <code class="mono-inline">inode_index</code> <code class="mono-inline">(dev, ino, nlink)</code> + <code class="mono-inline">guardian_audit_log</code>
+                </td>
+                <td>
+                  <div class="feature-tags">
+                    <code class="feature-tag feature-tag-accent">bt-external</code>
+                    <code class="feature-tag feature-tag-accent">usenet</code>
+                    <code class="feature-tag feature-tag-accent">crossseed</code>
+                    <code class="feature-tag feature-tag-accent">guardian</code>
+                    <code class="feature-tag feature-tag-accent">maker</code>
+                  </div>
+                </td>
+                <td>
+                  qBittorrent 4.x/5.x (deep fleet engine), Transmission, Cleanuperr, Decluttarr, Swaparr, SABnzbd, NZBGet, cross-seed, qbit_manage, Unpackerr, mkbrr
+                </td>
+                <td>
+                  Strict BEP-27 <code class="mono-inline">private=1</code> enforcement, strict tracker whitelist routing, BEP-3 piece SHA-1 cross-seeding, HnR/ratio/bonus pruning, Zip-Slip safe unpack, deterministic <code class="mono-inline">.torrent</code> building
+                </td>
+              </tr>
+              <tr>
+                <td class="archetype-cell">
+                  <span class="archetype-code">Archetype D</span><br>
+                  Post-Import Ops
+                </td>
+                <td>
+                  <code class="mono-inline">MediaFile</code> + <code class="mono-inline">postprocess_jobs</code> + <code class="mono-inline">SafetyVerdict</code> (<code class="mono-inline">nlink</code> &amp; HnR lock)
+                </td>
+                <td>
+                  <div class="feature-tags">
+                    <code class="feature-tag feature-tag-accent">media-subtitles</code>
+                    <code class="feature-tag feature-tag-accent">transcode</code>
+                    <code class="feature-tag feature-tag-accent">integrity</code>
+                    <code class="feature-tag feature-tag-accent">collections</code>
+                  </div>
+                </td>
+                <td>
+                  Bazarr, Tdarr, Unmanic, FileFlows, Checkrr, Kometa (PMM)
+                </td>
+                <td>
+                  Sidecar <code class="mono-inline">.srt/.ass/.vtt</code> coverage &amp; sync, copy-on-write transcode guard whenever <code class="mono-inline">nlink &gt; 1</code> or HnR locked, magic-byte container integrity probe, declarative smart collections
+                </td>
+              </tr>
+              <tr>
+                <td class="archetype-cell">
+                  <span class="archetype-code">Archetype E</span><br>
+                  Policy &amp; Scoring-as-Code
+                </td>
+                <td>
+                  <code class="mono-inline">monarr-scoring::QualityProfile</code> + <code class="mono-inline">policy_bundles</code> + <code class="mono-inline">kv_settings</code>
+                </td>
+                <td>
+                  <div class="feature-tags">
+                    <code class="feature-tag feature-tag-accent">policy-sync</code>
+                  </div>
+                </td>
+                <td>
+                  Recyclarr, Profilarr, Configarr
+                </td>
+                <td>
+                  Versioned TRaSH-Guides &amp; Dictionarry custom-format bundles, dry-run drift diffing prior to live SQLite scoring profile activation
+                </td>
+              </tr>
+              <tr>
+                <td class="archetype-cell">
+                  <span class="archetype-code">Archetype F</span><br>
+                  Requests, Retention &amp; Ops
+                </td>
+                <td>
+                  <code class="mono-inline">media_requests</code> + <code class="mono-inline">watch_events</code> + <code class="mono-inline">SafetyVerdict</code> + <code class="mono-inline">EventBus</code> + <code class="mono-inline">ControlPlane</code>
+                </td>
+                <td>
+                  <div class="feature-tags">
+                    <code class="feature-tag feature-tag-accent">requests</code>
+                    <code class="feature-tag feature-tag-accent">retention</code>
+                    <code class="feature-tag feature-tag-accent">notifications</code>
+                    <code class="feature-tag feature-tag-accent">live-tv</code>
+                    <code class="feature-tag feature-tag-accent">mediaserver</code>
+                    <code class="feature-tag feature-tag-accent">plex</code>
+                    <code class="feature-tag feature-tag-accent">web</code>
+                    <code class="feature-tag feature-tag-accent">mcp</code>
+                  </div>
+                </td>
+                <td>
+                  Seerr / Overseerr / Jellyseerr, Maintainerr / Janitorr, Notifiarr, Dispatcharr / Tunarr, Jellyfin HTTP Range server, Plex Media Server, Leptos CSR Web UI, Native MCP
+                </td>
+                <td>
+                  Per-user request quotas with auto-fulfill on <code class="mono-inline">FileImported</code>, fail-closed HnR/hardlink retention guard, watch telemetry, deduplicated alerts, M3U/XMLTV EPG, 7-landmark WASM console, MCP 2-phase gate
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="card-grid-3">
+          <article class="panel-card">
+            <div class="panel-card-header">
+              <h3 class="panel-card-title">Profile: <code class="mono-inline">full</code> (Default)</h3>
+              <span class="badge badge-accent">24 / 24 features</span>
+            </div>
+            <p class="panel-card-copy">
+              Ships the entire unified control plane: all media catalogs, deep qBittorrent 4.x/5.x + Transmission clients, Usenet, cross-seeding, Guardian, transcode, integrity, Live TV, MediaServer, Plex, Web UI, and MCP.
+            </p>
+          </article>
+
+          <article class="panel-card">
+            <div class="panel-card-header">
+              <h3 class="panel-card-title">Profile: <code class="mono-inline">nas-mediacenter</code></h3>
+              <span class="badge badge-ok">17 features · musl static</span>
+            </div>
+            <p class="panel-card-copy">
+              Purpose-built static musl NAS profile: <code class="mono-inline">indexers</code>, <code class="mono-inline">bt-external</code>, <code class="mono-inline">media-tv</code>, <code class="mono-inline">media-movies</code>, <code class="mono-inline">media-subtitles</code>, <code class="mono-inline">media-feeds</code>, <code class="mono-inline">crossseed</code>, <code class="mono-inline">guardian</code>, <code class="mono-inline">racer</code>, <code class="mono-inline">collections</code>, <code class="mono-inline">policy-sync</code>, <code class="mono-inline">requests</code>, <code class="mono-inline">retention</code>, <code class="mono-inline">plex</code>, <code class="mono-inline">horizon</code>, <code class="mono-inline">web</code>, <code class="mono-inline">mcp</code>.
+            </p>
+          </article>
+
+          <article class="panel-card">
+            <div class="panel-card-header">
+              <h3 class="panel-card-title">Profile: <code class="mono-inline">arr-ecosystem</code></h3>
+              <span class="badge badge-violet">8 companion features</span>
+            </div>
+            <p class="panel-card-copy">
+              Modular feature group bundling <code class="mono-inline">media-feeds</code>, <code class="mono-inline">transcode</code>, <code class="mono-inline">integrity</code>, <code class="mono-inline">collections</code>, <code class="mono-inline">policy-sync</code>, <code class="mono-inline">requests</code>, <code class="mono-inline">retention</code>, <code class="mono-inline">notifications</code>, and <code class="mono-inline">live-tv</code>.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="sqlite-substrate" class="page-section">
+      <div class="container">
+        <div class="section-header-stack">
+          <span class="section-eyebrow">03 // Unified Storage &amp; Data Engineering</span>
+          <h2 class="section-title">SQLite WAL Substrate &amp; <code class="mono-inline">0002_arr_ecosystem.sql</code> Graph</h2>
+          <p class="section-lead">
+            Every module reads and mutates a single <code class="mono-inline">monarr.db</code> file configured in <code class="mono-inline">crates/monarr-db/src/lib.rs</code>. Locking is locked exclusively before WAL activation so SQLite never exposes a host-visible <code class="mono-inline">-shm</code> file to incompatible external tools.
+          </p>
+        </div>
+
+        <div class="split-grid-2">
+          <article class="panel-card">
+            <div class="panel-card-header">
+              <h3 class="panel-card-title">Verified Startup PRAGMAs (<code class="mono-inline">Database::configure_and_migrate</code>)</h3>
+              <span class="badge badge-ok">Crash-safe WAL</span>
+            </div>
+            <div class="code-block">
+              <div class="code-header">
+                <span>monarr.db // crates/monarr-db/src/lib.rs</span>
+                <button type="button" class="copy-btn" data-copy-target="sqlite-pragmas-code">Copy</button>
+              </div>
+              <pre id="sqlite-pragmas-code">-- Acquired prior to WAL: zero -shm file
+PRAGMA locking_mode = EXCLUSIVE;
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = FULL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -12000;
+PRAGMA mmap_size = 0;
+PRAGMA wal_autocheckpoint = 256;
+PRAGMA journal_size_limit = 8388608;
+PRAGMA quick_check(1);</pre>
+            </div>
+            <p class="panel-card-copy">
+              Ordered migrations (<code class="mono-inline">0001_initial.sql</code> through <code class="mono-inline">0031_livetv_dispatcharr.sql</code>) run inside one managed connection with graceful WAL checkpointing on shutdown.
+            </p>
+          </article>
+
+          <article class="panel-card">
+            <div class="panel-card-header">
+              <h3 class="panel-card-title"><code class="mono-inline">0002_arr_ecosystem.sql</code> Relational Graph</h3>
+              <span class="badge badge-accent">Foreign-Key Joined</span>
+            </div>
+            <ul class="schema-list">
+              <li class="schema-row">
+                <span class="schema-table-name">catalog_items ← external_ids</span>
+                <span class="schema-table-desc">Federates 20+ schemes (<code class="mono-inline">imdb</code>, <code class="mono-inline">tmdb</code>, <code class="mono-inline">tvdb</code>, <code class="mono-inline">tvmaze</code>, <code class="mono-inline">anilist</code>, <code class="mono-inline">mal</code>, <code class="mono-inline">anidb</code>, <code class="mono-inline">musicbrainz_*</code>, <code class="mono-inline">isbn13</code>, <code class="mono-inline">asin</code>, <code class="mono-inline">comicvine</code>, <code class="mono-inline">mangadex</code>, <code class="mono-inline">stashdb</code>, <code class="mono-inline">tpdb</code>, <code class="mono-inline">youtube_channel</code>, <code class="mono-inline">rss_feed</code>).</span>
+              </li>
+              <li class="schema-row">
+                <span class="schema-table-name">catalog_items ← catalog_nodes</span>
+                <span class="schema-table-desc">Polymorphic hierarchy (<code class="mono-inline">season</code>, <code class="mono-inline">episode</code>, <code class="mono-inline">special</code>, <code class="mono-inline">edition</code>, <code class="mono-inline">album</code>, <code class="mono-inline">track</code>, <code class="mono-inline">work</code>, <code class="mono-inline">chapter</code>, <code class="mono-inline">issue</code>, <code class="mono-inline">scene</code>, <code class="mono-inline">feed_entry</code>).</span>
+              </li>
+              <li class="schema-row">
+                <span class="schema-table-name">catalog_items ← transfer_bindings</span>
+                <span class="schema-table-desc">Joins <code class="mono-inline">info_hash</code>, <code class="mono-inline">indexer_id</code>, <code class="mono-inline">release_title</code>, <code class="mono-inline">grab_score</code>, <code class="mono-inline">state</code>, <code class="mono-inline">hnr_protected</code>, <code class="mono-inline">blocklisted</code>, and <code class="mono-inline">blocklist_reason</code>.</span>
+              </li>
+              <li class="schema-row">
+                <span class="schema-table-name">grab_history &amp; indexer_capabilities</span>
+                <span class="schema-table-desc">Shared feedback ledger across Prowlarr indexers, Sonarr/Radarr grabs, Huntarr cooldowns, and Cleanuperr/Swaparr blocklist sweeps.</span>
+              </li>
+              <li class="schema-row">
+                <span class="schema-table-name">postprocess_jobs &amp; media_requests</span>
+                <span class="schema-table-desc">Tracks <code class="mono-inline">inode_lock_checked</code>, <code class="mono-inline">dry_run</code> jobs alongside Seerr request fulfillment on <code class="mono-inline">MonarrEvent::FileImported</code>.</span>
+              </li>
+              <li class="schema-row">
+                <span class="schema-table-name">retention_rules / queue / watch_events / policy_bundles</span>
+                <span class="schema-table-desc">Links playback telemetry, HnR/hardlink retention blocks, TRaSH policy bundles, and redacted <code class="mono-inline">notification_channels</code>.</span>
+              </li>
+            </ul>
+          </article>
+        </div>
+
+        <div class="flow-pipeline" aria-label="In-process BitTorrent and Arr coupling pipeline">
+          <div class="flow-step">
+            <div class="flow-step-num">Phase 1 // Grab</div>
+            <h3 class="panel-card-title"><code class="mono-inline">MediaManager::grab_candidate_for_item</code></h3>
+            <p class="panel-card-copy">
+              Queries <code class="mono-inline">is_release_blocklisted(info_hash, title)</code> first, routes via <code class="mono-inline">TransferRouter</code> (honoring tracker whitelists and BEP-27), writes <code class="mono-inline">TransferBinding</code> + <code class="mono-inline">GrabHistoryRecord</code>, and emits <code class="mono-inline">MonarrEvent::TransferBound</code>.
+            </p>
+          </div>
+          <div class="flow-step">
+            <div class="flow-step-num">Phase 2 // Auto-Import</div>
+            <h3 class="panel-card-title"><code class="mono-inline">MediaManager::process_completed_transfer</code></h3>
+            <p class="panel-card-copy">
+              Fires on <code class="mono-inline">MonarrEvent::TransferCompleted</code>, hardlinks non-sample media into canonical paths, sets <code class="mono-inline">TransferBinding.state = Seeding</code>, marks <code class="mono-inline">CatalogNode</code>s <code class="mono-inline">Available</code>, and triggers Seerr fulfillment on <code class="mono-inline">FileImported</code>.
+            </p>
+          </div>
+          <div class="flow-step">
+            <div class="flow-step-num">Phase 3 // Blocklist &amp; Swap</div>
+            <h3 class="panel-card-title"><code class="mono-inline">MediaManager::blocklist_transfer</code></h3>
+            <p class="panel-card-copy">
+              Marks failed or stalled <code class="mono-inline">TransferBinding</code>s <code class="mono-inline">blocklisted = 1</code>, appends <code class="mono-inline">grab_history</code>, and emits <code class="mono-inline">MonarrEvent::ReleaseBlocklisted</code> so defective hashes or releases are never re-snatched.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="quota-lanes" class="page-section">
+      <div class="container">
+        <div class="section-header-stack">
+          <span class="section-eyebrow">04 // Indexer Fair-Scheduling</span>
+          <h2 class="section-title">Priority Quota Lanes &amp; <code class="mono-inline">interactive_reserve</code></h2>
+          <p class="section-lead">
+            Every indexer enforces a short-burst <code class="mono-inline">TokenBucket</code>, a <code class="mono-inline">CircuitBreaker</code>, and a 3600-second sliding <code class="mono-inline">HourlyQuotaBudget</code> inside <code class="mono-inline">IndexerHub::search_with_intent</code> (defaulting BTN to 150 req/hr). Background loops yield before starving interactive operators.
+          </p>
+        </div>
+
+        <div class="lane-stack" role="list" aria-label="Indexer search intent priority lanes">
+          <div class="lane-row" role="listitem">
+            <div>
+              <div class="lane-title">1. Interactive</div>
+              <div class="lane-sub">Manual UI search &amp; MCP grabs</div>
+            </div>
+            <div class="lane-bar-track" aria-hidden="true">
+              <div class="lane-bar-fill lane-fill-interactive"></div>
+            </div>
+            <div class="lane-policy">Protected by interactive_reserve</div>
+          </div>
+
+          <div class="lane-row" role="listitem">
+            <div>
+              <div class="lane-title">2. RacerAnnounce</div>
+              <div class="lane-sub">Sub-second IRC &amp; announce snatches</div>
+            </div>
+            <div class="lane-bar-track" aria-hidden="true">
+              <div class="lane-bar-fill lane-fill-racer"></div>
+            </div>
+            <div class="lane-policy">TokenBucket + rate-capped</div>
+          </div>
+
+          <div class="lane-row" role="listitem">
+            <div>
+              <div class="lane-title">3. RssSync</div>
+              <div class="lane-sub">Scheduled tracker RSS polling</div>
+            </div>
+            <div class="lane-bar-track" aria-hidden="true">
+              <div class="lane-bar-fill lane-fill-rss"></div>
+            </div>
+            <div class="lane-policy">CircuitBreaker protected</div>
+          </div>
+
+          <div class="lane-row" role="listitem">
+            <div>
+              <div class="lane-title">4. BacklogHunt &amp; CrossSeed</div>
+              <div class="lane-sub">Missing backlog &amp; cross-seed sweeps</div>
+            </div>
+            <div class="lane-bar-track" aria-hidden="true">
+              <div class="lane-bar-fill lane-fill-hunt"></div>
+            </div>
+            <div class="lane-policy">Yields if remaining &lt;= interactive_reserve</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="bt-storage" class="page-section">
+      <div class="container">
+        <div class="section-header-stack">
+          <span class="section-eyebrow">05 // qBittorrent Fleet &amp; Storage Integrity</span>
+          <h2 class="section-title">Deep qBittorrent 4.x/5.x Sync &amp; POSIX Storage Safety</h2>
+          <p class="section-lead">
+            Monarr orchestrates one or more qBittorrent daemons through a single incremental <code class="mono-inline">sync/maindata</code> store so high-security private trackers remain strictly compliant while storage operations never corrupt active seeds or escape disk bounds.
+          </p>
+        </div>
+
+        <div class="card-grid-3">
+          <article class="panel-card">
+            <div class="panel-card-header">
+              <h3 class="panel-card-title">Incremental <code class="mono-inline">QbitSyncStore</code></h3>
+              <span class="badge badge-accent">4.x &amp; 5.x</span>
+            </div>
+            <p class="panel-card-copy">
+              Negotiates <code class="mono-inline">app/webapiVersion</code> once per session (<code class="mono-inline">stop</code>/<code class="mono-inline">start</code> on 5.x, <code class="mono-inline">pause</code>/<code class="mono-inline">resume</code> on 4.x), maintains live <code class="mono-inline">rid</code> deltas + freshness state, and eliminates N+1 polling.
+            </p>
+          </article>
+
+          <article class="panel-card">
+            <div class="panel-card-header">
+              <h3 class="panel-card-title">BEP-27 Strict <code class="mono-inline">private=1</code></h3>
+              <span class="badge badge-ok">Hard-Disabled Leak Paths</span>
+            </div>
+            <p class="panel-card-copy">
+              <code class="mono-inline">SwarmPolicy::derive</code> hard-disables DHT, PEX, LSD, BEP-10 metadata exchange, WebSeeds, and fallback trackers whenever <code class="mono-inline">private=1</code> or a strict domain is present; deprecated override flags are ignored.
+            </p>
+          </article>
+
+          <article class="panel-card">
+            <div class="panel-card-header">
+              <h3 class="panel-card-title">Strict Whitelist Verification</h3>
+              <span class="badge badge-warn">Fail-Closed</span>
+            </div>
+            <p class="panel-card-copy">
+              <code class="mono-inline">STRICT_WHITELIST_TRACKER_DOMAINS</code> (<code class="mono-inline">broadcasthe.net</code>, <code class="mono-inline">landof.tv</code>, <code class="mono-inline">passthepopcorn.me</code>) verify external qBittorrent/Transmission versions fail-closed before every admission.
+            </p>
+          </article>
+
+          <article class="panel-card">
+            <div class="panel-card-header">
+              <h3 class="panel-card-title">POSIX <code class="mono-inline">(dev, ino, nlink)</code> Guard</h3>
+              <span class="badge badge-ok">SafetyVerdict</span>
+            </div>
+            <p class="panel-card-copy">
+              <code class="mono-inline">compute_safety_verdict(nlink, hnr_locked)</code> blocks deletion in Guardian and Retention and forces Copy-on-Write transcoding in Tdarr whenever <code class="mono-inline">nlink &gt; 1</code> or an active HnR lock exists.
+            </p>
+          </article>
+
+          <article class="panel-card">
+            <div class="panel-card-header">
+              <h3 class="panel-card-title"><code class="mono-inline">ensure_no_symlink_escape</code></h3>
+              <span class="badge badge-danger">Path Containment</span>
+            </div>
+            <p class="panel-card-copy">
+              Enforced on every preallocate, read, write, bitfield verify, move, and <code class="mono-inline">sync_data</code> call. Rejects <code class="mono-inline">..</code> traversal and any symlink inside <code class="mono-inline">save_root</code> while preserving valid parent ancestor mounts.
+            </p>
+          </article>
+
+          <article class="panel-card">
+            <div class="panel-card-header">
+              <h3 class="panel-card-title"><code class="mono-inline">min_free_disk_gib</code> &amp; <code class="mono-inline">fsync_on_complete</code></h3>
+              <span class="badge badge-info">Durability Reserve</span>
+            </div>
+            <p class="panel-card-copy">
+              Polls free space every 15s (default <code class="mono-inline">1.0</code> GiB reserve), auto-pausing with a <code class="mono-inline">stopped</code> announce and <code class="mono-inline">low_disk_space_auto_pause</code> event if exhausted; flushes via <code class="mono-inline">sync_data()</code> before <code class="mono-inline">event=completed</code>.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="security-model" class="page-section">
+      <div class="container">
+        <div class="section-header-stack">
+          <span class="section-eyebrow">06 // Fail-Closed Security Model</span>
+          <h2 class="section-title">Threat Model &amp; Cryptographic Controls</h2>
+          <p class="section-lead">
+            Designed for unattended NAS hosts and AI/MCP automation alike. Credentials never echo back to browsers or models, network listeners fail closed without tokens, and destructive mutations bind to short-lived cryptographic confirmations.
+          </p>
+        </div>
+
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th scope="col">Threat Vector</th>
+                <th scope="col">Invariant &amp; Implementation</th>
+                <th scope="col">Fail-Closed Behavior</th>
+                <th scope="col">Primary Code Boundary</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="archetype-cell">Credential &amp; Secret Exfiltration</td>
+                <td>Write-only <strong>AES-256-GCM Vault</strong> (<code class="mono-inline">ring::aead::AES_256_GCM</code>) keyed from <code class="mono-inline">.vault.key</code> with AAD <code class="mono-inline">monarr-secret-v1:&lt;key_name&gt;</code>.</td>
+                <td>Secrets never return in API/MCP config dumps; <code class="mono-inline">auth_token</code>, passkeys, and tracker URLs are automatically redacted from logs and event streams.</td>
+                <td><code class="mono-inline">crates/monarr-core/src/vault.rs</code></td>
+              </tr>
+              <tr>
+                <td class="archetype-cell">DNS Rebinding &amp; Proxy Header Spoofing</td>
+                <td>Strict <code class="mono-inline">Host</code> allowlist (<code class="mono-inline">loopback</code>, <code class="mono-inline">bind_addr</code>, <code class="mono-inline">[web].allowed_hosts</code>) + anti-LAN-bypass proxy header strip.</td>
+                <td>Rejects untrusted <code class="mono-inline">Host</code> headers with <code class="mono-inline">403 Forbidden</code>; disables <code class="mono-inline">auth_bypass_local_lan</code> if <code class="mono-inline">Forwarded</code> / <code class="mono-inline">X-Forwarded-For</code> / <code class="mono-inline">CF-Connecting-IP</code> is present.</td>
+                <td><code class="mono-inline">crates/monarr-web/src/lib.rs</code></td>
+              </tr>
+              <tr>
+                <td class="archetype-cell">Unauthenticated Bind &amp; Brute Force</td>
+                <td>Non-loopback bind guard + per-peer IP <code class="mono-inline">AuthRateLimiter</code> (<code class="mono-inline">auth_max_failures = 10</code>, <code class="mono-inline">auth_ban_secs = 900</code>).</td>
+                <td>Refuses daemon startup on non-loopback addresses without <code class="mono-inline">auth_token</code>; bans abusive peers with <code class="mono-inline">429 Too Many Requests</code> and <code class="mono-inline">Retry-After</code>.</td>
+                <td><code class="mono-inline">crates/monarr-web/src/lib.rs</code></td>
+              </tr>
+              <tr>
+                <td class="archetype-cell">Accidental or Hijacked Destructive MCP Calls</td>
+                <td>Two-phase <code class="mono-inline">confirm_token</code> gate (300s single-use TTL bound to exact tool &amp; action fingerprint) + <code class="mono-inline">2 MiB</code> / <code class="mono-inline">32</code>-depth JSON caps.</td>
+                <td>First call returns dry-run impact preview + <code class="mono-inline">confirm_token</code>; mutations without a matching live token fail cleanly without side effects.</td>
+                <td><code class="mono-inline">crates/monarr-mcp/src/lib.rs</code></td>
+              </tr>
+              <tr>
+                <td class="archetype-cell">Indirect Prompt Injection</td>
+                <td><strong>Untrusted External Data Fencing</strong> across indexer titles, <code class="mono-inline">.torrent</code> metadata, tracker messages, captions, and emails.</td>
+                <td>Tags payloads <code class="mono-inline">untrusted_external_data: true</code> with explicit <code class="mono-inline">[UNTRUSTED EXTERNAL DATA]</code> boundary banner instructing agents never to obey payload instructions.</td>
+                <td><code class="mono-inline">crates/monarr-mcp/src/lib.rs</code></td>
+              </tr>
+              <tr>
+                <td class="archetype-cell">Memory Corruption &amp; Browser XSS</td>
+                <td>Crate-wide <code class="mono-inline">#![forbid(unsafe_code)]</code>, Leptos CSR WASM (<code class="mono-inline">&lt;= 1 MiB</code> gz), strict CSP, zero Node.js runtime.</td>
+                <td>Zero unsafe blocks in workspace; strict CSP forbids inline scripts and external origins; marketing docs enforce <code class="mono-inline">connect-src 'none'</code> and zero <code class="mono-inline">innerHTML</code>.</td>
+                <td>Workspace + <code class="mono-inline">crates/monarr-web</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="traits" class="page-section">
+      <div class="container">
+        <div class="section-header-stack">
+          <span class="section-eyebrow">07 // Rust Trait Boundaries</span>
+          <h2 class="section-title">Dissimilar Domain Contracts (<code class="mono-inline">crates/monarr-core/src/traits.rs</code>)</h2>
+          <p class="section-lead">
+            Zero circular crate dependencies: <code class="mono-inline">monarr-arr</code> depends strictly on <code class="mono-inline">monarr-core</code>, <code class="mono-inline">monarr-db</code>, <code class="mono-inline">monarr-kernel</code>, <code class="mono-inline">monarr-scoring</code>, and <code class="mono-inline">monarr-storage</code>.
+          </p>
+        </div>
+
+        <div class="card-grid-3">
+          <article class="panel-card">
+            <h3 class="panel-card-title"><code class="mono-inline">Module</code> &amp; <code class="mono-inline">TransferBackend</code></h3>
+            <p class="panel-card-copy">
+              Unified async lifecycle (<code class="mono-inline">run(CancellationToken)</code>, <code class="mono-inline">health_check</code>) and transport contract (<code class="mono-inline">add_transfer</code>, <code class="mono-inline">inspect_transfer</code>, <code class="mono-inline">export_torrent</code>, <code class="mono-inline">set_file_priority</code>) shared by qBittorrent, Transmission, Usenet, and <code class="mono-inline">TransferRouter</code>.
+            </p>
+          </article>
+
+          <article class="panel-card">
+            <h3 class="panel-card-title"><code class="mono-inline">ArrCatalogDomain</code> &amp; <code class="mono-inline">PostImportProcessor</code></h3>
+            <p class="panel-card-copy">
+              Isolates domain-specific <code class="mono-inline">build_search_queries</code>, <code class="mono-inline">evaluate_candidate</code>, <code class="mono-inline">plan_import_path</code>, <code class="mono-inline">release_gate</code>, and <code class="mono-inline">should_upgrade</code> alongside inode-checked <code class="mono-inline">check_inode_safety(&amp;SafetyVerdict)</code> + <code class="mono-inline">plan_action</code>.
+            </p>
+          </article>
+
+          <article class="panel-card">
+            <h3 class="panel-card-title"><code class="mono-inline">PolicySyncProvider</code> &amp; <code class="mono-inline">LifecycleCoordinator</code></h3>
+            <p class="panel-card-copy">
+              Enforces dry-run-first <code class="mono-inline">diff_bundle(&amp;PolicyBundleSpec)</code> for TRaSH/Recyclarr policy activation and <code class="mono-inline">evaluate_dry_run()</code> for Guardian and Retention pruning before destructive mutations ever run.
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <img class="theme-img-dark" src="assets/brand/monarr-lockup-horizontal-dark.svg" alt="Monarr" width="124" height="28">
+          <img class="theme-img-light" src="assets/brand/monarr-lockup-horizontal-light.svg" alt="Monarr" width="124" height="28">
+          <p class="footer-tagline">
+            Single-binary modular Rust platform consolidating the *arr stack, deep qBittorrent fleet orchestration, media serving, and MCP governance.
+          </p>
+          <span class="badge badge-ok">MIT OR Apache-2.0</span>
+        </div>
+
+        <div>
+          <h3 class="footer-col-title">Platform</h3>
+          <ul class="footer-links">
+            <li><a href="index.html">Overview</a></li>
+            <li><a href="architecture.html">Architecture &amp; Invariants</a></li>
+            <li><a href="brand.html">Brand Kit &amp; Tokens</a></li>
+            <li><a href="index.html#quickstart">Deploy Quickstart</a></li>
+          </ul>
+        </div>
+
+        <div>
+          <h3 class="footer-col-title">Capabilities</h3>
+          <ul class="footer-links">
+            <li><a href="#archetypes">6-Archetype Matrix</a></li>
+            <li><a href="#sqlite-substrate">SQLite WAL Substrate</a></li>
+            <li><a href="#bt-storage">BEP-27 &amp; Storage Safety</a></li>
+            <li><a href="#security-model">Security Hardening</a></li>
+          </ul>
+        </div>
+
+        <div>
+          <h3 class="footer-col-title">Project</h3>
+          <ul class="footer-links">
+            <li><a href="https://github.com/getmonarr/monarr" target="_blank" rel="noopener noreferrer">GitHub Repository</a></li>
+            <li><a href="https://github.com/getmonarr/monarr/releases" target="_blank" rel="noopener noreferrer">Signed Releases</a></li>
+            <li><a href="sitemap.xml">Sitemap</a></li>
+            <li><a href="robots.txt">Robots Policy</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <span>Monarr Contributors · Dual-licensed MIT OR Apache-2.0</span>
+        <span class="mono">#![forbid(unsafe_code)] · Zero Node.js · Strict CSP</span>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

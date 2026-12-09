@@ -1,0 +1,220 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="560" viewBox="0 0 1120 560" role="img" aria-label="Monarr 6-Archetype Unified Substrate Architecture Diagram">
+  <defs>
+    <linearGradient id="mn-arch-bg" x1="0" y1="0" x2="1120" y2="560" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#090e18" />
+      <stop offset="55%" stop-color="#0b1220" />
+      <stop offset="100%" stop-color="#070b14" />
+    </linearGradient>
+    <pattern id="mn-arch-dots" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.85" fill="#32c5f4" fill-opacity="0.13" />
+    </pattern>
+    <marker id="mn-arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#32c5f4" />
+    </marker>
+    <marker id="mn-arrow-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#2ec27e" />
+    </marker>
+    <marker id="mn-arrow-violet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#9d7ff2" />
+    </marker>
+    <marker id="mn-arrow-sky" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#4ba3f7" />
+    </marker>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="0.5" y="0.5" width="1119" height="559" rx="14" fill="url(#mn-arch-bg)" stroke="#1f314c" />
+  <rect x="0.5" y="0.5" width="1119" height="559" rx="14" fill="url(#mn-arch-dots)" />
+
+  <!-- Header Bar -->
+  <g transform="translate(28 18)">
+    <rect x="0" y="0" width="28" height="28" rx="7" fill="#101c30" stroke="#32c5f4" stroke-opacity="0.55" />
+    <path d="M 7.5 20.5 V 7.5 H 10.2 L 14 13 L 17.8 7.5 H 20.5 V 20.5 H 17.8 V 12.2 L 14 17.6 L 10.2 12.2 V 20.5 Z" fill="#f8fafc" />
+    <text x="40" y="13" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="13.5" font-weight="700" letter-spacing="0.4" fill="#f1f5f9">MONARR UNIFIED CONTROL PLANE</text>
+    <text x="40" y="28" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#8ea4bf">6 Archetypes -&gt; Shared SQLite WAL + EventBus + POSIX Inode Substrate -&gt; Dual-Mode BT, Vault, WASM UI &amp; MCP</text>
+
+    <rect x="760" y="1" width="304" height="26" rx="13" fill="#0d1e33" stroke="#32c5f4" stroke-opacity="0.4" />
+    <text x="912" y="18" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" fill="#7ee2ff">Static Rust · #![forbid(unsafe_code)] · 0 Node.js</text>
+  </g>
+  <line x1="28" y1="54" x2="1092" y2="54" stroke="#1b2b43" stroke-width="1" />
+
+  <!-- Column Headers -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" letter-spacing="1.2">
+    <text x="28" y="67" fill="#7ee2ff">01 / SIX CONSOLIDATION ARCHETYPES</text>
+    <text x="412" y="67" fill="#7ee2ff">02 / SHARED CORE SUBSTRATE</text>
+    <text x="780" y="67" fill="#7ee2ff">03 / RUNTIME &amp; SECURITY PLANES</text>
+  </g>
+
+  <!-- Connectors: Column 1 -> Column 2 -->
+  <g fill="none" stroke-width="1.5">
+    <path d="M 356 108 H 382 V 296" stroke="#32c5f4" stroke-opacity="0.55" />
+    <path d="M 356 182 H 382" stroke="#4ba3f7" stroke-opacity="0.55" />
+    <path d="M 356 256 H 382" stroke="#2ec27e" stroke-opacity="0.55" />
+    <path d="M 356 330 H 382" stroke="#e6a23c" stroke-opacity="0.55" />
+    <path d="M 356 404 H 382 V 296" stroke="#9d7ff2" stroke-opacity="0.55" />
+    <path d="M 356 478 H 382 V 404" stroke="#32c5f4" stroke-opacity="0.55" />
+    <path d="M 382 174 H 410" stroke="#32c5f4" marker-end="url(#mn-arrow-cyan)" />
+    <path d="M 382 308 H 410" stroke="#32c5f4" marker-end="url(#mn-arrow-cyan)" />
+    <path d="M 382 444 H 410" stroke="#2ec27e" marker-end="url(#mn-arrow-ok)" />
+  </g>
+
+  <!-- Column 1: 6 Archetypes (x=28, w=328, h=62, step=74, y=78..510) -->
+  <g transform="translate(28 78)">
+    <!-- A -->
+    <rect x="0" y="0" width="328" height="62" rx="9" fill="#0f1829" stroke="#223552" />
+    <rect x="0" y="10" width="4" height="42" rx="2" fill="#32c5f4" />
+    <text x="16" y="25" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="700" fill="#f1f5f9">A · Catalog Acquisition</text>
+    <rect x="242" y="11" width="74" height="19" rx="9.5" fill="#0c263b" stroke="#32c5f4" stroke-opacity="0.4" />
+    <text x="279" y="24" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#7ee2ff">8 DOMAINS</text>
+    <text x="16" y="45" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#9fb0c7">Sonarr · Radarr · Lidarr · Books · Comics · Feeds</text>
+
+    <!-- B -->
+    <g transform="translate(0 74)">
+      <rect x="0" y="0" width="328" height="62" rx="9" fill="#0f1829" stroke="#223552" />
+      <rect x="0" y="10" width="4" height="42" rx="2" fill="#4ba3f7" />
+      <text x="16" y="25" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="700" fill="#f1f5f9">B · Discovery &amp; Signal</text>
+      <rect x="242" y="11" width="74" height="19" rx="9.5" fill="#102542" stroke="#4ba3f7" stroke-opacity="0.4" />
+      <text x="279" y="24" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#93c5fd">4 LANES</text>
+      <text x="16" y="45" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#9fb0c7">Prowlarr · Autobrr Racer · Huntarr · Quota Reserve</text>
+    </g>
+
+    <!-- C -->
+    <g transform="translate(0 148)">
+      <rect x="0" y="0" width="328" height="62" rx="9" fill="#0f1829" stroke="#223552" />
+      <rect x="0" y="10" width="4" height="42" rx="2" fill="#2ec27e" />
+      <text x="16" y="25" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="700" fill="#f1f5f9">C · Transport &amp; Seed Lifecycle</text>
+      <rect x="242" y="11" width="74" height="19" rx="9.5" fill="#0b281d" stroke="#2ec27e" stroke-opacity="0.4" />
+      <text x="279" y="24" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#6ee7b7">BEP-27</text>
+      <text x="16" y="45" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#9fb0c7">qBit v5.3.1 · Trans · Usenet · Cross-Seed · Guardian</text>
+    </g>
+
+    <!-- D -->
+    <g transform="translate(0 222)">
+      <rect x="0" y="0" width="328" height="62" rx="9" fill="#0f1829" stroke="#223552" />
+      <rect x="0" y="10" width="4" height="42" rx="2" fill="#e6a23c" />
+      <text x="16" y="25" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="700" fill="#f1f5f9">D · Post-Import Ops</text>
+      <rect x="242" y="11" width="74" height="19" rx="9.5" fill="#2b200d" stroke="#e6a23c" stroke-opacity="0.4" />
+      <text x="279" y="24" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#fcd34d">CoW SAFE</text>
+      <text x="16" y="45" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#9fb0c7">Bazarr · Tdarr CoW · Checkrr · Kometa Collections</text>
+    </g>
+
+    <!-- E -->
+    <g transform="translate(0 296)">
+      <rect x="0" y="0" width="328" height="62" rx="9" fill="#0f1829" stroke="#223552" />
+      <rect x="0" y="10" width="4" height="42" rx="2" fill="#9d7ff2" />
+      <text x="16" y="25" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="700" fill="#f1f5f9">E · Policy &amp; Scoring-as-Code</text>
+      <rect x="242" y="11" width="74" height="19" rx="9.5" fill="#1e1738" stroke="#9d7ff2" stroke-opacity="0.4" />
+      <text x="279" y="24" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#c4b5fd">DRY-RUN</text>
+      <text x="16" y="45" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#9fb0c7">Recyclarr / Profilarr · TRaSH Scoring · Drift Diff</text>
+    </g>
+
+    <!-- F -->
+    <g transform="translate(0 370)">
+      <rect x="0" y="0" width="328" height="62" rx="9" fill="#0f1829" stroke="#223552" />
+      <rect x="0" y="10" width="4" height="42" rx="2" fill="#32c5f4" />
+      <text x="16" y="25" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="700" fill="#f1f5f9">F · Requests, Retention &amp; Ops</text>
+      <rect x="242" y="11" width="74" height="19" rx="9.5" fill="#0c263b" stroke="#32c5f4" stroke-opacity="0.4" />
+      <text x="279" y="24" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#7ee2ff">OPS + UI</text>
+      <text x="16" y="45" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#9fb0c7">Seerr · Maintainerr · Notifiarr · Live TV · Horizon</text>
+    </g>
+  </g>
+
+  <!-- Column 2: Shared Core Substrate (x=412, w=312, y=78..510) -->
+  <g transform="translate(412 78)">
+    <rect x="0" y="0" width="312" height="432" rx="12" fill="#0c1524" stroke="#284366" stroke-dasharray="5 4" />
+
+    <!-- Substrate 1: SQLite WAL -->
+    <g transform="translate(14 14)">
+      <rect x="0" y="0" width="284" height="122" rx="10" fill="#111d32" stroke="#32c5f4" stroke-opacity="0.42" />
+      <text x="14" y="25" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="13.5" font-weight="700" fill="#f8fafc">Shared SQLite WAL</text>
+      <rect x="172" y="10" width="98" height="20" rx="10" fill="#0d2942" stroke="#32c5f4" stroke-opacity="0.5" />
+      <text x="221" y="23.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#7ee2ff">EXCLUSIVE/FULL</text>
+      <text x="14" y="50" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#cbd5e1">locking_mode = EXCLUSIVE (zero -shm)</text>
+      <text x="14" y="70" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#cbd5e1">synchronous = FULL · 0002_arr_ecosystem</text>
+      <text x="14" y="90" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#8ea4bf">catalog_items · nodes · transfer_bindings</text>
+      <text x="14" y="108" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#8ea4bf">grab_history · postprocess · retention</text>
+    </g>
+
+    <!-- Substrate 2: EventBus & Quota Lanes -->
+    <g transform="translate(14 155)">
+      <rect x="0" y="0" width="284" height="122" rx="10" fill="#111d32" stroke="#4ba3f7" stroke-opacity="0.42" />
+      <text x="14" y="25" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="13.5" font-weight="700" fill="#f8fafc">EventBus &amp; Quota Lanes</text>
+      <rect x="186" y="10" width="84" height="20" rx="10" fill="#102542" stroke="#4ba3f7" stroke-opacity="0.5" />
+      <text x="228" y="23.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#93c5fd">IN-PROCESS</text>
+      <text x="14" y="50" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#cbd5e1">TransferCompleted -&gt; Import -&gt; FileImported</text>
+      <text x="14" y="70" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#cbd5e1">Interactive &gt; RacerAnnounce &gt; Rss &gt; Hunt</text>
+      <text x="14" y="90" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#8ea4bf">TokenBucket + HourlyQuota reserve</text>
+      <text x="14" y="108" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#8ea4bf">ReleaseBlocklisted cross-module loop</text>
+    </g>
+
+    <!-- Substrate 3: POSIX Inode Provenance -->
+    <g transform="translate(14 296)">
+      <rect x="0" y="0" width="284" height="122" rx="10" fill="#111d32" stroke="#2ec27e" stroke-opacity="0.42" />
+      <text x="14" y="25" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="13.5" font-weight="700" fill="#f8fafc">POSIX Inode Provenance</text>
+      <rect x="184" y="10" width="86" height="20" rx="10" fill="#0b281d" stroke="#2ec27e" stroke-opacity="0.5" />
+      <text x="227" y="23.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#6ee7b7">FAIL-CLOSED</text>
+      <text x="14" y="50" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#cbd5e1">POSIX (dev, ino, nlink) physical graph</text>
+      <text x="14" y="70" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#cbd5e1">SafetyVerdict: HnR lock &amp; nlink &gt; 1 guard</text>
+      <text x="14" y="90" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#8ea4bf">ensure_no_symlink_escape inside root</text>
+      <text x="14" y="108" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#8ea4bf">min_free_disk_gib reserve + fsync flush</text>
+    </g>
+  </g>
+
+  <!-- Connectors: Column 2 -> Column 3 -->
+  <g fill="none" stroke-width="1.6">
+    <path d="M 724 150 H 752 V 126 H 778" stroke="#32c5f4" marker-end="url(#mn-arrow-cyan)" />
+    <path d="M 724 270 H 752 V 239 H 778" stroke="#2ec27e" marker-end="url(#mn-arrow-ok)" />
+    <path d="M 724 316 H 752 V 352 H 778" stroke="#4ba3f7" marker-end="url(#mn-arrow-sky)" />
+    <path d="M 724 435 H 752 V 465 H 778" stroke="#9d7ff2" marker-end="url(#mn-arrow-violet)" />
+  </g>
+
+  <!-- Column 3: Execution & Control Planes (x=780, w=312, h=96, step=112, y=78..510) -->
+  <g transform="translate(780 78)">
+    <!-- 1: qBittorrent Fleet -->
+    <rect x="0" y="0" width="312" height="96" rx="10" fill="#0f1829" stroke="#32c5f4" stroke-opacity="0.45" />
+    <text x="16" y="25" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="13.5" font-weight="700" fill="#f8fafc">qBittorrent Fleet</text>
+    <rect x="196" y="10" width="102" height="20" rx="10" fill="#0d2942" stroke="#32c5f4" stroke-opacity="0.5" />
+    <text x="247" y="23.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#7ee2ff">-qB5310- BEP-27</text>
+    <text x="16" y="48" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" fill="#cbd5e1">qBittorrent v5.3.1 Fleet: DHT/PEX/LSD hard-off</text>
+    <text x="16" y="66" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" fill="#9fb0c7">BTN/PTP version whitelist + 3-IP egress guard</text>
+    <text x="16" y="84" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" fill="#9fb0c7">sync/maindata (rid) + SafeHardlink + VPN lock</text>
+
+    <!-- 2: AES-256-GCM Vault -->
+    <g transform="translate(0 112)">
+      <rect x="0" y="0" width="312" height="96" rx="10" fill="#0f1829" stroke="#2ec27e" stroke-opacity="0.45" />
+      <text x="16" y="25" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="13.5" font-weight="700" fill="#f8fafc">AES-256-GCM Vault</text>
+      <rect x="206" y="10" width="92" height="20" rx="10" fill="#0b281d" stroke="#2ec27e" stroke-opacity="0.5" />
+      <text x="252" y="23.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#6ee7b7">WRITE-ONLY</text>
+      <text x="16" y="48" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" fill="#cbd5e1">Tokens, passkeys &amp; URLs sealed at rest</text>
+      <text x="16" y="66" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" fill="#9fb0c7">Auto-redacted across MCP, logs &amp; events</text>
+      <text x="16" y="84" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" fill="#9fb0c7">Host allowlist · Auth ban · Anti-LAN</text>
+    </g>
+
+    <!-- 3: Leptos WASM UI -->
+    <g transform="translate(0 224)">
+      <rect x="0" y="0" width="312" height="96" rx="10" fill="#0f1829" stroke="#4ba3f7" stroke-opacity="0.45" />
+      <text x="16" y="25" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="13.5" font-weight="700" fill="#f8fafc">Leptos CSR WASM UI</text>
+      <rect x="204" y="10" width="94" height="20" rx="10" fill="#102542" stroke="#4ba3f7" stroke-opacity="0.5" />
+      <text x="251" y="23.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#93c5fd">&lt;=1 MiB GZ</text>
+      <text x="16" y="48" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" fill="#cbd5e1">Embedded static bundle (0 Node.js)</text>
+      <text x="16" y="66" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" fill="#9fb0c7">7-Landmark Console · Cmd+K · WebGL2 Globe</text>
+      <text x="16" y="84" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" fill="#9fb0c7">Strict CSP ('wasm-unsafe-eval' only)</text>
+    </g>
+
+    <!-- 4: MCP 2-Phase Gate -->
+    <g transform="translate(0 336)">
+      <rect x="0" y="0" width="312" height="96" rx="10" fill="#0f1829" stroke="#9d7ff2" stroke-opacity="0.45" />
+      <text x="16" y="25" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="13.5" font-weight="700" fill="#f8fafc">MCP 2-Phase Gate</text>
+      <rect x="198" y="10" width="100" height="20" rx="10" fill="#1e1738" stroke="#9d7ff2" stroke-opacity="0.5" />
+      <text x="248" y="23.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#c4b5fd">300s TOKEN</text>
+      <text x="16" y="48" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" fill="#cbd5e1">Headless stdio (monarr mcp) &amp; HTTP /mcp</text>
+      <text x="16" y="66" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" fill="#9fb0c7">Dry-run preview -&gt; single confirm_token</text>
+      <text x="16" y="84" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" fill="#9fb0c7">Untrusted external data fence · RBAC</text>
+    </g>
+  </g>
+
+  <!-- Footer Strip -->
+  <line x1="28" y1="526" x2="1092" y2="526" stroke="#1b2b43" stroke-width="1" />
+  <text x="28" y="544" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#7c93af">INVARIANTS: Zero Circular Crates · 25 Compile-Time Cargo Features · Runtime Module Hot-Toggle · Additive *arr API Compat</text>
+  <text x="1092" y="544" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#32c5f4">getmonarr.com</text>
+</svg>
