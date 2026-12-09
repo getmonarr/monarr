@@ -47,9 +47,9 @@ paths = [
 id = "generic-api-key"
 
 [[rules.allowlists]]
-description = "Synthetic runtime test fixture in bin/monarr/src/runtime.rs"
+description = "Synthetic runtime test fixture in bin/monarr/src/runtime.rs (historical) and bin/monarr/src/runtime/tests.rs"
 condition = "AND"
-paths = ['''^bin/monarr/src/runtime\.rs$''']
+paths = ['''^bin/monarr/src/runtime(?:\.rs|/tests\.rs)$''']
 regexTarget = "match"
 regexes = ['''ptp-key-123456''']
 
@@ -123,9 +123,9 @@ regexes = [
 ]
 
 [[rules.allowlists]]
-description = "RFC 6455 Sec-WebSocket-Key sample nonce in crates/monarr-web/src/lib.rs"
+description = "RFC 6455 Sec-WebSocket-Key sample nonce in crates/monarr-web/src/lib.rs (historical) and crates/monarr-web/src/tests.rs"
 condition = "AND"
-paths = ['''^crates/monarr-web/src/lib\.rs$''']
+paths = ['''^crates/monarr-web/src/(?:lib|tests)\.rs$''']
 regexTarget = "match"
 regexes = ['''dGhlIHNhbXBsZSBub25jZQ==''']
 

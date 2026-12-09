@@ -1,0 +1,525 @@
+//! Monarr assistant and TV gateway sidecar HTTP proxies and alert/incident endpoints.
+
+use crate::handlers_core::validate_config_patch_urls;
+use crate::middleware::{check_auth, json_err};
+use crate::telemetry::WebTelemetryState;
+use crate::WebAppState;
+use axum::extract::Extension;
+use axum::extract::Path as AxumPath;
+use axum::extract::Query;
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::response::Response;
+use axum::Json;
+use monarr_core::config::WebConfig;
+use monarr_kernel::read_bounded_json;
+use monarr_kernel::validate_http_url_with_policy;
+use monarr_kernel::HttpClientPool;
+use monarr_kernel::IpScopePolicy;
+use serde::Deserialize;
+use serde_json::json;
+use serde_json::Value;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+const MAX_SIDECAR_JSON_BYTES: usize = 8 * 1024 * 1024;
+
+pub(crate) fn resolved_assistant_url(cfg: &WebConfig) -> String {
+    cfg.assistant_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("http://127.0.0.1:8788")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn resolved_tv_gateway_url(cfg: &WebConfig) -> String {
+    cfg.tv_gateway_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("http://127.0.0.1:8765")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn assistant_auth_token() -> Option<String> {
+    std::env::var("ASSISTANT_AUTH_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+async fn proxy_json_get(url: String, timeout_secs: u64) -> Value {
+    proxy_json_get_with_auth(url, timeout_secs, None).await
+}
+
+async fn assistant_json_get(url: String, timeout_secs: u64) -> Value {
+    let tok = assistant_auth_token();
+    proxy_json_get_with_auth(url, timeout_secs, tok.as_deref()).await
+}
+
+async fn proxy_json_get_with_auth(
+    url: String,
+    timeout_secs: u64,
+    bearer_token: Option<&str>,
+) -> Value {
+    let parsed =
+        match validate_http_url_with_policy(&url, IpScopePolicy::AllowPrivateButBlockMetadata) {
+            Ok(u) => u,
+            Err(e) => return json!({ "ok": false, "error": format!("blocked outbound url: {e}") }),
+        };
+    let mut req = HttpClientPool::shared()
+        .no_redirect_lan_safe()
+        .get(parsed)
+        .timeout(Duration::from_secs(timeout_secs));
+    if let Some(tok) = bearer_token {
+        req = req.bearer_auth(tok);
+    }
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            if status.is_redirection() {
+                return json!({
+                    "ok": false,
+                    "error": format!("upstream redirect blocked (HTTP {})", status.as_u16()),
+                });
+            }
+            match read_bounded_json::<Value>(resp, MAX_SIDECAR_JSON_BYTES).await {
+                Ok(mut v) => {
+                    if !status.is_success() {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.entry("ok").or_insert(Value::Bool(false));
+                            if !obj.contains_key("error") {
+                                obj.insert(
+                                    "error".to_string(),
+                                    json!(format!("HTTP {}", status.as_u16())),
+                                );
+                            }
+                        } else {
+                            return json!({
+                                "ok": false,
+                                "error": format!("upstream HTTP {}", status.as_u16()),
+                            });
+                        }
+                    }
+                    v
+                }
+                Err(e) => {
+                    json!({ "ok": false, "error": format!("invalid JSON from upstream: {e}") })
+                }
+            }
+        }
+        Err(e) => json!({ "ok": false, "error": format!("unreachable: {e}") }),
+    }
+}
+
+async fn proxy_json_post(url: String, payload: Value, timeout_secs: u64) -> (StatusCode, Value) {
+    proxy_json_post_with_auth(url, payload, timeout_secs, None).await
+}
+
+pub(crate) async fn assistant_json_post(
+    url: String,
+    payload: Value,
+    timeout_secs: u64,
+) -> (StatusCode, Value) {
+    let tok = assistant_auth_token();
+    proxy_json_post_with_auth(url, payload, timeout_secs, tok.as_deref()).await
+}
+
+pub(crate) async fn proxy_json_post_with_auth(
+    url: String,
+    payload: Value,
+    timeout_secs: u64,
+    bearer_token: Option<&str>,
+) -> (StatusCode, Value) {
+    let parsed =
+        match validate_http_url_with_policy(&url, IpScopePolicy::AllowPrivateButBlockMetadata) {
+            Ok(u) => u,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    json!({ "ok": false, "error": format!("blocked outbound url: {e}") }),
+                );
+            }
+        };
+    let mut req = HttpClientPool::shared()
+        .no_redirect_lan_safe()
+        .post(parsed)
+        .timeout(Duration::from_secs(timeout_secs))
+        .json(&payload);
+    if let Some(tok) = bearer_token {
+        req = req.bearer_auth(tok);
+    }
+    match req.send().await {
+        Ok(resp) => {
+            let raw_status = resp.status();
+            if raw_status.is_redirection() {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    json!({
+                        "ok": false,
+                        "error": format!("upstream redirect blocked (HTTP {})", raw_status.as_u16()),
+                    }),
+                );
+            }
+            let status =
+                StatusCode::from_u16(raw_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let body = match read_bounded_json::<Value>(resp, MAX_SIDECAR_JSON_BYTES).await {
+                Ok(v) => v,
+                Err(e) => {
+                    json!({ "ok": false, "error": format!("invalid JSON from upstream: {e}") })
+                }
+            };
+            (status, body)
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            json!({ "ok": false, "error": format!("upstream unreachable: {e}") }),
+        ),
+    }
+}
+
+fn sidecar_payload_ok(payload: &Value) -> bool {
+    if let Some(ok) = payload.get("ok").and_then(Value::as_bool) {
+        return ok;
+    }
+    payload.is_object() && payload.get("error").is_none_or(|err| err.is_null())
+}
+
+/// Probe `monarr-assistant` (`/health`) and the optional living-room `tv_gateway` (`/v1/alerts/active`).
+/// Top-level `ok` reflects `assistant_ok` (false when the primary assistant sidecar is unreachable or
+/// unhealthy; true when healthy even if the optional `tv_alerts` gateway is absent), while additive
+/// `assistant_ok`, `tv_alerts_ok`, `all_ok`, and `degraded` expose full per-sidecar state.
+pub(crate) async fn api_assistant_status(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let a_url = format!("{}/health", resolved_assistant_url(&st.cfg));
+    let tv_url = format!("{}/v1/alerts/active", resolved_tv_gateway_url(&st.cfg));
+    let (assistant, tv_alerts) =
+        tokio::join!(assistant_json_get(a_url, 5), proxy_json_get(tv_url, 5));
+    let assistant_ok = sidecar_payload_ok(&assistant);
+    let tv_alerts_ok = sidecar_payload_ok(&tv_alerts);
+    let degraded = !assistant_ok || !tv_alerts_ok;
+    Json(json!({
+        "ok": assistant_ok,
+        "degraded": degraded,
+        "all_ok": assistant_ok && tv_alerts_ok,
+        "assistant_ok": assistant_ok,
+        "tv_alerts_ok": tv_alerts_ok,
+        "assistant": assistant,
+        "tv_alerts": tv_alerts,
+    }))
+    .into_response()
+}
+
+pub(crate) async fn api_assistant_diagnose(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("recent_events".to_string(), json!(st.events.recent(15)));
+    }
+    monarr_core::secret::redact_json_secrets(&mut body);
+    let url = format!("{}/v1/diagnose", resolved_assistant_url(&st.cfg));
+    let (status, payload) = assistant_json_post(url, body, 110).await;
+    (status, Json(payload)).into_response()
+}
+
+pub(crate) async fn api_assistant_repair(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("recent_events".to_string(), json!(st.events.recent(15)));
+    }
+    monarr_core::secret::redact_json_secrets(&mut body);
+    let url = format!("{}/v1/repair", resolved_assistant_url(&st.cfg));
+    let (status, payload) = assistant_json_post(url, body, 330).await;
+    (status, Json(payload)).into_response()
+}
+
+async fn assistant_proxy_get(
+    st: &WebAppState,
+    headers: &HeaderMap,
+    path: &str,
+    timeout_secs: u64,
+) -> Response {
+    if !check_auth(&st.cfg, headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let url = format!("{}{}", resolved_assistant_url(&st.cfg), path);
+    Json(assistant_json_get(url, timeout_secs).await).into_response()
+}
+
+async fn assistant_proxy_post(
+    st: &WebAppState,
+    headers: &HeaderMap,
+    path: &str,
+    body: Value,
+    timeout_secs: u64,
+) -> Response {
+    if !check_auth(&st.cfg, headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let url = format!("{}{}", resolved_assistant_url(&st.cfg), path);
+    let (status, payload) = assistant_json_post(url, body, timeout_secs).await;
+    (status, Json(payload)).into_response()
+}
+
+pub(crate) async fn api_assistant_config_get(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+) -> Response {
+    assistant_proxy_get(&st, &headers, "/v1/config", 8).await
+}
+
+pub(crate) async fn api_assistant_config_set(
+    State(st): State<WebAppState>,
+    Extension(tel): Extension<Arc<WebTelemetryState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if let Err(msg) = validate_config_patch_urls(&body) {
+        return json_err(StatusCode::BAD_REQUEST, msg);
+    }
+    if let Some(enabled) = body.get("auto_triage_enabled").and_then(Value::as_bool) {
+        tel.auto_remediate_enabled.store(enabled, Ordering::Relaxed);
+    }
+    assistant_proxy_post(&st, &headers, "/v1/config", body, 15).await
+}
+
+pub(crate) async fn api_assistant_install(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    assistant_proxy_post(&st, &headers, "/v1/backends/install", body, 15).await
+}
+
+pub(crate) async fn api_assistant_install_status(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+) -> Response {
+    assistant_proxy_get(&st, &headers, "/v1/backends/install/status", 8).await
+}
+
+pub(crate) async fn api_assistant_auth_start(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+) -> Response {
+    assistant_proxy_post(&st, &headers, "/v1/auth/start", json!({}), 25).await
+}
+
+pub(crate) async fn api_assistant_auth_submit(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    assistant_proxy_post(&st, &headers, "/v1/auth/submit", body, 35).await
+}
+
+pub(crate) async fn api_assistant_auth_status(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+) -> Response {
+    assistant_proxy_get(&st, &headers, "/v1/auth/status", 8).await
+}
+
+pub(crate) async fn api_assistant_ollama_pull(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    assistant_proxy_post(&st, &headers, "/v1/ollama/pull", body, 15).await
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct IncidentsQueryParams {
+    include_dismissed: Option<bool>,
+}
+
+fn valid_incident_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 96
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+pub(crate) async fn api_assistant_incidents(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Query(q): Query<IncidentsQueryParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let path = if q.include_dismissed.unwrap_or(false) {
+        "/v1/incidents?include_dismissed=1"
+    } else {
+        "/v1/incidents"
+    };
+    let url = format!("{}{}", resolved_assistant_url(&st.cfg), path);
+    let mut payload = assistant_json_get(url, 8).await;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert(
+            "allow_ui_merge".to_string(),
+            json!(st.cfg.assistant_allow_ui_merge),
+        );
+    }
+    Json(payload).into_response()
+}
+
+pub(crate) async fn api_assistant_auto_remediate(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if let Some(obj) = body.as_object_mut() {
+        obj.entry("recent_events".to_string())
+            .or_insert_with(|| json!(st.events.recent(15)));
+        obj.entry("async_mode".to_string())
+            .or_insert_with(|| json!(true));
+    }
+    monarr_core::secret::redact_json_secrets(&mut body);
+    let url = format!("{}/v1/auto-remediate", resolved_assistant_url(&st.cfg));
+    let (status, payload) = assistant_json_post(url, body, 15).await;
+    (status, Json(payload)).into_response()
+}
+
+pub(crate) async fn api_assistant_incidents_dismiss(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    assistant_proxy_post(&st, &headers, "/v1/incidents/dismiss", body, 15).await
+}
+
+pub(crate) async fn api_assistant_incidents_retry(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    assistant_proxy_post(&st, &headers, "/v1/incidents/retry", body, 15).await
+}
+
+pub(crate) async fn api_assistant_incidents_verification(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if !valid_incident_id(&id) {
+        return json_err(StatusCode::BAD_REQUEST, "invalid incident id");
+    }
+    let path = format!("/v1/incidents/{id}/verification");
+    assistant_proxy_post(&st, &headers, &path, body, 90).await
+}
+
+pub(crate) async fn api_assistant_incidents_merge(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if !st.cfg.assistant_allow_ui_merge {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "UI PR merge is disabled (set web.assistant_allow_ui_merge = true to enable)",
+        );
+    }
+    if !valid_incident_id(&id) {
+        return json_err(StatusCode::BAD_REQUEST, "invalid incident id");
+    }
+    let path = format!("/v1/incidents/{id}/merge");
+    assistant_proxy_post(&st, &headers, &path, body, 90).await
+}
+
+pub(crate) async fn api_tv_alerts_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let url = format!("{}/v1/alerts/active", resolved_tv_gateway_url(&st.cfg));
+    Json(proxy_json_get(url, 5).await).into_response()
+}
+
+pub(crate) async fn api_tv_alerts_create(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let url = format!("{}/v1/alerts", resolved_tv_gateway_url(&st.cfg));
+    let (status, payload) = proxy_json_post(url, body, 6).await;
+    (status, Json(payload)).into_response()
+}
+
+pub(crate) async fn api_tv_alerts_clear(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let clean_id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(80)
+        .collect();
+    if clean_id.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "invalid alert id");
+    }
+    let url = format!(
+        "{}/v1/alerts/{clean_id}/clear",
+        resolved_tv_gateway_url(&st.cfg)
+    );
+    let (status, payload) = proxy_json_post(url, json!({}), 6).await;
+    (status, Json(payload)).into_response()
+}
+
+pub(crate) async fn api_tv_alerts_clear_all(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let url = format!("{}/v1/alerts/clear-all", resolved_tv_gateway_url(&st.cfg));
+    let (status, payload) = proxy_json_post(url, json!({}), 6).await;
+    (status, Json(payload)).into_response()
+}

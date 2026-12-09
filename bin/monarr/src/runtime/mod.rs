@@ -1,0 +1,526 @@
+use async_trait::async_trait;
+use monarr_core::config::ArrAppKind;
+#[cfg(any(
+    feature = "media-tv",
+    feature = "media-movies",
+    all(feature = "collections", feature = "plex")
+))]
+use monarr_core::CatalogItem;
+#[cfg(any(
+    feature = "bt-external",
+    feature = "usenet",
+    feature = "crossseed",
+    feature = "guardian"
+))]
+use monarr_core::DeletePolicy;
+#[cfg(feature = "indexers")]
+use monarr_core::SearchQuery;
+use monarr_core::{
+    lookup_known_secret, mask_secret_hint, validate_secret_key, EventBus, MediaKind,
+    ModuleDescriptor, ModuleId, ModuleState, MonarrConfig, MonarrError, Result, SecretCatalogEntry,
+    SecretString, SecretVault, KNOWN_SECRETS,
+};
+#[cfg(any(
+    feature = "bt-external",
+    feature = "usenet",
+    feature = "crossseed",
+    feature = "guardian"
+))]
+use monarr_core::{
+    AddTransferRequest, TransferAction, TransferBackend, TransferBackendKind, TransferFilePriority,
+    TransferInfo, TransferMigrationRequest, TransferTuningPatch,
+};
+use monarr_db::Database;
+use monarr_kernel::{
+    ContainerMemoryBudget, ControlPlane, HttpClientPool, ModuleRegistry, SharedAdmissionController,
+};
+use monarr_storage::StorageEngine;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
+use tracing::warn;
+
+#[cfg(feature = "retention")]
+use monarr_arr::ops::maintainerr::RetentionEngine;
+#[cfg(feature = "notifications")]
+use monarr_arr::ops::notifiarr::{
+    EmailDeliveryAdapter, EmailNotificationRequest, NotificationsEngine,
+};
+#[cfg(feature = "requests")]
+use monarr_arr::ops::seerr::{
+    auth::AuthService, RequestCatalogProvisioner, RequestsEngine, SubmitRequestInput,
+};
+#[cfg(feature = "policy-sync")]
+use monarr_arr::policy::recyclarr::PolicySyncEngine;
+#[cfg(feature = "integrity")]
+use monarr_arr::postops::checkrr::IntegrityEngine;
+#[cfg(feature = "collections")]
+use monarr_arr::postops::kometa::CollectionsEngine;
+#[cfg(feature = "transcode")]
+use monarr_arr::postops::tdarr::TranscodeEngine;
+#[cfg(all(
+    not(feature = "bt-external"),
+    any(feature = "usenet", feature = "crossseed", feature = "guardian")
+))]
+use monarr_clients::TransferRouter;
+#[cfg(feature = "bt-external")]
+use monarr_clients::{
+    ExternalClientsModule, QbittorrentBackend, TransferRouter, TransmissionBackend,
+};
+#[cfg(feature = "crossseed")]
+use monarr_crossseed::CrossSeedEngine;
+#[cfg(feature = "guardian")]
+use monarr_guardian::{CleanuperrRunner, GuardianEngine};
+#[cfg(feature = "horizon")]
+use monarr_horizon::{HorizonEngine, ResolveConflictInput};
+#[cfg(feature = "indexers")]
+use monarr_indexers::IndexerHub;
+#[cfg(feature = "live-tv")]
+use monarr_livetv::LiveTvEngine;
+#[cfg(feature = "mcp")]
+use monarr_mcp::McpServer;
+#[cfg(any(feature = "media-tv", feature = "media-movies"))]
+use monarr_media::{AddCatalogRequest, AddItemMetadataHints, DiscoverLibraryRequest, MediaManager};
+#[cfg(feature = "mediaserver")]
+use monarr_mediaserver::MediaServerEngine;
+#[cfg(feature = "plex")]
+use monarr_plex::{PlexAuthClient, PlexEngine};
+#[cfg(any(
+    feature = "mediaserver",
+    feature = "media-subtitles",
+    feature = "media-feeds",
+    feature = "collections"
+))]
+use monarr_postprocess::PostProcessWorker;
+#[cfg(feature = "media-subtitles")]
+use monarr_postprocess::SubtitleModule;
+#[cfg(feature = "racer")]
+use monarr_racer::{RacerEngine, RacerNetworkSupervisor, RacerStore};
+#[cfg(feature = "usenet")]
+use monarr_usenet::UsenetEngine;
+#[cfg(feature = "web")]
+use monarr_web::{WebAppState, WebServerModule};
+
+mod adapters;
+mod bootstrap;
+mod control;
+mod control_core;
+mod control_ecosystem;
+mod control_media;
+mod control_transfers;
+mod helpers;
+mod shutdown;
+mod tasks;
+#[cfg(all(test, feature = "indexers"))]
+mod tests;
+
+#[allow(unused_imports)]
+use self::adapters::*;
+#[allow(unused_imports)]
+use self::bootstrap::*;
+#[allow(unused_imports)]
+use self::control_core::*;
+#[allow(unused_imports)]
+use self::control_ecosystem::*;
+#[allow(unused_imports)]
+use self::control_media::*;
+#[allow(unused_imports)]
+use self::helpers::*;
+#[allow(unused_imports)]
+use self::tasks::*;
+
+#[allow(unused_imports)]
+pub(crate) use self::bootstrap::init_persistent_vault;
+#[cfg(any(
+    feature = "bt-external",
+    feature = "usenet",
+    feature = "crossseed",
+    feature = "guardian"
+))]
+#[allow(unused_imports)]
+pub(crate) use self::helpers::validate_and_resolve_transfer_location;
+#[allow(unused_imports)]
+pub(crate) use self::helpers::{
+    merge_json_overlay, prepare_overlay_for_apply, sanitize_config_patch_for_overlay,
+    validate_config_patch_policy,
+};
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct IrcBridgeTelemetry {
+    pub replies_relayed: u64,
+    pub replies_rejected: u64,
+    pub last_poll_at: Option<String>,
+    pub last_reply_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[cfg(feature = "bt-external")]
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct QbitHookTelemetry {
+    pub last_hook_at: Option<String>,
+    pub last_hook_latency_ms: Option<u64>,
+    pub last_event: Option<String>,
+    pub last_torrent_id: Option<String>,
+    pub total_hooks: u64,
+}
+
+const ARTWORK_ENRICHMENT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(8);
+
+pub(crate) struct ArtworkEnrichmentCache {
+    state: std::sync::Mutex<(u64, Option<(std::time::Instant, Value)>)>,
+    build_lock: tokio::sync::Mutex<()>,
+}
+
+impl ArtworkEnrichmentCache {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new((0, None)),
+            build_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn invalidate(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1 = None;
+    }
+
+    fn get_fresh(&self) -> Option<Value> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1.as_ref().and_then(|(ts, val)| {
+            if ts.elapsed() < ARTWORK_ENRICHMENT_CACHE_TTL {
+                Some(val.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    fn current_gen(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    fn store_if_gen(&self, expected_gen: u64, val: Value) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 == expected_gen {
+            guard.1 = Some((std::time::Instant::now(), val));
+        }
+    }
+}
+
+const GLOBE_INPUTS_FRESH_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+const GLOBE_INPUTS_STALE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
+#[derive(Clone)]
+struct GlobeInputsSnapshot {
+    fetched_at: std::time::Instant,
+    batches: Vec<monarr_core::TorrentPeerBatch>,
+    clients: Vec<monarr_core::ClientVersionInfo>,
+}
+
+enum GlobeInputsLookup {
+    Fresh(
+        Vec<monarr_core::TorrentPeerBatch>,
+        Vec<monarr_core::ClientVersionInfo>,
+    ),
+    Stale(
+        Vec<monarr_core::TorrentPeerBatch>,
+        Vec<monarr_core::ClientVersionInfo>,
+    ),
+    Miss,
+}
+
+#[allow(dead_code)]
+struct GlobeRefreshInflightGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for GlobeRefreshInflightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+pub(crate) struct GlobeInputsCache {
+    state: std::sync::Mutex<(u64, Option<GlobeInputsSnapshot>)>,
+    refresh_lock: tokio::sync::Mutex<()>,
+    refresh_inflight: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[allow(dead_code)]
+impl GlobeInputsCache {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new((0, None)),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            refresh_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn invalidate(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1 = None;
+    }
+
+    fn current_gen(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    fn lookup(&self) -> GlobeInputsLookup {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.1.as_ref() {
+            Some(snap) => {
+                let age = snap.fetched_at.elapsed();
+                if age < GLOBE_INPUTS_FRESH_TTL {
+                    GlobeInputsLookup::Fresh(snap.batches.clone(), snap.clients.clone())
+                } else if age < GLOBE_INPUTS_STALE_TTL {
+                    GlobeInputsLookup::Stale(snap.batches.clone(), snap.clients.clone())
+                } else {
+                    GlobeInputsLookup::Miss
+                }
+            }
+            None => GlobeInputsLookup::Miss,
+        }
+    }
+
+    fn store_if_gen(
+        &self,
+        expected_gen: u64,
+        batches: Vec<monarr_core::TorrentPeerBatch>,
+        clients: Vec<monarr_core::ClientVersionInfo>,
+    ) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 == expected_gen {
+            guard.1 = Some(GlobeInputsSnapshot {
+                fetched_at: std::time::Instant::now(),
+                batches,
+                clients,
+            });
+        }
+    }
+
+    fn try_claim_refresh(&self) -> Option<GlobeRefreshInflightGuard> {
+        self.refresh_inflight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .ok()
+            .map(|_| GlobeRefreshInflightGuard(Arc::clone(&self.refresh_inflight)))
+    }
+}
+
+#[cfg(feature = "media-subtitles")]
+const WANTED_SUBTITLES_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[cfg(feature = "media-subtitles")]
+#[derive(Debug, Clone)]
+struct WantedSubtitleRecord {
+    catalog_item_id: String,
+    title: String,
+    kind: MediaKind,
+    media_file_id: String,
+    path: std::path::PathBuf,
+    file_name: String,
+    episode_code: Option<String>,
+    season: Option<i32>,
+    episode: Option<i32>,
+    profile_id: String,
+    missing_slots: Vec<monarr_postprocess::WantedLanguageSlot>,
+    unsynced_track_ids: Vec<String>,
+}
+
+#[cfg(feature = "media-subtitles")]
+impl WantedSubtitleRecord {
+    fn to_json(&self) -> Value {
+        json!({
+            "catalog_item_id": self.catalog_item_id,
+            "title": self.title,
+            "kind": self.kind,
+            "media_file_id": self.media_file_id,
+            "path": self.path,
+            "file_name": self.file_name,
+            "episode_code": self.episode_code,
+            "season": self.season,
+            "episode": self.episode,
+            "profile_id": self.profile_id,
+            "missing_slots": self.missing_slots,
+            "unsynced_track_ids": self.unsynced_track_ids,
+        })
+    }
+}
+
+#[cfg(feature = "media-subtitles")]
+type WantedCacheMap = std::collections::HashMap<
+    Option<MediaKind>,
+    (std::time::Instant, Arc<Vec<WantedSubtitleRecord>>),
+>;
+
+#[cfg(feature = "media-subtitles")]
+pub(crate) struct WantedSubtitlesCache {
+    state: std::sync::Mutex<(u64, WantedCacheMap)>,
+    build_lock: tokio::sync::Mutex<()>,
+}
+
+#[cfg(feature = "media-subtitles")]
+impl WantedSubtitlesCache {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new((0, std::collections::HashMap::new())),
+            build_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn invalidate(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1.clear();
+    }
+
+    fn current_gen(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    fn get_fresh(&self, kind: Option<MediaKind>) -> Option<Arc<Vec<WantedSubtitleRecord>>> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1.get(&kind).and_then(|(ts, rows)| {
+            if ts.elapsed() < WANTED_SUBTITLES_CACHE_TTL {
+                Some(Arc::clone(rows))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn store_if_gen(
+        &self,
+        expected_gen: u64,
+        kind: Option<MediaKind>,
+        rows: Arc<Vec<WantedSubtitleRecord>>,
+    ) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 == expected_gen {
+            guard.1.insert(kind, (std::time::Instant::now(), rows));
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ShutdownSummary {
+    pub core_tasks_drained: usize,
+    pub core_tasks_aborted: usize,
+    pub telemetry_flushed: bool,
+    pub wal_checkpoint: Option<(i64, i64, i64)>,
+    pub elapsed: std::time::Duration,
+}
+
+pub struct MonarrRuntime {
+    pub base_config: MonarrConfig,
+    pub config: Arc<RwLock<MonarrConfig>>,
+    pub live_web_cfg: Arc<RwLock<monarr_core::config::WebConfig>>,
+    pub db: Database,
+    pub telemetry_db: monarr_db::TelemetryDb,
+    pub vault: SecretVault,
+    pub vault_persistent: bool,
+    pub vault_key_source: &'static str,
+    pub storage: StorageEngine,
+    pub artwork_store: Arc<monarr_storage::ArtworkStore>,
+    pub events: EventBus,
+    pub registry: ModuleRegistry,
+    pub globe: Arc<crate::globe::GlobeService>,
+    pub irc_bridge_telemetry: Arc<std::sync::Mutex<IrcBridgeTelemetry>>,
+    pub http_client: reqwest::Client,
+    pub http_client_no_proxy: reqwest::Client,
+    pub memory_budget: ContainerMemoryBudget,
+    pub admission: SharedAdmissionController,
+    #[allow(dead_code)]
+    pub http_pool: HttpClientPool,
+    pub root_cancel: CancellationToken,
+    pub core_cancel: CancellationToken,
+    pub core_tasks: tokio::sync::Mutex<Vec<(&'static str, tokio::task::JoinHandle<()>)>>,
+    artwork_enrichment_cache: Arc<ArtworkEnrichmentCache>,
+    globe_inputs_cache: Arc<GlobeInputsCache>,
+    #[cfg(feature = "media-subtitles")]
+    wanted_subtitles_cache: Arc<WantedSubtitlesCache>,
+
+    #[cfg(feature = "indexers")]
+    pub indexers: IndexerHub,
+    #[cfg(feature = "indexers")]
+    pub btn_rpc: Arc<RwLock<Option<Arc<monarr_indexers::btn_rpc::BtnJsonRpcClient>>>>,
+    #[cfg(any(
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    pub transfers: TransferRouter,
+    #[cfg(feature = "bt-external")]
+    pub bt_external_backends: Arc<RwLock<Vec<Arc<dyn monarr_core::TransferBackend>>>>,
+    #[cfg(feature = "bt-external")]
+    pub qbit_sigterm_tracker: monarr_clients::qbit_supervisor::SingleSigtermTracker,
+    #[cfg(feature = "bt-external")]
+    pub qbit_hook_telemetry:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, QbitHookTelemetry>>>,
+    #[cfg(feature = "bt-external")]
+    pub qbit_tuners: Arc<
+        tokio::sync::Mutex<
+            std::collections::HashMap<String, monarr_clients::qbit_tuner::QbitTuner>,
+        >,
+    >,
+    #[cfg(feature = "usenet")]
+    pub usenet: Arc<UsenetEngine>,
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+    pub media: Arc<MediaManager>,
+    #[cfg(feature = "crossseed")]
+    pub crossseed: CrossSeedEngine,
+    #[cfg(feature = "guardian")]
+    pub guardian: GuardianEngine,
+    #[cfg(feature = "guardian")]
+    pub cleanuperr_runner: CleanuperrRunner,
+    #[cfg(feature = "mediaserver")]
+    pub mediaserver: MediaServerEngine,
+    #[cfg(any(
+        feature = "mediaserver",
+        feature = "media-subtitles",
+        feature = "media-feeds",
+        feature = "collections"
+    ))]
+    pub postprocess_worker: Arc<PostProcessWorker>,
+    #[cfg(feature = "plex")]
+    pub plex: PlexEngine,
+    #[cfg(feature = "media-subtitles")]
+    pub bazarr: SubtitleModule,
+    #[cfg(feature = "transcode")]
+    pub tdarr: TranscodeEngine,
+    #[cfg(feature = "integrity")]
+    pub checkrr: IntegrityEngine,
+    #[cfg(feature = "collections")]
+    pub kometa: CollectionsEngine,
+    #[cfg(feature = "policy-sync")]
+    pub recyclarr: PolicySyncEngine,
+    #[cfg(feature = "requests")]
+    pub seerr: RequestsEngine,
+    #[cfg(feature = "requests")]
+    pub auth_service: AuthService,
+    #[cfg(feature = "retention")]
+    pub maintainerr: RetentionEngine,
+    #[cfg(feature = "notifications")]
+    pub notifiarr: NotificationsEngine,
+    #[cfg(feature = "live-tv")]
+    pub livetv: LiveTvEngine,
+    #[cfg(feature = "horizon")]
+    pub horizon: Arc<HorizonEngine>,
+    #[cfg(feature = "racer")]
+    pub racer: RacerEngine,
+    #[cfg(feature = "racer")]
+    pub racer_store: Arc<RacerStore>,
+    #[cfg(feature = "racer")]
+    pub racer_supervisor: Arc<RacerNetworkSupervisor>,
+    #[cfg(feature = "media-feeds")]
+    pub youtube: monarr_arr::domains::youtube::YouTubeEngine,
+    #[cfg(feature = "media-feeds")]
+    pub rss_feeds: monarr_arr::domains::feeds::RssFeedEngine,
+}
