@@ -31,17 +31,24 @@ jobs:
         with:
           toolchain: "1.88"
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: fmt-clippy-matrix
 
-      - name: Check formatting
+      - name: Check formatting (workspace)
         run: cargo fmt --all -- --check
+
+      - name: Check formatting (monarr-ui)
+        run: cargo fmt --manifest-path crates/monarr-ui/Cargo.toml --all -- --check
 
       - name: Clippy (workspace, all targets)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Clippy (monarr-ui, wasm32)
+        run: cargo clippy --locked --manifest-path crates/monarr-ui/Cargo.toml --target wasm32-unknown-unknown --all-targets -- -D warnings
 
       - name: Check lean profile (no default features)
         run: cargo check --locked -p monarr --no-default-features
@@ -49,8 +56,8 @@ jobs:
       - name: Check lean profile (nas-mediacenter)
         run: cargo check --locked -p monarr --no-default-features --features nas-mediacenter
 
-      - name: Check lean profile (bt-native, mcp)
-        run: cargo check --locked -p monarr --no-default-features --features "bt-native,mcp"
+      - name: Check lean profile (bt-external, mcp)
+        run: cargo check --locked -p monarr --no-default-features --features "bt-external,mcp"
 
   workspace-tests:
     name: Workspace & Tooling Tests
@@ -64,15 +71,95 @@ jobs:
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: "1.88"
-          components: rustfmt, clippy
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: workspace-tests
 
-      - name: Run workspace library tests
-        run: cargo test --locked --workspace --lib
+      - name: Run workspace tests (all targets)
+        run: cargo test --locked --workspace --all-targets
 
       - name: Run Python assistant and verifier unit tests
         run: python3 -m unittest docker/assistant/test_assistant_server.py scripts/test_monarr_pr_verifier.py
+
+  supply-chain-deny:
+    name: Supply-Chain Policy (cargo-deny)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Rust toolchain (1.88)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.88"
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-deny
+
+      - name: Run cargo-deny check
+        run: cargo deny --locked check
+
+  wasm-ui-bundle:
+    name: Embedded WASM UI Build & <=1 MiB Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Rust toolchain (1.88 + wasm32)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.88"
+          targets: wasm32-unknown-unknown
+
+      - name: Restore WASM Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "crates/monarr-ui -> target-wasm"
+          key: wasm-ui-bundle
+
+      - name: Install binaryen & python3
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends binaryen python3
+
+      - name: Install wasm-bindgen-cli (0.2.130)
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: wasm-bindgen-cli@0.2.130
+
+      - name: Build WASM UI & verify <=1 MiB gzipped budget
+        run: bash scripts/build_ui_wasm.sh
+
+  musl-check:
+    name: Static Musl Cross-Check (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Rust toolchain (1.88 + x86_64-unknown-linux-musl)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.88"
+          targets: x86_64-unknown-linux-musl
+
+      - name: Restore Musl Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: musl-check
+
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Check static musl nas-mediacenter build
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo check --locked --target x86_64-unknown-linux-musl -p monarr --no-default-features --features nas-mediacenter

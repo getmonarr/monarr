@@ -1,6 +1,6 @@
 # Build outputs & caches
-target/
-target-wasm/
+target*/
+**/target*/
 crates/*/target/
 **/*.rs.bk
 *.pyc
@@ -21,15 +21,21 @@ tmp/
 soak-run/
 
 # Local runtime state, databases & operator configs (secrets)
-monarr-data/
-monarr-bt-data/
+**/monarr-data/
 *.db
 *.db-wal
 *.db-shm
 *.db*
 monarr*.toml
 !monarr.example.toml
-!deploy/monarr-bt/monarr-bt.example.toml
 
 # Private compliance/tracker research never enters build contexts or release images
 docs/private-trackers/
+
+# Local IDE state & standalone website/brand assets
+.vscode/
+.idea/
+*.swp
+brand/
+site/
+deploy/website/

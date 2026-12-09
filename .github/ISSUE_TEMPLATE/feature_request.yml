@@ -15,7 +15,7 @@ body:
       label: Target Area
       options:
         - Core / Media (*arr, indexers, scoring, library)
-        - monarr-bt / Private-Tracker Ops
+        - qBittorrent Fleet / Private-Tracker Ops (Guardian, Cross-Seed, Racer)
         - Web UI / UX (Leptos WASM)
         - MCP / REST API / Headless Agents
         - Packaging / Docker / Deployment

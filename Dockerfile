@@ -4,12 +4,21 @@ ARG RUST_VERSION=1.88
 
 FROM rust:${RUST_VERSION}-bookworm AS toolchain
 
+ARG TARGETARCH
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     binaryen \
     ca-certificates \
+    musl-tools \
+    python3 \
     && rm -rf /var/lib/apt/lists/*
 
-RUN rustup target add wasm32-unknown-unknown
+RUN rustup target add wasm32-unknown-unknown \
+    && case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+         amd64) rustup target add x86_64-unknown-linux-musl ;; \
+         arm64) rustup target add aarch64-unknown-linux-musl ;; \
+         *) echo "ERROR: unsupported TARGETARCH '${TARGETARCH:-unknown}'" >&2; exit 1 ;; \
+       esac
 
 # Pin matches wasm-bindgen = "=0.2.130" in crates/monarr-ui/Cargo.toml
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -22,6 +31,7 @@ WORKDIR /src
 
 COPY scripts/build_ui_wasm.sh scripts/build_ui_wasm.sh
 COPY crates/monarr-ui crates/monarr-ui
+COPY crates/monarr-web/src/ui/globe.js crates/monarr-web/src/ui/globe.js
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
@@ -31,6 +41,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM toolchain AS builder
 
+ARG TARGETARCH
 ARG MONARR_FEATURES=full
 ARG MONARR_GIT_SHA=
 ARG MONARR_BUILD_UTC=
@@ -45,18 +56,32 @@ COPY --from=ui-builder /src/crates/monarr-web/src/ui/dist crates/monarr-web/src/
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    --mount=type=cache,id=monarr-target-bin,target=/target \
+    --mount=type=cache,id=monarr-target-bin-musl,target=/target \
     sh -eu -c ' \
       mkdir -p /out; \
       export CARGO_TARGET_DIR=/target; \
+      case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+        amd64) \
+          MUSL_TARGET="x86_64-unknown-linux-musl"; \
+          export CC_x86_64_unknown_linux_musl=musl-gcc; \
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc; \
+          ;; \
+        arm64) \
+          MUSL_TARGET="aarch64-unknown-linux-musl"; \
+          export CC_aarch64_unknown_linux_musl=musl-gcc; \
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc; \
+          ;; \
+        *) echo "ERROR: unsupported TARGETARCH" >&2; exit 1 ;; \
+      esac; \
+      export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-feature=+crt-static"; \
       if [ -n "${MONARR_GIT_SHA}" ]; then export MONARR_GIT_SHA; else unset MONARR_GIT_SHA; fi; \
       if [ -n "${MONARR_BUILD_UTC}" ]; then export MONARR_BUILD_UTC; else MONARR_BUILD_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; export MONARR_BUILD_UTC; fi; \
       if [ -z "${MONARR_FEATURES}" ] || [ "${MONARR_FEATURES}" = "none" ]; then \
-        cargo build --release --locked --no-default-features --bin monarr; \
+        cargo build --release --locked --target "${MUSL_TARGET}" --no-default-features --bin monarr; \
       else \
-        cargo build --release --locked --no-default-features --features "${MONARR_FEATURES}" --bin monarr; \
+        cargo build --release --locked --target "${MUSL_TARGET}" --no-default-features --features "${MONARR_FEATURES}" --bin monarr; \
       fi; \
-      cp /target/release/monarr /out/monarr; \
+      cp "/target/${MUSL_TARGET}/release/monarr" /out/monarr; \
       chmod 0755 /out/monarr \
     '
 
@@ -67,6 +92,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
+    ffmpeg \
     gosu \
     tini \
     tzdata \
@@ -75,6 +101,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN groupadd -g 1000 monarr \
     && useradd -u 1000 -g 1000 -d /config -s /usr/sbin/nologin -M monarr \
     && mkdir -p /config /config/staging /data \
+    && chmod 0700 /config /config/staging \
     && chown -R 1000:1000 /config /data
 
 COPY --from=builder --chmod=0755 /out/monarr /usr/local/bin/monarr
@@ -85,7 +112,7 @@ set -eu
 
 PUID="${PUID:-1000}"
 PGID="${PGID:-1000}"
-UMASK="${UMASK:-022}"
+UMASK="${UMASK:-077}"
 TZ="${TZ:-UTC}"
 
 MONARR_DATA_DIR="${MONARR_DATA_DIR:-/config}"
@@ -98,7 +125,8 @@ export MONARR_DATA_DIR
 export MONARR_CONFIG
 export MONARR_BIND
 
-umask "$UMASK"
+# Enforce strict umask 077 during bootstrap so secret & config files are never created world-readable.
+umask 077
 
 toml_escape() {
   printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
@@ -137,7 +165,8 @@ if [ "$(id -u)" = "0" ]; then
     done
   fi
 
-  mkdir -p "$MONARR_DATA_DIR" "$MONARR_DATA_DIR/staging" "$(dirname "$MONARR_CONFIG")"
+  mkdir -p -m 0700 "$MONARR_DATA_DIR" "$MONARR_DATA_DIR/staging" "$(dirname "$MONARR_CONFIG")"
+  chmod 0700 "$MONARR_DATA_DIR" "$MONARR_DATA_DIR/staging" 2>/dev/null || true
   chown "$PUID:$PGID" "$MONARR_DATA_DIR" "$MONARR_DATA_DIR/staging" "$(dirname "$MONARR_CONFIG")" 2>/dev/null || true
   for db_file in "$MONARR_DATA_DIR"/monarr.db*; do
     if [ -e "$db_file" ]; then
@@ -174,7 +203,7 @@ case "$1" in
   -*)
     IS_MONARR_CMD=1
     ;;
-  serve|mcp|check|status|transfers|guardian-audit|modules|import-arr|make-torrent|horizon|plex|metadata|bt-route|bt-migrate|secrets|cross-seed-btn-hashes|db|transition|feeds|collections|policy|cross-seed|guardian|worker-render-overlay)
+  serve|mcp|check|status|transfers|guardian-audit|modules|import-arr|make-torrent|horizon|plex|metadata|bt-route|bt-migrate|qbit|qbit-hook|secrets|cross-seed-btn-hashes|db|transition|feeds|collections|policy|cross-seed|guardian|worker-render-overlay)
     IS_MONARR_CMD=1
     ;;
 esac
@@ -184,8 +213,11 @@ if [ "$IS_MONARR_CMD" -eq 1 ] && [ "$SKIP_BOOTSTRAP" -eq 0 ]; then
     case "$MONARR_VAULT_KEY_FILE" in
       "$MONARR_DATA_DIR"/*|/config/*)
         KEY_DIR="$(dirname "$MONARR_VAULT_KEY_FILE")"
-        mkdir -p "$KEY_DIR"
-        od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$MONARR_VAULT_KEY_FILE"
+        mkdir -p -m 0700 "$KEY_DIR"
+        (
+          umask 077
+          od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$MONARR_VAULT_KEY_FILE"
+        )
         chmod 0600 "$MONARR_VAULT_KEY_FILE"
         if [ "$(id -u)" = "0" ]; then
           chown "$PUID:$PGID" "$MONARR_VAULT_KEY_FILE" 2>/dev/null || true
@@ -210,24 +242,50 @@ if [ "$IS_MONARR_CMD" -eq 1 ] && [ "$SKIP_BOOTSTRAP" -eq 0 ]; then
     BOOTSTRAP_CFG="$MONARR_CONFIG"
     if [ ! -w "$CFG_DIR" ]; then
       BOOTSTRAP_CFG="/tmp/monarr-bootstrap.toml"
+      BOOTSTRAP_TOKEN_FILE="/tmp/monarr-bootstrap.token"
       export MONARR_CONFIG="$BOOTSTRAP_CFG"
+    else
+      BOOTSTRAP_TOKEN_FILE="${MONARR_DATA_DIR}/bootstrap.token"
     fi
 
     ESC_DATA_DIR="$(toml_escape "$MONARR_DATA_DIR")"
     ESC_BIND="$(toml_escape "$MONARR_BIND")"
     ESC_MEDIA_ROOT="$(toml_escape "$MONARR_MEDIA_ROOT")"
 
+    case "${MONARR_ENABLE_MCP_HTTP:-false}" in
+      1|true|TRUE|yes|YES) MCP_HTTP_ENABLED="true" ;;
+      *) MCP_HTTP_ENABLED="false" ;;
+    esac
+
     if [ -n "${MONARR_AUTH_TOKEN:-}" ]; then
       ESC_TOKEN="$(toml_escape "$MONARR_AUTH_TOKEN")"
       AUTH_LINE="auth_token = \"${ESC_TOKEN}\""
-      CFG_MODE=0600
-    else
+    elif [ "${MONARR_ALLOW_UNAUTH_NON_LOOPBACK:-0}" = "1" ] || [ "${MONARR_ALLOW_UNAUTH_NON_LOOPBACK:-0}" = "true" ]; then
       AUTH_LINE="allow_unauthenticated_non_loopback = true"
-      CFG_MODE=0644
+      echo "SECURITY WARNING: MONARR_ALLOW_UNAUTH_NON_LOOPBACK=1 enabled; Monarr is running without WebUI/API authentication." >&2
+    else
+      if [ -f "$BOOTSTRAP_TOKEN_FILE" ] && [ -s "$BOOTSTRAP_TOKEN_FILE" ]; then
+        GEN_TOKEN="$(tr -d '\r\n' < "$BOOTSTRAP_TOKEN_FILE")"
+      else
+        GEN_TOKEN="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+        (
+          umask 077
+          printf '%s\n' "$GEN_TOKEN" > "$BOOTSTRAP_TOKEN_FILE"
+        )
+        chmod 0600 "$BOOTSTRAP_TOKEN_FILE"
+        if [ "$(id -u)" = "0" ]; then
+          chown "$PUID:$PGID" "$BOOTSTRAP_TOKEN_FILE" 2>/dev/null || true
+        fi
+        echo "NOTICE: Generated first-boot Monarr auth token at ${BOOTSTRAP_TOKEN_FILE} (mode 0600). Use it to sign in or set MONARR_AUTH_TOKEN." >&2
+      fi
+      ESC_TOKEN="$(toml_escape "$GEN_TOKEN")"
+      AUTH_LINE="auth_token = \"${ESC_TOKEN}\""
     fi
 
-    cat > "$BOOTSTRAP_CFG" <<TOML
-# Auto-generated zero-config Monarr configuration (safe defaults).
+    (
+      umask 077
+      cat > "$BOOTSTRAP_CFG" <<TOML
+# Auto-generated zero-config Monarr configuration (safe fail-closed defaults).
 # Edit freely or export updated configuration from Settings -> Transition Studio.
 # Note: MONARR_BIND overrides [web].bind_addr for \`monarr serve\` when set.
 
@@ -238,7 +296,7 @@ shutdown_timeout_secs = 15
 [web]
 bind_addr = "${ESC_BIND}"
 enable_ui = true
-enable_mcp_http = true
+enable_mcp_http = ${MCP_HTTP_ENABLED}
 auth_bypass_local_lan = false
 ${AUTH_LINE}
 
@@ -247,9 +305,8 @@ download_roots = ["${ESC_MEDIA_ROOT}/downloads"]
 media_roots = ["${ESC_MEDIA_ROOT}/media"]
 staging_dir = "${ESC_DATA_DIR}/staging"
 
-[bt_native]
-download_dir = "${ESC_MEDIA_ROOT}/downloads/bt"
-resume_dir = "${ESC_DATA_DIR}/bt-resume"
+[clients]
+default_backend = "qbittorrent"
 
 [usenet]
 download_dir = "${ESC_MEDIA_ROOT}/downloads/usenet"
@@ -278,11 +335,14 @@ root_path = "${ESC_MEDIA_ROOT}/media/manga"
 [arr.feeds]
 root_path = "${ESC_MEDIA_ROOT}/media/feeds"
 TOML
-    chmod "$CFG_MODE" "$BOOTSTRAP_CFG"
+    )
+    chmod 0600 "$BOOTSTRAP_CFG"
     if [ "$(id -u)" = "0" ]; then
       chown "$PUID:$PGID" "$BOOTSTRAP_CFG" 2>/dev/null || true
     fi
   fi
+
+  umask "$UMASK"
 
   if [ "$1" = "serve" ] && [ -n "${MONARR_BIND:-}" ]; then
     HAS_BIND=0
@@ -308,12 +368,13 @@ RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
 
 ENV PUID=1000 \
     PGID=1000 \
-    UMASK=022 \
+    UMASK=077 \
     TZ=UTC \
     HOME=/config \
     MONARR_DATA_DIR=/config \
     MONARR_CONFIG=/config/monarr.toml \
     MONARR_BIND=0.0.0.0:8787 \
+    MONARR_ENABLE_MCP_HTTP=false \
     MONARR_VAULT_KEY_FILE=/config/vault.key \
     MIMALLOC_PURGE_DELAY=0 \
     MIMALLOC_PURGE_DECOMMITS=1 \

@@ -12,18 +12,21 @@ services:
     # Exceeds Monarr's 15s shutdown_timeout_secs so SQLite WAL truncates cleanly on stop
     stop_grace_period: 25s
     ports:
-      - "${MONARR_PORT:-8787}:8787"
-      # Optional P2P BitTorrent ports if using built-in bt-native engine:
-      # - "6881:6881/tcp"
-      # - "6881:6881/udp"
+      # Loopback-only host exposure by default (matches qBittorrent below); use a TLS reverse proxy
+      # or override MONARR_HOST_BIND=0.0.0.0 with MONARR_AUTH_TOKEN set for explicit LAN access.
+      - "${MONARR_HOST_BIND:-127.0.0.1}:${MONARR_PORT:-8787}:8787"
     environment:
       PUID: ${PUID:-1000}
       PGID: ${PGID:-1000}
-      UMASK: ${UMASK:-022}
+      UMASK: ${UMASK:-077}
       TZ: ${TZ:-UTC}
       MONARR_DATA_DIR: /config
       MONARR_CONFIG: /config/monarr.toml
       MONARR_BIND: 0.0.0.0:8787
+      # Leave unset to auto-generate a CSPRNG first-boot token at /config/bootstrap.token (0600).
+      MONARR_AUTH_TOKEN: ${MONARR_AUTH_TOKEN:-}
+      # HTTP /mcp stays disabled by default; set to "true" only when an agent requires remote HTTP MCP.
+      MONARR_ENABLE_MCP_HTTP: ${MONARR_ENABLE_MCP_HTTP:-false}
       MONARR_VAULT_KEY_FILE: /config/vault.key
       MIMALLOC_PURGE_DELAY: "0"
       MIMALLOC_PURGE_DECOMMITS: "1"
@@ -36,6 +39,10 @@ services:
       # Unified media & downloads root (keep downloads and media on one filesystem for atomic hardlinks)
       - ${MONARR_MEDIA_DIR:-./data}:/data
       #
+      # Optional mount of companion qBittorrent profile dir for same-host torrents.db health & VACUUM INTO backups
+      # (use :ro for read-only telemetry, or :rw for scheduled offline VACUUM compaction & config provisioning):
+      # - ${QBT_CONFIG_DIR:-./qbit-config}:/qbit-config:ro
+      #
       # Optional read-only *arr / downloader appdata discovery mounts (for Transition Studio).
       # Monarr automatically scans /mnt/user/appdata, /opt, /srv, /var/lib, and /etc in read-only mode:
       # - /opt/appdata:/mnt/user/appdata:ro
@@ -43,7 +50,9 @@ services:
       # - /var/lib/radarr:/opt/radarr:ro
       # - ${HOME}/.config/qBittorrent:/opt/qbittorrent:ro
       #
-      # Optional read-only Docker socket for local container auto-discovery in Transition Studio:
+      # WARNING: Linux `:ro` bind mounts on Unix domain sockets do NOT block writes or privileged container
+      # creation on the Docker daemon (mounting docker.sock grants root-equivalent host access).
+      # Only uncomment temporarily for Transition Studio discovery or route through a read-only socket proxy:
       # - /var/run/docker.sock:/var/run/docker.sock:ro
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8787/api/v1/health >/dev/null || exit 1"]
@@ -51,3 +60,126 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
+
+  # ---------------------------------------------------------------------------
+  # Mode B (Default Docker Sidecar): Unmodified qBittorrent-nox v5.3.1 (WebAPI 2.16.2)
+  # Enable with: docker compose --profile qbit up -d
+  #
+  # License boundary: base ghcr.io/getmonarr/monarr stays 100% pure Rust (MIT/Apache-2.0)
+  # with zero GPLv3+ binaries bundled. This profile pulls the official upstream image directly.
+  #
+  # Connect from Monarr via: http://qbittorrent:8080 (same Compose bridge network).
+  # Pre-create & chown host dirs before first start when running non-root (`user:` below):
+  #   mkdir -p ./qbit-config ./data && chown -R ${PUID:-1000}:${PGID:-1000} ./qbit-config ./data
+  # ---------------------------------------------------------------------------
+  qbittorrent:
+    profiles: ["qbit"]
+    # Official upstream v5.3.1 (libtorrent 2.1 / RC_2_1, zero patches).
+    # For heavy private-tracker seeders preferring libtorrent 1.2 (RC_1_2, zero patches), swap to:
+    #   image: qbittorrentofficial/qbittorrent-nox:5.3.1-lt1-1@sha256:ffef2b46308856f7badc5956755114646a33e2ce1d2137cbc4f6fe54a3cc2be5
+    # GHCR mirror: ghcr.io/qbittorrent/docker-qbittorrent-nox (see deploy/qbit-release-manifest.json)
+    image: ${QBT_IMAGE:-qbittorrentofficial/qbittorrent-nox:5.3.1-1@sha256:e1f616788e97894585e831da5a104aa09c6d91526fd00d5d931fff047dc3d8bf}
+    container_name: monarr-qbit
+    restart: unless-stopped
+    # Non-root execution lets read_only + cap_drop: [ALL] work cleanly without root entrypoint chown/usermod.
+    user: "${PUID:-1000}:${PGID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # CRITICAL: Allow clean tracker `event=stopped` announces + SQLite torrents.db WAL flush on single SIGTERM.
+    # Recommend raising to `30m` for >5k torrents, HDD arrays, or active storage moves (never send a 2nd SIGTERM!).
+    # NOTE: If substituting LinuxServer (LSIO) or hotio images (s6-overlay), you MUST ALSO set
+    #   S6_KILL_GRACETIME=300000 (ms; 1800000 for 30m) or s6 SIGKILLs qbittorrent-nox after 3s!
+    stop_grace_period: 5m
+    environment:
+      TZ: ${TZ:-UTC}
+      QBT_LEGAL_NOTICE: confirm
+      QBT_WEBUI_PORT: ${QBT_WEBUI_PORT:-8080}
+      QBT_TORRENTING_PORT: ${QBT_TORRENTING_PORT:-6881}
+    ports:
+      # Loopback-only host WebUI exposure by default; Monarr reaches http://qbittorrent:8080 internally.
+      - "127.0.0.1:${QBT_WEBUI_PORT:-8080}:${QBT_WEBUI_PORT:-8080}/tcp"
+      - "${QBT_TORRENTING_PORT:-6881}:${QBT_TORRENTING_PORT:-6881}/tcp"
+      - "${QBT_TORRENTING_PORT:-6881}:${QBT_TORRENTING_PORT:-6881}/udp"
+    volumes:
+      - ${QBT_CONFIG_DIR:-./qbit-config}:/config
+      # Shared unified /data mount guarantees same-filesystem atomic hardlinks with Monarr.
+      - ${MONARR_MEDIA_DIR:-./data}:/data
+
+  # ---------------------------------------------------------------------------
+  # Mode B-VPN: Isolated WireGuard/OpenVPN Namespace ONLY for qBittorrent
+  # Enable with: docker compose --profile qbit-vpn up -d
+  #
+  # ONLY qbittorrent-vpn routes through Gluetun's VPN tunnel; Monarr WebUI, Plex,
+  # and LiveTV stay cleanly on LAN with zero VPN latency or split-tunnel hacks.
+  # Connect from Monarr via: http://gluetun:8080 (shared network namespace).
+  # Do NOT enable both `qbit` and `qbit-vpn` profiles simultaneously on the same config dir.
+  # ---------------------------------------------------------------------------
+  gluetun:
+    profiles: ["qbit-vpn"]
+    image: ${GLUETUN_IMAGE:-qmcgaw/gluetun:v3.41.3@sha256:fa19cc76b2af13d57a8d3dc3066f2ada061b1c761b8aecf989b3877c0486e027}
+    container_name: monarr-gluetun
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+    security_opt:
+      - no-new-privileges:true
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      TZ: ${TZ:-UTC}
+      VPN_SERVICE_PROVIDER: ${VPN_SERVICE_PROVIDER:-custom}
+      VPN_TYPE: ${VPN_TYPE:-wireguard}
+      # Provide WireGuard/provider credentials via .env or Docker secrets (never commit real keys):
+      WIREGUARD_PRIVATE_KEY: ${WIREGUARD_PRIVATE_KEY:-}
+      WIREGUARD_ADDRESSES: ${WIREGUARD_ADDRESSES:-}
+      SERVER_COUNTRIES: ${VPN_SERVER_COUNTRIES:-}
+      # Permit Monarr (on the Docker bridge network) & local loopback access to qBittorrent WebUI:
+      FIREWALL_INPUT_PORTS: ${QBT_WEBUI_PORT:-8080}
+      FIREWALL_OUTBOUND_SUBNETS: ${GLUETUN_LAN_SUBNETS:-172.16.0.0/12,192.168.0.0/16,10.0.0.0/8}
+      # Optional: enable provider VPN port-forwarding if supported:
+      # VPN_PORT_FORWARDING: "on"
+    ports:
+      # WebUI port must be mapped on gluetun (qbittorrent-vpn uses network_mode: service:gluetun).
+      - "127.0.0.1:${QBT_WEBUI_PORT:-8080}:${QBT_WEBUI_PORT:-8080}/tcp"
+    volumes:
+      - ${GLUETUN_CONFIG_DIR:-./gluetun}:/gluetun
+
+  qbittorrent-vpn:
+    profiles: ["qbit-vpn"]
+    # Official upstream v5.3.1 (libtorrent 2.1 / RC_2_1, zero patches).
+    # For heavy private-tracker seeders preferring libtorrent 1.2 (RC_1_2, zero patches), swap to:
+    #   image: qbittorrentofficial/qbittorrent-nox:5.3.1-lt1-1@sha256:ffef2b46308856f7badc5956755114646a33e2ce1d2137cbc4f6fe54a3cc2be5
+    image: ${QBT_IMAGE:-qbittorrentofficial/qbittorrent-nox:5.3.1-1@sha256:e1f616788e97894585e831da5a104aa09c6d91526fd00d5d931fff047dc3d8bf}
+    container_name: monarr-qbit-vpn
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    user: "${PUID:-1000}:${PGID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # CRITICAL: Raise to `30m` for >5k torrents, HDD arrays, or active storage moves (never send a 2nd SIGTERM!).
+    # If substituting LSIO/hotio images (s6-overlay), also set S6_KILL_GRACETIME=300000 (ms; 1800000 for 30m)!
+    stop_grace_period: 5m
+    environment:
+      TZ: ${TZ:-UTC}
+      QBT_LEGAL_NOTICE: confirm
+      QBT_WEBUI_PORT: ${QBT_WEBUI_PORT:-8080}
+      QBT_TORRENTING_PORT: ${QBT_TORRENTING_PORT:-6881}
+    volumes:
+      - ${QBT_CONFIG_DIR:-./qbit-config}:/config
+      # Shared unified /data mount guarantees same-filesystem atomic hardlinks with Monarr.
+      - ${MONARR_MEDIA_DIR:-./data}:/data

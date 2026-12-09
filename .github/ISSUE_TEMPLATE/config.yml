@@ -7,8 +7,8 @@ contact_links:
       via GitHub Security Advisories (fallback: security@getmonarr.com). Never open a
       public issue for vulnerabilities, and always redact passkeys, tracker URLs, API
       tokens, and personal paths.
-  - name: Private-Tracker Compliance & Security Docs
-    url: https://github.com/getmonarr/monarr/blob/main/docs/monarr-bt/TRACKER_COMPLIANCE.md
+  - name: Standalone monarr-bt BitTorrent Engine Issues
+    url: https://github.com/getmonarr/monarr-bt/issues
     about: >
-      Review monarr-bt's BEP-27 isolation, immutable -MNxxxx- wire identity, and
-      whitelist compliance specification before filing a tracker compliance report.
+      monarr-bt now lives in its own standalone repository. File native BitTorrent
+      engine, BEP-27, and tracker-whitelist issues in getmonarr/monarr-bt.

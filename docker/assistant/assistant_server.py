@@ -4,6 +4,7 @@
 from collections import deque
 import copy
 import fcntl
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
@@ -13,6 +14,7 @@ import queue
 import re
 import select
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -329,10 +331,154 @@ def run_cmd(cmd, cwd=None, timeout=60, extra_env=None):
 _BLOCKED_METADATA_HOSTS = frozenset(
     {
         "169.254.169.254",
+        "100.100.100.200",
         "fd00:ec2::254",
         "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+        "instance-data.ec2.internal",
     }
 )
+
+_METADATA_NETWORKS = (
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.100.100.200/32"),
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("fd00:ec2::254/128"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("::/128"),
+)
+
+_PRIVATE_OR_SPECIAL_NETWORKS = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.0.0.0/24"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("198.18.0.0/15"),
+    ipaddress.ip_network("224.0.0.0/4"),
+    ipaddress.ip_network("240.0.0.0/4"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("ff00::/8"),
+    ipaddress.ip_network("fd00:ec2::254/128"),
+)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect handler preventing 30x SSRF pivots."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            "HTTP redirects are blocked by SSRF policy",
+            headers,
+            fp,
+        )
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+
+
+def _normalize_ip(ip_obj):
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return ip_obj.ipv4_mapped
+        if ip_obj.sixtofour is not None:
+            return ip_obj.sixtofour
+    return ip_obj
+
+
+def _is_metadata_ip(ip_obj):
+    norm = _normalize_ip(ip_obj)
+    if norm.is_link_local or norm.is_unspecified:
+        return True
+    return any(norm.version == net.version and norm in net for net in _METADATA_NETWORKS)
+
+
+def _is_blocked_webhook_ip(ip_obj):
+    norm = _normalize_ip(ip_obj)
+    if (
+        _is_metadata_ip(norm)
+        or norm.is_private
+        or norm.is_loopback
+        or norm.is_reserved
+        or norm.is_multicast
+        or not norm.is_global
+    ):
+        return True
+    return any(norm.version == net.version and norm in net for net in _PRIVATE_OR_SPECIAL_NETWORKS)
+
+
+def _validate_http_url_error(url, field_name, *, allow_private):
+    if not isinstance(url, str) or not url:
+        return f"{field_name} must be a non-empty string"
+    if len(url) > 500:
+        return f"{field_name} exceeds 500 character limit"
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        return f"{field_name} must not contain whitespace or control characters"
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError as exc:
+        return f"invalid {field_name}: {exc}"
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return f"{field_name} must use http:// or https://"
+    if port == 0:
+        return f"{field_name} must not use port 0"
+    eff_port = port if port is not None else (443 if scheme == "https" else 80)
+    host = (parsed.hostname or "").strip().rstrip(".").lower()
+    if not host or not parsed.netloc:
+        return f"{field_name} must include a host"
+    if host in _BLOCKED_METADATA_HOSTS or host.endswith(".metadata.google.internal"):
+        return f"{field_name} host is blocked"
+    if not allow_private and (host == "localhost" or host.endswith(".localhost")):
+        return f"{field_name} host resolves to loopback/private address"
+
+    ip_literal = None
+    try:
+        ip_literal = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        ip_literal = None
+
+    if ip_literal is not None:
+        if allow_private:
+            if _is_metadata_ip(ip_literal):
+                return f"{field_name} host is a blocked metadata/link-local IP"
+        elif _is_blocked_webhook_ip(ip_literal):
+            return f"{field_name} host must be a public IP address"
+        return None
+
+    try:
+        infos = socket.getaddrinfo(host, eff_port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        return f"{field_name} host could not be resolved: {exc}"
+    if not infos:
+        return f"{field_name} host resolved to no addresses"
+
+    for info in infos:
+        sockaddr = info[4]
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            return f"{field_name} resolved to invalid IP address"
+        if allow_private:
+            if _is_metadata_ip(resolved_ip):
+                return f"{field_name} resolves to a blocked metadata/link-local IP"
+        elif _is_blocked_webhook_ip(resolved_ip):
+            return f"{field_name} resolves to a blocked private/loopback/metadata IP"
+    return None
 
 
 def _sanitize_header_value(val):
@@ -340,39 +486,113 @@ def _sanitize_header_value(val):
 
 
 def _alert_webhook_url_error(url):
-    if not isinstance(url, str) or not url:
-        return "alert_webhook_url must be a non-empty string"
-    if len(url) > 500:
-        return "alert_webhook_url exceeds 500 character limit"
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
-        return "alert_webhook_url must not contain whitespace or control characters"
-    try:
-        parsed = urllib.parse.urlsplit(url)
-        _ = parsed.port
-    except ValueError as exc:
-        return f"invalid alert_webhook_url: {exc}"
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in ("http", "https"):
-        return "alert_webhook_url must use http:// or https://"
-    host = (parsed.hostname or "").strip().rstrip(".").lower()
-    if not host or not parsed.netloc:
-        return "alert_webhook_url must include a host"
-    if host in _BLOCKED_METADATA_HOSTS or host.endswith(".metadata.google.internal"):
-        return "alert_webhook_url host is blocked"
-    try:
-        ip_obj = ipaddress.ip_address(host)
-        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
-            ip_obj = ip_obj.ipv4_mapped
-        if str(ip_obj) in _BLOCKED_METADATA_HOSTS:
-            return "alert_webhook_url host is blocked"
-    except ValueError:
-        pass
-    return None
+    """Allow public http(s) URLs up to 500 chars; reject private, loopback, link-local, and metadata IPs."""
+    return _validate_http_url_error(url, "alert_webhook_url", allow_private=False)
+
+
+def _ollama_url_error(url):
+    """Allow http(s) URLs up to 500 chars (incl. loopback/LAN); reject port 0 and cloud metadata IPs."""
+    return _validate_http_url_error(url, "ollama_url", allow_private=True)
 
 
 def _validate_alert_webhook_url(url):
-    """Allow http(s) LAN/remote URLs up to 500 chars without CRLF/whitespace or cloud metadata hosts."""
     return _alert_webhook_url_error(url) is None
+
+
+def _validate_ollama_url(url):
+    return _ollama_url_error(url) is None
+
+
+def _safe_urlopen(req, timeout=5.0, *, allow_private=False, field_name="url"):
+    url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+    err = _validate_http_url_error(url, field_name, allow_private=allow_private)
+    if err:
+        raise ValueError(err)
+    return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
+
+
+def _get_assistant_auth_token():
+    return os.environ.get("ASSISTANT_AUTH_TOKEN", "").strip()
+
+
+def _get_header_ci(headers, name):
+    if headers is None:
+        return ""
+    if hasattr(headers, "get") and not isinstance(headers, dict):
+        val = headers.get(name)
+        return str(val).strip() if val is not None else ""
+    target = name.lower()
+    for k, v in headers.items():
+        if str(k).lower() == target:
+            return str(v).strip() if v is not None else ""
+    return ""
+
+
+def _parse_host_header(raw_host):
+    h = (raw_host or "").strip()
+    if not h or any(ch.isspace() or ch in "/\\@" or ord(ch) < 0x20 for ch in h):
+        return None
+    if h.startswith("["):
+        end = h.find("]")
+        if end == -1:
+            return None
+        host = h[1:end].lower()
+        rest = h[end + 1 :]
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return None
+            port = int(rest[1:])
+            if port < 1 or port > 65535:
+                return None
+        return host or None
+    if h.count(":") == 1:
+        host_part, port_part = h.split(":", 1)
+        if not port_part.isdigit():
+            return None
+        port = int(port_part)
+        if port < 1 or port > 65535:
+            return None
+        return host_part.rstrip(".").lower() or None
+    if ":" in h:
+        return None
+    return h.rstrip(".").lower() or None
+
+
+def _allowed_hosts_set():
+    allowed = {"localhost", "127.0.0.1", "::1"}
+    bind_host, _, _ = BIND_ADDR.rpartition(":")
+    bh = (bind_host or "").strip().strip("[]").rstrip(".").lower()
+    if bh and bh not in ("0.0.0.0", "::", "*"):
+        allowed.add(bh)
+    extra = os.environ.get("ASSISTANT_ALLOWED_HOSTS", "")
+    for item in extra.split(","):
+        cleaned = item.strip().strip("[]").rstrip(".").lower()
+        if cleaned:
+            allowed.add(cleaned)
+    return allowed
+
+
+def _is_allowed_host(headers):
+    parsed = _parse_host_header(_get_header_ci(headers, "Host"))
+    if not parsed:
+        return False
+    return parsed in _allowed_hosts_set()
+
+
+def _is_authorized(headers):
+    expected = _get_assistant_auth_token()
+    if not expected:
+        return False
+    auth = _get_header_ci(headers, "Authorization")
+    if not auth:
+        return False
+    parts = auth.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return False
+    supplied = parts[1].strip()
+    if not supplied:
+        return False
+    return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
 
 
 def _redact_alert_webhook_url(url):
@@ -401,7 +621,15 @@ def _get_alert_webhook_token():
     return os.environ.get("ALERT_WEBHOOK_TOKEN", "").strip()
 
 
-def _post_alert_request(url, body_bytes, content_type, timeout=5.0, headers=None, parse_json=False):
+def _post_alert_request(
+    url,
+    body_bytes,
+    content_type,
+    timeout=5.0,
+    headers=None,
+    parse_json=False,
+    allow_private=False,
+):
     req_headers = {"Content-Type": _sanitize_header_value(content_type)}
     if headers:
         for k, v in headers.items():
@@ -416,7 +644,12 @@ def _post_alert_request(url, body_bytes, content_type, timeout=5.0, headers=None
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _safe_urlopen(
+            req,
+            timeout=timeout,
+            allow_private=allow_private,
+            field_name="alert_webhook_url",
+        ) as resp:
             raw = resp.read().decode("utf-8", "replace")
             if parse_json:
                 try:
@@ -430,7 +663,7 @@ def _post_alert_request(url, body_bytes, content_type, timeout=5.0, headers=None
         return 0, {"ok": False, "error": str(exc)}
 
 
-def post_json(url, payload, timeout=4.0, headers=None):
+def post_json(url, payload, timeout=4.0, headers=None, allow_private=False):
     data = json.dumps(payload).encode("utf-8")
     return _post_alert_request(
         url,
@@ -439,13 +672,14 @@ def post_json(url, payload, timeout=4.0, headers=None):
         timeout=timeout,
         headers=headers,
         parse_json=True,
+        allow_private=allow_private,
     )
 
 
-def get_json(url, timeout=2.5):
+def get_json(url, timeout=2.5, allow_private=True):
     req = urllib.request.Request(url, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _safe_urlopen(req, timeout=timeout, allow_private=allow_private) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8", "replace"))
     except Exception as exc:
         return 0, {"error": str(exc)}
@@ -526,7 +760,9 @@ def binary_version(path):
 
 def probe_ollama(ollama_url):
     url = (ollama_url or DEFAULT_OLLAMA_URL).rstrip("/")
-    status, data = get_json(f"{url}/api/tags", timeout=2.0)
+    if _ollama_url_error(url):
+        return False, [], find_bin("ollama") is not None
+    status, data = get_json(f"{url}/api/tags", timeout=2.0, allow_private=True)
     reachable = status == 200 and isinstance(data, dict)
     models = []
     if reachable:
@@ -909,6 +1145,9 @@ def run_backend_prompt(prompt, mode="summarize", cwd=None, timeout=90):
         if mode == "repair":
             return False, "", "Automated code repair requires a coding CLI (`agy`, `claude`, or `codex`); Ollama supports diagnostics & IRC summaries.", False, backend, model
         base_url = (cfg.get("ollama_url") or DEFAULT_OLLAMA_URL).rstrip("/")
+        url_err = _ollama_url_error(base_url)
+        if url_err:
+            return False, "", f"Invalid Ollama URL: {url_err}", False, backend, model
         payload = json.dumps({"model": model, "prompt": prompt, "stream": False}).encode("utf-8")
         req = urllib.request.Request(
             f"{base_url}/api/generate",
@@ -917,7 +1156,7 @@ def run_backend_prompt(prompt, mode="summarize", cwd=None, timeout=90):
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _safe_urlopen(req, timeout=timeout, allow_private=True, field_name="ollama_url") as resp:
                 body = json.loads(resp.read().decode("utf-8", "replace"))
             txt = (body.get("response") or "").strip()
             if txt:
@@ -1193,7 +1432,6 @@ def extract_pr_number(pr_url):
 
 
 _HIGH_BLAST_PREFIXES = (
-    "crates/monarr-bt/",
     "crates/monarr-db/migrations",
     "crates/monarr-guardian/",
     "bin/monarr/src/runtime.rs",
@@ -1331,6 +1569,7 @@ def _clear_incident_tv_alerts(inc):
                 f"{base_url}/v1/alerts/{cand}/clear",
                 {},
                 timeout=5,
+                allow_private=True,
             )
             if tv_status != 200:
                 log_event(
@@ -1370,6 +1609,7 @@ def _dispatch_alert(alert_payload):
             tv_status, tv_resp = post_json(
                 f"{TV_GATEWAY_URL.rstrip('/')}/v1/alerts",
                 alert_payload,
+                allow_private=True,
             )
             tv_sent = 200 <= int(tv_status or 0) < 300
             if not tv_sent:
@@ -2226,8 +2466,15 @@ def handle_incident_merge(inc_id, req):
             "error": "PR is not verified_pass for the requested head_sha (fail-closed)",
         }
 
-    blast = inc.get("blast_radius") or classify_blast_radius(inc.get("changed_files"))
-    if not auto_merge and blast == "high" and confirm_phrase != f"merge #{pr_num}":
+    _blast_rank = {"low": 0, "medium": 1, "high": 2}
+    stored_blast = str(inc.get("blast_radius") or "low").strip().lower()
+    computed_blast = classify_blast_radius(inc.get("changed_files"))
+    blast = (
+        stored_blast
+        if _blast_rank.get(stored_blast, 0) >= _blast_rank.get(computed_blast, 0)
+        else computed_blast
+    )
+    if blast == "high" and confirm_phrase != f"merge #{pr_num}":
         return 400, {
             "ok": False,
             "error": f"High blast-radius PR requires confirm_phrase='merge #{pr_num}'",
@@ -2623,6 +2870,12 @@ def handle_install_backend(req):
     backend = str(req.get("backend") or "").strip().lower()
     if backend not in BACKEND_DEFAULTS:
         return 400, {"ok": False, "error": "backend must be one of: agy, claude, codex, ollama"}
+    if backend == "ollama" and req.get("ollama_url") is not None:
+        raw_ollama = str(req.get("ollama_url") or "").strip().rstrip("/")
+        if raw_ollama:
+            url_err = _ollama_url_error(raw_ollama)
+            if url_err:
+                return 400, {"ok": False, "error": url_err}
 
     with _INSTALL_LOCK:
         if _INSTALL_JOB["status"] == "running":
@@ -2756,6 +3009,9 @@ def handle_ollama_pull(req):
     url = str(req.get("ollama_url") or cfg.get("ollama_url") or DEFAULT_OLLAMA_URL).rstrip("/")
     if not model:
         return 400, {"ok": False, "error": "model is required"}
+    url_err = _ollama_url_error(url)
+    if url_err:
+        return 400, {"ok": False, "error": url_err}
 
     with _INSTALL_LOCK:
         if _INSTALL_JOB["status"] == "running":
@@ -2782,7 +3038,7 @@ def handle_ollama_pull(req):
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(http_req, timeout=600) as resp:
+            with _safe_urlopen(http_req, timeout=600, allow_private=True, field_name="ollama_url") as resp:
                 last_status = ""
                 for raw_line in resp:
                     line = raw_line.decode("utf-8", "replace").strip()
@@ -3232,8 +3488,16 @@ def handle_update_config(req):
         cfg["model"] = str(req["model"]).strip()[:120]
     if req.get("repair_model"):
         cfg["repair_model"] = str(req["repair_model"]).strip()[:120]
-    if req.get("ollama_url"):
-        cfg["ollama_url"] = str(req["ollama_url"]).strip().rstrip("/")
+    if "ollama_url" in req and req["ollama_url"] is not None:
+        raw_ollama = req["ollama_url"]
+        if not isinstance(raw_ollama, str):
+            return 400, {"ok": False, "error": "ollama_url must be a string"}
+        cleaned_ollama = raw_ollama.strip().rstrip("/")
+        if cleaned_ollama:
+            url_err = _ollama_url_error(cleaned_ollama)
+            if url_err:
+                return 400, {"ok": False, "error": url_err}
+            cfg["ollama_url"] = cleaned_ollama
     if "auto_triage_enabled" in req and req["auto_triage_enabled"] is not None:
         cfg["auto_triage_enabled"] = bool(req["auto_triage_enabled"])
     if "auto_repair_enabled" in req and req["auto_repair_enabled"] is not None:
@@ -3290,17 +3554,39 @@ MAX_JSON_BODY_BYTES = 256 * 1024
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
-    def _send_json(self, code, payload):
+    def _send_json(self, code, payload, extra_headers=None):
         raw = json.dumps(payload).encode("utf-8")
         try:
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
             self.end_headers()
             self.wfile.write(raw)
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def _require_host(self):
+        if not _is_allowed_host(self.headers):
+            self._send_json(403, {"ok": False, "error": "forbidden_host"})
+            return False
+        return True
+
+    def _require_auth(self):
+        if not _is_authorized(self.headers):
+            self._send_json(
+                401,
+                {"ok": False, "error": "unauthorized"},
+                extra_headers={"WWW-Authenticate": "Bearer"},
+            )
+            return False
+        return True
 
     def _read_json(self):
         raw_len = self.headers.get("Content-Length")
@@ -3333,9 +3619,16 @@ class Handler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self):
+        if not self._require_host():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
+        if path == "/healthz":
+            self._send_json(200, {"status": "ok"})
+            return
+        if not self._require_auth():
+            return
         if path == "/health":
             self._send_json(200, health_payload())
             return
@@ -3356,6 +3649,10 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(404, {"ok": False, "error": "not_found"})
 
     def do_POST(self):
+        if not self._require_host():
+            return
+        if not self._require_auth():
+            return
         path = urllib.parse.urlparse(self.path).path
         try:
             body = self._read_json()
@@ -3448,5 +3745,11 @@ if __name__ == "__main__":
         auto_merge_enabled=bool(load_config().get("auto_merge_enabled", DEFAULT_AUTO_MERGE_ENABLED)),
         zombie_swept=bool(swept),
     )
+    if not _get_assistant_auth_token():
+        log_event(
+            "warn",
+            "assistant_auth_token_missing",
+            detail="ASSISTANT_AUTH_TOKEN is unset; all endpoints except /healthz will fail closed with 401.",
+        )
     server = ThreadingHTTPServer((host or "127.0.0.1", int(port_str or "8788")), Handler)
     server.serve_forever()

@@ -34,8 +34,16 @@ RUN curl -fsSL https://antigravity.google/cli/install.sh | bash \
     && /home/agent/.local/bin/agy --version
 
 USER root
-COPY agy-guard /usr/local/bin/agy-guard
+# Copy optional local `agy-guard` (gitignored) when present; otherwise install a safe passthrough wrapper
+# so `docker build docker/assistant` succeeds from a clean repository checkout.
+COPY assistant_server.py agy-guar[d] /tmp/assistant-ctx/
 RUN cp /home/agent/.local/bin/agy /usr/local/bin/agy \
+    && if [ -f /tmp/assistant-ctx/agy-guard ]; then \
+         cp /tmp/assistant-ctx/agy-guard /usr/local/bin/agy-guard; \
+       else \
+         printf '#!/usr/bin/env sh\nexec /usr/local/bin/agy "$@"\n' > /usr/local/bin/agy-guard; \
+       fi \
+    && rm -rf /tmp/assistant-ctx \
     && chmod 755 /usr/local/bin/agy /usr/local/bin/agy-guard \
     && rm -rf /home/agent/.local/bin/agy \
     && mkdir -p /home/agent/.local/bin /home/agent/.monarr-assistant /home/agent/repo /home/agent/worktrees \

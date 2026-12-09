@@ -325,7 +325,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
 
         self.assertEqual(assistant_server.classify_blast_radius(["README.md"]), "low")
         self.assertEqual(assistant_server.classify_blast_radius(["crates/monarr-indexers/src/btn_rpc.rs"]), "medium")
-        self.assertEqual(assistant_server.classify_blast_radius(["crates/monarr-bt/src/swarm.rs"]), "high")
+        self.assertEqual(assistant_server.classify_blast_radius(["crates/monarr-clients/src/qbit_sync.rs"]), "high")
 
     def test_verification_sha_check_and_fail_closed_merge(self):
         _, p1 = assistant_server.handle_auto_remediate(
@@ -344,7 +344,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
             pr_number=42,
             pr_url="https://github.com/getmonarr/monarr/pull/42",
             head_sha="sha-111",
-            changed_files=["crates/monarr-bt/src/swarm.rs"],
+            changed_files=["crates/monarr-clients/src/qbit_sync.rs"],
             blast_radius="high",
         )
 
@@ -365,8 +365,8 @@ class AssistantAutoRemediateTests(unittest.TestCase):
                 "head_sha": "sha-111",
                 "status": "pass",
                 "runner": "mac-verifier",
-                "summary": "cargo test -p monarr-bt passed",
-                "tests_run": ["cargo test -p monarr-bt"],
+                "summary": "cargo test -p monarr-clients passed",
+                "tests_run": ["cargo test -p monarr-clients"],
             },
         )
         self.assertEqual(c_ok_ver, 200)
@@ -472,8 +472,8 @@ class AssistantAutoRemediateTests(unittest.TestCase):
             pr_number=88,
             pr_url="https://github.com/getmonarr/monarr/pull/88",
             head_sha="sha-auto-88",
-            changed_files=["crates/monarr-bt/src/swarm.rs"],
-            blast_radius="high",
+            changed_files=["crates/monarr-ui/src/views/overview.rs"],
+            blast_radius="medium",
         )
 
         fake_repo = os.path.join(self.cfg_dir, "repo")
@@ -493,7 +493,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
             sync_calls.append(True)
             return True, "merge-auto-8", ""
 
-        # Enable auto_merge_enabled in config; zero-HIL auto-merge must work without confirm_phrase.
+        # Enable auto_merge_enabled in config; zero-HIL auto-merge works for low/medium blast radius.
         cfg = assistant_server.load_config()
         cfg["auto_merge_enabled"] = True
         assistant_server.save_config(cfg)
@@ -509,7 +509,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
                     "auto_merge": True,
                     "runner": "mac-verifier",
                     "summary": "All checks passed",
-                    "tests_run": ["cargo test -p monarr-bt"],
+                    "tests_run": ["cargo test -p monarr-clients"],
                 },
             )
         self.assertEqual(c_ver, 200)
@@ -536,7 +536,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
             pr_number=89,
             pr_url="https://github.com/getmonarr/monarr/pull/89",
             head_sha="sha-auto-89",
-            changed_files=["crates/monarr-bt/src/swarm.rs"],
+            changed_files=["crates/monarr-clients/src/qbit_sync.rs"],
             blast_radius="high",
         )
         cfg = assistant_server.load_config()
@@ -675,33 +675,38 @@ class AssistantAutoRemediateTests(unittest.TestCase):
             def address_string(self):
                 return "127.0.0.1"
 
-        # Oversized -> 413
-        h_big = FakeHandler(
-            "POST",
-            "/v1/config",
-            {"Content-Length": str(256 * 1024 + 1)},
-            b"{}",
-        )
-        h_big.do_POST()
-        self.assertEqual(h_big.responses[-1], 413)
+        auth_headers = {
+            "Host": "127.0.0.1:8788",
+            "Authorization": "Bearer test-assistant-secret",
+        }
+        with patch.dict(os.environ, {"ASSISTANT_AUTH_TOKEN": "test-assistant-secret"}):
+            # Oversized -> 413
+            h_big = FakeHandler(
+                "POST",
+                "/v1/config",
+                {**auth_headers, "Content-Length": str(256 * 1024 + 1)},
+                b"{}",
+            )
+            h_big.do_POST()
+            self.assertEqual(h_big.responses[-1], 413)
 
-        # Negative Content-Length -> 400
-        h_neg = FakeHandler("POST", "/v1/config", {"Content-Length": "-5"}, b"")
-        h_neg.do_POST()
-        self.assertEqual(h_neg.responses[-1], 400)
+            # Negative Content-Length -> 400
+            h_neg = FakeHandler("POST", "/v1/config", {**auth_headers, "Content-Length": "-5"}, b"")
+            h_neg.do_POST()
+            self.assertEqual(h_neg.responses[-1], 400)
 
-        # Malformed JSON -> 400
-        bad_bytes = b"{not-json"
-        h_bad = FakeHandler(
-            "POST",
-            "/v1/config",
-            {"Content-Length": str(len(bad_bytes))},
-            bad_bytes,
-        )
-        h_bad.do_POST()
-        self.assertEqual(h_bad.responses[-1], 400)
-        resp_body = json.loads(h_bad.wfile.getvalue().decode("utf-8"))
-        self.assertFalse(resp_body["ok"])
+            # Malformed JSON -> 400
+            bad_bytes = b"{not-json"
+            h_bad = FakeHandler(
+                "POST",
+                "/v1/config",
+                {**auth_headers, "Content-Length": str(len(bad_bytes))},
+                bad_bytes,
+            )
+            h_bad.do_POST()
+            self.assertEqual(h_bad.responses[-1], 400)
+            resp_body = json.loads(h_bad.wfile.getvalue().decode("utf-8"))
+            self.assertFalse(resp_body["ok"])
 
     def test_agy_429_resource_exhausted_retries_once_with_fallback_model(self):
         # 1) Diagnose model hits RESOURCE_EXHAUSTED (error_code: 429) -> retries once on distinct fallback
@@ -801,7 +806,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         post_calls = []
         logged_events = []
 
-        def fake_post(url, payload, timeout=4.0):
+        def fake_post(url, payload, timeout=4.0, **_kw):
             post_calls.append((url, payload, timeout))
             if "fail-alert" in url:
                 return 500, {"error": "gateway error"}
@@ -962,7 +967,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
             sync_spy.append(res)
             return res
 
-        def fake_post(url, payload, timeout=4.0):
+        def fake_post(url, payload, timeout=4.0, **_kw):
             self.assertFalse(assistant_server._INCIDENTS_LOCK.locked())
             post_calls.append((url, payload, timeout))
             return 200, {"ok": True}
@@ -1094,7 +1099,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
                 return 1, "", "not logged in"
             return orig_run_cmd(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env)
 
-        def capture_post(url, payload, timeout=4.0):
+        def capture_post(url, payload, timeout=4.0, **_kw):
             self.assertFalse(assistant_server._INCIDENTS_LOCK.locked())
             posted_alerts.append((url, payload, timeout))
             return 200, {"ok": True, "id": payload.get("id")}
@@ -1180,7 +1185,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         )
         clear_urls = []
 
-        def capture_clear(url, payload, timeout=4.0):
+        def capture_clear(url, payload, timeout=4.0, **_kw):
             self.assertFalse(assistant_server._INCIDENTS_LOCK.locked())
             clear_urls.append(url)
             return 200, {"ok": True}
@@ -1324,15 +1329,19 @@ class AssistantAutoRemediateTests(unittest.TestCase):
             "severity": "action_required",
         }
 
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            return [(2, 1, 6, "", ("93.184.216.34", port or 443))]
+
         with patch.object(assistant_server, "find_agy_bin", return_value=None), \
              patch.object(assistant_server, "find_bin", return_value=None), \
              patch.object(assistant_server, "probe_ollama", return_value=(False, [], False)), \
-             patch("urllib.request.urlopen", side_effect=fake_urlopen):
-            # 1. webhook with Bearer token
+             patch.object(assistant_server.socket, "getaddrinfo", side_effect=fake_getaddrinfo), \
+             patch.object(assistant_server._NO_REDIRECT_OPENER, "open", side_effect=fake_urlopen):
+            # 1. webhook with Bearer token (public host)
             c1, _ = assistant_server.handle_update_config(
                 {
                     "alert_route_mode": "webhook",
-                    "alert_webhook_url": "http://127.0.0.1:9000/hook",
+                    "alert_webhook_url": "https://hooks.example.org/hook",
                     "alert_webhook_token": "tok-webhook-123",
                 }
             )
@@ -1342,7 +1351,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
             self.assertTrue(d1["routed"])
             self.assertEqual(d1["route_mode"], "webhook")
             self.assertEqual(d1["route_status"], 200)
-            self.assertEqual(requests_seen[-1]["url"], "http://127.0.0.1:9000/hook")
+            self.assertEqual(requests_seen[-1]["url"], "https://hooks.example.org/hook")
             self.assertEqual(requests_seen[-1]["headers"]["authorization"], "Bearer tok-webhook-123")
             self.assertEqual(json.loads(requests_seen[-1]["body"].decode("utf-8")), payload)
 
@@ -1350,7 +1359,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
             c2, _ = assistant_server.handle_update_config(
                 {
                     "alert_route_mode": "homeassistant",
-                    "alert_webhook_url": "http://192.168.1.25:8123/api/services/notify/mobile",
+                    "alert_webhook_url": "https://ha.example.org:8123/api/services/notify/mobile",
                     "alert_webhook_token": "",
                 }
             )
@@ -1418,21 +1427,34 @@ class AssistantAutoRemediateTests(unittest.TestCase):
             self.assertEqual(len(requests_seen), count_before)
 
     def test_alert_config_validation_and_token_redaction(self):
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            return [(2, 1, 6, "", ("93.184.216.34", port or 443))]
+
         with patch.object(assistant_server, "find_agy_bin", return_value=None), \
              patch.object(assistant_server, "find_bin", return_value=None), \
-             patch.object(assistant_server, "probe_ollama", return_value=(False, [], False)):
+             patch.object(assistant_server, "probe_ollama", return_value=(False, [], False)), \
+             patch.object(assistant_server.socket, "getaddrinfo", side_effect=fake_getaddrinfo):
             # Invalid route mode -> 400
             c_mode, _ = assistant_server.handle_update_config({"alert_route_mode": "slack"})
             self.assertEqual(c_mode, 400)
 
-            # Invalid / SSRF metadata / CRLF URLs -> 400
+            # Invalid / SSRF metadata / private / loopback / port-0 / CRLF URLs -> 400
             bad_urls = [
                 "ftp://example.com/hook",
                 "file:///etc/passwd",
                 "javascript:alert(1)",
                 "http://169.254.169.254/latest/meta-data/",
+                "http://169.254.12.34/link-local",
+                "http://100.100.100.200/latest/meta-data/",
                 "http://[fd00:ec2::254]/latest/meta-data/",
                 "http://[::ffff:169.254.169.254]/latest",
+                "http://127.0.0.1:8123/api/services/notify/app",
+                "http://[::1]:8123/hook",
+                "http://localhost:8123/hook",
+                "http://10.0.0.5/hook",
+                "http://172.16.0.5/hook",
+                "https://192.168.1.44:8443/hook",
+                "https://example.com:0/hook",
                 "https://metadata.google.internal/computeMetadata/v1/",
                 "https://example.com/hook\r\nX-Injected: 1",
                 "https://example.com/hook\n",
@@ -1448,27 +1470,19 @@ class AssistantAutoRemediateTests(unittest.TestCase):
             c_tok, _ = assistant_server.handle_update_config({"alert_webhook_token": "abc\r\ndef"})
             self.assertEqual(c_tok, 400)
 
-            # LAN/loopback allowed, userinfo/query redacted, token write-only
-            c_lan, _ = assistant_server.handle_update_config(
-                {
-                    "alert_route_mode": "homeassistant",
-                    "alert_webhook_url": "http://127.0.0.1:8123/api/services/notify/app",
-                }
-            )
-            self.assertEqual(c_lan, 200)
-
+            # Public URL allowed, userinfo/query redacted, token write-only
             secret_tok = "super-write-only-webhook-token-999"
             c_ok, cfg_resp = assistant_server.handle_update_config(
                 {
                     "alert_route_mode": "webhook",
-                    "alert_webhook_url": "https://user:pass@192.168.1.44:8443/hook?token=urlleak#frag",
+                    "alert_webhook_url": "https://user:pass@93.184.216.34:8443/hook?token=urlleak#frag",
                     "alert_webhook_token": secret_tok,
                 }
             )
             self.assertEqual(c_ok, 200)
             hlth_resp = assistant_server.health_payload()
             for snap in (cfg_resp, hlth_resp):
-                self.assertEqual(snap["alert_webhook_url"], "https://192.168.1.44:8443/hook")
+                self.assertEqual(snap["alert_webhook_url"], "https://93.184.216.34:8443/hook")
                 self.assertTrue(snap["alert_webhook_token_configured"])
                 self.assertNotIn("alert_webhook_token", snap)
                 serialized = json.dumps(snap)
@@ -1483,6 +1497,217 @@ class AssistantAutoRemediateTests(unittest.TestCase):
             self.assertEqual(c_clr, 200)
             self.assertEqual(clr_resp["alert_webhook_url"], "")
             self.assertFalse(clr_resp["alert_webhook_token_configured"])
+
+    def test_http_auth_fail_closed_and_host_header_guard(self):
+        class FakeHandler(assistant_server.Handler):
+            def __init__(self, method, path, headers, body_bytes=b""):
+                self.command = method
+                self.path = path
+                self.headers = headers
+                self.rfile = io.BytesIO(body_bytes)
+                self.wfile = io.BytesIO()
+                self.responses = []
+                self.sent_headers = {}
+                self.request_version = "HTTP/1.1"
+                self.close_connection = True
+
+            def send_response(self, code, message=None):
+                self.responses.append(code)
+
+            def send_header(self, keyword, value):
+                self.sent_headers[keyword.lower()] = value
+
+            def end_headers(self):
+                pass
+
+            def address_string(self):
+                return "127.0.0.1"
+
+        body = b'{"backend":"agy"}'
+        # 1. Unset ASSISTANT_AUTH_TOKEN fails closed with 401 on POST /v1/config and GET /health
+        with patch.dict(os.environ, {"ASSISTANT_AUTH_TOKEN": ""}):
+            h_unset = FakeHandler(
+                "POST",
+                "/v1/config",
+                {"Host": "127.0.0.1:8788", "Content-Length": str(len(body))},
+                body,
+            )
+            h_unset.do_POST()
+            self.assertEqual(h_unset.responses[-1], 401)
+            self.assertEqual(h_unset.sent_headers.get("www-authenticate"), "Bearer")
+
+            h_health = FakeHandler("GET", "/health", {"Host": "localhost:8788"})
+            h_health.do_GET()
+            self.assertEqual(h_health.responses[-1], 401)
+
+            # Minimal /healthz stays unauthenticated with zero state leakage
+            h_z = FakeHandler("GET", "/healthz", {"Host": "127.0.0.1:8788"})
+            h_z.do_GET()
+            self.assertEqual(h_z.responses[-1], 200)
+            self.assertEqual(json.loads(h_z.wfile.getvalue().decode("utf-8")), {"status": "ok"})
+
+        # 2. Wrong / missing Bearer token -> 401; evil Host -> 403; valid Bearer -> 200
+        with patch.dict(os.environ, {"ASSISTANT_AUTH_TOKEN": "s3cr3t-tok"}):
+            h_missing = FakeHandler("POST", "/v1/config", {"Host": "127.0.0.1:8788"}, body)
+            h_missing.do_POST()
+            self.assertEqual(h_missing.responses[-1], 401)
+
+            h_wrong = FakeHandler(
+                "POST",
+                "/v1/config",
+                {"Host": "[::1]:8788", "Authorization": "Bearer wrong-tok"},
+                body,
+            )
+            h_wrong.do_POST()
+            self.assertEqual(h_wrong.responses[-1], 401)
+
+            h_rebind = FakeHandler(
+                "POST",
+                "/v1/config",
+                {"Host": "attacker.example.com:8788", "Authorization": "Bearer s3cr3t-tok"},
+                body,
+            )
+            h_rebind.do_POST()
+            self.assertEqual(h_rebind.responses[-1], 403)
+
+            with patch.object(assistant_server, "find_agy_bin", return_value=None), \
+                 patch.object(assistant_server, "find_bin", return_value=None), \
+                 patch.object(assistant_server, "probe_ollama", return_value=(False, [], False)):
+                h_ok = FakeHandler(
+                    "POST",
+                    "/v1/config",
+                    {
+                        "Host": "127.0.0.1:8788",
+                        "Authorization": "Bearer s3cr3t-tok",
+                        "Content-Length": str(len(body)),
+                    },
+                    body,
+                )
+                h_ok.do_POST()
+                self.assertEqual(h_ok.responses[-1], 200)
+
+    def test_ollama_url_ssrf_blocks_metadata_and_allows_lan(self):
+        bad_ollama_urls = [
+            "http://169.254.169.254",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://169.254.42.1:11434",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[fd00:ec2::254]:11434",
+            "http://[::ffff:169.254.169.254]:11434",
+            "http://metadata.google.internal",
+            "http://127.0.0.1:0",
+            "ftp://127.0.0.1:11434",
+            "file:///etc/passwd",
+        ]
+        with patch.object(assistant_server, "find_agy_bin", return_value=None), \
+             patch.object(assistant_server, "find_bin", return_value=None), \
+             patch.object(assistant_server, "probe_ollama", return_value=(False, [], False)):
+            for url in bad_ollama_urls:
+                code, _ = assistant_server.handle_update_config({"ollama_url": url})
+                self.assertEqual(code, 400, f"Expected 400 for ollama_url={url!r}")
+                p_code, _ = assistant_server.handle_ollama_pull({"model": "llama3.2", "ollama_url": url})
+                self.assertEqual(p_code, 400, f"Expected 400 on pull for ollama_url={url!r}")
+                i_code, _ = assistant_server.handle_install_backend({"backend": "ollama", "ollama_url": url})
+                self.assertEqual(i_code, 400, f"Expected 400 on install for ollama_url={url!r}")
+
+            # DNS resolving to metadata IP is also rejected
+            with patch.object(
+                assistant_server.socket,
+                "getaddrinfo",
+                return_value=[(2, 1, 6, "", ("169.254.169.254", 11434))],
+            ):
+                code_dns, _ = assistant_server.handle_update_config(
+                    {"ollama_url": "http://rebind.example.org:11434"}
+                )
+                self.assertEqual(code_dns, 400)
+
+            # Loopback & LAN RFC1918 remain valid for Ollama
+            for ok_url in ("http://127.0.0.1:11434", "http://192.168.1.50:11434"):
+                code_ok, _ = assistant_server.handle_update_config({"ollama_url": ok_url})
+                self.assertEqual(code_ok, 200, f"Expected 200 for ollama_url={ok_url!r}")
+
+    def test_webhook_dns_rebinding_and_http_redirects_blocked(self):
+        # 1. Domain resolving to private/loopback/metadata IP is rejected
+        for private_ip in ("127.0.0.1", "10.0.0.1", "192.168.1.10", "169.254.169.254", "100.100.100.200"):
+            with patch.object(
+                assistant_server.socket,
+                "getaddrinfo",
+                return_value=[(2, 1, 6, "", (private_ip, 443))],
+            ):
+                code, _ = assistant_server.handle_update_config(
+                    {"alert_webhook_url": "https://rebind.example.org/hook"}
+                )
+                self.assertEqual(code, 400, f"Expected 400 when DNS returns {private_ip}")
+                st, resp = assistant_server._post_alert_request(
+                    "https://rebind.example.org/hook", b"{}", "application/json"
+                )
+                self.assertEqual(st, 0)
+                self.assertFalse(resp["ok"])
+
+        # 2. _NoRedirectHandler rejects 302 redirect outright (never follows to internal target)
+        handler = assistant_server._NoRedirectHandler()
+        req = assistant_server.urllib.request.Request("https://hooks.example.org/hook")
+        with self.assertRaises(assistant_server.urllib.error.HTTPError) as ctx:
+            handler.redirect_request(
+                req,
+                io.BytesIO(b""),
+                302,
+                "Found",
+                {"Location": "http://169.254.169.254/latest/meta-data/"},
+                "http://169.254.169.254/latest/meta-data/",
+            )
+        self.assertEqual(ctx.exception.code, 302)
+        self.assertIn("SSRF", str(ctx.exception.reason))
+
+    def test_auto_merge_cannot_bypass_high_blast_confirm_phrase(self):
+        _, p1 = assistant_server.handle_auto_remediate(
+            {
+                "fingerprint": "runtime:high-blast-no-bypass",
+                "severity": "error",
+                "event_type": "tracing_error",
+                "title": "High-blast client change",
+                "async_mode": True,
+            }
+        )
+        inc_id = p1["incident"]["id"]
+        assistant_server._update_incident(
+            inc_id,
+            status="pr_open",
+            pr_number=91,
+            pr_url="https://github.com/getmonarr/monarr/pull/91",
+            head_sha="sha-high-91",
+            changed_files=["crates/monarr-clients/src/qbit_sync.rs"],
+            blast_radius="low",  # even if stale cached blast_radius is lower
+        )
+        cfg = assistant_server.load_config()
+        cfg["auto_merge_enabled"] = True
+        assistant_server.save_config(cfg)
+
+        # Verification auto-merge MUST NOT merge high-blast PR without confirm_phrase
+        with patch.object(assistant_server, "run_cmd") as mock_cmd:
+            c_ver, body = assistant_server.handle_incident_verification(
+                inc_id,
+                {
+                    "head_sha": "sha-high-91",
+                    "status": "pass",
+                    "auto_merge": True,
+                    "runner": "mac-verifier",
+                    "summary": "Passed",
+                },
+            )
+            self.assertEqual(c_ver, 200)
+            self.assertEqual(body["incident"]["status"], "verified_pass")
+            self.assertEqual(body["auto_merge"]["status_code"], 400)
+            self.assertIn("confirm_phrase='merge #91'", body["auto_merge"]["error"])
+
+            # Direct merge call with auto_merge=True also blocked without confirm_phrase
+            c_m, m_body = assistant_server.handle_incident_merge(
+                inc_id,
+                {"head_sha": "sha-high-91", "auto_merge": True},
+            )
+            self.assertEqual(c_m, 400)
+            self.assertIn("confirm_phrase='merge #91'", m_body["error"])
+            mock_cmd.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# cargo-deny policy for Monarr & monarr-bt
+# cargo-deny policy for Monarr
 
 [graph]
 all-features = false
@@ -11,6 +11,15 @@ feature-depth = 1
 ignore = [
     { id = "RUSTSEC-2026-0459", reason = "Temporary until MSRV >= 1.89 / rusqlite >= 0.41 (libsqlite3-sys >= 0.39.0); mitigated in Monarr because monarr.db resides in 0700 data_dir with PRAGMA locking_mode = EXCLUSIVE (no untrusted sibling -wal)." },
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained informational advisory; tracked workspace-wide migration to jiff/time." },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained informational advisory (monarr-media); no drop-in upgrade, tracked alongside RUSTSEC-2026-0543 for workspace-wide jiff/time migration." },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained informational advisory (transitive via ab_glyph -> owned_ttf_parser in monarr-arr poster overlays); no drop-in upgrade, tracked for future skrifa/fontations migration." },
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml unmaintained informational advisory (transitive via serde_yaml_ng in monarr-arr/indexers/media); no drop-in upgrade, tracked for pure-Rust YAML (serde-saphyr) migration." },
+    { id = "RUSTSEC-2026-0367", reason = "Non-applicable to Monarr: affects SUID/SGID preservation in ZipArchive::extract()/stream extraction to disk; monarr-postprocess only reads single entries in-memory via ZipArchive::by_index into Vec<u8> (providers.rs:2140-2208). Tracked for zip >= 9.0.5 upgrade." },
+    { id = "RUSTSEC-2026-0368", reason = "Non-applicable to Monarr: affects symlink escape in ZipArchive::extract() to disk; monarr-postprocess never calls extract() or creates symlinks (in-memory ZipArchive::by_index only, providers.rs:2140-2208). Tracked for zip >= 9.0.5 upgrade." },
+    { id = "RUSTSEC-2026-0369", reason = "Non-applicable to Monarr: affects Unix chmod through symlinks in ZipArchive::extract()/ZipStreamReader::extract(); monarr-postprocess never extracts to disk or applies ZIP permissions. Tracked for zip >= 9.0.5 upgrade." },
+    { id = "RUSTSEC-2026-0429", reason = "Non-applicable to Monarr: affects infallible Vec::with_capacity(file.size()) on S_IFLNK inside ZipArchive::extract(); monarr-postprocess never calls extract(), rejects entry.size() > 4 MiB, and bounds reads with .take(MAX_SUBTITLE_BYTES + 1) (providers.rs:2161-2208). Tracked for zip >= 9.0.5 upgrade." },
+    { id = "RUSTSEC-2026-0545", reason = "Non-applicable to Monarr: affects WinZip AES HMAC verification under the aes-crypto feature (by_name_decrypt); Cargo.toml:108 compiles zip with default-features = false, features = [\"deflate\"] only (aes-crypto compiled out). Tracked for zip >= 9.0.5 upgrade." },
+    { id = "RUSTSEC-2026-0548", reason = "Non-applicable to Monarr: affects local-header vs central-directory filename mismatch in ZipStreamReader/read_zipfile_from_stream; monarr-postprocess uses ZipArchive::by_index solely in memory and never extracts using archive filenames. Tracked for zip >= 9.0.5 upgrade." },
 ]
 
 [licenses]

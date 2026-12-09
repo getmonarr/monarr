@@ -77,6 +77,7 @@ jobs:
 
           forbidden_path_res = [
               re.compile(r"^docs/plans/"),
+              re.compile(r"^docs/private-trackers/"),
               re.compile(r"\.(pem|key|db|sqlite|sqlite3)$", re.IGNORECASE),
           ]
           env_re = re.compile(r"(^|/)\.env(\.|$)")

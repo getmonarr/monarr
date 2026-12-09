@@ -13,6 +13,33 @@ updates:
           - "minor"
           - "patch"
 
+  - package-ecosystem: "cargo"
+    directory: "/crates/monarr-ui"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      cargo-ui-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: "docker"
+    directory: "/docker/assistant"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+
+  # Note: /deploy/website/package.json uses only Node.js built-ins (zero npm dependencies or lockfile).
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

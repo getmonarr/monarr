@@ -1,4 +1,20 @@
 <?xml version="1.0"?>
+<!--
+  Unraid Community Applications template for Monarr (pure Rust, MIT/Apache-2.0, zero GPLv3+ binaries bundled).
+
+  Companion qBittorrent v5.3.1 (WebAPI 2.16.2) Sidecar Notes:
+    - Recommended official upstream images (pinned digests in deploy/qbit-release-manifest.json):
+        libtorrent 2.1 (default): qbittorrentofficial/qbittorrent-nox:5.3.1-1@sha256:e1f616788e97894585e831da5a104aa09c6d91526fd00d5d931fff047dc3d8bf
+        libtorrent 1.2 (heavy seeders): qbittorrentofficial/qbittorrent-nox:5.3.1-lt1-1@sha256:ffef2b46308856f7badc5956755114646a33e2ce1d2137cbc4f6fe54a3cc2be5
+    - Same-FS hardlinks: mount the exact same Unraid share (/mnt/user/data -> /data) on BOTH Monarr and qBittorrent.
+    - Graceful shutdown on the qBittorrent container (do NOT change Monarr's 25s timeout):
+        Set Extra Parameters stop timeout to 300s (see Overview below for exact flag; use 1800s / 30m for >5,000 torrents or HDD arrays).
+        If using LinuxServer (LSIO) or hotio qBittorrent containers (s6-overlay), ALSO set
+        S6_KILL_GRACETIME=300000 (ms; 1800000 for 30m) or s6 SIGKILLs qbittorrent-nox after 3s.
+        Never send a second SIGTERM to qBittorrent during shutdown (signalhandler resets to SIG_DFL).
+    - Optional VPN isolation: route ONLY qBittorrent through Gluetun (qmcgaw/gluetun:v3.41.3) while
+      keeping Monarr WebUI, Plex, and LiveTV directly on your LAN.
+-->
 <Container version="2">
   <Name>monarr</Name>
   <Repository>ghcr.io/getmonarr/monarr:latest</Repository>
@@ -9,7 +25,13 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/getmonarr/monarr/issues</Support>
   <Project>https://github.com/getmonarr/monarr</Project>
-  <Overview>Monarr is a single-binary, modular Rust control plane consolidating the *arr media stack, indexer aggregation, dual-mode BitTorrent (native Rust engine + external client adapters for strict-whitelist private trackers), Usenet/NZB, cross-seeding, HnR/hardlink guardianship, Horizon schedule radar, built-in media server, zero-Node.js embedded Web UI, MCP server, and Zero-Config Transition Studio.</Overview>
+  <Overview>Monarr is a single-binary, pure-Rust control plane (MIT/Apache-2.0, zero bundled GPLv3+ binaries) consolidating the *arr media stack, indexer aggregation, tight unmodified qBittorrent v5.3.1 (WebAPI 2.16.2, plus 4.x/5.x fleet, Transmission &amp; Usenet/NZB) integration, cross-seeding, HnR/hardlink guardianship, Horizon schedule radar, built-in media server, zero-Node.js embedded WASM Web UI, MCP server, and Zero-Config Transition Studio.&#xD;
+&#xD;
+Companion qBittorrent v5.3.1 Sidecar Setup:&#xD;
+- Pull an unmodified upstream sidecar (e.g. qbittorrentofficial/qbittorrent-nox:5.3.1-1 for libtorrent 2.1, or 5.3.1-lt1-1 for libtorrent 1.2 heavy seeders; see docs/QBITTORRENT_INTEGRATION.md for pinned SHA-256 digests).&#xD;
+- Hardlinks: mount the identical host root /mnt/user/data -&gt; /data in BOTH Monarr and qBittorrent so imports and cross-seeds stay on one filesystem with zero-copy atomic hardlinks.&#xD;
+- Safe shutdown: on your qBittorrent container, set Extra Parameters --stop-timeout=300 (or --stop-timeout=1800 / 30m for &gt;5,000 torrents or HDD arrays) so tracker event=stopped announces and SQLite torrents.db WAL flush cleanly on a single SIGTERM. On LSIO/hotio (s6-overlay) containers, ALSO set S6_KILL_GRACETIME=300000 (ms; 1800000 for 30m) or s6 SIGKILLs after 3s. Monarr itself only needs --stop-timeout=25 and restarts independently without interrupting seeding.&#xD;
+- VPN isolation: optionally attach ONLY qBittorrent to a Gluetun (v3.41.3) container network so Monarr WebUI, Plex, and LiveTV stay on LAN.</Overview>
   <Category>MediaApp:Video MediaApp:Music MediaApp:Books Downloaders:</Category>
   <WebUI>http://[IP]:[PORT:8787]/</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/getmonarr/monarr/main/docker/unraid/my-monarr.xml</TemplateURL>
@@ -20,16 +42,18 @@
   <DateInstalled/>
   <DonateText/>
   <DonateLink/>
-  <Requires/>
+  <Requires>Optional companion download client: unmodified qBittorrent v5.3.1 sidecar sharing /mnt/user/data -&gt; /data for atomic hardlinks, configured with --stop-timeout=300 (1800 for &gt;5k torrents; plus S6_KILL_GRACETIME on LSIO/hotio images). Set Unraid Settings -&gt; Docker -&gt; Docker stop timeout accordingly if stopping the array.</Requires>
   <Config Name="WebUI &amp; API Port" Target="8787" Default="8787" Mode="tcp" Description="Monarr Web UI, REST/WS API, HTTP MCP (/mcp), and *arr compatibility shims." Type="Port" Display="always" Required="true" Mask="false">8787</Config>
   <Config Name="Config &amp; Database Directory" Target="/config" Default="/mnt/user/appdata/monarr" Mode="rw" Description="Persistent Monarr configuration (monarr.toml), SQLite database (monarr.db), and AES-256-GCM vault key." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/monarr</Config>
-  <Config Name="Media &amp; Downloads Root" Target="/data" Default="/mnt/user/data" Mode="rw" Description="TRaSH-compatible unified root containing downloads and media libraries on one filesystem for atomic hardlinks." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/data</Config>
-  <Config Name="Existing *arr AppData Discovery (Read-Only)" Target="/mnt/user/appdata" Default="/mnt/user/appdata" Mode="ro" Description="Optional read-only mount of your Unraid appdata share so Transition Studio can auto-discover Sonarr, Radarr, Prowlarr, qBittorrent, Plex, etc. Clear to disable filesystem discovery." Type="Path" Display="always" Required="false" Mask="false">/mnt/user/appdata</Config>
+  <Config Name="Media &amp; Downloads Root" Target="/data" Default="/mnt/user/data" Mode="rw" Description="TRaSH-compatible unified root containing downloads and media libraries on one filesystem. Mount the exact same /mnt/user/data -&gt; /data path in your companion qBittorrent v5.3.1 container for atomic zero-copy hardlinks." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/data</Config>
+  <Config Name="Existing *arr AppData Discovery (Opt-In, Sensitive)" Target="/mnt/user/appdata" Default="" Mode="ro" Description="SECURITY WARNING: Opt-in only. Mounting /mnt/user/appdata exposes EVERY container's databases, API keys, and secrets on your Unraid host. Leave blank unless temporarily running Transition Studio discovery, and prefer mounting only specific app folders individually." Type="Path" Display="advanced" Required="false" Mask="false"></Config>
   <Config Name="Unraid Docker Templates (Read-Only)" Target="/boot/config/plugins/dockerMan/templates-user" Default="/boot/config/plugins/dockerMan/templates-user" Mode="ro" Description="Optional read-only mount of Unraid user container templates for Transition Studio path and port discovery." Type="Path" Display="advanced" Required="false" Mask="false">/boot/config/plugins/dockerMan/templates-user</Config>
-  <Config Name="Docker Socket (Read-Only)" Target="/var/run/docker.sock" Default="/var/run/docker.sock" Mode="ro" Description="Optional read-only Docker socket for Transition Studio container auto-discovery. Clear to disable Docker socket inspection." Type="Path" Display="advanced" Required="false" Mask="false">/var/run/docker.sock</Config>
+  <Config Name="Docker Socket (Opt-In, Root-Equivalent)" Target="/var/run/docker.sock" Default="" Mode="ro" Description="SECURITY WARNING: Opt-in only. On Linux, mounting /var/run/docker.sock with :ro does NOT block write API calls on Unix domain sockets—it grants root-equivalent host control. Leave blank (default) or use a read-only Docker socket proxy." Type="Path" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="WebUI &amp; API Auth Token" Target="MONARR_AUTH_TOKEN" Default="" Mode="" Description="Bearer / WebUI authentication token. Leave blank on first boot to auto-generate a CSPRNG 64-hex token stored at /config/bootstrap.token (mode 0600). Monarr fails closed without authentication." Type="Variable" Display="always" Required="false" Mask="true"></Config>
+  <Config Name="Enable Remote HTTP MCP (/mcp)" Target="MONARR_ENABLE_MCP_HTTP" Default="false" Mode="" Description="Set to true only if remote AI agents connect over HTTP POST /mcp (requires auth token)." Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>
   <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="User ID for file ownership (Unraid default: 99 for nobody)." Type="Variable" Display="advanced" Required="true" Mask="false">99</Config>
   <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="Group ID for file ownership (Unraid default: 100 for users)." Type="Variable" Display="advanced" Required="true" Mask="false">100</Config>
-  <Config Name="UMASK" Target="UMASK" Default="022" Mode="" Description="Default file mode creation mask." Type="Variable" Display="advanced" Required="false" Mask="false">022</Config>
+  <Config Name="UMASK" Target="UMASK" Default="077" Mode="" Description="Default file mode creation mask (077 recommended; /config secrets are always created 0600)." Type="Variable" Display="advanced" Required="false" Mask="false">077</Config>
   <Config Name="Timezone" Target="TZ" Default="UTC" Mode="" Description="IANA timezone (e.g. America/New_York, Europe/London)." Type="Variable" Display="always" Required="false" Mask="false">UTC</Config>
   <Config Name="MONARR_DATA_DIR" Target="MONARR_DATA_DIR" Default="/config" Mode="" Description="Directory holding Monarr SQLite database and runtime state." Type="Variable" Display="advanced" Required="true" Mask="false">/config</Config>
   <Config Name="MONARR_CONFIG" Target="MONARR_CONFIG" Default="/config/monarr.toml" Mode="" Description="Path to monarr.toml (auto-created with zero-config safe defaults on first boot if absent)." Type="Variable" Display="advanced" Required="true" Mask="false">/config/monarr.toml</Config>

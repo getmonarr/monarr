@@ -71,11 +71,12 @@ def api_request(base_url, path, method="GET", payload=None, api_key="", timeout=
         return resp.status, json.loads(resp.read().decode("utf-8", "replace"))
 
 
-def run_cmd(cmd, cwd=None, timeout=600, env=None):
+def run_cmd(cmd, cwd=None, timeout=600, env=None, input_text=None):
     proc = subprocess.run(
         cmd,
         cwd=cwd,
         env=env,
+        input=input_text,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -87,8 +88,8 @@ SHARED_CORE_CRATES = frozenset({"monarr-kernel", "monarr-core", "monarr-db"})
 SHARED_DOWNSTREAM_CRATES = ("monarr-web",)
 WASM_UI_GZ_CAP_BYTES = 1_048_576
 WASM_DIST_DIR_REL = os.path.join("crates", "monarr-web", "src", "ui", "dist")
-WASM_GLOBE_JS_REL = os.path.join("crates", "monarr-web", "src", "ui", "globe.js")
-WASM_GLOBE_ASSET_NAME = "globe.js"
+WASM_GLOBE_JS_REL = os.path.join("crates", "monarr-web", "src", "ui", "dist", "globe.min.js")
+WASM_GLOBE_ASSET_NAME = "globe.min.js"
 WASM_DIST_ASSET_NAMES = (
     "monarr_ui_bg.wasm",
     "monarr_ui.js",
@@ -103,36 +104,30 @@ PROXY_ENV_VARS = (
     "ALL_PROXY",
     "all_proxy",
 )
-BT_CHAOS_DEFAULT_SEED = "0xC4A0_5EED_0001"
-BT_CHAOS_TRIGGER_PREFIXES = (
-    "crates/monarr-bt/",
+QBIT_CLIENT_TRIGGER_PREFIXES = (
+    "crates/monarr-clients/",
     "crates/monarr-metainfo/",
     "crates/monarr-storage/",
     "crates/monarr-core/",
 )
-BT_CHAOS_TRIGGER_FILES = frozenset({"Cargo.toml", "Cargo.lock"})
-BT_CHAOS_CHECKS = (
+QBIT_CLIENT_TRIGGER_FILES = frozenset({"Cargo.toml", "Cargo.lock"})
+QBIT_CLIENT_CHECKS = (
     (
-        "cargo clippy -p monarr-bt (--all-targets --all-features)",
+        "cargo clippy -p monarr-clients (--all-targets)",
         [
             "cargo",
             "clippy",
             "-p",
-            "monarr-bt",
+            "monarr-clients",
             "--all-targets",
-            "--all-features",
             "--",
             "-D",
             "warnings",
         ],
     ),
     (
-        "cargo test -p monarr-bt (chaos_conformance --all-features)",
-        ["cargo", "test", "-p", "monarr-bt", "--all-features", "--test", "chaos_conformance"],
-    ),
-    (
-        "cargo test -p monarr-bt (swarm_conformance)",
-        ["cargo", "test", "-p", "monarr-bt", "--test", "swarm_conformance"],
+        "cargo test -p monarr-clients",
+        ["cargo", "test", "-p", "monarr-clients"],
     ),
 )
 _WASM_CAP_CHECK_PY = (
@@ -165,7 +160,6 @@ def build_subprocess_env(
     is_wasm=False,
     preserve_target_dir=False,
     strip_proxies=False,
-    chaos_seed=None,
 ):
     env = os.environ.copy()
     if strip_proxies:
@@ -174,8 +168,6 @@ def build_subprocess_env(
     no_proxy = _merged_no_proxy(env.get("NO_PROXY") or env.get("no_proxy"))
     env["NO_PROXY"] = no_proxy
     env["no_proxy"] = no_proxy
-    if chaos_seed is not None:
-        env["CHAOS_SEED"] = str(chaos_seed)
     if preserve_target_dir and env.get("CARGO_TARGET_DIR"):
         if is_wasm:
             wasm_override = env.get("CARGO_WASM_TARGET_DIR")
@@ -204,8 +196,62 @@ def _is_cargo_test_cmd(cmd):
     return len(cmd) >= 2 and cmd[0] == "cargo" and cmd[1] == "test"
 
 
-def _is_chaos_cmd(cmd):
-    return "chaos_conformance" in cmd
+def build_assistant_curl_script(endpoints, assistant_token=""):
+    """Build a POSIX shell script to POST to local monarr-assistant endpoints with Bearer auth."""
+    token = (assistant_token or "").strip()
+    lines = ["set -e"]
+    if token:
+        lines.append(f"ASSISTANT_AUTH_TOKEN={shlex.quote(token)}")
+    else:
+        lines.append('ASSISTANT_AUTH_TOKEN="${ASSISTANT_AUTH_TOKEN:-}"')
+        lines.append(
+            f'if [ -z "$ASSISTANT_AUTH_TOKEN" ] && [ -f {shlex.quote(NAS_ASSISTANT_HOME_DIR + "/.assistant_token")} ]; then '
+            f'ASSISTANT_AUTH_TOKEN="$(tr -d "\\r\\n" < {shlex.quote(NAS_ASSISTANT_HOME_DIR + "/.assistant_token")})"; fi'
+        )
+    for ep in endpoints:
+        path = ep if ep.startswith("/") else f"/{ep}"
+        url = f"http://127.0.0.1:8788{path}"
+        lines.append(
+            'if [ -n "$ASSISTANT_AUTH_TOKEN" ]; then '
+            f'curl -fsS --max-time 15 -X POST -H "Authorization: Bearer $ASSISTANT_AUTH_TOKEN" {shlex.quote(url)}; '
+            "else "
+            'echo "ERROR: ASSISTANT_AUTH_TOKEN is required for monarr-assistant calls" >&2; exit 1; '
+            "fi"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def call_assistant_over_ssh(nas_host, endpoints, assistant_token="", timeout=30):
+    script = build_assistant_curl_script(endpoints, assistant_token=assistant_token)
+    return run_cmd(
+        ["/usr/bin/ssh", "-o", "ConnectTimeout=5", nas_host, "sh", "-s"],
+        timeout=timeout,
+        input_text=script,
+    )
+
+
+def detect_pr_changed_files(wt_dir, base_ref="origin/main"):
+    """Return all files modified across the PR commit range (`merge-base..HEAD`)."""
+    rc_mb, mb_out, _ = run_cmd(["git", "merge-base", base_ref, "HEAD"], cwd=wt_dir, timeout=15)
+    base_sha = (mb_out or "").strip()
+    if rc_mb == 0 and base_sha:
+        rc_d, diff_out, _ = run_cmd(
+            ["git", "diff", "--name-only", f"{base_sha}..HEAD"],
+            cwd=wt_dir,
+            timeout=15,
+        )
+        if rc_d == 0:
+            files = [ln.strip() for ln in diff_out.splitlines() if ln.strip()]
+            if files:
+                return files
+    rc_s, df_out, _ = run_cmd(
+        ["git", "show", "--pretty=", "--name-only", "HEAD"],
+        cwd=wt_dir,
+        timeout=10,
+    )
+    if rc_s == 0:
+        return [ln.strip() for ln in df_out.splitlines() if ln.strip()]
+    return []
 
 
 def check_wasm_dist_gzip_cap(
@@ -214,7 +260,7 @@ def check_wasm_dist_gzip_cap(
     globe_js_path=None,
 ):
     if globe_js_path is None:
-        globe_js_path = os.path.join(os.path.dirname(os.path.normpath(dist_dir)), WASM_GLOBE_ASSET_NAME)
+        globe_js_path = os.path.join(os.path.normpath(dist_dir), WASM_GLOBE_ASSET_NAME)
     asset_paths = [(name, os.path.join(dist_dir, name)) for name in WASM_DIST_ASSET_NAMES]
     asset_paths.append((WASM_GLOBE_ASSET_NAME, globe_js_path))
 
@@ -245,7 +291,7 @@ def determine_checks(changed_files):
     run_ui_dist_checks = False
     run_transition_checks = False
     run_transition_web_tests = False
-    run_bt_chaos_checks = False
+    run_qbit_client_checks = False
     run_nas_feature_check = False
     run_assistant_py = False
     run_verifier_py = False
@@ -256,10 +302,10 @@ def determine_checks(changed_files):
         p = path.strip()
         if not p:
             continue
-        if p in BT_CHAOS_TRIGGER_FILES:
+        if p in QBIT_CLIENT_TRIGGER_FILES:
             root_touched = True
             run_nas_feature_check = True
-            run_bt_chaos_checks = True
+            run_qbit_client_checks = True
         elif p == "scripts/build_ui_wasm.sh":
             run_ui_wasm_build = True
             run_ui_dist_checks = True
@@ -275,12 +321,13 @@ def determine_checks(changed_files):
             if len(parts) >= 2 and parts[1] != "monarr-ui":
                 crates.add(parts[1])
                 run_nas_feature_check = True
-            if p.startswith(BT_CHAOS_TRIGGER_PREFIXES):
-                run_bt_chaos_checks = True
+            if p.startswith(QBIT_CLIENT_TRIGGER_PREFIXES):
+                run_qbit_client_checks = True
             if p.startswith("crates/monarr-transition/") or p.startswith("crates/monarr-db/"):
                 run_transition_checks = True
             if p == "crates/monarr-web/src/ui/globe.js":
                 run_globe_js = True
+                run_ui_wasm_build = True
             if p.startswith("crates/monarr-web/src/ui/dist/") or p.startswith("crates/monarr-web/src/ui/"):
                 run_ui_dist_checks = True
         elif p.startswith("bin/monarr/"):
@@ -363,8 +410,8 @@ def determine_checks(changed_files):
             ["cargo", "test", "-p", "monarr-web", "--lib", "transition"],
         )
 
-    if run_bt_chaos_checks:
-        for label, cmd in BT_CHAOS_CHECKS:
+    if run_qbit_client_checks:
+        for label, cmd in QBIT_CLIENT_CHECKS:
             add_cmd(label, list(cmd))
 
     cargo_packages = sorted(
@@ -433,6 +480,7 @@ def verify_incident(repo_dir, monarr_url, api_key, inc, auto_merge=False):
     wt_dir = os.path.join(tmpdir, "wt")
     ver_resp = None
     try:
+        run_cmd(["git", "fetch", "origin", "main"], cwd=repo_dir, timeout=60)
         rc_f, _, err_f = run_cmd(["git", "fetch", "origin", f"pull/{pr_num}/head"], cwd=repo_dir, timeout=60)
         if rc_f != 0:
             raise RuntimeError(f"git fetch pull/{pr_num}/head failed: {err_f}")
@@ -445,10 +493,11 @@ def verify_incident(repo_dir, monarr_url, api_key, inc, auto_merge=False):
         if rc_h != 0 or actual_sha.strip() != head_sha:
             raise RuntimeError(f"Checked out SHA {actual_sha.strip()} != expected {head_sha}")
 
-        changed_files = inc.get("changed_files") or []
-        if not changed_files:
-            _, df_out, _ = run_cmd(["git", "show", "--pretty=", "--name-only", "HEAD"], cwd=wt_dir, timeout=10)
-            changed_files = [ln.strip() for ln in df_out.splitlines() if ln.strip()]
+        # Prefer authoritative git range diff (merge-base..HEAD) across all PR commits;
+        # fall back to API metadata only if git diff yields nothing.
+        changed_files = detect_pr_changed_files(wt_dir, base_ref="origin/main") or (
+            inc.get("changed_files") or []
+        )
 
         checks = determine_checks(changed_files)
         tests_run = []
@@ -461,11 +510,6 @@ def verify_incident(repo_dir, monarr_url, api_key, inc, auto_merge=False):
                 repo_dir,
                 is_wasm=_is_wasm_cmd(cmd),
                 strip_proxies=_is_cargo_test_cmd(cmd),
-                chaos_seed=(
-                    (os.environ.get("CHAOS_SEED") or BT_CHAOS_DEFAULT_SEED)
-                    if _is_chaos_cmd(cmd)
-                    else None
-                ),
             )
             rc, out, err = run_cmd(cmd, cwd=wt_dir, env=env_patch, timeout=600)
             logs.append(f"$ {' '.join(cmd)} -> rc={rc}\n{out[-1200:]}\n{err[-800:]}")
@@ -537,7 +581,7 @@ def _sha_matches(a, b):
     return a.startswith(b) or b.startswith(a)
 
 
-def deploy_assistant_to_nas(wt_dir, nas_host, monarr_status_url):
+def deploy_assistant_to_nas(wt_dir, nas_host, monarr_status_url, assistant_token=""):
     dockerfile = os.path.join(wt_dir, "docker", "assistant", "Dockerfile")
     server_py = os.path.join(wt_dir, "docker", "assistant", "assistant_server.py")
     log_json("info", "deploy_assistant_start", nas_host=nas_host)
@@ -555,22 +599,47 @@ def deploy_assistant_to_nas(wt_dir, nas_host, monarr_status_url):
     if rc != 0:
         raise RuntimeError(f"scp assistant files failed: {err}")
 
+    token_clean = (assistant_token or "").strip()
+    token_setup = (
+        f"ASSISTANT_AUTH_TOKEN={shlex.quote(token_clean)}"
+        if token_clean
+        else (
+            f'if [ -f {shlex.quote(NAS_ASSISTANT_HOME_DIR + "/.assistant_token")} ]; then '
+            f'ASSISTANT_AUTH_TOKEN="$(tr -d "\\r\\n" < {shlex.quote(NAS_ASSISTANT_HOME_DIR + "/.assistant_token")})"; '
+            'else ASSISTANT_AUTH_TOKEN=""; fi'
+        )
+    )
     remote_script = f"""set -e
 DOCKER={shlex.quote(NAS_DOCKER)}
+{token_setup}
 $DOCKER build -t monarr-assistant:local {shlex.quote(NAS_ASSISTANT_BUILD_DIR)}
 $DOCKER stop -t 15 monarr-assistant 2>/dev/null || true
 $DOCKER rm monarr-assistant 2>/dev/null || true
-$DOCKER run -d --name monarr-assistant \
-  --restart unless-stopped \
-  --network host \
-  --memory 1536m --memory-swap 1536m \
-  --log-driver json-file --log-opt max-size=10m --log-opt max-file=10 \
-  -e AUTO_MERGE_ENABLED=1 \
-  -e MONARR_STATUS_URL={shlex.quote(monarr_status_url)} \
-  -v {shlex.quote(NAS_ASSISTANT_HOME_DIR)}:/home/agent \
-  monarr-assistant:local
+TOKEN_ARG=""
+if [ -n "$ASSISTANT_AUTH_TOKEN" ]; then
+  $DOCKER run -d --name monarr-assistant \
+    --restart unless-stopped \
+    --network host \
+    --memory 1536m --memory-swap 1536m \
+    --log-driver json-file --log-opt max-size=10m --log-opt max-file=10 \
+    -e AUTO_MERGE_ENABLED=1 \
+    -e ASSISTANT_AUTH_TOKEN="$ASSISTANT_AUTH_TOKEN" \
+    -e MONARR_STATUS_URL={shlex.quote(monarr_status_url)} \
+    -v {shlex.quote(NAS_ASSISTANT_HOME_DIR)}:/home/agent \
+    monarr-assistant:local
+else
+  $DOCKER run -d --name monarr-assistant \
+    --restart unless-stopped \
+    --network host \
+    --memory 1536m --memory-swap 1536m \
+    --log-driver json-file --log-opt max-size=10m --log-opt max-file=10 \
+    -e AUTO_MERGE_ENABLED=1 \
+    -e MONARR_STATUS_URL={shlex.quote(monarr_status_url)} \
+    -v {shlex.quote(NAS_ASSISTANT_HOME_DIR)}:/home/agent \
+    monarr-assistant:local
+fi
 for i in 1 2 3 4 5 6 7 8 9 10; do
-  if curl -fsS --max-time 3 http://127.0.0.1:8788/health >/dev/null 2>&1; then
+  if curl -fsS --max-time 3 http://127.0.0.1:8788/healthz >/dev/null 2>&1; then
     echo "ASSISTANT_HEALTHY"
     exit 0
   fi
@@ -579,7 +648,11 @@ done
 echo "ASSISTANT_HEALTH_TIMEOUT" >&2
 exit 1
 """
-    rc2, out2, err2 = run_cmd(["/usr/bin/ssh", "-o", "ConnectTimeout=10", nas_host, remote_script], timeout=240)
+    rc2, out2, err2 = run_cmd(
+        ["/usr/bin/ssh", "-o", "ConnectTimeout=10", nas_host, "sh", "-s"],
+        timeout=240,
+        input_text=remote_script,
+    )
     if rc2 != 0:
         raise RuntimeError(f"deploy assistant failed: {err2 or out2}")
     log_json("info", "deploy_assistant_done", nas_host=nas_host)
@@ -699,7 +772,7 @@ def deploy_monarr_to_nas(repo_dir, wt_dir, target_sha, nas_host, monarr_url, api
     log_json("info", "deploy_monarr_build_start", target_sha=target_sha[:12])
     rc_b, out_b, err_b = run_cmd(
         [
-            "cargo", "build", "--release", "--target", "x86_64-unknown-linux-musl",
+            "cargo", "build", "--release", "--locked", "--target", "x86_64-unknown-linux-musl",
             "--no-default-features", "--features", "nas-mediacenter", "--bin", "monarr",
         ],
         cwd=wt_dir,
@@ -765,6 +838,10 @@ $DOCKER run -d --name monarr \
         rollback_script = f"""set -e
 DOCKER={shlex.quote(NAS_DOCKER)}
 CDIR={shlex.quote(NAS_MONARR_CONTAINER_DIR)}
+if [ ! -f "$CDIR/monarr.prev" ]; then
+  echo "ROLLBACK_MISSING_PREV" >&2
+  exit 2
+fi
 mv -f "$CDIR/monarr.prev" "$CDIR/monarr"
 $DOCKER build -t monarr:local "$CDIR"
 $DOCKER stop -t 20 monarr 2>/dev/null || true
@@ -784,13 +861,44 @@ $DOCKER run -d --name monarr \
   -v /data:/data \
   monarr:local
 """
-        run_cmd(["/usr/bin/ssh", "-o", "ConnectTimeout=10", nas_host, rollback_script], timeout=180)
+        rc_rb, out_rb, err_rb = run_cmd(
+            ["/usr/bin/ssh", "-o", "ConnectTimeout=10", nas_host, rollback_script],
+            timeout=180,
+        )
+        if rc_rb != 0:
+            rb_detail = (err_rb or out_rb or f"rc={rc_rb}").strip()
+            log_json("error", "deploy_monarr_rollback_failed", target_sha=target_sha[:12], error=rb_detail)
+            raise RuntimeError(
+                f"New build failed verification ({last_err}); rollback ALSO failed ({rb_detail})"
+            )
+        rb_healthy = verify_rollback_health(monarr_url, api_key)
+        if not rb_healthy:
+            log_json("error", "deploy_monarr_rollback_unhealthy", target_sha=target_sha[:12])
+            raise RuntimeError(
+                f"New build failed verification ({last_err}); rolled back binary failed health probe"
+            )
+        log_json("info", "deploy_monarr_rollback_verified", target_sha=target_sha[:12])
         raise RuntimeError(f"New build failed verification ({last_err}); rolled back to previous binary")
 
     log_json("info", "deploy_monarr_verified", target_sha=target_sha[:12])
 
 
-def maybe_auto_deploy(repo_dir, monarr_url, api_key, nas_host):
+def verify_rollback_health(monarr_url, api_key, probes=15, interval=1.5):
+    """Confirm rolled-back Monarr serves 200 on /api/v1/health."""
+    for _ in range(max(1, probes)):
+        time.sleep(interval)
+        try:
+            st_code, _ = api_request(
+                monarr_url, "/api/v1/health", method="GET", api_key=api_key, timeout=5
+            )
+            if st_code == 200:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def maybe_auto_deploy(repo_dir, monarr_url, api_key, nas_host, assistant_token=""):
     _, inc_data = api_request(monarr_url, "/api/v1/assistant/incidents", method="GET", api_key=api_key)
     merged_incidents = [
         inc for inc in (inc_data.get("incidents") or []) if inc.get("status") == "pr_merged"
@@ -812,10 +920,7 @@ def maybe_auto_deploy(repo_dir, monarr_url, api_key, nas_host):
 
     if _sha_matches(running_sha, target_sha):
         # Already deployed; poke assistant reconciler to transition pr_merged -> deployed
-        run_cmd(
-            ["/usr/bin/ssh", "-o", "ConnectTimeout=5", nas_host, "curl -sS -X POST http://127.0.0.1:8788/v1/reconcile"],
-            timeout=20,
-        )
+        call_assistant_over_ssh(nas_host, ["/v1/reconcile"], assistant_token=assistant_token, timeout=20)
         return False
 
     if target_sha in _FAILED_DEPLOY_SHAS:
@@ -845,19 +950,20 @@ def maybe_auto_deploy(repo_dir, monarr_url, api_key, nas_host):
             raise RuntimeError(f"git worktree add {target_sha} failed: {err_w}")
 
         if assistant_changed:
-            deploy_assistant_to_nas(wt_dir, nas_host, monarr_url.rstrip("/") + "/api/v1/status")
+            deploy_assistant_to_nas(
+                wt_dir,
+                nas_host,
+                monarr_url.rstrip("/") + "/api/v1/status",
+                assistant_token=assistant_token,
+            )
         if monarr_changed:
             deploy_monarr_to_nas(repo_dir, wt_dir, target_sha, nas_host, monarr_url, api_key)
 
         # Ensure /home/agent/repo on NAS is synced and reconcile pr_merged -> deployed
-        run_cmd(
-            [
-                "/usr/bin/ssh",
-                "-o",
-                "ConnectTimeout=5",
-                nas_host,
-                "curl -sS -X POST http://127.0.0.1:8788/v1/sync-repo && curl -sS -X POST http://127.0.0.1:8788/v1/reconcile",
-            ],
+        call_assistant_over_ssh(
+            nas_host,
+            ["/v1/sync-repo", "/v1/reconcile"],
+            assistant_token=assistant_token,
             timeout=45,
         )
         log_json(
@@ -878,7 +984,15 @@ def maybe_auto_deploy(repo_dir, monarr_url, api_key, nas_host):
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def poll_once(repo_dir, monarr_url, api_key, auto_merge=False, auto_deploy=False, nas_host="nas-host"):
+def poll_once(
+    repo_dir,
+    monarr_url,
+    api_key,
+    auto_merge=False,
+    auto_deploy=False,
+    nas_host="nas-host",
+    assistant_token="",
+):
     _, data = api_request(monarr_url, "/api/v1/assistant/incidents", method="GET", api_key=api_key)
     for inc in data.get("incidents") or []:
         st = inc.get("status")
@@ -906,7 +1020,7 @@ def poll_once(repo_dir, monarr_url, api_key, auto_merge=False, auto_deploy=False
                 log_json("warn", "auto_merge_verified_pass_failed", incident_id=inc["id"], pr_number=pr_num, error=str(exc))
 
     if auto_deploy:
-        maybe_auto_deploy(repo_dir, monarr_url, api_key, nas_host)
+        maybe_auto_deploy(repo_dir, monarr_url, api_key, nas_host, assistant_token=assistant_token)
 
 
 def detect_local_changed_files(repo_dir):
@@ -936,11 +1050,6 @@ def run_local_checks(repo_dir, changed_files=None):
             is_wasm=_is_wasm_cmd(cmd),
             preserve_target_dir=True,
             strip_proxies=_is_cargo_test_cmd(cmd),
-            chaos_seed=(
-                (os.environ.get("CHAOS_SEED") or BT_CHAOS_DEFAULT_SEED)
-                if _is_chaos_cmd(cmd)
-                else None
-            ),
         )
         rc, out, err = run_cmd(cmd, cwd=repo_dir, env=env_patch, timeout=600)
         log_json("info" if rc == 0 else "error", "local_check_result", label=label, rc=rc)
@@ -950,33 +1059,29 @@ def run_local_checks(repo_dir, changed_files=None):
     return 0
 
 
-def run_chaos_checks(repo_dir, chaos_seed=None):
-    seed = chaos_seed or os.environ.get("CHAOS_SEED") or BT_CHAOS_DEFAULT_SEED
+def run_client_checks(repo_dir):
     log_json(
         "info",
-        "chaos_checks_start",
+        "client_checks_start",
         repo_dir=repo_dir,
-        chaos_seed=seed,
-        check_count=len(BT_CHAOS_CHECKS),
+        check_count=len(QBIT_CLIENT_CHECKS),
     )
-    for label, cmd in BT_CHAOS_CHECKS:
+    for label, cmd in QBIT_CLIENT_CHECKS:
         t0 = time.monotonic()
         env_patch = build_subprocess_env(
             repo_dir,
             is_wasm=False,
             preserve_target_dir=True,
             strip_proxies=_is_cargo_test_cmd(cmd),
-            chaos_seed=seed if _is_chaos_cmd(cmd) else None,
         )
         rc, out, err = run_cmd(list(cmd), cwd=repo_dir, env=env_patch, timeout=600)
         elapsed_s = round(time.monotonic() - t0, 2)
         log_json(
             "info" if rc == 0 else "error",
-            "chaos_check_result",
+            "client_check_result",
             label=label,
             rc=rc,
             duration_s=elapsed_s,
-            chaos_seed=seed if _is_chaos_cmd(cmd) else None,
         )
         if rc != 0:
             sys.stderr.write(out[-2000:] + err[-2000:])
@@ -989,8 +1094,9 @@ def main():
     os.environ["no_proxy"] = os.environ["NO_PROXY"]
 
     parser = argparse.ArgumentParser(description="Zero-HIL Mac verifier, auto-merger & NAS deployer for Monarr Assistant PRs")
-    parser.add_argument("--monarr-url", default=os.environ.get("MONARR_URL", "http://192.168.1.100:8787"))
+    parser.add_argument("--monarr-url", default=os.environ.get("MONARR_URL", "http://127.0.0.1:8787"))
     parser.add_argument("--api-key", default=os.environ.get("MONARR_API_KEY", ""))
+    parser.add_argument("--assistant-auth-token", default=os.environ.get("ASSISTANT_AUTH_TOKEN", ""))
     parser.add_argument("--repo-dir", default=os.environ.get("MONARR_REPO_DIR", os.getcwd()))
     parser.add_argument("--nas-host", default=os.environ.get("MONARR_NAS_HOST", "nas-host"))
     parser.add_argument("--auto-merge", action="store_true", default=os.environ.get("MONARR_AUTO_MERGE", "1") == "1")
@@ -1002,8 +1108,8 @@ def main():
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--verify-local", action="store_true", help="Run determine_checks against local repo without contacting NAS/assistant")
     parser.add_argument("--changed-file", action="append", dest="changed_files", default=[], help="Explicit changed file path(s) for --verify-local")
-    parser.add_argument("--check-wasm-cap", action="store_true", help="Validate crates/monarr-web/src/ui/dist + globe.js gzipped total <= 1048576 B")
-    parser.add_argument("--run-chaos", action="store_true", help="Run BT clippy + chaos_conformance + swarm_conformance directly against --repo-dir")
+    parser.add_argument("--check-wasm-cap", action="store_true", help="Validate crates/monarr-web/src/ui/dist (incl. globe.min.js) gzipped total <= 1048576 B")
+    parser.add_argument("--run-client-checks", "--run-chaos", dest="run_client_checks", action="store_true", help="Run monarr-clients clippy + integration suite directly against --repo-dir")
     args = parser.parse_args()
 
     repo_dir = os.path.abspath(args.repo_dir)
@@ -1015,8 +1121,8 @@ def main():
         log_json("info", "wasm_cap_ok", total_bytes=total, limit_bytes=WASM_UI_GZ_CAP_BYTES, breakdown=breakdown)
         return 0
 
-    if args.run_chaos:
-        return run_chaos_checks(repo_dir)
+    if args.run_client_checks:
+        return run_client_checks(repo_dir)
 
     if args.verify_local:
         return run_local_checks(repo_dir, changed_files=args.changed_files or None)
@@ -1036,6 +1142,7 @@ def main():
         nas_host=args.nas_host,
         auto_merge=args.auto_merge,
         auto_deploy=args.auto_deploy,
+        assistant_auth_configured=bool(args.assistant_auth_token),
         interval=args.interval,
     )
 
@@ -1047,6 +1154,7 @@ def main():
             auto_merge=args.auto_merge,
             auto_deploy=args.auto_deploy,
             nas_host=args.nas_host,
+            assistant_token=args.assistant_auth_token,
         )
         return 0
 
@@ -1059,6 +1167,7 @@ def main():
                 auto_merge=args.auto_merge,
                 auto_deploy=args.auto_deploy,
                 nas_host=args.nas_host,
+                assistant_token=args.assistant_auth_token,
             )
         except Exception as exc:
             log_json("error", "poll_error", error=str(exc))

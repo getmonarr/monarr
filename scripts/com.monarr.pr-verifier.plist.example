@@ -11,7 +11,8 @@
     <string>--repo-dir</string>
     <string>/path/to/monarr</string>
     <string>--monarr-url</string>
-    <string>http://192.168.1.100:8787</string>
+    <!-- SECURITY: Use localhost (e.g. via SSH tunnel) or HTTPS (https://monarr.example). Never transmit Bearer tokens over plaintext LAN HTTP. -->
+    <string>http://127.0.0.1:8787</string>
     <string>--nas-host</string>
     <string>nas-host</string>
     <string>--auto-merge</string>
@@ -25,8 +26,11 @@
     <string>/path/to/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     <key>PYTHONUNBUFFERED</key>
     <string>1</string>
+    <!-- Set strong tokens; chmod 0600 on your installed LaunchAgent plist. -->
     <key>MONARR_API_KEY</key>
-    <string>SET_YOUR_MONARR_WEB_AUTH_TOKEN_OR_EMPTY_IF_LAN_BYPASS</string>
+    <string>SET_YOUR_MONARR_WEB_AUTH_TOKEN</string>
+    <key>ASSISTANT_AUTH_TOKEN</key>
+    <string>SET_YOUR_SHARED_ASSISTANT_BEARER_TOKEN</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>

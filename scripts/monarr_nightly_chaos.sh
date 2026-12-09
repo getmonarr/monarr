@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Nightly Mac-local BT chaos + 10k seeding soak runner for Monarr.
+# Nightly Mac-local workspace + qBittorrent client integration soak runner for Monarr.
 # Never runs hosted CI and never runs Cargo on the NAS.
 
 MODE="nightly"
@@ -19,7 +19,6 @@ Options:
 
 Environment:
   CARGO_TARGET_DIR    Shared Cargo build cache (default: <repo>/target)
-  CHAOS_SEED          Deterministic seed (default: 0xC4A0_YYYYMMDD)
   MONARR_NIGHTLY_LOG  JSONL log path (default: $HOME/.local/state/monarr/nightly-chaos.jsonl)
 EOF
 }
@@ -63,13 +62,10 @@ export PATH
 # Share build cache across worktrees (never cold-build per worktree).
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_DIR/target}"
 
-# Strip all host proxy env vars so loopback tracker/peer chaos tests never route through a proxy.
+# Strip all host proxy env vars so loopback client integration tests never route through a proxy.
 unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy
 export NO_PROXY="127.0.0.1,localhost"
 export no_proxy="127.0.0.1,localhost"
-
-# Deterministic daily seed unless caller overrides for replay.
-export CHAOS_SEED="${CHAOS_SEED:-0xC4A0_$(date +%Y%m%d)}"
 
 LOG_FILE="${MONARR_NIGHTLY_LOG:-$HOME/.local/state/monarr/nightly-chaos.jsonl}"
 START_EPOCH="$(date +%s)"
@@ -96,12 +92,12 @@ append_jsonl() {
   duration_s=$((end_epoch - START_EPOCH))
   ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-  python3 - "$LOG_FILE" "$ts" "$GIT_SHA" "$CHAOS_SEED" "$STATUS" "$duration_s" "$FAILED_STEP" <<'PY'
+  python3 - "$LOG_FILE" "$ts" "$GIT_SHA" "$STATUS" "$duration_s" "$FAILED_STEP" <<'PY'
 import json
 import os
 import sys
 
-log_file, ts, git_sha, seed, status, duration_s, failed_step = sys.argv[1:8]
+log_file, ts, git_sha, status, duration_s, failed_step = sys.argv[1:7]
 parent = os.path.dirname(os.path.abspath(log_file))
 if parent:
     os.makedirs(parent, exist_ok=True)
@@ -118,7 +114,6 @@ if os.path.isfile(log_file) and os.path.getsize(log_file) > max_bytes:
 record = {
     "timestamp": ts,
     "git_sha": git_sha,
-    "seed": seed,
     "status": status,
     "duration_s": int(duration_s),
     "failed_step": failed_step or None,
@@ -153,12 +148,11 @@ if [[ "$STATUS" == "pass" ]]; then
   fi
 fi
 
-echo "==> Monarr Nightly Chaos Runner"
+echo "==> Monarr Nightly Verification Runner"
 echo "==> Mode      : $MODE (ref=${TARGET_REF:-none}, sha=$GIT_SHA)"
-echo "==> Seed      : $CHAOS_SEED"
 echo "==> TargetDir : $CARGO_TARGET_DIR"
 echo "==> LogFile   : $LOG_FILE"
-echo "==> Replay    : CHAOS_SEED=$CHAOS_SEED CARGO_TARGET_DIR=$CARGO_TARGET_DIR bash scripts/monarr_nightly_chaos.sh --local"
+echo "==> Replay    : CARGO_TARGET_DIR=$CARGO_TARGET_DIR bash scripts/monarr_nightly_chaos.sh --local"
 
 if [[ "$STATUS" == "pass" ]]; then
   TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/monarr-nightly-chaos-XXXXXX")"
@@ -170,27 +164,27 @@ if [[ "$STATUS" == "pass" ]]; then
 fi
 
 if [[ "$STATUS" == "pass" ]]; then
-  echo "==> Step 1/2: chaos_conformance (--all-features)"
-  if ! (cd "$WT_DIR" && cargo test -p monarr-bt --all-features --test chaos_conformance -- --nocapture); then
+  echo "==> Step 1/2: monarr-clients integration & qBit 4.x/5.x suite"
+  if ! (cd "$WT_DIR" && cargo test -p monarr-clients --all-targets -- --nocapture); then
     STATUS="fail"
-    FAILED_STEP="chaos_conformance"
+    FAILED_STEP="monarr_clients_tests"
   fi
 fi
 
 if [[ "$STATUS" == "pass" ]]; then
-  echo "==> Step 2/2: chaos_10k_seeding_soak (--all-features --ignored)"
-  if ! (cd "$WT_DIR" && cargo test -p monarr-bt --all-features --test chaos_conformance chaos_10k_seeding_soak -- --ignored --nocapture); then
+  echo "==> Step 2/2: full workspace library & feature matrix tests"
+  if ! (cd "$WT_DIR" && cargo test --workspace --lib -- --nocapture); then
     STATUS="fail"
-    FAILED_STEP="chaos_10k_seeding_soak"
+    FAILED_STEP="workspace_lib_tests"
   fi
 fi
 
 append_jsonl
 
 if [[ "$STATUS" != "pass" ]]; then
-  echo "==> FAILED step=$FAILED_STEP seed=$CHAOS_SEED sha=$GIT_SHA" >&2
+  echo "==> FAILED step=$FAILED_STEP sha=$GIT_SHA" >&2
   exit 1
 fi
 
-echo "==> PASSED seed=$CHAOS_SEED sha=$GIT_SHA"
+echo "==> PASSED sha=$GIT_SHA"
 exit 0

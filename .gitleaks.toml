@@ -64,7 +64,7 @@ regexes = [
 ]
 
 [[rules.allowlists]]
-description = "Synthetic dial key names in crates/monarr-bt/src/dials.rs"
+description = "Historical pre-extraction synthetic dial key names in crates/monarr-bt/src/dials.rs (git history)"
 condition = "AND"
 paths = ['''^crates/monarr-bt/src/dials\.rs$''']
 regexTarget = "match"
@@ -74,7 +74,7 @@ regexes = [
 ]
 
 [[rules.allowlists]]
-description = "Synthetic passkey fixture in crates/monarr-bt/tests/swarm_conformance.rs"
+description = "Historical pre-extraction synthetic passkey fixture in crates/monarr-bt/tests/swarm_conformance.rs (git history)"
 condition = "AND"
 paths = ['''^crates/monarr-bt/tests/swarm_conformance\.rs$''']
 regexTarget = "match"

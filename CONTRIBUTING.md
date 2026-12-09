@@ -8,7 +8,7 @@ Participation in this repository is governed by the [Code of Conduct](CODE_OF_CO
 
 ## Development Toolchain
 
-- **Rust Toolchain:** Minimum Supported Rust Version is **Rust 1.85** (`rust-version = "1.85"` in [Cargo.toml](Cargo.toml)); CI targets **Rust 1.88** with `rustfmt` and `clippy` components.
+- **Rust Toolchain:** Minimum Supported Rust Version is **Rust 1.88** (`rust-version = "1.88"` in [Cargo.toml](Cargo.toml)) with `rustfmt` and `clippy` components.
 - **Web UI WASM Toolchain (only when modifying `crates/monarr-ui` or UI assets):**
   - `rustup target add wasm32-unknown-unknown`
   - `wasm-bindgen-cli` matching [crates/monarr-ui/Cargo.toml](crates/monarr-ui/Cargo.toml) (`wasm-bindgen = "=0.2.130"`)
@@ -23,10 +23,11 @@ When working across multiple branches or git worktrees, set a shared `CARGO_TARG
 
 - **`#![forbid(unsafe_code)]`:** Enforced workspace-wide via `[workspace.lints.rust] unsafe_code = "forbid"` in [Cargo.toml](Cargo.toml) and [crates/monarr-ui/Cargo.toml](crates/monarr-ui/Cargo.toml).
 - **Pure-Rust TLS & Static Portability:** `openssl-sys` is banned in [deny.toml](deny.toml); all TLS/crypto uses `rustls` and `ring`.
-- **Feature Isolation & Quarantine:**
-  - `bt-public-discovery` (`bt-public-bench` in [bin/monarr/Cargo.toml](bin/monarr/Cargo.toml) and [bin/monarr-bt/Cargo.toml](bin/monarr-bt/Cargo.toml)) must **never** be enabled in default builds (`full`, `nas-mediacenter`, `monarr-bt`).
-  - `[capmail]` (`crates/monarr-capmail`) must remain hard-disabled when `deployment_mode = "local"`.
-  - `/api/v1/*` and `*arr` compatibility endpoints must remain strictly additive.
+- **Client Safety & API Compatibility:**
+  - BTN external client version whitelist enforcement (`crates/monarr-core/src/policy.rs`, `crates/monarr-clients`) must stay fail-closed.
+  - qBittorrent `app/setPreferences` mutations must stay behind the server-side safe allowlist (hard-blocking `web_ui_*` and `autorun_*`), and `log/main` + `log/peers` must always pass through `redact_url_secrets`.
+  - `/api/v1/*` and `*arr` compatibility endpoints must remain strictly additive, and legacy `monarr.toml` / `monarr.db` `native_bt` entries must degrade gracefully to `qbittorrent`.
+  - *(Contributions to the standalone `monarr-bt` engine belong in [getmonarr/monarr-bt](https://github.com/getmonarr/monarr-bt).)*
 - **UI & CSP Constraints:** Pure Rust/WASM (`Leptos CSR`), zero Node.js runtime, strict CSP (`'wasm-unsafe-eval'`, no inline scripts/HTML).
 
 ## Verification Gates
@@ -46,26 +47,23 @@ cargo test --locked --workspace --lib
 # 4. Lean feature-profile compilation checks (matching bin/monarr/Cargo.toml)
 cargo check --locked -p monarr --no-default-features
 cargo check --locked -p monarr --no-default-features --features nas-mediacenter
-cargo check --locked -p monarr --no-default-features --features "bt-native,mcp"
+cargo check --locked -p monarr --no-default-features --features "bt-external,mcp"
 ```
 
 Additional targeted checks when modifying specific subsystems:
 
-- **BitTorrent engine & CAPMail (`crates/monarr-bt`, `crates/monarr-qbit-compat`, `crates/monarr-capmail`, `bin/monarr-bt`):**
+- **qBittorrent & external download clients (`crates/monarr-clients`, `crates/monarr-metainfo`, `crates/monarr-crossseed`, `crates/monarr-guardian`):**
   ```bash
-  cargo test --locked -p monarr-bt --lib --tests
-  cargo test --locked -p monarr-bt --features bt-public-discovery --lib policy
-  cargo test --locked -p monarr-qbit-compat
-  cargo test --locked -p monarr-capmail
-  cargo test --locked -p monarr-bt-cli --bins --tests
-  cargo deny --manifest-path bin/monarr-bt/Cargo.toml --locked check
+  cargo test --locked -p monarr-clients --all-targets
+  cargo test --locked -p monarr-crossseed --lib
+  cargo test --locked -p monarr-guardian --lib
+  cargo deny --locked check
   ```
-  See [docs/monarr-bt/TRACKER_COMPLIANCE.md](docs/monarr-bt/TRACKER_COMPLIANCE.md) for BEP-27, wire-identity, and interop lab requirements.
 - **Embedded Leptos WASM UI (`crates/monarr-ui`, `crates/monarr-web/src/ui`):**
   ```bash
   ./scripts/build_ui_wasm.sh
   ```
-  The combined gzipped bundle (`monarr_ui_bg.wasm` + `monarr_ui.js` + `monarr_ui.css` + `monarr_boot.js` + `globe.js`) must stay **<= 1 MiB (`1048576` bytes)**; the script warns above `921600` bytes (`900 KiB`).
+  The combined gzipped bundle (`monarr_ui_bg.wasm` + `monarr_ui.js` + `monarr_ui.css` + `monarr_boot.js` + `globe.min.js`) must stay **<= 1 MiB (`1048576` bytes)**; the script warns above `921600` bytes (`900 KiB`).
 - **Python assistant & verifier tooling (`docker/assistant/`, `scripts/`):**
   ```bash
   python3 -m unittest docker/assistant/test_assistant_server.py scripts/test_monarr_pr_verifier.py
@@ -90,7 +88,7 @@ gitleaks detect --source . --no-git --no-banner --redact
 
 ## Commit Style & Pull Request Workflow
 
-- **Conventional Commits:** Prefix commit titles with `<type>(<scope>): <summary>` (for example, `feat(bt): ...`, `fix(web): ...`, `docs(community): ...`, `ci(repo): ...`).
+- **Conventional Commits:** Prefix commit titles with `<type>(<scope>): <summary>` (for example, `feat(qbit): ...`, `fix(web): ...`, `docs(community): ...`, `ci(repo): ...`).
 - **Keep Changes Focused:** Preserve unrelated comments and docstrings, add targeted unit/integration tests for behavioral changes, and avoid unrelated refactors.
 - **Pull Request Checklist:** Fill out every applicable item in [.github/PULL_REQUEST_TEMPLATE.md](.github/PULL_REQUEST_TEMPLATE.md).
 

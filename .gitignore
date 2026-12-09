@@ -24,5 +24,7 @@ docs/plans/
 *.sqlite3
 /target*/
 /crates/*/target/
+deploy/website/dist/
+deploy/website/.cloudflare/
 
 

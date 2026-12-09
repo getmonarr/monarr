@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a reproducible bug in monarr, monarr-bt, the Web UI, or MCP/REST APIs
+description: Report a reproducible bug in monarr, qBittorrent integration, the Web UI, or MCP/REST APIs
 title: "[Bug]: "
 labels:
   - bug
@@ -19,10 +19,9 @@ body:
       description: Which part of Monarr is affected?
       options:
         - monarr (unified daemon / CLI)
-        - monarr-bt (standalone BitTorrent daemon v0.2.x)
-        - monarr-capmail (remote-only CAPMail v0.1)
+        - monarr-clients (qBittorrent 4.x/5.x / Transmission / Usenet)
         - monarr-ui (Leptos WASM Web UI)
-        - monarr-web (REST / *arr / qBit compat API)
+        - monarr-web (REST / *arr compat API)
         - monarr-mcp (MCP server)
         - Docker / Packaging / Build
     validations:
@@ -32,8 +31,8 @@ body:
     id: version
     attributes:
       label: Version or Commit SHA
-      description: Output of `monarr --version` or `monarr-bt --version` (or git commit SHA).
-      placeholder: "e.g., monarr-bt 0.2.0 (monarr-bt-v0.2.0) / monarr 0.1.0"
+      description: Output of `monarr --version` (or git commit SHA), plus qBittorrent version if applicable.
+      placeholder: "e.g., monarr 0.1.0 / qBittorrent v5.1.2 (WebAPI 2.11.2)"
     validations:
       required: true
 
@@ -50,7 +49,7 @@ body:
     id: features
     attributes:
       label: Cargo Feature Profile (if built from source)
-      placeholder: "e.g., full (default), nas-mediacenter, bt-native,mcp"
+      placeholder: "e.g., full (default), nas-mediacenter, bt-external,mcp"
     validations:
       required: false
 
