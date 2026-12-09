@@ -4274,8 +4274,31 @@ async fn youtube_endpoints_enforce_auth_and_handle_bulk_select_grab_and_oauth_ca
     )
     .to_string();
     assert!(cb_html.contains("Demo Account"));
-    assert!(cb_html.contains("BroadcastChannel('monarr-youtube-oauth')"));
-    assert!(cb_html.contains("monarr_yt_oauth_result"));
+    assert!(cb_html.contains(r#"src="/assets/oauth-callback.js""#));
+    assert!(
+        !cb_html.contains("<script>("),
+        "OAuth callback HTML must not contain inline script bodies under strict CSP"
+    );
+
+    let cb_js = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/oauth-callback.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cb_js.status(), StatusCode::OK);
+    let cb_js_body = String::from_utf8_lossy(
+        &axum::body::to_bytes(cb_js.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .to_string();
+    assert!(cb_js_body.contains("BroadcastChannel('monarr-youtube-oauth')"));
+    assert!(cb_js_body.contains("monarr_yt_oauth_result"));
 }
 
 #[tokio::test]

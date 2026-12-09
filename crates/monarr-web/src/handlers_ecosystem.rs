@@ -893,25 +893,68 @@ pub(crate) async fn api_youtube_oauth_web_start(
     }
 }
 
+const OAUTH_CALLBACK_JS: &str = r#"(function(){
+  var el = document.getElementById('monarr-oauth-result');
+  if (!el) return;
+  var ok = el.dataset.ok === 'true';
+  var payload = {
+    type: 'monarr-youtube-oauth',
+    ok: ok,
+    label: el.dataset.label || null,
+    error: ok ? null : (el.dataset.error || 'OAuth failed'),
+    ts: Number(el.dataset.ts || Date.now())
+  };
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      var ch = new BroadcastChannel('monarr-youtube-oauth');
+      ch.postMessage(payload);
+      ch.close();
+    }
+  } catch (_) {}
+  try {
+    localStorage.setItem('monarr_yt_oauth_result', JSON.stringify(payload));
+  } catch (_) {}
+  if (window.opener) {
+    try {
+      window.opener.postMessage(payload, window.location.origin);
+    } catch (_) {}
+  }
+  if (ok) {
+    setTimeout(function () {
+      try { window.close(); } catch (_) {}
+    }, 1400);
+  }
+})();
+"#;
+
+pub(crate) async fn asset_oauth_callback_js() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        OAUTH_CALLBACK_JS,
+    )
+        .into_response()
+}
+
 pub(crate) async fn api_youtube_oauth_web_callback(
     State(st): State<WebAppState>,
     Query(q): Query<YouTubeOAuthCallbackParams>,
 ) -> Response {
     let html_page = |title: &str, msg: &str, ok: bool, label: Option<&str>| -> Response {
         let color = if ok { "#27ae60" } else { "#e74c3c" };
-        let payload_json = serde_json::json!({
-            "type": "monarr-youtube-oauth",
-            "ok": ok,
-            "label": label,
-            "error": if ok { None } else { Some(msg) },
-            "ts": chrono::Utc::now().timestamp_millis(),
-        })
-        .to_string()
-        .replace('<', "\\u003c");
-        let auto_close = if ok {
-            "setTimeout(function(){try{window.close();}catch(_){}},1400);"
+        let ts = chrono::Utc::now().timestamp_millis();
+        let ok_attr = if ok { "true" } else { "false" };
+        let label_attr = html_escape_text(label.unwrap_or(""));
+        let err_attr = if ok {
+            String::new()
         } else {
-            ""
+            html_escape_text(msg)
         };
         let body = format!(
             "<!doctype html><html><head><meta charset='utf-8'><title>{}</title>\
@@ -919,12 +962,9 @@ pub(crate) async fn api_youtube_oauth_web_callback(
             .card{{background:#22262e;border:1px solid #30363d;border-radius:10px;padding:28px;max-width:460px;text-align:center;}}\
             h2{{margin:0 0 10px;color:{color};}}p{{color:#9ba3b0;line-height:1.5;}}\
             a.btn{{display:inline-block;margin-top:16px;padding:9px 18px;background:#3a9efd;color:#fff;text-decoration:none;border-radius:6px;font-weight:600;}}</style></head>\
-            <body><div class='card'><h2>{}</h2><p>{}</p><a class='btn' href='/'>Return to Monarr</a></div>\
-            <script>(function(){{var payload={payload_json};\
-            try{{if(typeof BroadcastChannel!=='undefined'){{var ch=new BroadcastChannel('monarr-youtube-oauth');ch.postMessage(payload);ch.close();}}}}catch(_){{}}\
-            try{{localStorage.setItem('monarr_yt_oauth_result',JSON.stringify(payload));}}catch(_){{}}\
-            if(window.opener){{try{{window.opener.postMessage(payload,window.location.origin);}}catch(_){{}}}}\
-            {auto_close}}})();</script></body></html>",
+            <body><div id='monarr-oauth-result' class='card' data-ok='{ok_attr}' data-label='{label_attr}' data-error='{err_attr}' data-ts='{ts}'>\
+            <h2>{}</h2><p>{}</p><a class='btn' href='/library/youtube'>Return to Monarr</a></div>\
+            <script src=\"/assets/oauth-callback.js\"></script></body></html>",
             html_escape_text(title),
             html_escape_text(title),
             html_escape_text(msg),

@@ -76,6 +76,7 @@ use crate::handlers_ecosystem::{
     api_youtube_oauth_web_callback, api_youtube_oauth_web_start, api_youtube_poll_all,
     api_youtube_queue_run, api_youtube_search_wanted, api_youtube_status,
     api_youtube_sync_subscriptions, api_youtube_video_action, api_youtube_videos_list,
+    asset_oauth_callback_js,
 };
 use crate::handlers_media::{
     api_activity_blocklist, api_activity_blocklist_delete, api_activity_history,
@@ -249,6 +250,7 @@ fn build_router_with_telemetry_live_config_and_livetv(
         .route("/assets/monarr-ui.js", get(asset_monarr_ui_js))
         .route("/assets/monarr-ui.wasm", get(asset_monarr_ui_wasm))
         .route("/assets/monarr-boot.js", get(asset_monarr_boot_js))
+        .route("/assets/oauth-callback.js", get(asset_oauth_callback_js))
         .route("/api/v1/status", get(api_status))
         .route(
             "/api/v1/system/cutover-readiness",
